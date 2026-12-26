@@ -26,7 +26,7 @@ pub(crate) const CRC: u8 = 16;
 const BYTES: usize = size_of::<u64>();
 const WIDTH: u64 = 8;
 const BATCH: usize = 2048;
-const PAGE: usize = 65536;
+const PAGE: usize = 1 << 20;
 
 fn slot(header: &Header) -> Option<[u8; BYTES]> {
     let found = header
@@ -143,15 +143,13 @@ impl Slots {
     }
 
     fn verify(&self, bytes: u64, expected: u32) -> Result<(), StoreError> {
-        let mut buffer = vec![0; PAGE];
+        let page = u64::try_from(PAGE).expect("a page fits u64");
+        let mut buffer = vec![0; usize::try_from(bytes.min(page)).expect("one page fits usize")];
         let mut crc = 0;
         let mut at = 0;
         // Bound: each page advances to the committed byte count.
         while at < bytes {
-            let left =
-                usize::try_from((bytes - at).min(u64::try_from(PAGE).expect("a page fits u64")))
-                    .expect("one page fits usize");
-            buffer.truncate(left);
+            buffer.truncate(usize::try_from(bytes - at).unwrap_or(PAGE));
             self.file.read_exact_at(&mut buffer, at).map_err(StoreError::Read)?;
             crc = crc32c::crc32c_append(crc, &buffer);
             at += u64::try_from(buffer.len()).expect("a page fits u64");

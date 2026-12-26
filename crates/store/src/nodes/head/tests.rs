@@ -411,3 +411,27 @@ fn update_refuses_a_key_below_more_branches_than_it_enters() {
     assert_eq!(replaced.old, vec![Some(form(StateVersion::V1, &[1]))]);
     assert!(matches!(deepest_update(most + 1), Err(StoreError::TrieTooDeep)));
 }
+
+/// A build that divides its rows makes the nodes a build of one run makes, for no rows, one run,
+/// rows that share a long prefix, and branches that hold a value where the rows divide.
+#[test]
+fn a_divided_build_makes_the_trie_of_one_run() {
+    let run = crate::nodes::head::RUN;
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    for (count, prefix) in [(0, 0), (1, 3), (run, 0), (run + 1, 0), (6 * run, 0), (6 * run, 33)] {
+        let mut rows = BTreeMap::new();
+        // Bound: each pass adds a row or replaces one, and keys of four bytes suffice for all.
+        while rows.len() < count {
+            let mut key = vec![0xA5; prefix];
+            for _ in 0..random.below(5) {
+                key.push(u8::try_from(random.below(256) & random.below(256)).unwrap());
+            }
+            let _ = rows.insert(key, form(StateVersion::V1, &[7; 40][..random.below(40) as usize]));
+        }
+        let copied = |(key, value): (&Vec<u8>, &Payload)| Ok((key.clone(), value.clone()));
+        let found = |from, to| Ok(rows.range((from, to)).map(Ok));
+        let divided = Trie::divided(found, |row| copied(row?)).unwrap();
+        let built = Trie::build(rows.iter().map(copied)).unwrap();
+        assert_eq!(divided.root(), built.root(), "{count} rows under {prefix} bytes");
+    }
+}

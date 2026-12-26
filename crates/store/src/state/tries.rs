@@ -171,16 +171,12 @@ impl Rows for ChildRows<'_> {
     }
 }
 
-/// The tries of head rows `main` and `child_rows`, the rows of each child in one run: the child
-/// table orders its keys by child first.
-fn build<
-    M: Iterator<Item = Result<(Vec<u8>, Payload), StoreError>>,
-    C: Iterator<Item = Result<ChildRow, StoreError>>,
->(
-    main: M,
+/// The head of the trie `main` and the tries of `child_rows`, the rows of each child in one run:
+/// the child table orders its keys by child first.
+fn build<C: Iterator<Item = Result<ChildRow, StoreError>>>(
+    main: Trie,
     child_rows: C,
 ) -> Result<Head, StoreError> {
-    let main = Trie::build(main)?;
     let mut rows = child_rows.peekable();
     let mut children = BTreeMap::new();
     // Bound: each pass consumes one child's first row and its contiguous run until `rows` is exhausted.
@@ -214,17 +210,21 @@ pub(crate) fn dense(read: &redb::ReadTransaction) -> Result<Head, StoreError> {
         (&'static [u8], &'static [u8]),
         Stored<Row<'static>>,
     >::new(flat::CHILDREN.head.name()))?;
-    build(
-        head.iter()?.map(|found| main_row(&values, found)),
-        child_head.iter()?.map(|found| child_row(&child_values, found)),
-    )
+    let main = Trie::divided(
+        |start, end| {
+            let bounds = (start.as_ref().map(Vec::as_slice), end.as_ref().map(Vec::as_slice));
+            Ok(head.range::<&[u8]>(bounds)?)
+        },
+        |found| main_row(&values, found),
+    )?;
+    build(main, child_head.iter()?.map(|found| child_row(&child_values, found)))
 }
 
 /// The tries of rows streamed into the state database by an import.
 pub(crate) fn imported(flat: &flat::Tables<'_>) -> Result<Head, StoreError> {
     let (main, children) = (&flat.main, &flat.children);
     build(
-        main.head.iter()?.map(|found| main_row(&main.values, found)),
+        Trie::build(main.head.iter()?.map(|found| main_row(&main.values, found)))?,
         children.head.iter()?.map(|found| child_row(&children.values, found)),
     )
 }

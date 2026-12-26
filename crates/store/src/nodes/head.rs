@@ -9,6 +9,8 @@ use core::ops::Bound;
 use std::sync::Arc;
 
 use hash_db::Prefix;
+use parking_lot::Mutex;
+use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
 use shukuzo_core::merkle::{self, Element, Entry, Key, MerkleValues, StorageBytes};
 use shukuzo_kernel::limits::Depth;
 use sp_core::H256;
@@ -628,6 +630,92 @@ fn subtrie<I: Iterator<Item = Result<(Vec<u8>, Payload), StoreError>>>(
     Ok(Made::Branch(frame.sealed(start, position)))
 }
 
+/// The most rows a build reads one after the other, about a hundred pages of them.
+pub(crate) const RUN: usize = 4096;
+
+/// The levels worth dividing: on Finney 17 branches on one path have more than [`RUN`] rows below
+/// them. This bounds no stack, since a thread that waits for one level may build others on top.
+const DIVISIONS: Depth = Depth(19);
+
+/// The first and the last of `rows` where they are more than [`RUN`]. It ends at the first row that
+/// cannot be read.
+fn ends<T, I: DoubleEndedIterator<Item = Result<T, redb::StorageError>>>(
+    mut rows: I,
+) -> Result<Option<(T, T)>, redb::StorageError> {
+    let Some(first) = rows.next().transpose()? else { return Ok(None) };
+    for row in rows.by_ref().take(RUN - 1) {
+        let _ = row?;
+    }
+    let Some(next) = rows.next().transpose()? else { return Ok(None) };
+    Ok(Some((first, rows.next_back().transpose()?.unwrap_or(next))))
+}
+
+/// A build of the trie of the rows `rows` finds between two bounds, which `row` reads.
+struct Division<R, F> {
+    rows: R,
+    row: F,
+    /// The first failure: a database answers the reads after it with one that names no cause.
+    failed: Mutex<Option<StoreError>>,
+}
+
+impl<
+    T,
+    I: DoubleEndedIterator<Item = Result<T, redb::StorageError>>,
+    R: Fn(Bound<Vec<u8>>, Bound<Vec<u8>>) -> Result<I, StoreError> + Sync,
+    F: Fn(I::Item) -> Result<(Vec<u8>, Payload), StoreError> + Sync,
+> Division<R, F>
+{
+    /// Builds the trie of the rows whose keys begin with `prefix`, a path and the count of its
+    /// nibbles, or none after a failure, which it leaves in `failed`.
+    fn made(&self, prefix: (Vec<u8>, usize), position: Position, levels: Depth) -> Option<Made> {
+        match self.divided(prefix, position, levels) {
+            Ok(made) => made,
+            Err(error) => {
+                let _ = self.failed.lock().get_or_insert(error);
+                None
+            }
+        }
+    }
+
+    /// More than [`RUN`] rows divide at the branch they share, whose children build beside each
+    /// other, so only the pages of one run are read one after the other. Rows below the last of
+    /// `levels` stay one run.
+    fn divided(
+        &self,
+        prefix: (Vec<u8>, usize),
+        position: Position,
+        levels: Depth,
+    ) -> Result<Option<Made>, StoreError> {
+        let (path, start) = prefix;
+        let (from, to) = bounds(&path, start, None);
+        let ends = match levels.descend() {
+            Some(left) => ends((self.rows)(from.clone(), to.clone())?)?.map(|ends| (left, ends)),
+            None => None,
+        };
+        let Some((left, (first, last))) = ends else {
+            let rows = (self.rows)(from, to)?.map(&self.row);
+            return Ok(Some(subtrie(rows, start, position)?));
+        };
+        let ((first, value), (last, _)) = ((self.row)(Ok(first))?, (self.row)(Ok(last))?);
+        let depth =
+            trie_db::NibbleSlice::new(&first).common_prefix(&trie_db::NibbleSlice::new(&last));
+        let divided: Option<Vec<_>> = (0_u8..16)
+            .into_par_iter()
+            .map(|digit| self::path(&first, depth, &[], Some(digit)))
+            .map(|below| self.made(below, Position::Inner, left))
+            .collect();
+        let Some(divided) = divided else { return Ok(None) };
+        let mut children = EMPTY_NODES;
+        // reason: both sides hold one item for each nibble.
+        for (child, made) in children.iter_mut().zip(divided) {
+            *child = made.node();
+        }
+        let value = if depth == nibbles(&first) { Some(Box::new(value)) } else { None };
+        let frame = Frame { depth, path: first, value, children };
+        Ok(Some(Made::Branch(frame.sealed(start, position))))
+    }
+}
+
 /// The frame on top of `stack` where it is `depth` or more deep, else one opened there at `depth`
 /// over the key `path`.
 fn open<'stack>(stack: &'stack mut Vec<Frame>, depth: usize, path: &[u8]) -> &'stack mut Frame {
@@ -1128,6 +1216,24 @@ impl Trie {
         rows: I,
     ) -> Result<Self, StoreError> {
         Ok(Self::of(subtrie(rows, 0, Position::Root)?))
+    }
+
+    /// [`Self::build`] of the rows `rows` finds between two bounds, which `row` reads, on every
+    /// thread of the pool.
+    pub(crate) fn divided<
+        T,
+        I: DoubleEndedIterator<Item = Result<T, redb::StorageError>>,
+        R: Fn(Bound<Vec<u8>>, Bound<Vec<u8>>) -> Result<I, StoreError> + Sync,
+        F: Fn(I::Item) -> Result<(Vec<u8>, Payload), StoreError> + Sync,
+    >(
+        rows: R,
+        row: F,
+    ) -> Result<Self, StoreError> {
+        let build = Division { rows, row, failed: Mutex::new(None) };
+        let Some(made) = build.made((Vec::new(), 0), Position::Root, DIVISIONS) else {
+            return Err(build.failed.into_inner().expect("a build that made nothing failed"));
+        };
+        Ok(Self::of(made))
     }
 
     pub(crate) const fn root(&self) -> &H256 {
