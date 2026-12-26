@@ -46,7 +46,7 @@ mod keys;
 mod native;
 pub(crate) mod projection;
 
-pub(crate) use native::{KeyWrite, KeyWrites, key_writes};
+pub(crate) use native::{KeyWrite, KeyWrites};
 pub(crate) use projection::ValuePaths;
 
 pub(crate) fn changes(
@@ -199,55 +199,6 @@ impl Drop for Capture {
     }
 }
 
-impl Capture {
-    pub(crate) fn history(
-        client: &Arc<Client>,
-        entry: &Entry,
-        blocks: RangeInclusive<u32>,
-        operation: &'static str,
-    ) -> Result<Self> {
-        let input =
-            shukuzo_store::import::Requested { entries: BTreeSet::from([entry.clone()]), blocks };
-        let id =
-            client.history(vec![input]).map_err(|error| error.into_error().context(operation))?;
-        Ok(Self { client: Arc::clone(client), id })
-    }
-
-    /// A capture for `blocks`, and the part of it that holds the first of them in reading order:
-    /// that one alone when no part does, so that its read refuses it.
-    pub(crate) fn entered(
-        client: &Arc<Client>,
-        entry: &Entry,
-        blocks: &BlockSet,
-        direction: Direction,
-        relation: &'static str,
-    ) -> Result<(Self, RangeInclusive<u32>)> {
-        let hull = blocks.hull();
-        let block = first(&hull, direction);
-        let captured = Self::history(client, entry, hull.clone(), relation)?;
-        let kept = client
-            .kept(captured.id, entry.clone(), hull)
-            .map_err(|error| error.into_error().context(relation))?;
-        let covered = kept.into_iter().find(|part| part.contains(&block)).unwrap_or(block..=block);
-        Ok((captured, covered))
-    }
-
-    fn scan(
-        &self,
-        kind: file::Storage,
-        blocks: BlockSet,
-        direction: Direction,
-        prefixes: Option<Vec<Vec<u8>>>,
-        relation: &'static str,
-    ) -> Result<Self> {
-        let id = self
-            .client
-            .scan(self.id, kind, blocks, direction, prefixes)
-            .map_err(|error| error.into_error().context(relation))?;
-        Ok(Self { client: Arc::clone(&self.client), id })
-    }
-}
-
 pub(crate) enum Relation {
     /// The stable block and ordinal fields, which need no typed body declaration.
     BodyPositions,
@@ -328,6 +279,14 @@ fn point_typed(
         aligned,
         removed: None,
     })
+}
+
+/// The key prefix of `entry`'s items: a main entry's key, and none for the others.
+pub(crate) fn entry_prefix(entry: &Entry) -> &[u8] {
+    match entry {
+        Entry::Main(key) => key.bytes(),
+        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
+    }
 }
 
 /// Reads bodies directly or through the signer's postings where its index is declared.

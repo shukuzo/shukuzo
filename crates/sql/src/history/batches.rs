@@ -44,6 +44,13 @@ fn step(input: &history::Input, scan: &Scan, bound: NonZeroUsize) -> NonZeroUsiz
     }
 }
 
+/// The rows of `input`'s files to ask the node for at once.
+pub(crate) fn window(input: &history::Input, scan: &Scan, bound: NonZeroUsize) -> NonZeroUsize {
+    let limit = shukuzo_store::schema::batch_rows(&scan.source.schema);
+    let limit = NonZeroUsize::new(limit).expect("a file decodes a nonempty window");
+    step(input, scan, bound.min(limit))
+}
+
 impl Projection {
     fn decoding(&mut self, bound: NonZeroUsize) -> decode::Decoding<'_> {
         decode::Decoding {
@@ -209,14 +216,11 @@ impl Projection {
     ) -> Result<Option<decode::Batches>> {
         let scan = decoding.scan;
         let source = &scan.source;
-        let bound = decoding.batch_size;
         let Some(input) = source.inputs.get(rows.index()) else {
             unreachable!("the cursor indexes a source input")
         };
         let entry = input.entry().expect("file rows read an entry");
-        let limit = shukuzo_store::schema::batch_rows(&source.schema);
-        let limit = NonZeroUsize::new(limit).expect("a file decodes a nonempty window");
-        rows.visit(step(input, scan, bound.min(limit)), |versions| {
+        rows.visit(window(input, scan, decoding.batch_size), |versions| {
             decode::versions(versions, entry, input.typed.as_deref(), &mut decoding).map(Some)
         })
     }
@@ -272,11 +276,9 @@ impl Projection {
                     self.decoder = Some(decode::counted(*count, fields, bound));
                     continue;
                 }
-                native::Source::File(rows) if rows.countable() && self.scan.counts() => {
-                    rows.count_versions(bound)?.map(|count| {
-                        decode::counted(count, Arc::clone(&self.scan.source.schema), bound)
-                    })
-                }
+                native::Source::File(rows) if rows.counts() => rows.count(bound)?.map(|count| {
+                    decode::counted(count, Arc::clone(&self.scan.source.schema), bound)
+                }),
                 native::Source::File(rows) => Self::file(rows, self.decoding(bound))?,
                 native::Source::Indexed(rows) => Self::indexed(rows, self.decoding(bound))?,
                 native::Source::Owned(rows) => Self::point(rows, self.decoding(bound))?,

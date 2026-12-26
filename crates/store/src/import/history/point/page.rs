@@ -36,14 +36,14 @@ impl Strings {
         Some(self.bytes.get(start..end).expect("a string lies inside its buffer"))
     }
 
-    /// The bytes the strings have reserved.
-    pub const fn capacity(&self) -> usize {
-        self.ends.capacity() * size_of::<u32>() + self.bytes.capacity()
+    /// How many bytes all of them take.
+    pub const fn bytes(&self) -> usize {
+        self.bytes.len()
     }
 
-    /// Adds `string` after the others.
-    pub fn push(&mut self, string: &[u8]) -> Result<(), StoreError> {
-        self.bytes.extend_from_slice(string);
+    /// Adds `string` after the others; `charge` holds what they reserve.
+    pub fn push(&mut self, string: &[u8], charge: &mut Charge) -> Result<(), StoreError> {
+        charge.extend(&mut self.bytes, string)?;
         let end = u32::try_from(self.bytes.len()).map_err(|_error| StoreError::SizeOverflow)?;
         Ok(charge.extend(&mut self.ends, &[end])?)
     }

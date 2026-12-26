@@ -2,7 +2,7 @@ use core::iter::Peekable;
 use core::mem;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::vec;
 
@@ -21,9 +21,10 @@ use shukuzo_store::import::{Columns, Direction, Page, Unread, cursor};
 use shukuzo_store::{StoreError, schema};
 
 use crate::block::set::BlockSet;
-use crate::boundary::{self, Client, Failure};
+use crate::boundary::scan::{self, Versions};
+use crate::boundary::{self, Client, Failure, Handle, Sought, Wanted};
 use crate::history::keys::Target;
-use crate::history::{self, Capture, Input, Read, Scan, Typed};
+use crate::history::{self, Capture, Input, Read, Scan, batches};
 use crate::session::control::StatementControl;
 use crate::{error, lookup};
 
@@ -72,9 +73,59 @@ impl Counters {
     }
 }
 
+/// The deliveries of one scan, of which the answer that opened it brought the first.
+#[clippy::has_significant_drop]
+struct Deliveries {
+    client: Arc<Client>,
+    first: Option<scan::Delivery>,
+    /// The node's scan while it has blocks left to read.
+    rest: Option<Handle>,
+}
+
+impl Deliveries {
+    /// Opens the scan `storage`, `sought` and `wanted` describe over the part of `remaining` that
+    /// holds the first of them in reading order, which it takes out of them.
+    fn open(
+        client: &Arc<Client>,
+        storage: Storage,
+        remaining: &mut BlockSet,
+        direction: Direction,
+        sought: Sought,
+        wanted: Wanted,
+        rows: NonZeroUsize,
+    ) -> Result<Self, Failure> {
+        let rows = history::row_limit(rows);
+        let (covered, first) =
+            client.scan(storage, remaining.clone(), direction, sought, wanted, rows)?;
+        let _ = remaining.take(usize::MAX, &covered, direction);
+        let rest = first.rest;
+        Ok(Self { client: Arc::clone(client), first: Some(first), rest })
+    }
+
+    /// The next delivery, of at most `rows` rows unless it is the first; none past the last.
+    fn next(&mut self, rows: NonZeroUsize) -> Result<Option<scan::Delivery>, Failure> {
+        if let Some(first) = self.first.take() {
+            return Ok(Some(first));
+        }
+        let Some(id) = self.rest else { return Ok(None) };
+        let next = self.client.visit(id, history::row_limit(rows))?;
+        self.rest = next.rest;
+        Ok(Some(next))
+    }
+}
+
+impl Drop for Deliveries {
+    fn drop(&mut self) {
+        if let Some(id) = self.rest {
+            let (Ok(()) | Err(_)) = self.client.release(id);
+        }
+    }
+}
+
 pub(crate) struct FileRows {
     index: usize,
-    cursor: Capture,
+    deliveries: Deliveries,
+    wanted: Wanted,
     delivery: Delivery,
     last_block: Option<u32>,
 }
@@ -94,24 +145,15 @@ impl FileRows {
         self.index
     }
 
-    pub(crate) fn countable(&self) -> bool {
-        self.delivery.countable
+    pub(crate) const fn counts(&self) -> bool {
+        matches!(self.wanted, Wanted::Count)
     }
 
-    pub(crate) fn count_versions(&self, bound: NonZeroUsize) -> Result<Option<usize>> {
-        let (count, reads) = self
-            .cursor
-            .client
-            .count_storage(self.cursor.id, history::row_limit(bound))
-            .map_err(|error| error.into_error().context("history"))?;
-        self.count_reads(reads)?;
-        let Ok(count) = count.map(usize::try_from).transpose() else {
-            return Err(exhausted("row count"));
-        };
-        if let Some(count) = count {
-            self.delivery.counters.rows.add(count);
-        }
-        Ok(count)
+    /// How many the next rows are; none past the last.
+    pub(crate) fn count(&mut self, bound: NonZeroUsize) -> Result<Option<usize>> {
+        let Some((_, read)) = self.next(bound)? else { return Ok(None) };
+        self.delivery.counters.rows.add(read);
+        Ok(Some(read))
     }
 
     /// Visits the next delivery that keeps a row, its versions checked and admitted, until
@@ -121,25 +163,27 @@ impl FileRows {
         bound: NonZeroUsize,
         mut receive: Receive,
     ) -> Result<Option<T>> {
-        // Bound: each pass consumes one cursor delivery until the cursor ends or receive answers.
-        loop {
-            let (rows, progress) = self
-                .cursor
-                .client
-                .visit(self.cursor.id, history::row_limit(bound))
-                .map_err(|error| error.into_error().context("history"))?;
-            self.count_reads(progress.reads)?;
-            if !progress.continued {
-                return Ok(None);
-            }
-            let Ok(read) = usize::try_from(progress.read) else {
-                return Err(exhausted("row count"));
-            };
+        // Bound: each pass consumes one delivery until the scan ends or receive answers.
+        while let Some((rows, read)) = self.next(bound)? {
             let batch = self.delivery.deliver(&rows, read, &mut self.last_block, &mut receive)?;
             if batch.is_some() {
                 return Ok(batch);
             }
         }
+        Ok(None)
+    }
+
+    /// The next delivery's versions and the rows read for it.
+    fn next(&mut self, bound: NonZeroUsize) -> Result<Option<(Versions, usize)>> {
+        let next = self.deliveries.next(bound);
+        let Some(scan::Delivery { versions, read, reads, rest: _ }) =
+            next.map_err(|error| error.into_error().context("history"))?
+        else {
+            return Ok(None);
+        };
+        self.count_reads(reads)?;
+        let Ok(read) = usize::try_from(read) else { return Err(exhausted("row count")) };
+        Ok(Some((versions, read)))
     }
 
     fn count_reads(&self, reads: Reads) -> Result<()> {
@@ -152,7 +196,7 @@ impl Delivery {
     /// is left. `read` is the rows the cursor's passes read for it.
     fn deliver<'row, T, Receive: FnMut(&[Version<'row>]) -> Result<Option<T>>>(
         &self,
-        rows: &'row boundary::scan::Versions,
+        rows: &'row Versions,
         read: usize,
         last_block: &mut Option<u32>,
         receive: &mut Receive,
@@ -471,16 +515,11 @@ pub(crate) fn rows(
             }))
         }
         Read::Range { kind, blocks: _ } => {
-            let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
             crate::probe::reach(crate::probe::Site::BeforeHistory {
                 config: reading.context.session_config(),
             });
-            let relation =
-                if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
-            let (captured, covered) =
-                Capture::entered(client, entry, remaining, direction, relation)?;
-            let blocks = remaining.take(usize::MAX, &covered, direction);
-            file_rows(&FileInput { index, view: &captured, kind, typed }, blocks, reading)
+            let rows = file_rows(index, input, kind, remaining, reading)?;
+            Ok(Some(Source::File(Box::new(rows))))
         }
         Read::Indexed { postings: _, blocks: _ } => unreachable!("postings open with their run"),
         Read::Point { entry, block, blocks, provenance } => {
@@ -532,57 +571,55 @@ pub(crate) fn rows(
     }
 }
 
-struct FileInput<'input> {
-    index: usize,
-    view: &'input Capture,
-    kind: &'input Storage,
-    typed: Option<&'input Typed>,
-}
-
-/// The writes of `input` in the blocks of `blocks`, or `None` where the store knows of none.
+/// The writes of `input` in the part of `remaining` that holds the first of them in reading order.
 fn file_rows(
-    input: &FileInput<'_>,
-    mut blocks: BlockSet,
+    index: usize,
+    input: &Input,
+    kind: &Storage,
+    remaining: &mut BlockSet,
     reading: Reading<'_>,
-) -> Result<Option<Source>> {
-    let FileInput { index, view, kind, typed } = *input;
-    let Reading { context, scan, counters, batch_size: _ } = reading;
+) -> Result<FileRows> {
+    let Reading { context, scan, counters, batch_size } = reading;
+    let typed = input.typed.as_deref();
     let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
     let relation = if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
-    let direction = scan.reverse;
     let targets = scan.targets(entry, typed)?;
     let exact = targets.iter().all(|target| target.exact);
-    let mut prefixes: Vec<_> = targets.into_iter().map(|target| target.key).collect();
-    // reason: a list that fills a request is left to the filter that named it.
-    if prefixes.iter().map(Vec::len).sum::<usize>() > boundary::MAX_REQUEST_BYTES / 2 {
+    let keys: Vec<_> = targets.into_iter().map(|target| target.key).collect();
+    let sought = if keys.iter().map(Vec::len).sum::<usize>() > boundary::MAX_REQUEST_BYTES / 2 {
+        // reason: a list that fills a request is left to the filter that named it.
         let sought = typed.map(|typed| typed.prefix.as_slice()).unwrap_or(&[]);
-        prefixes = vec![history::slot(entry, sought)];
+        Sought::Prefixes(vec![history::slot(entry, sought)])
     } else if exact {
-        // reason: the store keeps which blocks may write a key, not those under a prefix.
-        let written = view
-            .client
-            .key_write_ranges(entry.clone(), prefixes.clone(), blocks.hull())
-            .map_err(|error| error.into_error().context("history"))?;
-        view.client
-            .require(view.id, BTreeSet::from([entry.clone()]), blocks.hull())
-            .map_err(|error| error.into_error().context("history"))?;
-        blocks = blocks.intersect(&written);
-        if blocks.is_empty() {
-            return Ok(None);
-        }
-    }
-    let whole = prefixes.iter().any(|prefix| prefix == history::entry_prefix(entry));
-    let prefixes = if whole { None } else { Some(prefixes) };
-    let cursor = view.scan(kind.clone(), blocks, direction, prefixes, relation)?;
+        Sought::Keys(keys)
+    } else {
+        Sought::Prefixes(keys)
+    };
     let storage_input = matches!(entry, Entry::Main(_) | Entry::Child(_))
         && typed.is_some_and(|typed| {
             matches!(typed.declared, history::Declared::Storage(_)) && typed.removed.is_none()
         });
     let countable = storage_input && scan.fetch.is_none();
+    let (wanted, rows) = if countable && scan.counts() {
+        (Wanted::Count, batch_size)
+    } else {
+        (Wanted::Rows, batches::window(input, scan, batch_size))
+    };
+    let deliveries = Deliveries::open(
+        &scan.source.client,
+        kind.clone(),
+        remaining,
+        scan.reverse,
+        sought,
+        wanted,
+        rows,
+    )
+    .map_err(|error| error.into_error().context(relation))?;
     let control = context.session_config().get_extension::<StatementControl>();
-    let reader = Box::new(FileRows {
+    Ok(FileRows {
         index,
-        cursor,
+        deliveries,
+        wanted,
         delivery: Delivery {
             counters,
             control,
@@ -590,8 +627,7 @@ fn file_rows(
             countable,
         },
         last_block: None,
-    });
-    Ok(Some(Source::File(reader)))
+    })
 }
 
 /// The extrinsics `postings` name within `blocks`, read in the scan's order.
@@ -621,36 +657,13 @@ pub(crate) fn indexed_rows(
 /// Streams stored writes and removals of `entry`'s own key in `Forward` or `Reverse` order,
 /// counting bytes and distinct blocks once into `StatementControl`.
 pub(crate) struct KeyWrites {
+    client: Arc<Client>,
     entry: Entry,
-    /// None once every write is read.
-    cursor: Option<Capture>,
-    control: Option<Arc<StatementControl>>,
-}
-
-/// Opens the writes of the key of `entry` in the blocks of `blocks` that may hold one.
-pub(crate) fn key_writes(
-    captured: &Capture,
-    entry: Entry,
-    blocks: RangeInclusive<u32>,
+    /// The blocks no scan has entered.
+    remaining: BlockSet,
     direction: Direction,
+    deliveries: Option<Deliveries>,
     control: Option<Arc<StatementControl>>,
-) -> Result<KeyWrites> {
-    let key = Vec::from(history::entry_prefix(&entry));
-    let written = if blocks.is_empty() {
-        BlockSet::default()
-    } else {
-        captured
-            .client
-            .key_write_ranges(entry.clone(), vec![key.clone()], blocks)
-            .map_err(|error| error.into_error().context("events"))?
-    };
-    let cursor = if written.is_empty() {
-        None
-    } else {
-        let storage = Storage::Changes(entry.clone());
-        Some(captured.scan(storage, written, direction, Some(vec![key]), "events")?)
-    };
-    Ok(KeyWrites { entry, cursor, control })
 }
 
 /// One stored write of a key: its block and optional raw bytes (`None` for a deletion).
@@ -660,22 +673,53 @@ pub(crate) struct KeyWrite {
 }
 
 impl KeyWrites {
+    /// The writes of the key of `entry` in `blocks`.
+    pub(crate) fn new(
+        client: Arc<Client>,
+        entry: Entry,
+        blocks: RangeInclusive<u32>,
+        direction: Direction,
+        control: Option<Arc<StatementControl>>,
+    ) -> Self {
+        let remaining = BlockSet::from(blocks);
+        Self { client, entry, remaining, direction, deliveries: None, control }
+    }
+
     /// Returns the next bounded delivery of writes of this key, or `None` once every one is read.
     pub(crate) fn next_batch(&mut self, bound: NonZeroUsize) -> Result<Option<Vec<KeyWrite>>> {
         let key = history::entry_prefix(&self.entry);
-        // Bound: each pass advances the open cursor until output or its end.
-        while let Some(cursor) = &self.cursor {
-            let (rows, progress) = cursor
-                .client
-                .visit(cursor.id, history::row_limit(bound))
-                .map_err(|error| error.into_error().context("events"))?;
+        // Bound: each pass takes a delivery or enters blocks until output or their end.
+        loop {
+            let next = match &mut self.deliveries {
+                Some(deliveries) => {
+                    deliveries.next(bound).map_err(|error| error.into_error().context("events"))?
+                }
+                None => None,
+            };
+            let Some(scan::Delivery { versions, read: _, reads, rest: _ }) = next else {
+                if self.remaining.is_empty() {
+                    return Ok(None);
+                }
+                let opened = Deliveries::open(
+                    &self.client,
+                    Storage::Changes(self.entry.clone()),
+                    &mut self.remaining,
+                    self.direction,
+                    Sought::Keys(vec![Vec::from(key)]),
+                    Wanted::Rows,
+                    bound,
+                );
+                self.deliveries =
+                    Some(opened.map_err(|error| error.into_error().context("events"))?);
+                continue;
+            };
             if let Some(control) = &self.control {
-                for read in progress.reads {
+                for read in reads {
                     control.add_bytes_fetched(read.bytes);
                 }
             }
             let mut batch = Vec::new();
-            for row in rows.iter() {
+            for row in versions.iter() {
                 if row.key != key {
                     continue;
                 }
@@ -685,14 +729,10 @@ impl KeyWrites {
             if let Some(control) = &self.control {
                 control.record_blocks(batch.iter().map(|write| write.block));
             }
-            if !progress.continued {
-                self.cursor = None;
-            }
             if !batch.is_empty() {
                 return Ok(Some(batch));
             }
         }
-        Ok(None)
     }
 }
 

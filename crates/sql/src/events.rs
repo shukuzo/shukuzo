@@ -1465,18 +1465,13 @@ impl EventsStream {
             BlockSet::from(range)
         };
         let blocks = blocks.within(&current.run.blocks);
-        let (captured, covered) =
-            history::Capture::entered(&reader.client, &entry, &blocks, direction, "events")?;
+        // reason: the read of the next extent meets the refusal.
+        let (covered, _) = reader
+            .client
+            .kept_extent(entry.clone(), blocks.hull(), direction)
+            .map_err(error::remote("events"))?;
         let blocks = blocks.within(&covered);
         let span = blocks.hull();
-        reader
-            .client
-            .require_state_range(span.clone())
-            .map_err(|failure| failure.into_error().context("events"))?;
-        reader
-            .client
-            .require(captured.id, BTreeSet::from([entry.clone()]), span.clone())
-            .map_err(error::remote("events"))?;
         let _ = self.remaining.take(usize::MAX, &span, direction);
         let (first, last) = (*span.start(), *span.end());
         let mut values = VecDeque::new();
@@ -1494,8 +1489,9 @@ impl EventsStream {
                 Direction::Reverse => reverse_end = Some(last),
             }
         }
+        let client = Arc::clone(&reader.client);
         let writes =
-            history::key_writes(&captured, entry, written, direction, self.control.clone())?;
+            history::KeyWrites::new(client, entry, written, direction, self.control.clone());
         Ok(Some(ActiveRun {
             values,
             span,

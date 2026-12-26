@@ -47,7 +47,7 @@ pub use crate::block::set::BlockSet;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use scan::{Postings, Progress, Scan, Versions};
+use scan::{Delivery, Postings, Scan};
 
 /// One frame, including the length and continuation flags.
 pub const FRAME_BYTES: usize = frame::FRAME_BYTES;
@@ -83,7 +83,7 @@ type Page = Vec<(Vec<u8>, Vec<u8>)>;
     reason = "the SCALE derive casts variant indices to bytes and converts their tags"
 )]
 mod tags;
-pub use tags::{AnswerFrame, Failure, FlightFrame, QueryPayload, Task, Terminal};
+pub use tags::{AnswerFrame, Failure, FlightFrame, QueryPayload, Sought, Task, Terminal, Wanted};
 
 /// A reader's handle, local to one statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
@@ -1144,15 +1144,11 @@ requests! {
     Executed executed_codes(states: Blocks, blocks: Blocks) -> Vec<declared::Execution>;
     RecordBatch records(hashes: Vec<[u8; HASH_BYTES]>, metadata: bool) -> Records;
     Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Bytes>, u32)>, whole: bool, provenance: Provenance) -> (Vec<import::Answer>, Reads);
-    Writes key_write_ranges(entry: Entry, keys: Vec<Vec<u8>>, blocks: Blocks) -> BlockSet;
     AsOf as_of_rows(entry: Entry, block: u32, prefixes: Vec<Vec<u8>>, after: Option<Vec<u8>>, columns: import::Columns, rows: NonZeroU32) -> (import::Page, Reads);
     LiveRows live_rows(entry: Entry, block: u32) -> (Option<u64>, Reads);
     StartHistory history(inputs: Vec<Requested>) -> Handle;
-    Kept kept(id: Handle, entry: Entry, blocks: Blocks) -> Vec<Blocks>;
-    Require require(id: Handle, entries: BTreeSet<Entry>, blocks: Blocks) -> ();
-    StartScan scan(id: Handle, storage: file::Storage, blocks: BlockSet, direction: Direction, prefixes: Option<Vec<Vec<u8>>>) -> Handle;
-    Visit [Clone, Copy] visit(id: Handle, rows: NonZeroU32) -> (Versions, Progress);
-    Count [Clone, Copy] count_storage(id: Handle, rows: NonZeroU32) -> (Option<u64>, Reads);
+    StartScan scan(storage: file::Storage, blocks: BlockSet, direction: Direction, sought: Sought, wanted: Wanted, rows: NonZeroU32) -> (Blocks, Delivery);
+    Visit [Clone, Copy] visit(id: Handle, rows: NonZeroU32) -> Delivery;
     BlockHeaders headers(id: Handle, ranges: Vec<Blocks>, direction: Direction) -> (Vec<Vec<u8>>, (u64, u64, u64));
     Extrinsics extrinsics(id: Handle, posted: Vec<(u32, u32)>) -> (Vec<Option<u32>>, Vec<u8>, u64);
     Indexed indexed_from(entry: Entry, occurrence: Occurrence, first: u32) -> Option<u32>;
@@ -1368,20 +1364,6 @@ impl Node {
         refs.extend(pairs.iter().map(|(key, block)| (key.as_deref(), *block)));
         let bytes = if whole { usize::MAX } else { crate::table::BATCH_BYTES };
         Ok(self.view().point_pairs(&self.head, &entry, &refs, provenance, bytes, charge)?)
-    }
-
-    fn key_write_ranges(&self, request: Writes, charge: &mut Charge) -> Answer<Writes> {
-        let Writes { entry, keys, blocks } = request;
-        let view = self.view();
-        let mut written = BlockSet::default();
-        for key in keys {
-            // reason: the set holds what the keys' ranges have in common once.
-            let mut scratch = charge.split(0);
-            let ranges = view.key_write_ranges(&self.head, &entry, &key, &blocks, &mut scratch)?;
-            written = written.union(&ranges.into_iter().collect());
-        }
-        charge.grow(written.encoded_size())?;
-        Ok(written)
     }
 
     fn indexed_from(&self, request: Indexed, _charge: &Charge) -> Answer<Indexed> {
@@ -1673,64 +1655,69 @@ impl Node {
         Ok(id)
     }
 
-    fn kept(&self, request: Kept, charge: &mut Charge) -> Answer<Kept> {
-        let Kept { id, entry, blocks } = request;
-        let inputs = self.history_inputs(id)?;
+    /// Scans the part of the blocks at which the store keeps the entry that holds the first of them
+    /// in reading order, and answers it with the first delivery. Where no part holds that block, its
+    /// read refuses it. Only a scan with blocks left to read is kept.
+    fn scan(&mut self, request: StartScan, charge: &mut Charge) -> Answer<StartScan> {
+        let StartScan { storage, blocks, direction, sought, wanted, rows } = request;
+        let mut held = charge.split(charge.bytes());
+        let (file::Storage::Changes(entry) | file::Storage::Snapshot(entry)) = &storage;
         let view = self.view();
-        let capture = view.history(&self.head, inputs, Some(&self.budget))?;
-        let mut ranges = Vec::new();
-        let mut allocation: Result<(), Failure> = Ok(());
-        capture.visit_kept(&entry, blocks, |range| {
-            if allocation.is_ok() {
-                match charge.reserve(&mut ranges, 1) {
-                    Ok(()) => ranges.push(range),
-                    Err(error) => allocation = Err(Failure::from(error)),
-                }
+        let input = scan::requested(entry, blocks.hull());
+        let history =
+            view.history(&self.head, core::slice::from_ref(&input), Some(&self.budget))?;
+        let first = crate::history::first(&input.blocks, direction);
+        let mut covered = first..=first;
+        history.visit_kept(entry, input.blocks.clone(), |part| {
+            if part.contains(&first) {
+                covered = part;
             }
         })?;
-        allocation?;
-        Ok(ranges)
-    }
-
-    fn require(&self, request: Require, _charge: &Charge) -> Answer<Require> {
-        let Require { id, entries, blocks } = request;
-        let inputs = self.history_inputs(id)?;
-        let view = self.view();
-        let capture = view.history(&self.head, inputs, Some(&self.budget))?;
-        Ok(capture.require(&entries, blocks, None)?)
-    }
-
-    fn scan(&mut self, request: StartScan, charge: &mut Charge) -> Answer<StartScan> {
-        let StartScan { id, storage, blocks, direction, prefixes } = request;
-        let Some((Capture::History(inputs), inputs_held)) = self.captures.get(&id) else {
-            return Err(Failure::InvalidHandle);
+        let mut blocks = blocks.within(&covered);
+        history.require(&input.entries, blocks.hull(), None)?;
+        let prefixes = match sought {
+            Sought::Keys(keys) => {
+                let mut written = BlockSet::default();
+                for (position, key) in keys.iter().enumerate() {
+                    import::check_batch(charge, position)?;
+                    // reason: the set holds what the keys' ranges have in common once.
+                    let mut scratch = charge.split(0);
+                    let hull = blocks.hull();
+                    let ranges =
+                        view.key_write_ranges(&self.head, entry, key, &hull, &mut scratch)?;
+                    written = written.union(&ranges.into_iter().collect());
+                }
+                blocks = blocks.intersect(&written);
+                held.grow(blocks.encoded_size())?;
+                keys
+            }
+            Sought::Prefixes(prefixes) => prefixes,
         };
-        let mut held = charge.split(charge.bytes());
-        held.grow(inputs_held.bytes())?;
         let position = self.budget.charge(0)?;
-        let prefixes = prefixes.map(Arc::from);
-        let scan = Scan::new(inputs.clone(), storage, blocks, direction, prefixes, position);
-        let history = self.view().history(&self.head, inputs, Some(&self.budget))?;
-        drop(scan.open(&history)?);
-        self.keep(scan, held, Capture::Scan)
+        let mut scan = Scan::new(storage, blocks, direction, prefixes, wanted, position);
+        let mut delivery = scan.visit(&history, &self.budget, rows, charge)?;
+        if !scan.ended() {
+            delivery.rest = Some(self.keep(scan, held, Capture::Scan)?);
+        }
+        Ok((covered, delivery))
     }
 
     fn visit(&mut self, request: Visit, charge: &mut Charge) -> Answer<Visit> {
         let Visit { id, rows } = request;
         let view = self.view();
-        let Some((Capture::Scan(capture), _)) = self.captures.get_mut(&id) else {
+        let Some((Capture::Scan(scan), _)) = self.captures.get_mut(&id) else {
             return Err(Failure::InvalidHandle);
         };
-        capture.visit(&view, &self.head, &self.budget, rows, charge)
-    }
-
-    fn count_storage(&mut self, request: Count, charge: &mut Charge) -> Answer<Count> {
-        let Count { id, rows } = request;
-        let view = self.view();
-        let Some((Capture::Scan(capture), _)) = self.captures.get_mut(&id) else {
-            return Err(Failure::InvalidHandle);
-        };
-        capture.count(&view, &self.head, &self.budget, rows, charge)
+        let input = scan.input();
+        let history =
+            view.history(&self.head, core::slice::from_ref(&input), Some(&self.budget))?;
+        let mut next = scan.visit(&history, &self.budget, rows, charge)?;
+        if scan.ended() {
+            let _ = self.captures.remove(&id);
+        } else {
+            next.rest = Some(id);
+        }
+        Ok(next)
     }
 
     fn headers(&self, request: BlockHeaders, charge: &mut Charge) -> Answer<BlockHeaders> {

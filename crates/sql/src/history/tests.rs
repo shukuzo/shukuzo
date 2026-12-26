@@ -180,18 +180,6 @@ fn statement(session: &Session) -> crate::tables::Statement {
     crate::tables::Statement::capture(Arc::clone(session.client()))
 }
 
-fn captured(statement: &crate::tables::Statement, entry: &Entry) -> Arc<history::Capture> {
-    Arc::new(
-        history::Capture::history(
-            &statement.client,
-            entry,
-            0..=statement.client.open().head.number,
-            "tables",
-        )
-        .unwrap(),
-    )
-}
-
 /// Preparation and opening the stream succeed, then its first poll refuses the read.
 async fn first_error(session: &Session, sql: &str) -> DataFusionError {
     let (plan, _) = session.prepare(sql, Vec::new()).await.unwrap();
@@ -864,7 +852,6 @@ async fn dropped_stream_stops_producer() {
     let client = owner.upgrade().unwrap();
     let before = requests.passes();
     drop(stream);
-    // The file history was released when its cursor opened.
     assert_eq!(requests.passes(), before + 1);
     drop(client);
     server.join().unwrap().unwrap();
@@ -1941,11 +1928,13 @@ fn fixture_read(
     core::ops::RangeInclusive<u32>,
     datafusion::logical_expr::LogicalPlan,
 )> {
-    let captured = captured(statement, entry);
-    captured
+    let (_, refusal) = statement
         .client
-        .require(captured.id, BTreeSet::from([entry.clone()]), blocks.clone())
-        .map_err(|error| error.into_error().context("history"))?;
+        .kept_extent(entry.clone(), blocks.clone(), shukuzo_store::import::Direction::Forward)
+        .map_err(crate::error::remote("history"))?;
+    if let Some(refusal) = refusal {
+        return Err(crate::error::remote("history")(refusal));
+    }
     let start = from.max(*blocks.start());
     if start <= *blocks.end() {
         if start == 0 {

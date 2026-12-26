@@ -41,6 +41,24 @@ pub enum Failure {
     Closed,
 }
 
+/// The keys a scan reads.
+#[derive(Debug, Clone, Decode, Encode)]
+pub enum Sought {
+    /// These keys, whose writes the store knows the blocks of.
+    Keys(Vec<Vec<u8>>),
+    /// Every key under one of these.
+    Prefixes(Vec<Vec<u8>>),
+}
+
+/// What a scan answers of the rows it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
+pub enum Wanted {
+    /// The writes themselves.
+    Rows,
+    /// How many there are.
+    Count,
+}
+
 /// The SQL statement and undecoded bound parameters, or a raw Flight SQL discovery command.
 #[derive(Debug, Clone, Decode, Encode)]
 pub enum QueryPayload {

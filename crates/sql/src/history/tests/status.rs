@@ -18,6 +18,8 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::well_known_keys;
 
 use crate::block::set::BlockSet;
+use crate::boundary::scan::Delivery;
+use crate::boundary::{Sought, Wanted};
 use crate::history::tests;
 use crate::session::Session;
 use crate::session::tests::Head;
@@ -364,19 +366,19 @@ async fn empty_history_preserves_status_inputs() {
     let key = frame_decode::storage::encode_storage_key_prefix("Values", "Count");
     let entry = Entry::Main(Entry::of(&key).into_owned());
     let session = tests::session(&store).await;
-    let captured = tests::captured(&tests::statement(&session), &entry);
-    let scan = captured
+    let (covered, Delivery { versions: rows, rest, .. }) = session
+        .client()
         .scan(
             file::Storage::Changes(entry.clone()),
             BlockSet::from(4094..=4095),
             shukuzo_store::import::Direction::Forward,
-            None,
-            "history",
+            Sought::Prefixes(vec![key.to_vec()]),
+            Wanted::Rows,
+            NonZeroU32::MIN,
         )
         .unwrap();
     assert!(store.unclosed().unwrap().is_none());
-    let (rows, progress) = scan.client.visit(scan.id, NonZeroU32::MIN).unwrap();
-    assert!(rows.iter().next().is_none() && !progress.continued);
+    assert!(covered == (4094..=4095) && rows.iter().next().is_none() && rest.is_none());
     let expected = serde_json::json!({
         "from_block": 4094,
         "to_block": 4096,
