@@ -577,6 +577,37 @@ fn damage(path: &Path, bytes: core::ops::Range<u64>, random: &mut SplitMix64) {
     fs::write(path, &held).unwrap();
 }
 
+/// An open names the read of its database that failed, not one after it: redb answers those with
+/// an error that no longer says what happened.
+#[test]
+fn an_open_names_the_page_it_cannot_read() {
+    let state = (0..500_u32).map(|key| (key.to_be_bytes().to_vec(), Some(vec![7; 8]))).collect();
+    let signed = crate::store::backend::tests::Signed::bootstrapped(vec![(None, state)]);
+    let recovery = Recovery { chain: Arc::new(signed.chain()), ..Recovery::new() };
+    let directory = shukuzo_test_utils::directory::scratch();
+    signed.bootstrap(&open(&recovery, directory.path()).unwrap());
+    let image = PowerLoss::new(directory.path()).disk.lock().stable();
+    let mut random = SplitMix64::default();
+    for name in ["store.redb", "state.redb"] {
+        let held = image[Path::new(name)].as_ref().unwrap();
+        let mut refused = 0;
+        for (page, bytes) in held.chunks(PAGE).enumerate().filter(|(_, bytes)| bytes[0] == 2) {
+            // reason: after 8 bytes, a branch page holds its children's checksums of 16 bytes and
+            // then their page numbers of 8, whose fourth and fifth reach far past the file's end.
+            let children = usize::from(u16::from_le_bytes([bytes[2], bytes[3]])) + 1;
+            let second = (page * PAGE + 8 + 16 * children + 8) as u64;
+            let (copy, _unissued) = restored(&image);
+            damage(&copy.path().join(name), second + 3..second + 5, &mut random);
+            // reason: an open reaches no page that an earlier commit freed.
+            let Err(error) = open(&recovery, copy.path()) else { continue };
+            let text = format!("{error:?}");
+            assert!(text.contains("failed to fill whole buffer"), "{name}, page {page}: {text}");
+            refused += 1;
+        }
+        assert!(refused > 0, "{name}");
+    }
+}
+
 /// What the fault-free import and range publication of `store_images_survive_power_loss`
 /// synchronized and kept.
 struct Reference {

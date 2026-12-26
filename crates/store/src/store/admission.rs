@@ -1,6 +1,7 @@
 //! Read-only store admission under the lock that opening and recovery keep.
 
 use core::fmt;
+use core::ops::Bound;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -8,9 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parity_scale_codec::DecodeAll as _;
-use rayon::iter::ParallelIterator as _;
+use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
 use rayon::slice::ParallelSlice as _;
-use redb::{ReadOnlyDatabase, ReadTransaction, ReadableDatabase as _, ReadableTable as _};
+use redb::{
+    ReadOnlyDatabase, ReadOnlyTable, ReadTransaction, ReadableDatabase as _, ReadableTable as _,
+};
 use rustix::fs::OFlags;
 use shukuzo_core::merkle::Entry;
 use sp_core::H256;
@@ -376,6 +379,39 @@ fn check_close_frontier(
     Err(StoreError::RecordMismatch)
 }
 
+type Catalogue = ReadOnlyTable<(store::Stored<Kind>, u32), store::RawRecord>;
+
+/// Reads the rows of `catalogue`, those of several kinds beside each other, so that the pass over
+/// them waits for none of their pages. It ends at the first page that cannot be read, since the
+/// database answers every later read with a failure that no longer names the cause.
+fn read_ahead(catalogue: &Catalogue) -> Result<(), redb::StorageError> {
+    let mut kinds = Vec::new();
+    let mut after = kind_after(catalogue, &[])?;
+    // Bound: each pass finds a kind of the catalogue above the one before it.
+    while let Some(kind) = after {
+        after = kind_after(catalogue, &kind)?;
+        kinds.push(kind);
+    }
+    kinds.par_iter().map(|kind| read_kind(catalogue, kind)).collect()
+}
+
+/// Reads the rows of `kind` in `catalogue`.
+fn read_kind(catalogue: &Catalogue, kind: &[u8]) -> Result<(), redb::StorageError> {
+    let mut rows = catalogue.range((kind, 0)..=(kind, u32::MAX))?;
+    // Bound: each pass moves to a later row of the kind.
+    while rows.advance()? {}
+    Ok(())
+}
+
+/// The encoding of the first kind after `kind` in `catalogue`.
+fn kind_after(catalogue: &Catalogue, kind: &[u8]) -> Result<Option<Box<[u8]>>, redb::StorageError> {
+    let mut rows = catalogue.range((Bound::Excluded((kind, u32::MAX)), Bound::Unbounded))?;
+    let Some(row) = rows.next() else { return Ok(None) };
+    let (key, _) = row?;
+    let (next, _) = key.value();
+    Ok(if next > kind { Some(Box::from(next)) } else { None })
+}
+
 /// Admits every record of the file tables, returning the catalogue they hold.
 fn kept_files(
     directory: &Path,
@@ -387,7 +423,9 @@ fn kept_files(
     let mut files = Files::default();
     let (mut named, mut hashes) = (Vec::new(), BTreeSet::new());
     let mut journals = BTreeMap::new();
-    for row in read.open_table(store::RAW_FILES)?.iter()? {
+    let catalogue = read.open_table(store::RAW_FILES)?;
+    read_ahead(&catalogue)?;
+    for row in catalogue.iter()? {
         let (key, record) = row?;
         let (encoded, first) = key.value();
         let kind = catalogue_kind(encoded)?;
