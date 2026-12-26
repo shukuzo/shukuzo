@@ -1551,6 +1551,53 @@ async fn pool_submission_waits_for_a_validation_permit_and_succeeds() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_author_does_not_wait_behind_queued_submissions() {
+    let mut node = Node::new();
+    let base = node.runtime_table(&[
+        (37, sdk::validity(10, &[], &[10])),
+        (38, sdk::validity(5, &[], &[20])),
+        (39, sdk::validity(1, &[], &[30])),
+    ]);
+    let next = node.child(base);
+    let (own, mut worker) = node.pool_with_spawn(node.spawn()).unwrap();
+    let own = Arc::new(own);
+    let first = crate::pool::Incoming::try_new(development::extrinsic(37), worker.bytes()).unwrap();
+    let checked = crate::pool::forks::Submission::Checked(TransactionSource::External);
+    let answered = worker.submit(&base, checked, first, WatchMode::Unwatched).await;
+    assert_eq!(answered.result.unwrap().hash, hash(37));
+    let queue = worker.forks.as_ref().unwrap().validator();
+    let (entered, resume_first) = queue.hold_validating();
+    let (_queued, resume_second) = queue.hold_validating();
+    let worker_task = tokio::spawn(worker.run());
+    let submitted = |id| {
+        let own = Arc::clone(&own);
+        tokio::spawn(async move { submit(&own, base, id).await })
+    };
+    let running = submitted(38);
+    within(entered).await.unwrap();
+    let waiting = submitted(39);
+    wait::eventually(
+        "the second submission waits for the first",
+        wait::ANSWER,
+        || format!("commands capacity {}", own.commands.capacity()),
+        node.died(),
+        async || own.commands.capacity() < crate::pool::COMMANDS,
+    )
+    .await;
+    let mut asked = Box::pin(own.light(&next));
+    assert!(asked.as_mut().now_or_never().is_none());
+    resume_first.send(()).unwrap();
+    let light = within(asked).await.unwrap();
+    assert_eq!(light.transactions().map(|tx| *tx.hash()).collect::<Vec<_>>(), hashes(&[37, 38]));
+    resume_second.send(()).unwrap();
+    assert_eq!(within(running).await.unwrap().unwrap(), hash(38));
+    assert_eq!(within(waiting).await.unwrap().unwrap(), hash(39));
+    drop((light, queue, own));
+    within(worker_task).await.unwrap().unwrap();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finality_mempool_recheck_is_not_starved_by_continuous_commands() {
     let mut node = Node::new();
     let future = sdk::validity(10, &[1], &[10]);
@@ -1786,7 +1833,7 @@ async fn seventeenth_ready_waiter_is_refused_by_name() {
     let mut receivers = Vec::new();
     for _ in 0..crate::pool::worker::WAITING {
         let (reply, receiver) = tokio::sync::oneshot::channel();
-        within(own.commands.send(crate::pool::Command::Ready { at: future_block, reply }))
+        within(own.authors.send(crate::pool::ReadyCommand::Ready { at: future_block, reply }))
             .await
             .unwrap();
         receivers.push(receiver);

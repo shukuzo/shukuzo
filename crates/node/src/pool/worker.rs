@@ -39,8 +39,8 @@ use crate::pool::forks::{
 };
 use crate::pool::validation::{At, Completed, Queue, Valid, Validation};
 use crate::pool::{
-    self, Command, Incoming, Limits, PoolError, ReadyWaitError, Report, Shared, Snapshot,
-    Transaction, WatchMode,
+    self, Command, Incoming, Limits, PoolError, ReadyCommand, ReadyWaitError, Report, Shared,
+    Snapshot, Transaction, WatchMode,
 };
 use crate::service::Client;
 
@@ -1332,6 +1332,7 @@ type ReadyReply = oneshot::Sender<Result<Arc<forks::Ready>, ReadyWaitError>>;
 pub(crate) struct Worker {
     chain: Chain,
     commands: tokio::sync::mpsc::Receiver<Command>,
+    authors: tokio::sync::mpsc::Receiver<ReadyCommand>,
     maintenance: tokio::sync::mpsc::Receiver<Maintenance>,
     bytes: Arc<Budget>,
     forks: Option<Forks>,
@@ -1348,6 +1349,7 @@ impl Worker {
     pub(crate) fn try_new(
         chain: Chain,
         commands: tokio::sync::mpsc::Receiver<Command>,
+        authors: tokio::sync::mpsc::Receiver<ReadyCommand>,
         maintenance: tokio::sync::mpsc::Receiver<Maintenance>,
         shared: Arc<Shared>,
         metrics: Option<Metrics>,
@@ -1362,6 +1364,7 @@ impl Worker {
         Ok(Self {
             chain,
             commands,
+            authors,
             maintenance,
             bytes,
             forks: None,
@@ -1380,9 +1383,10 @@ impl Worker {
     }
 
     /// Serves chain maintenance and handle commands until every handle of the pool is gone,
-    /// validating the best block's remaining transactions between them. Chain maintenance and
-    /// finalized-mempool checks take priority over queued commands; a command behind a
-    /// submission waits through that submission's permit wait and validation.
+    /// validating the best block's remaining transactions between them. Chain maintenance,
+    /// finalized-mempool checks and then authors take priority over queued commands; an author
+    /// waits at most for the submission in progress, and a queued command through the permit wait
+    /// and validation of every submission before it.
     pub(crate) async fn run(mut self) -> Result<(), WorkerError> {
         // Bound: serve one event or background step until a closed channel drains.
         loop {
@@ -1423,6 +1427,10 @@ impl Worker {
                     let Some(event) = event else { return Ok(()) };
                     self.begin_maintenance(event)?;
                 }
+                Some(command) = self.authors.recv() => match command {
+                    ReadyCommand::Ready { at, reply } => self.ready(&at, reply)?,
+                    ReadyCommand::Light { at, reply } => self.light(&at, reply)?,
+                },
                 command = self.commands.recv() => {
                     let Some(command) = command else { return Ok(()) };
                     self.handle(command).await?;
@@ -1607,8 +1615,6 @@ impl Worker {
                 // reason: a dropped receiver means the caller no longer waits for the answer.
                 reply.send(result).unwrap_or(());
             }
-            Command::Ready { at, reply } => self.ready(&at, reply)?,
-            Command::Light { at, reply } => self.light(&at, reply)?,
             Command::Report { report, reply } => {
                 let removed = self.report(report)?;
                 // reason: a dropped receiver means the caller no longer waits for the answer.
@@ -1754,6 +1760,7 @@ impl Worker {
         let Self {
             chain,
             commands: _,
+            authors: _,
             maintenance: _,
             bytes: _,
             forks: Some(forks),
@@ -1844,6 +1851,7 @@ impl Worker {
         let Self {
             chain,
             commands: _,
+            authors: _,
             maintenance: _,
             bytes: _,
             forks: Some(forks),

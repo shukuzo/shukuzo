@@ -256,12 +256,16 @@ pub(crate) enum Command {
     },
     /// A local transaction, whose submitter's thread waits for the answer.
     Local { at: H256, transaction: Incoming, reply: oneshot::Sender<Result<H256, SdkError>> },
+    /// An invalidity report takes effect before the caller receives the removed transactions.
+    Report { report: Report, reply: oneshot::Sender<Vec<Arc<Valid>>> },
+}
+
+/// What a block's author asks of the pool's task, ahead of every waiting [`Command`].
+pub(crate) enum ReadyCommand {
     /// The ready transactions at a block, once the pool has a fork there.
     Ready { at: H256, reply: oneshot::Sender<Result<Arc<Ready>, ReadyWaitError>> },
     /// The ready transactions at a block from what the pool holds now.
     Light { at: H256, reply: oneshot::Sender<Arc<Ready>> },
-    /// An invalidity report takes effect before the caller receives the removed transactions.
-    Report { report: Report, reply: oneshot::Sender<Vec<Arc<Valid>>> },
 }
 
 /// The best fork's transactions as the pool's task last published them.
@@ -522,6 +526,7 @@ impl Limits {
 pub struct TransactionPool {
     hasher: SeedableRandomState,
     commands: mpsc::Sender<Command>,
+    authors: mpsc::Sender<ReadyCommand>,
     maintenance: mpsc::Sender<Maintenance>,
     shared: Arc<Shared>,
     bytes: Arc<Budget>,
@@ -544,6 +549,7 @@ impl TransactionPool {
             .transpose()
             .map_err(|error| PoolError::RegisterMetrics(Box::new(error)))?;
         let (commands, received) = mpsc::channel(COMMANDS);
+        let (authors, asked) = mpsc::channel(COMMANDS);
         let (maintenance, events) = mpsc::channel(COMMANDS);
         let snapshot = Arc::new(Snapshot { ready: None, future: Vec::new() });
         let published = Mutex::new(Published {
@@ -558,9 +564,9 @@ impl TransactionPool {
         let validators = validation::threads()?;
         let chain = Chain { client, store, spawn, validators, limits, role };
         let submitted = metrics.as_ref().map(Metrics::submitted);
-        let worker = Worker::try_new(chain, received, events, Arc::clone(&shared), metrics)?;
+        let worker = Worker::try_new(chain, received, asked, events, Arc::clone(&shared), metrics)?;
         let bytes = Arc::clone(worker.bytes());
-        Ok((Self { hasher, commands, maintenance, shared, bytes, submitted }, worker))
+        Ok((Self { hasher, commands, authors, maintenance, shared, bytes, submitted }, worker))
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
@@ -670,7 +676,7 @@ impl TransactionPool {
             return Ok(ready);
         }
         let (reply, ready) = oneshot::channel();
-        let Ok(()) = self.commands.send(Command::Ready { at: *at, reply }).await else {
+        let Ok(()) = self.authors.send(ReadyCommand::Ready { at: *at, reply }).await else {
             return Err(ReadyWaitError::Stopped);
         };
         let Ok(answer) = ready.await else { return Err(ReadyWaitError::Stopped) };
@@ -705,7 +711,7 @@ impl TransactionPool {
     /// The ready transactions at block `at` from what the pool holds now.
     async fn light(&self, at: &H256) -> Option<Arc<Ready>> {
         let (reply, ready) = oneshot::channel();
-        self.commands.send(Command::Light { at: *at, reply }).await.ok()?;
+        self.authors.send(ReadyCommand::Light { at: *at, reply }).await.ok()?;
         ready.await.ok()
     }
 }
