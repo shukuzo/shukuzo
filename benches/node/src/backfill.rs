@@ -147,6 +147,8 @@ pub(crate) fn run() {
         bench::bench(&format!("backfill one window of {count} blocks"), 1, || {
             let ((store, _), requests) = node.next().unwrap();
             let (counts, received) = tokio::sync::watch::channel(Counts::default());
+            let (done, started) = tokio::sync::oneshot::channel();
+            done.send(()).unwrap();
             let connected = futures::stream::iter([SyncEvent::PeerConnected(peer)])
                 .chain(futures::stream::pending())
                 .boxed();
@@ -158,6 +160,7 @@ pub(crate) fn run() {
                         Arc::clone(store),
                         Arc::clone(requests),
                     ),
+                    started,
                     move || connected,
                     shukuzo_node::backfill::Watches {
                         waiting: tokio::sync::watch::channel(None).0,

@@ -185,11 +185,11 @@ pub struct Handlers<R, D> {
 /// Backfills `store` below its lowest authenticated block to its history start through
 /// `downloader`.
 ///
-/// It starts once the store has a lowest authenticated block, and asks the peers the event stream
-/// `subscribe` returns names, file range by file range, newest first, for
-/// header, body and justification together, at most `blocks_per_request` blocks per request and
-/// one request per connected peer. Fetch plans across two ranges: it authenticates
-/// each response as the ancestry of the block above it, and a completed range is handed to the
+/// It starts once `started` says that the node's start is done, on a store with a warp target, and
+/// asks the peers the event stream `subscribe` returns names, file range by file range, newest
+/// first, for header, body and justification together, at most `blocks_per_request` blocks per
+/// request and one request per connected peer. Fetch plans across two ranges: it authenticates each
+/// response as the ancestry of the block above it, and a completed range is handed to the
 /// one record task while fetch fills the range below it; at most `RANGES` ranges of block
 /// positions are recorded, queued or fetched at once. After each range records, its held
 /// justifications, at most `justifications` of them (`MAX_HELD_JUSTIFICATIONS` in the service),
@@ -201,8 +201,8 @@ pub struct Handlers<R, D> {
 /// is tried without a connection event. While no connected peer is left to ask for the block
 /// backfill needs next, `waiting` names that block. A restart resumes
 /// from the store's lowest kept and lowest settled blocks. A closed sync event stream is reported
-/// as an error, once started store work ends. The stream is subscribed once the store has a head,
-/// where it is polled from then on: sync replays its connected peers to a new subscriber, and an
+/// as an error, once started store work ends. The stream is subscribed once the start is done, and
+/// polled from then on: sync replays its connected peers to a new subscriber, and an
 /// earlier subscription would queue every connection event of the wait without bound.
 pub async fn backfill<
     S: FnOnce() -> BoxStream<'static, SyncEvent>,
@@ -211,6 +211,7 @@ pub async fn backfill<
 >(
     store: Arc<Store>,
     downloader: Arc<Downloader>,
+    started: tokio::sync::oneshot::Receiver<()>,
     subscribe: S,
     watches: Watches,
     limits: Limits,
@@ -219,30 +220,14 @@ pub async fn backfill<
     let Watches { waiting, counts } = watches;
     let Limits { blocks_per_request, justifications, timeout } = limits;
     let Handlers { report, disconnect } = handlers;
-    // Bound: waits on store commit notifications until the store records a head block, errors, or the task is cancelled.
-    loop {
-        let committed = store.changed()?;
-        if store.head().is_some() {
-            break;
-        }
-        committed.await?;
+    let reading = Arc::clone(&store);
+    // reason: a start that fails ends the node without the word.
+    if started.await.is_err() || crate::blocking::run(move || reading.justified()).await??.is_none()
+    {
+        return Ok(());
     }
     let mut peers = subscribe();
-    let mut connected = crate::fetch::Connected::new();
-    // Bound: waits on store commit notifications and peer events until a warp target is recorded, the stream ends, an error occurs, or the task is cancelled.
-    loop {
-        let committed = store.changed()?;
-        let reading = Arc::clone(&store);
-        if crate::blocking::run(move || reading.justified()).await??.is_some() {
-            break;
-        }
-        tokio::select! {
-            result = committed => result?,
-            event = peers.next() => {
-                let _ = crate::fetch::track(event, &mut connected)?;
-            }
-        }
-    }
+    let connected = crate::fetch::Connected::new();
     let mut backfill = Backfill {
         store,
         downloader,

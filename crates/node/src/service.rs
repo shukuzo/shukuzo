@@ -1179,6 +1179,7 @@ fn new_full(
         config.chain_spec.fork_id(),
     );
     let (warp_status, warped) = tokio::sync::watch::channel(None);
+    let (done, until_done) = tokio::sync::oneshot::channel();
     let warp_protocol = {
         let (sender, _requests) = async_channel::bounded(1);
         sc_network_sync::warp_request_handler::generate_request_response_config::<
@@ -1224,20 +1225,26 @@ fn new_full(
         spawn.spawn(
             "warp",
             Some("networking"),
-            supervised(
-                Arc::downgrade(&store),
-                "warp",
-                crate::warp::warp(
+            supervised(Arc::downgrade(&store), "warp", {
+                let receiving = crate::warp::warp(
                     Arc::clone(&store),
                     proving,
                     engines,
                     warp_network,
                     (start, config.data_path.clone()),
                     warp_status,
-                ),
-            )
+                );
+                async move {
+                    receiving.await?;
+                    // reason: only a backfill that has ended drops its receiver.
+                    done.send(()).unwrap_or(());
+                    Ok::<_, crate::warp::WarpError>(())
+                }
+            })
             .boxed(),
         );
+    } else {
+        done.send(()).expect("the backfill below still holds the receiver");
     }
     // reason: the blocks below the store's lowest authenticated block come newest first from the
     // peers sync is connected to, each response kept once the store authenticates it.
@@ -1251,6 +1258,7 @@ fn new_full(
             crate::backfill::backfill(
                 Arc::clone(&store),
                 downloader,
+                until_done,
                 move || sync.event_stream("block-backfill"),
                 crate::backfill::Watches { waiting: backfill_waiting, counts: backfill_counts },
                 crate::backfill::Limits {

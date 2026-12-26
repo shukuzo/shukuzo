@@ -56,9 +56,12 @@ async fn run_backfill<F: FnOnce() -> futures::stream::BoxStream<'static, SyncEve
     let timeout = block_timeout(&store);
     let downloader = crate::request::Downloader::new(inner, Arc::clone(&store), requests);
     let Bounds { blocks_per_request, justifications } = bounds;
+    let (done, started) = tokio::sync::oneshot::channel();
+    done.send(()).unwrap();
     crate::backfill::backfill(
         store,
         downloader,
+        started,
         subscribe,
         watches,
         crate::backfill::Limits { blocks_per_request, justifications, timeout },
@@ -407,6 +410,42 @@ async fn backfill_reaches_genesis_past_invalid_peers() {
     let peak = *peers.peak.lock();
     let windows = BLOCKS.div_ceil(BLOCKS_PER_REQUEST) as usize;
     assert!((2..=windows).contains(&peak), "{peak}");
+}
+
+/// The first block of a history window is a warp target long before the start is done: until then
+/// backfill reads no peer and asks for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backfill_waits_for_the_start() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let headers = headers();
+    let store = warped(directory.path(), &headers, None);
+    let (peers, mut received) = paused(&store);
+    let (done, started) = tokio::sync::oneshot::channel();
+    let subscribed = core::cell::Cell::new(false);
+    let mut driver: Driver<'_> = Box::pin(crate::backfill::backfill(
+        Arc::clone(&store),
+        crate::request::Downloader::new(peers, Arc::clone(&store), request_counts(&store)),
+        started,
+        || {
+            subscribed.set(true);
+            connected(&[PeerId::random()])
+        },
+        crate::backfill::Watches {
+            waiting: tokio::sync::watch::channel(None).0,
+            counts: tokio::sync::watch::channel(Counts::default()).0,
+        },
+        crate::backfill::Limits {
+            blocks_per_request: BLOCKS_PER_REQUEST,
+            justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS,
+            timeout: block_timeout(&store),
+        },
+        crate::backfill::Handlers { report: |_, _| {}, disconnect: |_| {} },
+    ));
+    parked(&mut driver);
+    assert!(!subscribed.get());
+    done.send(()).unwrap();
+    let request = requested(&mut driver, &mut received).await;
+    assert_eq!(request.top(), headers.last().unwrap().number - 1);
 }
 
 /// A request whose peer sends no response until the test allows it.
@@ -3148,37 +3187,6 @@ async fn required_proof_shares_peers_with_lower_range_fetch() {
     })
     .await
     .unwrap();
-}
-
-/// Backfill waiting for the warp target, while sync's peer stream stays open and silent, ends with
-/// the closing worker's failure once closing fails: no commit can come, so it never waits again.
-/// A wait that discards one wake's result still ends, since its next `Store::changed` returns
-/// the failure.
-#[tokio::test(flavor = "current_thread")]
-async fn backfill_waiting_for_its_target_ends_with_the_closing_failure() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, _) = open(directory.path(), None);
-    let (peers, _received) = paused(&store);
-    let (sender, _waiting) = tokio::sync::watch::channel(None);
-    let mut driver: Driver<'_> = Box::pin(backfill(
-        Arc::clone(&store),
-        peers,
-        futures::stream::pending().boxed(),
-        sender,
-        |_, _| {},
-    ));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), driver.as_mut()).await.is_err(),
-        "backfill ended before any warp target"
-    );
-    let _ = store.end(shukuzo_store::End::Failed(Arc::new(crate::closing::ClosingError)));
-    let ended = tokio::time::timeout(ANSWER, driver).await.expect(
-        "backfill waited again after closing failed, though `Store::changed` returns the failure",
-    );
-    match ended {
-        Err(crate::backfill::BackfillError::Store(shukuzo_store::StoreError::MissingWorker)) => {}
-        other => panic!("backfill ended without the closing failure: {other:?}"),
-    }
 }
 
 #[test]
