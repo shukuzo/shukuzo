@@ -131,7 +131,13 @@ impl<'view> Bodies<'view> {
         Self { chain, published, open: None, decoding, charge, requested: 0 }
     }
 
-    /// `read` over the body the publication holds at finalized block `number`, whose hash a read
+    /// The bytes the reads of files requested.
+    pub(crate) fn requested(&self) -> u64 {
+        let open = self.open.as_ref().map(|(_, pages)| pages.reads().requested_bytes);
+        self.requested + open.unwrap_or(0)
+    }
+
+    /// `with` over the body the publication holds at finalized block `number`, whose hash a read
     /// by hash names, as the network encodes it; `None` where it holds none, as for the
     /// bootstrap's unavailable body. Genesis has the empty body the SDK's genesis block builder
     /// gives it (`substrate/client/chain-spec/src/genesis_block.rs:61-78`).
@@ -139,7 +145,7 @@ impl<'view> Bodies<'view> {
         &mut self,
         number: u32,
         hash: Option<&H256>,
-        read: F,
+        with: F,
     ) -> Result<Option<T>, StoreError> {
         let holding = self.published.holding(number);
         let Some(body) = holding.body(self.chain.blocks_per_file(), hash)? else {
@@ -147,10 +153,10 @@ impl<'view> Bodies<'view> {
         };
         let (kept, range) = match body {
             either::Either::Left(FiledBody::Genesis) => {
-                return read(&[0], crate::block::damaged).map(Some);
+                return with(&[0], crate::block::damaged).map(Some);
             }
             either::Either::Right(row) => {
-                return read(row.value(), crate::block::damaged).map(Some);
+                return with(row.value(), crate::block::damaged).map(Some);
             }
             either::Either::Left(FiledBody::Changes(file)) => (file.row().1, Some(file)),
             either::Either::Left(FiledBody::Snapshot(kept)) => (kept, None),
@@ -164,7 +170,7 @@ impl<'view> Bodies<'view> {
             }
         };
         let (_, pages) = self.open.insert((kept, pages));
-        crate::block::file_body(pages, &mut self.decoding, number, read).map(Some)
+        crate::block::file_body(pages, &mut self.decoding, number, with).map(Some)
     }
 
     /// The reader of `kept`, the file `range` names or a snapshot.
@@ -192,12 +198,6 @@ impl<'view> Bodies<'view> {
         let workspace = pin.region_bytes(&region)?;
         self.charge.resize(workspace)?;
         pin.into_region(&region, reads, workspace)
-    }
-
-    /// The bytes the reads of files requested.
-    pub(crate) fn requested(&self) -> u64 {
-        let open = self.open.as_ref().map(|(_, pages)| pages.reads().requested_bytes);
-        self.requested + open.unwrap_or(0)
     }
 }
 

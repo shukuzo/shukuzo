@@ -6,7 +6,7 @@ pub(crate) mod unsupported;
 pub use admission::Admission;
 pub use block_times::Clock;
 pub(crate) use catalogue::Catalogue;
-pub use read_view::{HeadRuntime, ReadView, StateBlock};
+pub use read_view::{Extrinsics, HeadRuntime, ReadView, StateBlock};
 pub use unsupported::Unsupported;
 pub(crate) mod counts;
 pub(crate) mod drain;

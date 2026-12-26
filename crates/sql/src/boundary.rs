@@ -991,6 +991,7 @@ requests! {
     Seek seek(id: Handle, prefix: Vec<u8>, direction: Direction) -> ();
     NextPostings [Clone, Copy] postings(id: Handle, rows: NonZeroU32) -> (Vec<(Row, bool)>, u64);
     NextOrdinals [Clone, Copy] ordinals(id: Handle, rows: NonZeroU32) -> (Vec<import::Posting>, u64);
+    Count [Clone, Copy] count(id: Handle, rows: NonZeroU32) -> (u32, u64);
     Groups [Clone, Copy] groups(id: Handle) -> (BlockSet, u64);
     StateOpen state_open(block: u32, have: Option<[u8; HASH_BYTES]>) -> Opened;
     StateGet state_get(handle: Handle, child: Option<Vec<u8>>, key: Vec<u8>) -> Option<Vec<u8>>;
@@ -1327,7 +1328,8 @@ impl Node {
 
     fn extrinsics(&self, request: Extrinsics, charge: &mut Charge) -> Answer<Extrinsics> {
         let Extrinsics { posted } = request;
-        Ok(self.view().extrinsics(&posted, crate::table::BATCH_BYTES, charge)?)
+        let found = self.view().extrinsics(&posted, crate::table::BATCH_BYTES, charge)?;
+        Ok((found.lengths, found.values, found.read))
     }
 
     fn handle(&mut self) -> Result<Handle, Failure> {
@@ -1621,6 +1623,15 @@ impl Node {
             return Err(Failure::InvalidHandle);
         };
         capture.ordinals(&view, &self.head, &self.budget, rows, charge)
+    }
+
+    fn count(&mut self, request: Count, charge: &mut Charge) -> Answer<Count> {
+        let Count { id, rows } = request;
+        let view = self.view();
+        let Some((Capture::Postings(capture), _)) = self.captures.get_mut(&id) else {
+            return Err(Failure::InvalidHandle);
+        };
+        capture.count(&view, &self.head, &self.budget, rows, charge)
     }
 
     fn groups(&self, request: Groups, charge: &mut Charge) -> Answer<Groups> {

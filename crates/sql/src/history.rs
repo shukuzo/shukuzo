@@ -47,6 +47,7 @@ mod keys;
 mod native;
 pub(crate) mod projection;
 
+pub(crate) use decode::counted_batch;
 pub(crate) use native::{KeyWrite, KeyWrites};
 pub(crate) use projection::ValuePaths;
 
@@ -200,36 +201,6 @@ impl Drop for Capture {
     }
 }
 
-impl Capture {
-    pub(crate) fn history(
-        client: &Arc<Client>,
-        entry: &Entry,
-        blocks: RangeInclusive<u32>,
-        operation: &'static str,
-    ) -> Result<Self> {
-        let input = crate::boundary::scan::requested(entry, blocks);
-        let id = client.history(vec![input]).map_err(|error| error.into_error().at(operation))?;
-        Ok(Self { client: Arc::clone(client), id })
-    }
-
-    /// A capture for `blocks`, and the part of it that holds the first of them in reading order:
-    /// that one alone when no part does, so that its read refuses it.
-    pub(crate) fn entered(
-        client: &Arc<Client>,
-        entry: &Entry,
-        blocks: &BlockSet,
-        direction: Direction,
-        relation: &'static str,
-    ) -> Result<(Self, RangeInclusive<u32>)> {
-        let hull = blocks.hull();
-        let captured = Self::history(client, entry, hull.clone(), relation)?;
-        let covered = client
-            .enter(captured.id, entry.clone(), hull, direction)
-            .map_err(|error| error.into_error().at(relation))?;
-        Ok((captured, covered))
-    }
-}
-
 pub(crate) enum Relation {
     /// The stable block and ordinal fields, which need no typed body declaration.
     BodyPositions,
@@ -310,14 +281,6 @@ fn point_typed(
         aligned,
         removed: None,
     })
-}
-
-/// The key prefix of `entry`'s items: a main entry's key, and none for the others.
-pub(crate) fn entry_prefix(entry: &Entry) -> &[u8] {
-    match entry {
-        Entry::Main(key) => key.bytes(),
-        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
-    }
 }
 
 /// Reads bodies directly or through the signer's postings where its index is declared.
@@ -816,16 +779,6 @@ impl Scan {
     /// Whether it hands on nothing but how many rows it reads.
     fn counts(&self) -> bool {
         self.source.schema.fields().is_empty() && self.predicate.is_none()
-    }
-
-    /// How many rows `entry` has at `block`, where its store keeps the count, and the reads.
-    fn live_rows(&self, entry: &Entry, block: u32) -> Result<(Option<usize>, native::Reads)> {
-        let (count, reads) = self
-            .source
-            .client
-            .live_rows(entry.clone(), block)
-            .map_err(|error| error.into_error().context("storage"))?;
-        Ok((count.map(|count| usize::try_from(count).expect("a count fits memory")), reads))
     }
 
     /// The stored columns its schema, predicate and value literal read, and the write each row

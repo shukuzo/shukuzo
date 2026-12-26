@@ -7,6 +7,7 @@ use arrow::datatypes::{Field, Schema};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use shukuzo_core::merkle::Entry;
+use shukuzo_core::ss58;
 use shukuzo_store::code::declared::{Definition, Held, Kind};
 use shukuzo_store::import::{self, Direction, Occurrence, Posting};
 use shukuzo_store::{StoreError, file};
@@ -48,7 +49,11 @@ impl Request {
     }
 
     /// The occurrences of the account whose public key is `account`.
-    pub(crate) fn account(client: &Arc<Client>, occurrence: Occurrence, account: [u8; 32]) -> Self {
+    pub(crate) fn account(
+        client: &Arc<Client>,
+        occurrence: Occurrence,
+        account: &[u8; ss58::ACCOUNT_BYTES],
+    ) -> Self {
         let entry = Entry::Index(shukuzo_core::schema::declaration::account_path());
         let value = ScalarValue::FixedSizeBinary(32, Some(Vec::from(account)));
         Self { client: Arc::clone(client), occurrence, typed: Some((entry, value)) }
@@ -260,36 +265,6 @@ impl PostingCursor {
         &self.prefix
     }
 
-    /// The postings of `request` in the groups of blocks that hold this cursor's, all of one
-    /// runtime, or this cursor where the index of `request` does not cover those blocks.
-    pub(crate) fn through(self, request: &Request) -> Result<Self> {
-        let client = self.client();
-        let (blocks, read) = client.groups(self.index.id).map_err(failure)?;
-        if let Some(control) = &self.control {
-            control.add_bytes_fetched(read);
-        }
-        if blocks.is_empty() {
-            return Ok(self);
-        }
-        let hull = blocks.hull();
-        let (entry, value) = request.typed.as_ref().expect("a typed index");
-        let found =
-            client.prepare_lookup(entry.clone(), request.occurrence, blocks, self.direction);
-        let found = match found {
-            Err(Failure::UnknownIndex(_) | Failure::MissingIndexRows { index: _, block: _ }) => {
-                return Ok(self);
-            }
-            found => found.map_err(failure)?,
-        };
-        let index = Capture { client: Arc::clone(client), id: found.id };
-        if found.blocks != hull {
-            return Ok(self);
-        }
-        let prefix = encode(&index, value, *hull.start())?;
-        client.seek(index.id, prefix.clone(), self.direction).map_err(failure)?;
-        Ok(Self { index, blocks: hull, prefix, ..self })
-    }
-
     pub(crate) fn rows(&self, limit: NonZeroU32) -> Result<Vec<(file::Row, bool)>> {
         let (batch, read) = self.index.client.postings(self.index.id, limit).map_err(failure)?;
         if let Some(control) = &self.control {
@@ -334,11 +309,53 @@ impl PostingCursor {
             .map(|(name, _)| (name.pallet.as_str(), name.name.as_str())))
     }
 
+    /// The postings of `request` in the groups of blocks that hold this cursor's, all of one
+    /// runtime, or this cursor where the index of `request` does not cover those blocks.
+    pub(crate) fn through(self, request: &Request) -> Result<Self> {
+        let client = self.client();
+        let (blocks, read) = client.groups(self.index.id).map_err(failure)?;
+        if let Some(control) = &self.control {
+            control.add_bytes_fetched(read);
+        }
+        if blocks.is_empty() {
+            return Ok(self);
+        }
+        let hull = blocks.hull();
+        let (entry, value) = request.typed.as_ref().expect("an account's index is typed");
+        let found = match client.prepare_lookup(
+            entry.clone(),
+            request.occurrence,
+            blocks,
+            self.direction,
+        ) {
+            Ok(found) => found,
+            Err(Failure::UnknownIndex(_) | Failure::MissingIndexRows { index: _, block: _ }) => {
+                return Ok(self);
+            }
+            Err(error) => return Err(failure(error)),
+        };
+        let index = Capture { client: Arc::clone(client), id: found.id };
+        if found.blocks != hull {
+            return Ok(self);
+        }
+        let prefix = encode(&index, value, *hull.start())?;
+        client.seek(index.id, prefix.clone(), self.direction).map_err(failure)?;
+        Ok(Self {
+            direction: self.direction,
+            index,
+            blocks: hull,
+            prefix,
+            names: None,
+            previous: None,
+            control: self.control,
+        })
+    }
+
     /// Reads whole blocks: as many postings as `limit` rows need first, and twice as many each
     /// time those did not do, up to `most`.
     pub(crate) fn grouped(self, limit: Option<usize>, most: NonZeroUsize) -> GroupedCursor {
         let most = history::row_limit(most);
-        let first = limit.and_then(NonZeroUsize::new).map_or(most, history::row_limit);
+        let first = limit.and_then(NonZeroUsize::new).map(history::row_limit).unwrap_or(most);
         GroupedCursor { cursor: self, pending: Vec::new().into_iter(), next: first.min(most), most }
     }
 
@@ -361,7 +378,7 @@ pub(crate) struct Group<'page> {
 /// The postings of a page, block by block.
 pub(crate) fn groups(page: &[Posting]) -> impl Iterator<Item = Group<'_>> {
     page.chunk_by(|left, right| left.block == right.block)
-        .filter_map(|rows| Some(Group { block: rows.first()?.block, rows }))
+        .filter_map(|rows| rows.first().map(|first| Group { block: first.block, rows }))
 }
 
 /// The postings of a page in the order a scan in `direction` delivers them.
@@ -383,6 +400,16 @@ pub(crate) struct GroupedCursor {
 impl GroupedCursor {
     pub(crate) const fn direction(&self) -> Direction {
         self.cursor.direction
+    }
+
+    /// How many postings one reply counts; none after the last posting.
+    pub(crate) fn count(&self) -> Result<u32> {
+        let index = &self.cursor.index;
+        let (count, read) = index.client.count(index.id, self.next).map_err(failure)?;
+        if let Some(control) = &self.cursor.control {
+            control.add_bytes_fetched(read);
+        }
+        Ok(count)
     }
 
     /// The block of the next posting.

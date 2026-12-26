@@ -2612,11 +2612,12 @@ impl<'file> Pages<'file> {
                 // checked when it was decoded, which kept its runs' headers.
                 let (bytes, runs) = self.page(decoding, page)?.payload();
                 let runs = runs.expect("a Runs page's headers");
-                let before = |header: &Header| header.key_in(&bytes) < from;
-                let left = runs.get(run..).unwrap_or_default();
+                let left = runs.get(run..).unwrap_or(&[]);
                 // reason: a walk's next run is most often the one it seeks.
                 let passed = match left.first() {
-                    Some(next) if before(next) => left.partition_point(before),
+                    Some(next) if next.key_in(&bytes) < from => {
+                        left.partition_point(|header| header.key_in(&bytes) < from)
+                    }
                     _ => 0,
                 };
                 Ok(self.load_run(page, run + passed, bytes, &runs))

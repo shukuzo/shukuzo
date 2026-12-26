@@ -1133,7 +1133,7 @@ impl<'file> BlockRows<'file> {
                 {
                     left = later;
                 }
-                if left.first().is_some_and(|sought| key.starts_with(sought)) {
+                if left.first().is_some_and(|next| key.starts_with(next)) {
                     self.keep_run(pass, loaded)?;
                 }
             }

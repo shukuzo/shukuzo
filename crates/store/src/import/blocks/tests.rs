@@ -210,11 +210,10 @@ fn extrinsics_come_in_the_order_named() {
         }
         let view = store.read_view();
         let read = |max_bytes, charge: &mut Charge| view.extrinsics(&named, max_bytes, charge);
-        let (_, _, requested) = read(1, &mut Charge::default()).unwrap();
-        assert_eq!(requested > 0, closed);
+        assert_eq!(read(1, &mut Charge::default()).unwrap().read > 0, closed);
         let mut refusals = 0;
         // Bound: a read makes finitely many reservations.
-        let (lengths, values, _) = loop {
+        let whole = loop {
             let seen = core::sync::atomic::AtomicUsize::new(0);
             let mut charge = crate::tests::observed_charge(move |_| {
                 seen.fetch_add(1, core::sync::atomic::Ordering::Relaxed) != refusals
@@ -226,9 +225,9 @@ fn extrinsics_come_in_the_order_named() {
             refusals += 1;
         };
         assert!(refusals >= 3);
-        assert_eq!(lengths, [Some(5), None, Some(5)]);
-        assert_eq!(values, [[0x10, 31, 0, 0, 0], [0x10, 29, 0, 0, 0]].concat());
-        assert_eq!(read(1, &mut Charge::default()).unwrap().0, [Some(5)]);
+        assert_eq!(whole.lengths, [Some(5), None, Some(5)]);
+        assert_eq!(whole.values, [[0x10, 31, 0, 0, 0], [0x10, 29, 0, 0, 0]].concat());
+        assert_eq!(read(1, &mut Charge::default()).unwrap().lengths, [Some(5)]);
         for block in [28, 32] {
             let error = view.extrinsics(&[(block, 0)], 1, &mut Charge::default()).unwrap_err();
             assert!(matches!(error, StoreError::MissingHistory { block: at } if at == block));

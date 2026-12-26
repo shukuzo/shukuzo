@@ -255,8 +255,9 @@ impl IndexedRows {
     }
 
     /// How many of the next extrinsics are passed over unread; none once all are.
-    pub(crate) fn count(&mut self) -> Result<Option<usize>> {
-        let count = self.cursor.page(&EVERY_BLOCK)?.len();
+    pub(crate) fn count(&self) -> Result<Option<usize>> {
+        let count = usize::try_from(self.cursor.count()?)
+            .expect("a page of postings fits the address space");
         if count == 0 {
             return Ok(None);
         }
@@ -350,14 +351,6 @@ impl PointRows {
         self.index
     }
 
-    /// Where the write blocks of the rows its scan keeps are recorded; none when it reads none.
-    pub(crate) fn writes(&self) -> Option<Arc<StatementControl>> {
-        match self.columns.blocks {
-            Provenance::Reported => self.control.clone(),
-            Provenance::Applied => None,
-        }
-    }
-
     /// Hands `receive` the next rows, a column the scan does not read left empty, until it answers
     /// or the input ends.
     pub(crate) fn visit<T, Receive: for<'row> FnMut(&[Version<'row>]) -> Result<Option<T>>>(
@@ -374,10 +367,11 @@ impl PointRows {
             if count == 0 {
                 continue;
             }
-            if self.columns.blocks == Provenance::Applied
-                && let Some(control) = &self.control
-            {
-                control.record_blocks([self.block]);
+            if let Some(control) = &self.control {
+                match self.columns.blocks {
+                    Provenance::Reported => control.record_blocks(page.blocks.iter().copied()),
+                    Provenance::Applied => control.record_blocks([self.block]),
+                }
             }
             if let Some(first) = self.first_write {
                 require_writes(&page, first)?;
@@ -668,7 +662,7 @@ impl KeyWrites {
 
     /// Returns the next bounded delivery of writes of this key, or `None` once every one is read.
     pub(crate) fn next_batch(&mut self, bound: NonZeroUsize) -> Result<Option<Vec<KeyWrite>>> {
-        let key = history::entry_prefix(&self.entry);
+        let key = self.entry.prefix();
         // Bound: each pass takes a delivery or enters blocks until output or their end.
         loop {
             let next = match &mut self.deliveries {

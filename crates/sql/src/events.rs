@@ -823,17 +823,19 @@ impl TableProvider for EventsTable {
         } else {
             self.mode.clone()
         };
-        let (of_postings, of_events): (Vec<_>, Vec<_>) = residual.partition(|filter| {
-            matches!(mode, ScanMode::Indexed(_))
-                && filter.column_refs().iter().all(|column| posted(&column.name))
-        });
+        let (mut of_postings, mut of_events) = (Vec::new(), Vec::new());
+        for filter in residual {
+            let answered = matches!(mode, ScanMode::Indexed(_))
+                && filter.column_refs().iter().all(|column| posted(&column.name));
+            if answered { of_postings.push(filter) } else { of_events.push(filter) }
+        }
         let account = match &self.input.typed {
             Some(runs) => runs.account(filters)?,
             None => None,
         };
         let client = &self.input.reader.client;
         let account =
-            account.map(|account| Arc::new(Request::account(client, Occurrence::Events, account)));
+            account.map(|account| Arc::new(Request::account(client, Occurrence::Events, &account)));
         Ok(Arc::new(EventsScan {
             input: Arc::clone(&self.input),
             mode,
@@ -998,10 +1000,6 @@ fn posted(name: &str) -> bool {
 }
 
 impl EventsScan {
-    fn filters(&self) -> impl Iterator<Item = &Predicate> {
-        self.posted.iter().chain(&self.predicate).map(Arc::as_ref)
-    }
-
     pub(crate) fn unfiltered_blocks(&self) -> Option<&BlockSet> {
         if self.predicate.is_some()
             || !self.pruning.is_empty()
@@ -1032,6 +1030,10 @@ impl EventsScan {
         Ok(Some(detail))
     }
 
+    fn filters(&self) -> impl Iterator<Item = &Predicate> {
+        self.posted.iter().chain(&self.predicate).map(Arc::as_ref)
+    }
+
     /// The scan of the blocks that the filters of its parents leave.
     fn pruned(mut self) -> Result<Self> {
         self.blocks =
@@ -1044,6 +1046,12 @@ impl EventsScan {
         matches!(self.mode, ScanMode::Indexed(_))
             && self.output.schema.fields().iter().all(|field| posted(field.name()))
             && self.predicate.is_none()
+    }
+
+    /// Whether the scan answers the number of its postings and nothing else.
+    fn counts(&self) -> bool {
+        let every_posting = self.posted.is_none() && self.limit.is_none();
+        self.index_only() && every_posting && self.output.schema.fields().is_empty()
     }
 
     fn execute_ordinary(
@@ -1178,26 +1186,59 @@ impl EventsScan {
             records.selected = name.select(&records.outer);
         }
         let output = self.output.compile(&self.input, &run, &records)?;
-        let filter = |predicate: &Arc<Predicate>| {
-            let value = if let (Some(paths), Some(runs)) = (&predicate.paths, &self.input.typed) {
-                let borrowed: Vec<_> = paths.iter().map(Vec::as_slice).collect();
-                Some(Arc::new(
-                    runs.aligned().project(&borrowed).map_err(error::external("events"))?,
-                ))
-            } else {
-                None
-            };
-            let columns = Projection { schema: Arc::clone(&predicate.schema), value };
-            let programs = columns.compile(&self.input, &run, &records)?;
-            Ok::<_, DataFusionError>((Arc::clone(predicate), programs))
-        };
-        let posted = self.posted.as_ref().map(filter).transpose()?;
-        let predicate = self.predicate.as_ref().map(filter).transpose()?;
+        let posted = self.filter(self.posted.as_ref(), &run, &records)?;
+        let predicate = self.filter(self.predicate.as_ref(), &run, &records)?;
         let reader = &self.input.reader;
         let errors =
             crate::errors::Errors::new(&reader.client, crate::errors::ResolutionPoint::Execution);
         let decoding = Decoding { outer: records.outer.clone(), output, posted, predicate, errors };
         Ok(Compiled { run, records, decoding })
+    }
+
+    /// The events that `postings` name in the values of `entry`.
+    fn stored<'input>(
+        &self,
+        entry: &Entry,
+        postings: &'input [Posting],
+        records: &'input RecordScan,
+        reply: &'input mut Vec<u8>,
+        control: Option<&StatementControl>,
+    ) -> Result<Candidates<'input>> {
+        let first = postings.first().expect("a posting is left").block;
+        let stored = history::as_of_blocks(
+            &self.input.reader.client,
+            entry,
+            lookup::groups(postings).map(|group| group.block),
+            Provenance::Reported,
+            reply,
+            control,
+        )
+        .map_err(|failure| failure.at(format!("events at block {first}")))?;
+        let mut rows = Candidates::default();
+        // reason: `as_of_blocks` returns one slot per submitted block in order.
+        for (group, row) in lookup::groups(postings).zip(&stored) {
+            let payload = row.map(|found| found.payload);
+            let events = records_from_row(records, group.block, payload, Some(group.rows))?;
+            rows.append(events, self.direction)?;
+        }
+        Ok(rows)
+    }
+
+    fn filter(
+        &self,
+        predicate: Option<&Arc<Predicate>>,
+        run: &Run,
+        records: &RecordScan,
+    ) -> Result<Option<(Arc<Predicate>, Programs)>> {
+        let Some(predicate) = predicate else { return Ok(None) };
+        let value = if let (Some(paths), Some(runs)) = (&predicate.paths, &self.input.typed) {
+            let borrowed: Vec<_> = paths.iter().map(Vec::as_slice).collect();
+            Some(Arc::new(runs.aligned().project(&borrowed).map_err(error::external("events"))?))
+        } else {
+            None
+        };
+        let columns = Projection { schema: Arc::clone(&predicate.schema), value };
+        Ok(Some((Arc::clone(predicate), columns.compile(&self.input, run, records)?)))
     }
 }
 
@@ -1500,14 +1541,6 @@ impl EventsStream {
             .map_err(error::remote("events"))?;
         let blocks = blocks.within(&covered);
         let span = blocks.hull();
-        reader
-            .client
-            .require_state_range(span.clone())
-            .map_err(|failure| failure.into_error().at("events"))?;
-        reader
-            .client
-            .require(captured.id, BTreeSet::from([entry.clone()]), span.clone())
-            .map_err(error::remote("events"))?;
         let _ = self.remaining.take(usize::MAX, &span, direction);
         let (first, last) = (*span.start(), *span.end());
         let mut values = VecDeque::new();
@@ -1806,6 +1839,15 @@ fn next_indexed_batch(
                 cursor.map(|cursor| (run.source(), cursor.grouped(scan.limit, state.batch_rows)));
             continue;
         };
+        if scan.counts() {
+            let count = usize::try_from(cursor.count()?)
+                .expect("a page of postings fits the address space");
+            if count == 0 {
+                state.cursor = None;
+                continue;
+            }
+            return history::counted_batch(count, &scan.output.schema).map(Some);
+        }
         if state.postings.as_slice().is_empty() {
             let Some(first) = cursor.next_block()? else {
                 state.cursor = None;
@@ -1826,37 +1868,25 @@ fn next_indexed_batch(
             continue;
         }
         let compiled = state.compiled.as_mut().expect("compiled for the postings read");
-        if scan.index_only() {
-            let page: Vec<_> = state.postings.by_ref().collect();
-            let mut rows = Candidates::default();
-            rows.append_posted(&compiled.records.outer, lookup::ordered(&page, scan.direction))?;
-            if let Some(batch) = compiled.decoding.batch(scan, rows)? {
-                return Ok(Some(batch));
-            }
-            continue;
-        }
-        let blocks = if scan.limit.is_some() { 1 } else { INDEXED_PAIR_BATCH_LEN };
+        let blocks = match scan.limit {
+            _ if scan.index_only() => usize::MAX,
+            Some(_) => 1,
+            None => INDEXED_PAIR_BATCH_LEN,
+        };
         let held = lookup::groups(state.postings.as_slice()).take(blocks);
         let count = held.map(|group| group.rows.len()).sum();
         let postings: Vec<_> = state.postings.by_ref().take(count).collect();
-        let first = postings.first().expect("a posting is left").block;
-        let stored = history::as_of_blocks(
-            &scan.input.reader.client,
-            entry,
-            lookup::groups(&postings).map(|group| group.block),
-            Provenance::Reported,
-            &mut state.reply,
-            control.map(AsRef::as_ref),
-        )
-        .map_err(|failure| failure.at(format!("events at block {first}")))?;
-        let mut rows = Candidates::default();
-        // reason: `as_of_blocks` returns one slot per submitted block in order.
-        for (group, row) in lookup::groups(&postings).zip(&stored) {
-            let payload = row.map(|found| found.payload);
-            let records =
-                records_from_row(&compiled.records, group.block, payload, Some(group.rows))?;
-            rows.append(records, scan.direction)?;
-        }
+        let rows = if scan.index_only() {
+            let mut rows = Candidates::default();
+            rows.append_posted(
+                &compiled.records.outer,
+                lookup::ordered(&postings, scan.direction),
+            )?;
+            rows
+        } else {
+            let control = control.map(AsRef::as_ref);
+            scan.stored(entry, &postings, &compiled.records, &mut state.reply, control)?
+        };
         if let Some(batch) = compiled.decoding.batch(scan, rows)? {
             return Ok(Some(batch));
         }

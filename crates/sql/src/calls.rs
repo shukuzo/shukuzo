@@ -15,6 +15,7 @@ use shukuzo_core::extrinsic::table::CallWalk;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{FieldMode, Shape};
 use shukuzo_core::schema::declaration::{Tree, Wire};
+use shukuzo_core::ss58;
 use shukuzo_store::code;
 use shukuzo_store::code::declared::{Definition, Held, Kind, Unread};
 use shukuzo_store::import::Direction;
@@ -220,6 +221,37 @@ fn payload_type(definition: &Definition) -> Result<Shape> {
     Shape::bound("value", &tree, &mut Charge::default()).map_err(error::external("payload"))
 }
 
+/// The accounts that `filter` compares an account column of the payload `shape` with.
+fn compared(filter: &Expr, shape: &Shape, format: ss58::Format) -> Option<(Accounts, Exact)> {
+    let (column, literals) = if let Expr::BinaryExpr(binary) = filter
+        && binary.op == Operator::Eq
+    {
+        let (left, right) = (binary.left.as_ref(), binary.right.as_ref());
+        if matches!(left, Expr::Literal(..)) {
+            (right, core::slice::from_ref(left))
+        } else {
+            (left, core::slice::from_ref(right))
+        }
+    } else if let Expr::InList(list) = filter
+        && !list.negated
+    {
+        (list.expr.as_ref(), list.list.as_slice())
+    } else {
+        return None;
+    };
+    let (root, names) = relation::member(column)?;
+    let names: Vec<_> = names.into_iter().map(String::from).collect();
+    if root.name != "value" || !shape.is_account(&names) {
+        return None;
+    }
+    let mut accounts = BTreeSet::new();
+    for literal in literals {
+        let Expr::Literal(value, _) = literal else { return None };
+        let _ = accounts.insert(format.decode(value.try_as_str()??).ok()?);
+    }
+    Some((Accounts(accounts), Exact::Hull))
+}
+
 fn mode(kind: Kind) -> FieldMode {
     if kind == Kind::Call { FieldMode::Call } else { FieldMode::Public }
 }
@@ -253,7 +285,7 @@ struct Boundary {
 }
 
 /// Accounts of which every row that passes a filter names one.
-struct Accounts(BTreeSet<[u8; 32]>);
+struct Accounts(BTreeSet<[u8; ss58::ACCOUNT_BYTES]>);
 
 impl Admitted for Accounts {
     fn both(self, other: Self) -> Self {
@@ -395,45 +427,19 @@ impl Runs {
 
     /// The one account that every row passing `filters` names. A column that is an account in the
     /// arm's own declaration is one in every run that aligns with it.
-    pub(crate) fn account(&self, filters: &[Expr]) -> Result<Option<[u8; 32]>> {
+    pub(crate) fn account(&self, filters: &[Expr]) -> Result<Option<[u8; ss58::ACCOUNT_BYTES]>> {
         let Some(format) = self.client.format() else { return Ok(None) };
         let shape = payload_type(&self.target)?;
-        let named = |column: &Expr, literals: &[Expr]| {
-            let (root, names) = relation::member(column)?;
-            let names: Vec<_> = names.into_iter().map(String::from).collect();
-            if root.name != "value" || !shape.is_account(&names) {
-                return None;
-            }
-            let accounts = literals.iter().map(|literal| {
-                let Expr::Literal(value, _) = literal else { return None };
-                format.decode(value.try_as_str()??).ok()
-            });
-            Some((Accounts(accounts.collect::<Option<_>>()?), Exact::Hull))
-        };
-        let compared = |filter: &Expr| {
-            if let Expr::BinaryExpr(binary) = filter
-                && binary.op == Operator::Eq
+        // reason: a filter that names one account decides, whatever the others name.
+        for filter in filters {
+            let admitted = relation::admitted(filter, |part| compared(part, &shape, format));
+            if let Some((Accounts(accounts), _)) = admitted
+                && accounts.len() == 1
             {
-                let [left, right] = [binary.left.as_ref(), binary.right.as_ref()];
-                named(left, core::slice::from_ref(right))
-                    .or_else(|| named(right, core::slice::from_ref(left)))
-            } else if let Expr::InList(list) = filter
-                && !list.negated
-            {
-                named(&list.expr, &list.list)
-            } else {
-                None
+                return Ok(accounts.into_iter().next());
             }
-        };
-        let implied = filters
-            .iter()
-            .filter_map(|filter| relation::admitted(filter, compared))
-            .map(|(accounts, _)| accounts)
-            .reduce(Accounts::both);
-        Ok(implied.and_then(|Accounts(accounts)| match accounts.len() {
-            1 => accounts.into_iter().next(),
-            _ => None,
-        }))
+        }
+        Ok(None)
     }
 
     pub(crate) const fn aligned(&self) -> &Selection {

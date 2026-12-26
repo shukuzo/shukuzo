@@ -1632,7 +1632,7 @@ fn signer_postings(
                 signed.push((first..=*part.start() - 1, None));
             }
             next = part.end().checked_add(1);
-            let lookup = lookup::Request::account(&statement.client, Occurrence::Signers, bytes);
+            let lookup = lookup::Request::account(&statement.client, Occurrence::Signers, &bytes);
             signed.push((part, Some(lookup)));
         }
     }

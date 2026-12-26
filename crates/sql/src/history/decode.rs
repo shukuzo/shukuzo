@@ -1234,7 +1234,7 @@ pub(crate) fn counted(count: usize, fields: SchemaRef, batch_size: NonZeroUsize)
     )
 }
 
-fn counted_batch(count: usize, fields: &SchemaRef) -> Result<RecordBatch> {
+pub(crate) fn counted_batch(count: usize, fields: &SchemaRef) -> Result<RecordBatch> {
     RecordBatch::try_new_with_options(
         Arc::clone(fields),
         Vec::new(),

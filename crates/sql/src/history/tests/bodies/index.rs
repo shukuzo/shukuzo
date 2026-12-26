@@ -249,22 +249,14 @@ fn events_code() -> Vec<u8> {
     events_runtime(1, "Events", Some(Vec::<AccountRecord>::new().encode()))
 }
 
-/// [`events_code`] at version 2, whose accounts no index holds, for it declares their type twice.
-fn twice_declared_accounts_code() -> Vec<u8> {
+/// [`events_code`] at version 2, with one map keyed by an account, too few for an index of them.
+fn one_account_map_code() -> Vec<u8> {
     let mut metadata = records_metadata::<AccountRecord, RuntimeEvent, Transfers>(
         "Events",
         Some(Vec::<AccountRecord>::new().encode()),
         9,
     );
-    let mut duplicate = metadata
-        .types
-        .types
-        .iter()
-        .find(|item| item.ty.path.ident().as_deref() == Some("AccountId32"))
-        .unwrap()
-        .clone();
-    duplicate.id = u32::try_from(metadata.types.types.len()).unwrap();
-    metadata.types.types.push(duplicate);
+    let _ = metadata.pallets[0].storage.as_mut().unwrap().entries.pop().unwrap();
     shukuzo_test_support::runtime::metadata_code(2, 1, metadata.into())
 }
 
@@ -2319,7 +2311,21 @@ async fn account_events_refuses_ineligible_middle_runtime_across_single_index_fi
     let event_source =
         frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
     let ok_code = events_code();
-    let bad_code = twice_declared_accounts_code();
+    let mut bad_metadata = records_metadata::<AccountRecord, RuntimeEvent, Transfers>(
+        "Events",
+        Some(Vec::<AccountRecord>::new().encode()),
+        9,
+    );
+    let mut duplicate = bad_metadata
+        .types
+        .types
+        .iter()
+        .find(|item| item.ty.path.ident().as_deref() == Some("AccountId32"))
+        .unwrap()
+        .clone();
+    duplicate.id = u32::try_from(bad_metadata.types.types.len()).unwrap();
+    bad_metadata.types.types.push(duplicate);
+    let bad_code = shukuzo_test_support::runtime::metadata_code(2, 1, bad_metadata.into());
     let ok_state = BTreeMap::from([
         (well_known_keys::CODE.to_vec(), ok_code),
         (event_source.clone(), Vec::<AccountRecord>::new().encode()),
@@ -2609,10 +2615,10 @@ async fn a_filter_on_an_account_reads_the_blocks_that_name_it() {
 /// A runtime without an account index answers from the event's own postings, the others still from
 /// the account's.
 #[tokio::test]
-async fn a_filter_on_an_account_reads_runtimes_without_its_index() {
-    let (_directory, store) = transfers_store(twice_declared_accounts_code());
+async fn a_filter_on_an_account_reads_runtimes_that_lack_one() {
+    let (_directory, store) = transfers_store(one_account_map_code());
     let [_, bob, _, dave] = FOUR.map(|account| account.to_ss58check_with_version(42_u16.into()));
-    // Block 4095 is the one whose runtime has none.
+    // The code in the state of 4095 is the one that executed 4096.
     for (account, blocks, read) in [(bob, [4095, 4096].as_slice(), 3), (dave, [].as_slice(), 1)] {
         for order in ["ASC", "DESC"] {
             let session = tests::session(&store).await;
@@ -2695,6 +2701,22 @@ async fn postings_answer_as_the_stored_events_do() {
             assert_eq!(posted, stored, "{table} {filter} {tail}");
             assert!(posted.num_rows() > 0 && read == 0 && stored_read > 0, "{table} {filter}");
         }
+        let count = async |counted: &str| {
+            let session = tests::session(&store).await;
+            let rows = tests::ordered_rows(
+                &session,
+                &format!(
+                    "SELECT count({counted}) FROM {table} WHERE block BETWEEN 4093 AND 4098 {filter}"
+                ),
+            )
+            .await;
+            let count = rows.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0);
+            (count, session.control().blocks_read())
+        };
+        let (posted, read) = count("*").await;
+        let (stored, stored_read) = count("phase").await;
+        assert_eq!(posted, stored, "{table} {filter}");
+        assert!(posted > 0 && read == 0 && stored_read > 0, "{table} {filter}");
     }
 }
 

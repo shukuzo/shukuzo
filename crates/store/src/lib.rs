@@ -131,8 +131,8 @@ pub use crate::state::{BlockTrie, FlatStorage, Rows};
 pub use crate::store::gap::{Ancestry, Settlement, Window};
 pub use crate::store::{
     Accepted, Admission, BelowCommitted, BlockImportOperation, Budgets, Cause, Changed, Checked,
-    Clock, Closed, End, HeadRuntime, Holding, ImportHold, Opening, Randomness, ReadView, Resources,
-    Row, Settling, StateBlock, Store, Unsupported, Work,
+    Clock, Closed, End, Extrinsics, HeadRuntime, Holding, ImportHold, Opening, Randomness,
+    ReadView, Resources, Row, Settling, StateBlock, Store, Unsupported, Work,
 };
 pub use crate::unfinalized::{Materialized, Unfinalized};
 

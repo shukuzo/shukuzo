@@ -14,10 +14,9 @@ use shukuzo_store::{ReadView, StoreError, file};
 
 use crate::block::set::BlockSet;
 use crate::boundary::{
-    Answer, BlockHeaders, Blocks, Failure, Groups, Handle, NextOrdinals, NextPostings, Reads,
-    Wanted,
+    Answer, BlockHeaders, Blocks, Count, Failure, Groups, Handle, NextOrdinals, NextPostings,
+    Reads, Wanted,
 };
-use crate::history;
 
 pub(crate) fn size(rows: NonZeroU32) -> NonZeroUsize {
     NonZeroUsize::try_from(rows).expect("all block counts fit usize")
@@ -109,7 +108,7 @@ impl Scan {
         retained: Charge,
     ) -> Self {
         let (file::Storage::Changes(entry) | file::Storage::Snapshot(entry)) = &storage;
-        let whole = prefixes.iter().any(|prefix| prefix == history::entry_prefix(entry));
+        let whole = prefixes.iter().any(|prefix| prefix == entry.prefix());
         let prefixes = if whole { None } else { Some(Arc::from(prefixes)) };
         Self { storage, blocks, direction, prefixes, wanted, position: None, retained }
     }
@@ -301,6 +300,31 @@ impl Postings {
         Ok(self.open(view, head, self.direction, budget)?.source_names(block, charge)?)
     }
 
+    /// The blocks left to read, without the groups of them that hold no posting.
+    pub(crate) fn groups(
+        &self,
+        view: &ReadView,
+        head: &Finalized,
+        budget: &Arc<Budget>,
+        charge: &mut Charge,
+    ) -> Answer<Groups> {
+        let seek = self.seek.as_ref().ok_or(Failure::InvalidHandle)?;
+        let index = self.open(view, head, self.direction, budget)?;
+        let mut groups = Vec::new();
+        let mut read = 0;
+        for range in seek.blocks.ranges() {
+            let mut cursor =
+                index.cursor_in(range, &seek.prefix, Direction::Forward, usize::MAX, charge)?;
+            // Bound: each pass takes one group of the range.
+            while let Some(group) = cursor.group(&index, charge) {
+                charge.reserve(&mut groups, 1)?;
+                groups.push(group?);
+            }
+            read += cursor.read_bytes();
+        }
+        Ok((groups.into_iter().collect(), read))
+    }
+
     pub(crate) fn seek(
         &mut self,
         prefix: Vec<u8>,
@@ -366,31 +390,26 @@ impl Postings {
         Ok((rows, read))
     }
 
-    /// The blocks left to read, without the groups of them that hold no posting.
-    pub(crate) fn groups(
-        &self,
+    /// How many postings are left, up to `limit`.
+    pub(crate) fn count(
+        &mut self,
         view: &ReadView,
         head: &Finalized,
         budget: &Arc<Budget>,
+        limit: NonZeroU32,
         charge: &mut Charge,
-    ) -> Answer<Groups> {
-        let Some(PostingSeek { prefix, blocks, .. }) = &self.seek else {
-            return Err(Failure::InvalidHandle);
-        };
-        let index = self.open(view, head, self.direction, budget)?;
-        let mut groups = Vec::new();
-        let mut read = 0;
-        for range in blocks.ranges() {
-            let mut cursor =
-                index.cursor_in(range, prefix, Direction::Forward, usize::MAX, charge)?;
-            // Bound: each pass takes one group of the range.
-            while let Some(group) = cursor.group(&index, charge) {
-                charge.reserve(&mut groups, 1)?;
-                groups.push(group?);
+    ) -> Answer<Count> {
+        let mut count = 0;
+        let read = self.page(view, head, budget, charge, |cursor, index, charge| {
+            // Bound: each pass counts a posting of the request or ends the range.
+            while count < limit.get() {
+                let Some(posting) = cursor.posting(index, charge) else { return Ok(true) };
+                let _ = posting?;
+                count += 1;
             }
-            read += cursor.read_bytes();
-        }
-        Ok((groups.into_iter().collect(), read))
+            Ok(false)
+        })?;
+        Ok((count, read))
     }
 
     /// Calls `read` with a cursor over one range after the other, while it answers that it read

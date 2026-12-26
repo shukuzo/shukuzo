@@ -17,8 +17,16 @@ use crate::{StoreError, availability, import};
 
 type Outer = Option<Stored>;
 
-/// The lengths and bytes of extrinsics, and the bytes reading them took from files.
-type Extrinsics = (Vec<Option<u32>>, Vec<u8>, u64);
+/// Extrinsics read by their positions.
+#[derive(Debug)]
+pub struct Extrinsics {
+    /// The length of each; none for a position past its block's end.
+    pub lengths: Vec<Option<u32>>,
+    /// The bytes, one extrinsic after the other.
+    pub values: Vec<u8>,
+    /// The bytes read from files.
+    pub read: u64,
+}
 
 /// A finalized block and its state root, resolved once for every state opened there.
 #[derive(Debug, Clone, Copy)]
@@ -689,9 +697,8 @@ impl ReadView {
         Ok((Some(count), reads))
     }
 
-    /// The lengths and the bytes of the extrinsics at `posted`, each a block and a position in it,
-    /// through the block whose extrinsics reach `max_bytes`, with the bytes read from files. A
-    /// position past its block's end has no length. Keep `charge` with the result.
+    /// The extrinsics at `posted`, each a block and a position in it, through the block whose
+    /// extrinsics reach `max_bytes`. Keep `charge` with the result.
     pub fn extrinsics(
         &self,
         posted: &[(u32, u32)],
@@ -723,16 +730,16 @@ impl ReadView {
                 }
                 for (_, position) in group {
                     let found = encoded.get(crate::cast::widen_u32_to_usize(*position)).copied();
-                    charge.extend(&mut values, found.unwrap_or_default())?;
-                    lengths.push(found.map(|value| {
-                        u32::try_from(value.len()).expect("an extrinsic fits a block")
-                    }));
+                    let value = found.unwrap_or(&[]);
+                    charge.extend(&mut values, value)?;
+                    let length = u32::try_from(value.len()).expect("an extrinsic fits a block");
+                    lengths.push(found.map(|_| length));
                 }
                 Ok(())
             })?;
             read.ok_or(StoreError::MissingHistory { block })?;
         }
-        Ok((lengths, values, bodies.requested()))
+        Ok(Extrinsics { lengths, values, read: bodies.requested() })
     }
 
     /// Caps finalized head queries on this view at `head`, matching an earlier statement head

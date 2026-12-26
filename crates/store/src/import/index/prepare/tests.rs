@@ -1044,7 +1044,7 @@ fn a_cursor_steps_over_the_groups_that_hold_postings() {
     assert_eq!(groups(3), [3..=3, 5..=5, 10..=10, 20..=20, 30..=30, 31..=31]);
     assert_eq!(groups(99), []);
     store.close_all().unwrap();
-    assert_eq!(groups(3), [3..=31]);
+    assert_eq!(groups(3).as_slice(), core::slice::from_ref(&(3..=31)));
     assert_eq!(groups(99), []);
 }
 
