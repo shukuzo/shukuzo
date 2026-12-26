@@ -372,11 +372,9 @@ async fn finalized_submissions_release_their_transaction_owners() {
         crate::rpc::start(directory.path(), &development::document(), &["--sync=full"], None);
     node.maintain(node.client.info().best_hash).await;
     let mut transactions: Vec<Weak<OpaqueExtrinsic>> = Vec::new();
-    let live = |transactions: &[Weak<OpaqueExtrinsic>]| {
-        transactions.iter().filter(|transaction| transaction.strong_count() != 0).count()
+    let owners = |transactions: &[Weak<OpaqueExtrinsic>]| -> usize {
+        transactions.iter().map(Weak::strong_count).sum()
     };
-    let starting = live(&transactions);
-    assert_eq!(starting, 0);
     assert!(node.pool.status().is_empty());
     for value in 1..=16 {
         let extrinsic = development::extrinsic(value);
@@ -389,21 +387,21 @@ async fn finalized_submissions_release_their_transaction_owners() {
         let transaction = node.pool.ready_transaction(&hash).unwrap();
         transactions.push(Arc::downgrade(transaction.data()));
         drop(transaction);
-        assert_eq!(live(&transactions), starting + 1);
+        assert_ne!(owners(&transactions), 0);
         let block = node.include(extrinsic).await;
         node.client.finalize_block(block, None, true).unwrap();
+        // The ready log holds the newest promotion until a request confirms it.
         shukuzo_test_utils::wait::eventually(
             "finalized transaction owners released",
             shukuzo_test_utils::wait::ANSWER,
-            || format!("{} transaction owners remain; expected {starting}", live(&transactions)),
+            || format!("{} transaction owners remain; expected at most 1", owners(&transactions)),
             node.ended.clone(),
-            async || live(&transactions) == starting,
+            async || node.pool.status().is_empty() && owners(&transactions) <= 1,
         )
         .await;
-        assert!(node.pool.status().is_empty());
     }
     assert_eq!(transactions.len(), 16);
-    assert_eq!(live(&transactions), starting);
+    assert_eq!(owners(&transactions[..15]), 0);
     assert_eq!(
         node.direct("author_pendingExtrinsics", json!([])).await,
         json!({"jsonrpc": "2.0", "id": 1, "result": []}),

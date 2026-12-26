@@ -39,10 +39,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::boundary::wire::{
     PoolReadyReply, PoolRemoveRequest, PoolSnapshotReply, PoolStatusesReply, PoolSubmitReply,
-    PooledTransaction, ReadyPromotion,
+    PooledTransaction,
 };
 use crate::pool::validation::Valid;
-use crate::pool::worker::{Chain, Maintenance, Metrics, StatusLog, Worker};
+use crate::pool::worker::{Chain, Maintenance, Metrics, ReadyEntry, StatusLog, Worker};
 use crate::service::Client;
 
 /// sc-cli's default `--pool-limit`.
@@ -330,16 +330,12 @@ impl Shared {
             future: 0,
             future_bytes: 0,
         });
-        let mut ready_promotions = Vec::new();
-        if !announced.is_empty()
-            && let Some(ready) = &snapshot.ready
-        {
-            let at = ready.at();
+        let mut promotions = Vec::new();
+        if let Some(ready) = &snapshot.ready {
             for hash in announced {
                 if let Some((transaction, _)) = ready.find(hash) {
-                    let mut extrinsic = Vec::with_capacity(transaction.data().encoded_size());
-                    transaction.data().encode_to(&mut extrinsic);
-                    ready_promotions.push(ReadyPromotion { hash: *hash, at, extrinsic });
+                    let data = Arc::clone(transaction.data());
+                    promotions.push(ReadyEntry { hash: *hash, at: ready.at(), data });
                 }
             }
         }
@@ -370,7 +366,7 @@ impl Shared {
             ready_revision,
             maintained_raw.as_ref(),
             &counts,
-            &ready_promotions,
+            promotions,
         );
         drop((previous, previous_ready));
     }

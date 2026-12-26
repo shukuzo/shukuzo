@@ -335,7 +335,7 @@ async fn a_block_can_supply_a_future_transaction_without_the_provider_in_the_poo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ready_events_retain_the_promoted_extrinsic_after_it_leaves_the_pool() {
+async fn ready_events_retain_the_promoted_extrinsic_until_it_is_confirmed() {
     let node = Node::new();
     let base = node.runtime_table_with_block_validation(&[
         (37, sdk::validity(10, &[], &[10])),
@@ -363,6 +363,11 @@ async fn ready_events_retain_the_promoted_extrinsic_after_it_leaves_the_pool() {
     assert_eq!(after.entries[0].at, block);
     let promoted = OpaqueExtrinsic::decode(&mut after.entries[0].extrinsic.as_slice()).unwrap();
     assert_eq!(promoted, development::extrinsic(38));
+    // An answer can be asked for again until the next one is.
+    assert_eq!(pool.poll_ready(before.seq, &mut charge).unwrap(), after);
+    let confirmed = pool.poll_ready(after.seq, &mut charge).unwrap();
+    assert_eq!((confirmed.seq, confirmed.entries.len()), (after.seq, 0));
+    assert_eq!(pool.poll_ready(before.seq, &mut charge).unwrap(), confirmed);
     drop(pool);
     node.shutdown().await;
 }
@@ -399,6 +404,10 @@ async fn finality_before_import_releases_the_former_view_and_transaction() {
     let validation = within(validations.recv()).await.unwrap();
     within(validation).await.unwrap();
     assert!(own.status().is_empty());
+    let mut charge = own.bytes.charge(0).unwrap();
+    let promoted = own.poll_ready(0, &mut charge).unwrap();
+    assert_eq!(promoted.entries.len(), 1);
+    let _ = own.poll_ready(promoted.seq, &mut charge).unwrap();
     assert!(data.upgrade().is_none(), "the pool released the finalized transaction");
     drop(own);
     within(worker).await.unwrap().unwrap();
