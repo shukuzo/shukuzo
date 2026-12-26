@@ -1297,6 +1297,21 @@ impl Database {
             AllocationPolicy::Default,
         )
     }
+
+    /// Begins the first write transaction of a database that holds nothing: neither a user nor a
+    /// system table, and no live reader or savepoint. Any other database refuses it with
+    /// [`TransactionError::DatabaseNotEmpty`].
+    ///
+    /// Every page is the transaction's own, so it keeps no record of the pages it allocates and
+    /// its memory does not grow with what it writes. Without that record an abort cannot give
+    /// the pages back: the database then refuses further write transactions until it is reopened.
+    pub fn begin_scratch_write(&self) -> Result<WriteTransaction, TransactionError> {
+        begin_write_with_allocation_policy(
+            &self.transaction_tracker,
+            &self.mem,
+            AllocationPolicy::Scratch,
+        )
+    }
 }
 
 // The allocation policy is fixed for the lifetime of the transaction; every page allocation
@@ -1322,6 +1337,13 @@ fn begin_write_with_allocation_policy(
             "Allocator state was discarded by a failed integrity check or commit; reopen the database to repair it".to_string(),
         )
         .into());
+    }
+    if matches!(allocation_policy, AllocationPolicy::Scratch)
+        && (mem.get_data_root().is_some()
+            || mem.get_system_root().is_some()
+            || transaction_tracker.oldest_live_read_transaction().is_some())
+    {
+        return Err(TransactionError::DatabaseNotEmpty);
     }
     WriteTransaction::new(
         guard,

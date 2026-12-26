@@ -11,6 +11,8 @@ use core::ops::RangeInclusive;
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use redb::{ReadableTable, TableDefinition, TableHandle as _};
 use shukuzo_core::merkle::StorageBytes;
+use sp_core::H256;
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
 
 use crate::StoreError;
 use crate::store::Stored;
@@ -496,38 +498,28 @@ fn split(run: RangeInclusive<u32>, range: u32) -> impl Iterator<Item = RangeIncl
 }
 
 /// Writes `value` as `key`'s head row with `history`, and the value into `values` where it is
-/// longer than [`BOUND`]. Returns whether it is; a key whose long value `values` held before
-/// keeps that row, which a short value leaves to its caller to remove.
-fn put<K: redb::Key + 'static>(
+/// longer than [`BOUND`]. Returns whether the key held a value before, and the hash of a long
+/// value.
+pub(crate) fn put<K: redb::Key + 'static>(
     trie: &mut Trie<'_, K>,
     key: &K::SelfType<'_>,
     value: &StorageBytes<&[u8]>,
     history: &History<'_>,
-) -> Result<bool, StoreError> {
+) -> Result<(bool, Option<H256>), StoreError> {
     let StorageBytes { hashed, bytes } = *value;
-    if bytes.len() > BOUND {
-        let hash = sp_core::hashing::blake2_256(bytes);
-        let _ = trie.head.insert(key, Row { hashed, held: Held::Out(&hash), history: *history })?;
+    let hash = if bytes.len() > BOUND { Some(BlakeTwo256::hash(bytes)) } else { None };
+    let held = match &hash {
+        Some(hash) => Held::Out(hash.as_fixed_bytes()),
+        None => Held::Inline(bytes),
+    };
+    let external = (trie.head.insert(key, Row { hashed, held, history: *history })?)
+        .map(|before| matches!(before.value().held, Held::Out(_)));
+    if hash.is_some() {
         let _ = trie.values.insert(key, bytes)?;
-        return Ok(true);
-    }
-    let _ = trie.head.insert(key, Row { hashed, held: Held::Inline(bytes), history: *history })?;
-    Ok(false)
-}
-
-/// Writes `value` of `key`, a key of the state imported at `block`. Returns whether the key held
-/// a value before.
-pub(crate) fn import<K: redb::Key + 'static>(
-    trie: &mut Trie<'_, K>,
-    key: &K::SelfType<'_>,
-    value: &StorageBytes<&[u8]>,
-    block: u32,
-) -> Result<bool, StoreError> {
-    let before = trie.head.get(key)?.map(|row| matches!(row.value().held, Held::Out(_)));
-    if !put(trie, key, value, &History::at(block))? && before == Some(true) {
+    } else if external == Some(true) {
         let _ = trie.values.remove(key)?;
     }
-    Ok(before.is_some())
+    Ok((external.is_some(), hash))
 }
 
 /// Writes a drained generation's newest version of `key`: `value`, or its deletion, at `block`,
@@ -558,9 +550,7 @@ pub(crate) fn write<K: redb::Key + 'static>(
     let history = History::new(block, &ranges);
     match value {
         Some(value) => {
-            if !put(trie, key, value, &history)? && external {
-                let _ = trie.values.remove(key)?;
-            }
+            let _ = put(trie, key, value, &history)?;
             if dead {
                 let _ = trie.graves.remove(key)?;
             }
@@ -671,22 +661,14 @@ pub(crate) mod tests {
         value: Option<StorageBytes<&[u8]>>,
         history: History<'_>,
     ) {
-        let external = trie
-            .head
-            .remove(key)
-            .unwrap()
-            .is_some_and(|row| matches!(row.value().held, crate::state::flat::Held::Out(_)));
         match value {
             Some(value) => {
-                if !crate::state::flat::put(trie, key, &value, &history).unwrap() && external {
-                    let _ = trie.values.remove(key).unwrap();
-                }
+                let _ = crate::state::flat::put(trie, key, &value, &history).unwrap();
                 let _ = trie.graves.remove(key).unwrap();
             }
             None => {
-                if external {
-                    let _ = trie.values.remove(key).unwrap();
-                }
+                let _ = trie.head.remove(key).unwrap();
+                let _ = trie.values.remove(key).unwrap();
                 let _ = trie.graves.insert(key, history).unwrap();
             }
         }

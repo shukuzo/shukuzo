@@ -48,6 +48,8 @@ use crate::finality::{self, AuthoritySet, Finalized};
 #[cfg(any(test, feature = "testing"))]
 use crate::import::Changes;
 use crate::metrics::Metrics;
+use crate::nodes::head::{Payload, Trie};
+use crate::nodes::stored::StoredRow;
 use crate::pruning::{self, Pruning};
 use crate::state::BlockTrie;
 use crate::state::held::{Branch, HeldBlocks};
@@ -2794,57 +2796,121 @@ fn imported<T, Read: FnOnce(&[u8]) -> Result<T, StoreError>>(
     read(value.get().bytes).map(Some)
 }
 
-/// Writes `rows` into the state tables of a state import, each value as of block `imported`: the
-/// main rows, the child rows and the counts of the live entries.
-fn import_rows<Rows: Iterator<Item = Result<Row, StoreError>>>(
-    rows: Rows,
-    imported: u32,
-    flat: &mut crate::state::flat::Tables<'_>,
-    live: &mut Table<'_, &'static [u8], u64>,
-) -> Result<(), StoreError> {
-    let mut pending = None;
-    // reason: the imported state supplies each value at its own block; no kept file
-    // holds an earlier version.
-    for row in rows {
-        let Row { child, key, value } = row?;
+/// The state tables a state import writes its rows into, each value as of block `block`, with the
+/// count of the last entry's rows not yet among the live entries.
+struct Importing<'import, 'write> {
+    flat: &'import mut crate::state::flat::Tables<'write>,
+    live: &'import mut Table<'write, &'static [u8], u64>,
+    block: u32,
+    counted: Option<(Entry, i64)>,
+}
+
+impl Importing<'_, '_> {
+    /// Writes one row of the trie of `child`, else of the main trie. Returns it as the trie holds
+    /// it.
+    fn write(
+        &mut self,
+        child: Option<&ChildInfo>,
+        row: StoredRow,
+    ) -> Result<(Vec<u8>, Payload), StoreError> {
+        let StoredRow { key, value } = row;
         // reason: the LayoutV1 trie inlines a value below the threshold whatever its claimed form,
         // so the root cannot refuse a short value claimed hashed.
         if value.hashed && !crate::state::hashed(StateVersion::V1, value.bytes.len()) {
             return Err(StoreError::NonCanonicalValue);
         }
-        let (entry, before) = match child {
+        // reason: the imported state supplies each value at its own block; no kept file
+        // holds an earlier version.
+        let history = crate::state::flat::History::at(self.block);
+        let (entry, (before, hash)) = match child {
             Some(child) => {
                 let child_key = child.prefixed_storage_key();
-                let before = crate::state::flat::import(
-                    &mut flat.children,
-                    &(child_key.as_slice(), key.as_slice()),
+                let at = (child_key.as_slice(), key.as_slice());
+                let put = crate::state::flat::put(
+                    &mut self.flat.children,
+                    &at,
                     &value.as_slice(),
-                    imported,
+                    &history,
                 )?;
-                (Entry::Child(Box::from(child.storage_key())), before)
+                (Entry::Child(Box::from(child.storage_key())), put)
             }
             None => {
-                let before = crate::state::flat::import(
-                    &mut flat.main,
-                    &key.as_slice(),
-                    &value.as_slice(),
-                    imported,
-                )?;
-                (Entry::Main(Entry::of(&key).into_owned()), before)
+                let at = key.as_slice();
+                let put =
+                    crate::state::flat::put(&mut self.flat.main, &at, &value.as_slice(), &history)?;
+                (Entry::Main(Entry::of(&key).into_owned()), put)
             }
         };
         let delta = i64::from(!before);
-        if let Some((held, count)) = &mut pending
+        if let Some((held, count)) = &mut self.counted
             && *held == entry
         {
             *count += delta;
-        } else if let Some((held, count)) = pending.replace((entry, delta)) {
-            counts::add(live, &held, count)?;
+        } else if let Some((held, count)) = self.counted.replace((entry, delta)) {
+            counts::add(self.live, &held, count)?;
         }
+        let payload = match hash {
+            Some(hash) if value.hashed => Payload::Hashed(hash),
+            _ => Payload::Inline(value.bytes.into_boxed_slice()),
+        };
+        Ok((key, payload))
     }
-    match pending {
-        Some((entry, count)) => counts::add(live, &entry, count),
-        None => Ok(()),
+
+    /// Writes `rows` in any order.
+    fn rows<Rows: Iterator<Item = Result<Row, StoreError>>>(
+        &mut self,
+        rows: Rows,
+    ) -> Result<(), StoreError> {
+        for row in rows {
+            let Row { child, key, value } = row?;
+            let _ = self.write(child.as_ref(), StoredRow { key, value })?;
+        }
+        Ok(())
+    }
+
+    /// Writes the rows of `completed` and builds their tries in the same pass, as each trie's rows
+    /// come in key order.
+    fn received(
+        &mut self,
+        completed: &crate::execution::Completed,
+    ) -> Result<crate::nodes::head::Head, StoreError> {
+        let mut children = BTreeMap::new();
+        let rows = completed.trie(None, &Bound::Unbounded)?;
+        let main = Trie::build(
+            rows.map(|row| row.and_then(|row| self.main(completed, &mut children, row))),
+        )?;
+        Ok(crate::nodes::head::Head { main, children: Arc::new(children) })
+    }
+
+    /// Writes one main row of `completed`, and before it the rows of the child trie whose root it
+    /// names, whose trie joins `children`. Returns the row as the trie holds it.
+    fn main(
+        &mut self,
+        completed: &crate::execution::Completed,
+        children: &mut BTreeMap<Vec<u8>, Trie>,
+        row: StoredRow,
+    ) -> Result<(Vec<u8>, Payload), StoreError> {
+        if let Some(name) =
+            row.key.strip_prefix(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+        {
+            let child = ChildInfo::new_default(name);
+            let mut rows = completed.trie(Some(&child), &Bound::Unbounded)?.peekable();
+            if rows.peek().is_some() {
+                let trie = Trie::build(
+                    rows.map(|held| held.and_then(|held| self.write(Some(&child), held))),
+                )?;
+                let _ = children.insert(Vec::from(name), trie);
+            }
+        }
+        self.write(None, row)
+    }
+
+    /// Counts the last entry's rows.
+    fn finish(self) -> Result<(), StoreError> {
+        match self.counted {
+            Some((entry, count)) => counts::add(self.live, &entry, count),
+            None => Ok(()),
+        }
     }
 }
 
@@ -2887,29 +2953,40 @@ struct Reopened {
     change_rows: ReadOnlyTable<crate::block::Key, Option<&'static [u8]>>,
 }
 
-/// Only a prepared state owns the tries for the rows it supplies.
+/// The rows a state import writes.
 pub(crate) enum StateRows<'rows> {
+    /// A prepared state, which owns the tries of the rows it supplies.
     Pairs(Box<crate::genesis::Rooted>),
+    /// A received state, whose tries are built as its rows are written.
+    Received(&'rows crate::execution::Completed),
+    /// Rows in any order, whose tries are read back once all are written.
     Stream(&'rows mut dyn Iterator<Item = Result<Row, StoreError>>),
 }
 
 impl StateRows<'_> {
-    fn write(
+    fn write<'write>(
         self,
-        number: u32,
-        flat: &mut crate::state::flat::Tables<'_>,
-        live: &mut Table<'_, &'static [u8], u64>,
+        block: u32,
+        flat: &mut crate::state::flat::Tables<'write>,
+        live: &mut Table<'write, &'static [u8], u64>,
     ) -> Result<crate::nodes::head::Head, StoreError> {
-        match self {
+        let mut importing = Importing { flat, live, block, counted: None };
+        let head = match self {
             Self::Pairs(state) => {
                 let (rows, head) = state.into_rows();
-                import_rows(rows.map(Ok), number, flat, live)?;
-                Ok(head)
+                importing.rows(rows.map(Ok))?;
+                Some(head)
             }
+            Self::Received(completed) => Some(importing.received(completed)?),
             Self::Stream(rows) => {
-                import_rows(rows, number, flat, live)?;
-                crate::state::tries::imported(flat)
+                importing.rows(rows)?;
+                None
             }
+        };
+        importing.finish()?;
+        match head {
+            Some(head) => Ok(head),
+            None => crate::state::tries::imported(flat),
         }
     }
 }
@@ -3326,7 +3403,7 @@ impl Store {
         completed: &crate::execution::Completed,
         body: &[u8],
     ) -> Result<Proven, StoreError> {
-        self.bootstrap(completed.rows()?, completed.header(), Some(body))
+        self.bootstrap_state(StateRows::Received(completed), completed.header(), Some(body))
     }
 
     /// Commits the history cursor's top `block` with its encoded `body` through the SDK client's
@@ -3366,43 +3443,7 @@ impl Store {
         header: &Header,
         body: Option<&[u8]>,
     ) -> Result<Proven, StoreError> {
-        let finalized = Finalized::retained(header, &header.hash(), None);
-        let warp = self.warp.lock();
-        let fragments = match &*warp {
-            Some(warped) => warped.history.blocks.as_slice(),
-            None => &[],
-        };
-        let mut authorities = match fragments.first() {
-            Some(first) => self.opening(&(first.hash(), first.header().number))?,
-            None => self.authority_set(),
-        };
-        let kept: Vec<_> = (fragments.iter())
-            .take_while(|block| block.header().number <= header.number)
-            .cloned()
-            .collect();
-        drop(warp);
-        let mut enacted = Vec::new();
-        for block in &kept {
-            let (_, change) = finality::enacted(&mut authorities, block.header().number, |set| {
-                set.append(block)
-            })?;
-            enacted.extend(change);
-        }
-        let (_, change) =
-            finality::enacted(&mut authorities, header.number, |set| set.append(&finalized))?;
-        enacted.extend(change);
-        self.import_state(
-            StateRows::Stream(&mut rows),
-            StateImport {
-                finalized: &finalized,
-                authorities,
-                recorder: Recorder::Store,
-                kept: &kept,
-                enacted,
-                aux: &[],
-                body,
-            },
-        )
+        self.bootstrap_state(StateRows::Stream(&mut rows), header, body)
     }
 
     /// `bootstrap` with the auxiliary writes of the SDK client operation importing the state,
@@ -4132,6 +4173,52 @@ impl Store {
             let _ = self.prune()?;
         }
         Ok(())
+    }
+
+    /// `bootstrap` from `rows` in the form they come.
+    fn bootstrap_state(
+        &self,
+        rows: StateRows<'_>,
+        header: &Header,
+        body: Option<&[u8]>,
+    ) -> Result<Proven, StoreError> {
+        let finalized = Finalized::retained(header, &header.hash(), None);
+        let warp = self.warp.lock();
+        let fragments = match &*warp {
+            Some(warped) => warped.history.blocks.as_slice(),
+            None => &[],
+        };
+        let mut authorities = match fragments.first() {
+            Some(first) => self.opening(&(first.hash(), first.header().number))?,
+            None => self.authority_set(),
+        };
+        let kept: Vec<_> = (fragments.iter())
+            .take_while(|block| block.header().number <= header.number)
+            .cloned()
+            .collect();
+        drop(warp);
+        let mut enacted = Vec::new();
+        for block in &kept {
+            let (_, change) = finality::enacted(&mut authorities, block.header().number, |set| {
+                set.append(block)
+            })?;
+            enacted.extend(change);
+        }
+        let (_, change) =
+            finality::enacted(&mut authorities, header.number, |set| set.append(&finalized))?;
+        enacted.extend(change);
+        self.import_state(
+            rows,
+            StateImport {
+                finalized: &finalized,
+                authorities,
+                recorder: Recorder::Store,
+                kept: &kept,
+                enacted,
+                aux: &[],
+                body,
+            },
+        )
     }
 
     fn accepted<'open>(

@@ -437,6 +437,8 @@ pub enum TransactionError {
     Storage(StorageError),
     /// The transaction is still referenced by a table or other object
     ReadTransactionStillInUse(Box<ReadTransaction>),
+    /// The database holds a table or has a live reader or savepoint
+    DatabaseNotEmpty,
 }
 
 impl TransactionError {
@@ -455,6 +457,7 @@ impl From<TransactionError> for Error {
             TransactionError::ReadTransactionStillInUse(txn) => {
                 Error::ReadTransactionStillInUse(txn)
             }
+            TransactionError::DatabaseNotEmpty => Error::DatabaseNotEmpty,
         }
     }
 }
@@ -471,6 +474,9 @@ impl Display for TransactionError {
             TransactionError::Storage(storage) => storage.fmt(f),
             TransactionError::ReadTransactionStillInUse(_) => {
                 write!(f, "Transaction still in use")
+            }
+            TransactionError::DatabaseNotEmpty => {
+                write!(f, "Database is not empty")
             }
         }
     }
@@ -588,6 +594,8 @@ pub enum Error {
     LockPoisoned(&'static panic::Location<'static>),
     /// The transaction is still referenced by a table or other object
     ReadTransactionStillInUse(Box<ReadTransaction>),
+    /// The database holds a table or has a live reader or savepoint
+    DatabaseNotEmpty,
 }
 
 impl<T> From<PoisonError<T>> for Error {
@@ -723,6 +731,9 @@ impl Display for Error {
             }
             Error::ReadTransactionStillInUse(_) => {
                 write!(f, "Transaction still in use")
+            }
+            Error::DatabaseNotEmpty => {
+                write!(f, "Database is not empty")
             }
         }
     }

@@ -1367,16 +1367,14 @@ fn state_import_displaces_held_blocks() {
     assert_eq!(store.leaves().unwrap(), expected);
 }
 
-/// A state import closes the imported state's snapshot before it returns, so the SDK client
-/// imports no block while it closes; the first history point's snapshot, due once the block
-/// after it is final, is left to the closing thread.
+/// A state import leaves its snapshot to the closing thread, as finality leaves the snapshot of the
+/// first history point, and the blocks after it are imported before either is closed.
 #[test]
-fn bootstrap_snapshots_close_in_their_operations() {
+fn bootstrap_snapshots_close_after_their_operations() {
     let history = History::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = history.open(directory.path());
     let _ = bootstrap(&*store, &history.headers[0], &history.states[0]);
-    assert_eq!(store.boundary().unwrap(), None);
     import(
         &*store,
         &history.headers[1],
@@ -1389,9 +1387,10 @@ fn bootstrap_snapshots_close_in_their_operations() {
     .unwrap();
     finalize(&*store, &[history.headers[1].hash()], history.justification(1).unwrap(), &[])
         .unwrap();
-    let point = history.headers[1].number;
-    assert_eq!(store.boundary().unwrap(), Some(point..=point));
-    assert_eq!(store.close().unwrap(), Some(point..=point));
+    for point in [history.headers[0].number, history.headers[1].number] {
+        assert_eq!(store.boundary().unwrap(), Some(point..=point));
+        assert_eq!(store.close().unwrap(), Some(point..=point));
+    }
     assert_eq!(store.boundary().unwrap(), None);
 }
 

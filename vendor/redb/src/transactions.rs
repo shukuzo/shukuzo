@@ -2816,6 +2816,65 @@ mod test {
     }
 
     #[test]
+    fn scratch_write_needs_an_empty_database() {
+        let tmpfile = crate::create_tempfile();
+        let db = Database::create(tmpfile.path()).unwrap();
+        let refused = |db: &Database| {
+            matches!(db.begin_scratch_write(), Err(TransactionError::DatabaseNotEmpty))
+        };
+        let fill = |txn: &crate::WriteTransaction| {
+            for round in 0..3u32 {
+                let mut table = txn.open_table(X).unwrap();
+                for i in 0..5_000u32 {
+                    let (key, value) = (format!("key{i}"), format!("{round}{i}").repeat(8));
+                    table.insert(key.as_str(), value.as_str()).unwrap();
+                }
+            }
+        };
+
+        // A reader and a savepoint hold it off as long as they live.
+        let reader = db.begin_read().unwrap();
+        assert!(refused(&db));
+        drop(reader);
+        let writer = db.begin_write().unwrap();
+        let savepoint = writer.ephemeral_savepoint().unwrap();
+        writer.abort().unwrap();
+        assert!(refused(&db));
+        drop(savepoint);
+
+        // An abort leaves nothing readable and refuses further writes until the next open.
+        let txn = db.begin_scratch_write().unwrap();
+        fill(&txn);
+        txn.abort().unwrap();
+        assert!(db.begin_read().unwrap().open_table(X).is_err());
+        assert!(matches!(
+            db.begin_write(),
+            Err(TransactionError::Storage(StorageError::Corrupted(_)))
+        ));
+        drop(db);
+
+        let mut db = Database::open(tmpfile.path()).unwrap();
+        let txn = db.begin_scratch_write().unwrap();
+        fill(&txn);
+        txn.commit().unwrap();
+        assert!(refused(&db));
+        assert!(db.check_integrity().unwrap());
+        {
+            let table = db.begin_read().unwrap().open_table(X).unwrap();
+            for i in 0..5_000u32 {
+                let value = table.get(format!("key{i}").as_str()).unwrap().unwrap();
+                assert_eq!(value.value(), format!("2{i}").repeat(8));
+            }
+        }
+
+        // The system tables outlive the last user table.
+        let txn = db.begin_write().unwrap();
+        txn.delete_table(X).unwrap();
+        txn.commit().unwrap();
+        assert!(refused(&db));
+    }
+
+    #[test]
     fn transaction_id_persistence() {
         let tmpfile = crate::create_tempfile();
         let db = Database::create(tmpfile.path()).unwrap();

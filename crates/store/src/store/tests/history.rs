@@ -167,6 +167,7 @@ pub(crate) fn import_warp(
         .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
         .unwrap();
     store.commit_operation(operation).unwrap();
+    store.close_all().unwrap();
     let _ = crate::testing::record_ancestry(
         store,
         headers[..at].iter().rev().cloned().map(|header| (header, Vec::new())).collect(),
@@ -271,13 +272,6 @@ fn heap_pages_of_an_unclosed_warp_survive_reopen() {
             let state_root = if number == 4 { root } else { headers[0].state_root };
             headers.push(history::child(headers.last().unwrap(), state_root));
         }
-        // reason: a regular file where the close writes its scratch fails the close after the
-        // import's commit, as a failing disk would; the operator removes it before the reopen.
-        let pending = directory.path().join("pending");
-        if pending.is_dir() {
-            std::fs::remove_dir_all(&pending).unwrap();
-        }
-        std::fs::write(&pending, b"closing obstruction").unwrap();
         let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
         store
             .warp(&[crate::finality::WarpSyncFragment {
@@ -295,15 +289,13 @@ fn heap_pages_of_an_unclosed_warp_survive_reopen() {
         operation
             .set_block_data(headers[4].clone(), None, None, None, NewBlockState::Final)
             .unwrap();
-        assert!(store.commit_operation(operation).is_err(), "the obstructed close failed");
-        std::fs::remove_file(&pending).unwrap();
+        store.commit_operation(operation).unwrap();
         let snapshot = crate::file::Kind::Storage(crate::file::Storage::Snapshot(
             shukuzo_core::merkle::Entry::Main(
                 shukuzo_core::merkle::Entry::of(sp_storage::well_known_keys::HEAP_PAGES)
                     .into_owned(),
             ),
         ));
-        assert_eq!(store.head().map(|(number, _)| number), Some(4), "the import committed");
         assert!(store.core().facts().catalogue.get(&(snapshot.clone(), 4)).is_none());
         let _ = crate::testing::record_ancestry(
             &store,

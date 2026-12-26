@@ -1,4 +1,5 @@
 use core::iter;
+use core::ops::Bound;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeMap;
 use std::io;
@@ -198,6 +199,7 @@ fn with_database(
     db: redb::Database,
 ) -> Pool {
     Pool {
+        write: db.begin_scratch_write().unwrap(),
         db,
         writes: store.core().writes.database("reception"),
         header,
@@ -384,7 +386,7 @@ fn received_state_requires_every_row_in_its_form() {
     let (_wrong_directory, wrong_store) = at(wrong);
     assert!(refused(&wrong_store, &Response::default(), wrong));
     let completed = received(&store, &Response::default(), shukuzo_core::merkle::EMPTY_TRIE_ROOT);
-    assert!(completed.rows().unwrap().next().is_none());
+    assert!(completed.trie(None, &Bound::Unbounded).unwrap().next().is_none());
     assert_eq!(
         completed.storage_root(iter::empty(), StateVersion::V1).0,
         shukuzo_core::merkle::EMPTY_TRIE_ROOT
@@ -562,7 +564,7 @@ fn completed_reception_preserves_local_read_errors() {
     armed.store(true, Ordering::Relaxed);
     let before = crate::store::tests::finalization::snapshot(&store);
     let error = completed
-        .rows()
+        .trie(None, &Bound::Unbounded)
         .and_then(|mut rows| rows.try_for_each(|row| row.map(drop)))
         .map_err(sp_blockchain::Error::from)
         .expect_err("a local failure reading the received rows");

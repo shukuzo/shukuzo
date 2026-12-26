@@ -529,7 +529,8 @@ fn apply<K: redb::Key + 'static>(
         }
         (false, Some(_), _) => Ok(()),
         (false, None, Some(value)) => {
-            crate::state::flat::import(trie, key, &value, block).map(drop)
+            crate::state::flat::put(trie, key, &value, &crate::state::flat::History::at(block))
+                .map(drop)
         }
         (false, None, None) => {
             let _ = trie.graves.insert(key, crate::state::flat::History::at(block))?;

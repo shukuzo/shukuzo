@@ -1561,8 +1561,7 @@ impl Store {
     }
 
     /// Imports a block whose state replaces the store's: the received state of a sync or the
-    /// pairs of a hard fork, finalized at the block, then closes its snapshot; or commits the
-    /// history cursor's top.
+    /// pairs of a hard fork, finalized at the block; or commits the history cursor's top.
     fn import_received_state(
         &self,
         header: &Header,
@@ -1595,13 +1594,11 @@ impl Store {
             return Err(StoreError::AuthoritySetMismatch { block: header.number });
         }
         let completed;
-        let mut received_rows;
         let rows = match reset {
             Reset::Pairs(state) => StateRows::Pairs(state),
             Reset::Target(crate::prepare::Target::Received(received)) => {
                 completed = received;
-                received_rows = completed.rows()?;
-                StateRows::Stream(&mut received_rows)
+                StateRows::Received(&completed)
             }
             // reason: the cursor committed every block below its top, which this import commits
             // finalized by the verified target, with GRANDPA's and BABE's records, under the set
@@ -1624,7 +1621,7 @@ impl Store {
                 body,
             },
         )?;
-        self.close_snapshots()
+        Ok(())
     }
 
     /// The blocks a state import keeps below its target with the set changes its verification
@@ -1836,12 +1833,12 @@ impl Store {
         Ok(FinalizedReimport { header, body, proofs })
     }
 
-    /// Closes the snapshot of the state an operation imported, before the operation returns, so no
-    /// closing of it runs beside the block import that follows a state import. The first history
-    /// point's snapshot, which the finality of the block after an imported state makes due, is the
-    /// node's closing thread's, as every file range is: it is written from one database snapshot
-    /// beside import and recorded in one transaction, so no finality operation holds the import
-    /// lock while a whole state is written.
+    /// Closes the snapshot of the genesis state before its import returns, so no closing of it runs
+    /// beside the block import that follows. The first history point's snapshot, which a received
+    /// state or the finality of the block after an imported one makes due, is the node's closing
+    /// thread's, as every file range is: it is written from one database snapshot beside import and
+    /// recorded in one transaction, so no operation holds the import lock while a whole state is
+    /// written.
     fn close_snapshots(&self) -> Result<(), StoreError> {
         let _closing_guard = self.closing.lock();
         // Bound: Each close advances the snapshot point or clears it. Stop when no snapshot is due.

@@ -153,9 +153,11 @@ fn level_rows(
 }
 
 /// One reception's rows in a database under the store's `pending` directory, which the next
-/// open empties after a kill.
+/// open empties after a kill. One transaction writes them all, so nothing is flushed before the
+/// last response.
 pub struct Pool {
-    // Fields drop in order: the database, then the directory.
+    // Fields drop in order: the transaction, its database, then the directory.
+    write: redb::WriteTransaction,
     db: redb::Database,
     writes: crate::metrics::Writes,
     header: Header,
@@ -187,11 +189,10 @@ impl Pool {
         let _ = builder.set_cache_size(cache);
         let writes = store.core().writes.database("reception");
         let db = builder.create_with_backend(FileBackend { file, path, writes: writes.clone() })?;
-        let write = db.begin_write()?;
+        let write = db.begin_scratch_write()?;
         let _ = write.open_table(MAIN)?;
         let _ = write.open_table(CHILDREN)?;
-        crate::sync::commit(write, &writes)?;
-        Ok(Self { db, writes, header, directory })
+        Ok(Self { write, db, writes, header, directory })
     }
 
     /// The authenticated header whose state root every response is verified against.
@@ -199,30 +200,25 @@ impl Pool {
         &self.header
     }
 
-    /// Writes one verified response's rows in key order in one flushed commit.
+    /// Writes one verified response's rows in key order.
     pub fn insert(&self, response: &Response) -> Result<(), StoreError> {
-        let write = self.db.begin_write()?;
-        {
-            let mut main = write.open_table(MAIN)?;
-            for row in &response.main {
-                let _ = main.insert(row.key.as_slice(), row.value.as_slice())?;
-            }
-            let mut children = write.open_table(CHILDREN)?;
-            for (root, rows) in &response.children {
-                for row in rows {
-                    let key = (root.0, row.key.as_slice());
-                    let _ = children.insert(key, row.value.as_slice())?;
-                }
+        let mut main = self.write.open_table(MAIN)?;
+        for row in &response.main {
+            let _ = main.insert(row.key.as_slice(), row.value.as_slice())?;
+        }
+        let mut children = self.write.open_table(CHILDREN)?;
+        for (root, rows) in &response.children {
+            for row in rows {
+                let _ = children.insert((root.0, row.key.as_slice()), row.value.as_slice())?;
             }
         }
-        // reason: a kill discards the reception with its directory; flushing every commit keeps
-        // redb's in-memory record of the pages non-durable commits allocate from growing.
-        crate::sync::commit(write, &self.writes)
+        Ok(())
     }
 
-    /// Exposes the immutable rows to positioning or adoption.
+    /// Commits the rows and exposes them to positioning or adoption.
     pub fn complete(self) -> Result<Completed, StoreError> {
-        let Self { db, writes: _, header, directory } = self;
+        let Self { write, db, writes, header, directory } = self;
+        crate::sync::commit(write, &writes)?;
         let read = db.begin_read()?;
         let main = read.open_table(MAIN)?;
         let children = read.open_table(CHILDREN)?;
@@ -292,11 +288,6 @@ impl Completed {
     /// The authenticated header whose state root the rows were verified against.
     pub fn header(&self) -> &Header {
         &self.header
-    }
-
-    /// Every main row in key order, each child trie's rows following the row naming it.
-    pub(crate) fn rows(&self) -> Result<Rows<'_>, StoreError> {
-        Ok(Rows { main: main_rows(&self.main, &Bound::Unbounded)?, child: None, completed: self })
     }
 
     /// The rows of one trie from `start`, in key order.
@@ -397,47 +388,6 @@ fn changed(version: StateVersion, key: &[u8], value: Option<&[u8]>) -> Changed {
         bytes: Vec::from(value),
     });
     Changed { key: Vec::from(key), value }
-}
-
-/// The rows of a complete reception: each main row, then the child rows its root names.
-pub(crate) struct Rows<'completed> {
-    main: Stream,
-    child: Option<(ChildInfo, Stream)>,
-    completed: &'completed Completed,
-}
-
-impl Iterator for Rows<'_> {
-    type Item = Result<crate::Row, StoreError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if let Some((child, rows)) = &mut self.child {
-            match rows.next() {
-                Some(Ok(StoredRow { key, value })) => {
-                    return Some(Ok(crate::Row { child: Some(child.clone()), key, value }));
-                }
-                Some(Err(error)) => {
-                    self.child = None;
-                    return Some(Err(error));
-                }
-                None => self.child = None,
-            }
-        }
-        let StoredRow { key, value } = match self.main.next()? {
-            Ok(row) => row,
-            Err(error) => return Some(Err(error)),
-        };
-        if let Some(storage) =
-            key.strip_prefix(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
-        {
-            let rows = crate::execution::trie::child_root(&value.bytes)
-                .and_then(|root| child_rows(&self.completed.children, &root.0, &Bound::Unbounded));
-            match rows {
-                Ok(rows) => self.child = Some((ChildInfo::new_default(storage), rows)),
-                Err(error) => return Some(Err(error)),
-            }
-        }
-        Some(Ok(crate::Row { child: None, key, value }))
-    }
 }
 
 fn reported(error: &StoreError) -> DefaultError {

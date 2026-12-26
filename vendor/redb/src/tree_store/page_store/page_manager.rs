@@ -79,6 +79,9 @@ pub(crate) enum AllocationPolicy {
     /// expensive, but keeps trailing pages free so `try_shrink()` can
     /// reclaim recently-grown space.
     Lowest,
+    /// `Default`, for the first transaction of an empty database: every page is its own, so it
+    /// keeps no record of those it allocates.
+    Scratch,
 }
 
 /// Read-only view over `TransactionalMemory` exposing only the methods that
@@ -120,41 +123,55 @@ struct UncommittedShard(Mutex<PageNumberHashSet>);
 /// answers from and rollback frees. Every allocation, free and `uncommitted()` check consults it,
 /// and it can never be switched off, so it is sharded by page to keep concurrent writers -- tables
 /// of one transaction may be written from different threads -- off a single lock.
-struct UncommittedPages {
-    shards: Vec<UncommittedShard>,
+enum UncommittedPages {
+    Recorded(Vec<UncommittedShard>),
+    /// Every page of the database, of which none is committed.
+    All,
 }
 
 impl UncommittedPages {
-    fn new() -> Self {
-        Self {
-            shards: (0..UNCOMMITTED_SHARDS)
-                .map(|_| UncommittedShard(Mutex::new(PageNumberHashSet::default())))
-                .collect(),
+    fn new(policy: AllocationPolicy) -> Self {
+        match policy {
+            AllocationPolicy::Default | AllocationPolicy::Lowest => Self::Recorded(
+                (0..UNCOMMITTED_SHARDS)
+                    .map(|_| UncommittedShard(Mutex::new(PageNumberHashSet::default())))
+                    .collect(),
+            ),
+            AllocationPolicy::Scratch => Self::All,
         }
     }
 
-    fn shard(&self, page: PageNumber) -> &Mutex<PageNumberHashSet> {
-        &self.shards[page.page_index as usize % UNCOMMITTED_SHARDS].0
+    fn shard(&self, page: PageNumber) -> Option<&Mutex<PageNumberHashSet>> {
+        match self {
+            Self::Recorded(shards) => Some(&shards[page.page_index as usize % UNCOMMITTED_SHARDS].0),
+            Self::All => None,
+        }
     }
 
     fn insert(&self, page: PageNumber) {
-        assert!(self.shard(page).lock().unwrap().insert(page));
+        if let Some(shard) = self.shard(page) {
+            assert!(shard.lock().unwrap().insert(page));
+        }
     }
 
     /// Removes `page` if present. Returns whether it was in the set.
     fn remove(&self, page: PageNumber) -> bool {
-        self.shard(page).lock().unwrap().remove(&page)
+        self.shard(page)
+            .is_none_or(|shard| shard.lock().unwrap().remove(&page))
     }
 
     fn contains(&self, page: PageNumber) -> bool {
-        self.shard(page).lock().unwrap().contains(&page)
+        self.shard(page)
+            .is_none_or(|shard| shard.lock().unwrap().contains(&page))
     }
 
     /// Drains every shard, returning all the pages recorded.
     fn take_all(&self) -> PageNumberHashSet {
         let mut result = PageNumberHashSet::default();
-        for shard in &self.shards {
-            result.extend(mem::take(&mut *shard.0.lock().unwrap()));
+        if let Self::Recorded(shards) = self {
+            for shard in shards {
+                result.extend(mem::take(&mut *shard.0.lock().unwrap()));
+            }
         }
         result
     }
@@ -175,7 +192,7 @@ impl PageAllocator {
         Self {
             mem,
             policy,
-            allocated_since_commit: Arc::new(UncommittedPages::new()),
+            allocated_since_commit: Arc::new(UncommittedPages::new(policy)),
         }
     }
 
@@ -203,9 +220,13 @@ impl PageAllocator {
     }
 
     /// Reverses every allocation made since the last commit: drains the
-    /// allocated-since-commit set and frees each page.
+    /// allocated-since-commit set and frees each page. Where none was recorded, the allocator
+    /// state is discarded with them.
     pub(crate) fn rollback_all(&self) {
         self.mem.debug_assert_no_dirty_pages();
+        if matches!(*self.allocated_since_commit, UncommittedPages::All) {
+            self.mem.invalidate_allocator_state();
+        }
         let drained = self.take_allocated_since_commit();
         for page in &drained {
             self.mem.free(*page, &PageTracker::ignore());
@@ -214,7 +235,9 @@ impl PageAllocator {
 
     pub(crate) fn allocate<'a>(&self, size: usize, allocated: &PageTracker) -> Result<PageMut<'a>> {
         let page = match self.policy {
-            AllocationPolicy::Default => self.mem.allocate(size, allocated)?,
+            AllocationPolicy::Default | AllocationPolicy::Scratch => {
+                self.mem.allocate(size, allocated)?
+            }
             AllocationPolicy::Lowest => self.mem.allocate_lowest(size, allocated)?,
         };
         self.allocated_since_commit.insert(page.get_page_number());

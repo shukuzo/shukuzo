@@ -1403,6 +1403,7 @@ fn gap_body_closing_preserves_the_bootstrap_boundary() {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = warped_with_blocks_per_file(directory.path(), &headers, None, &[], FILE_BLOCKS);
         assert!(store.chain().is_file_range_end(target));
+        assert_eq!(store.close().unwrap(), Some(target..=target));
         let _ = shukuzo_store::testing::record_ancestry(
             &store,
             headers[1..target as usize]

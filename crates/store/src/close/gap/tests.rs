@@ -967,6 +967,7 @@ fn index_closes_after_backfill_without_pre_warp_metadata() {
         .set_block_data(warp.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
         .unwrap();
     store.commit_operation(operation).unwrap();
+    assert_eq!(store.close().unwrap(), Some(warp.number..=warp.number));
     let _ = crate::testing::record_ancestry(&store, vec![(before.clone(), Vec::new())]).unwrap();
     assert_eq!(store.lowest_number(), Some(before.number));
     assert_eq!(store.first_complete_block(), Some(warp.number));
