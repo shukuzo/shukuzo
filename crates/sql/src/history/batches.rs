@@ -242,7 +242,7 @@ impl Projection {
             matches!(typed.declared, history::Declared::Bodies { source: _, calls: None })
         }) && source.schema.fields().is_empty();
         if bodies && scan.hash.is_none() && scan.predicate.is_none() {
-            let count = rows.count(bound)?;
+            let count = rows.count()?;
             return Ok(count.map(|count| decode::counted(count, Arc::clone(&source.schema), bound)));
         }
         let Some(batch) = rows.bodies(step(input, scan, bound))? else { return Ok(None) };

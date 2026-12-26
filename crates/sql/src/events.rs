@@ -295,7 +295,7 @@ impl Run {
         &self,
         prepared: &mut lookup::Prepared,
         control: Option<Arc<StatementControl>>,
-    ) -> Result<Option<lookup::GroupedCursor>> {
+    ) -> Result<Option<lookup::PostingCursor>> {
         let blocks = self.blocks.clone();
         let member = match &self.selected {
             Selected::Absent => {
@@ -305,8 +305,7 @@ impl Run {
             Selected::Arm(tags) => Some(tags.as_slice()),
             Selected::All => None,
         };
-        let cursor = prepared.enter(blocks, Some(self.source()), member, control)?;
-        Ok(Some(cursor.grouped()))
+        prepared.enter(blocks, Some(self.source()), member, control).map(Some)
     }
 
     fn new(blocks: RangeInclusive<u32>, outcomes: Outcomes) -> Self {
@@ -1048,11 +1047,13 @@ impl EventsScan {
         let scan = self.clone();
         let batch_rows =
             schema::batch_rows(&self.output.schema).min(table::batch_size(&context).get());
+        let batch_rows = NonZeroUsize::new(batch_rows).unwrap_or(NonZeroUsize::MIN);
         table::stream(Arc::clone(&self.output.schema), context, move || {
             let mut scan = scan.pruned()?;
             let mut state = IndexedCursor {
                 prepared: indexed.prepare(scan.blocks.clone(), scan.direction),
                 cursor: None,
+                postings: Vec::new().into_iter(),
                 batch_rows,
                 reply: Vec::new(),
                 compiled: None,
@@ -1605,15 +1606,14 @@ impl<'input> Candidates<'input> {
         Ok(())
     }
 
-    /// Appends the events of one block as its postings alone name them.
-    fn append_posted(
+    /// Appends the events that `postings` alone name.
+    fn append_posted<I: Iterator<Item = &'input Posting>>(
         &mut self,
         outer: &Stored,
-        block: u32,
-        postings: &'input [Posting],
-        direction: Direction,
+        postings: I,
     ) -> Result<()> {
-        for posting in lookup::ordered(postings, direction) {
+        for posting in postings {
+            let block = posting.block;
             let Ok([Some(pallet), Some(name)]) = outer.header(&posting.tags) else {
                 return Err(at_record(block, posting.index)(StoreError::UnsupportedEventShape));
             };
@@ -1747,7 +1747,9 @@ struct IndexedCursor {
     prepared: lookup::Prepared,
     /// The open run's postings and the entry they name events of.
     cursor: Option<(Entry, lookup::GroupedCursor)>,
-    batch_rows: usize,
+    /// The postings read of the compiled run whose events are still to read.
+    postings: std::vec::IntoIter<Posting>,
+    batch_rows: NonZeroUsize,
     reply: Vec<u8>,
     compiled: Option<Compiled>,
 }
@@ -1757,64 +1759,62 @@ fn next_indexed_batch(
     scan: &EventsScan,
     control: Option<&Arc<StatementControl>>,
 ) -> Result<Option<RecordBatch>> {
-    let index_only = scan.index_only();
-    let (groups, most) = match scan.limit {
-        limit if index_only => (usize::MAX, limit.unwrap_or(usize::MAX).min(state.batch_rows)),
-        Some(_) => (1, state.batch_rows),
-        None => (INDEXED_PAIR_BATCH_LEN, state.batch_rows),
-    };
-    // Bound: each pass opens the next run or consumes groups of its finite cursor.
+    // Bound: each pass opens the next run or consumes postings of its finite cursor.
     loop {
         let Some((entry, cursor)) = &mut state.cursor else {
             let Some(block) = state.prepared.block()? else { return Ok(None) };
             let run = scan.indexed_run(block, &state.prepared)?;
             let cursor = run.cursor(&mut state.prepared, control.cloned())?;
-            state.cursor = cursor.map(|cursor| (run.source(), cursor));
+            state.cursor =
+                cursor.map(|cursor| (run.source(), cursor.grouped(scan.limit, state.batch_rows)));
             continue;
         };
-        let Some(first) = cursor.next_block()? else {
-            state.cursor = None;
+        if state.postings.as_slice().is_empty() {
+            let Some(first) = cursor.next_block()? else {
+                state.cursor = None;
+                continue;
+            };
+            if state.compiled.as_ref().is_none_or(|compiled| !compiled.run.blocks.contains(&first))
+            {
+                state.compiled = None;
+                let run = scan.input.enter(first, scan.indexed_rule())?;
+                state.compiled = Some(scan.compile(run)?);
+            }
+            let compiled = state.compiled.as_ref().expect("compiled for matched block");
+            state.postings = cursor.page(&compiled.run.blocks)?.into_iter();
             continue;
-        };
-        if state.compiled.as_ref().is_none_or(|compiled| !compiled.run.blocks.contains(&first)) {
-            state.compiled = None;
-            let run = scan.input.enter(first, scan.indexed_rule())?;
-            state.compiled = Some(scan.compile(run)?);
         }
-        let compiled = state.compiled.as_mut().expect("compiled for matched block");
-        let mut items: Vec<(u32, Vec<Posting>)> = Vec::new();
-        let mut posted: usize = 0;
-        // Bound: takes at most `groups` groups or `most` rows of one run from the finite cursor.
-        while items.len() < groups
-            && posted < most
-            && cursor.next_block()?.is_some_and(|block| compiled.run.blocks.contains(&block))
-            && let Some(group) = cursor.next_group()?
-        {
-            posted += group.rows.len();
-            items.push((group.block, Vec::from(group.rows)));
+        let compiled = state.compiled.as_mut().expect("compiled for the postings read");
+        if scan.index_only() {
+            let page: Vec<_> = state.postings.by_ref().collect();
+            let mut rows = Candidates::default();
+            rows.append_posted(&compiled.records.outer, lookup::ordered(&page, scan.direction))?;
+            if let Some(batch) = compiled.decoding.batch(scan, rows)? {
+                return Ok(Some(batch));
+            }
+            continue;
         }
-        let stored;
+        let blocks = if scan.limit.is_some() { 1 } else { INDEXED_PAIR_BATCH_LEN };
+        let held = lookup::groups(state.postings.as_slice()).take(blocks);
+        let count = held.map(|group| group.rows.len()).sum();
+        let postings: Vec<_> = state.postings.by_ref().take(count).collect();
+        let first = postings.first().expect("a posting is left").block;
+        let stored = history::as_of_blocks(
+            &scan.input.reader.client,
+            entry,
+            lookup::groups(&postings).map(|group| group.block),
+            Provenance::Reported,
+            &mut state.reply,
+            control.map(AsRef::as_ref),
+        )
+        .map_err(|failure| failure.at(format!("events at block {first}")))?;
         let mut rows = Candidates::default();
-        if index_only {
-            for (block, postings) in &items {
-                rows.append_posted(&compiled.records.outer, *block, postings, scan.direction)?;
-            }
-        } else {
-            stored = history::as_of_blocks(
-                &scan.input.reader.client,
-                entry,
-                items.iter().map(|(block, _)| *block),
-                Provenance::Reported,
-                &mut state.reply,
-                control.map(AsRef::as_ref),
-            )
-            .map_err(|failure| failure.at(format!("events at block {first}")))?;
-            // reason: `as_of_blocks` returns one slot per submitted block in order.
-            for ((block, postings), row) in items.iter().zip(&stored) {
-                let payload = row.map(|found| found.payload);
-                let records = records_from_row(&compiled.records, *block, payload, Some(postings))?;
-                rows.append(records, scan.direction)?;
-            }
+        // reason: `as_of_blocks` returns one slot per submitted block in order.
+        for (group, row) in lookup::groups(&postings).zip(&stored) {
+            let payload = row.map(|found| found.payload);
+            let records =
+                records_from_row(&compiled.records, group.block, payload, Some(group.rows))?;
+            rows.append(records, scan.direction)?;
         }
         if let Some(batch) = compiled.decoding.batch(scan, rows)? {
             return Ok(Some(batch));

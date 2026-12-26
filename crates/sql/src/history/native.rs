@@ -235,6 +235,9 @@ fn undeclared(versions: &[Version<'_>], removed: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The cursor of a run holds the postings of its blocks alone.
+const EVERY_BLOCK: RangeInclusive<u32> = 0..=u32::MAX;
+
 /// The extrinsics a run's postings name, in the order its scan reads blocks.
 pub(crate) struct IndexedRows {
     index: usize,
@@ -251,15 +254,9 @@ impl IndexedRows {
         self.index
     }
 
-    /// How many of the next extrinsics, at least up to `bound`, are passed over unread; none once
-    /// all are.
-    pub(crate) fn count(&mut self, bound: NonZeroUsize) -> Result<Option<usize>> {
-        let mut count: usize = 0;
-        // Bound: consumes one block's postings per pass until `bound` is reached or the cursor ends.
-        while count < bound.get() {
-            let Some(group) = self.cursor.next_group()? else { break };
-            count += group.rows.len();
-        }
+    /// How many of the next extrinsics are passed over unread; none once all are.
+    pub(crate) fn count(&mut self) -> Result<Option<usize>> {
+        let count = self.cursor.page(&EVERY_BLOCK)?.len();
         if count == 0 {
             return Ok(None);
         }
@@ -267,23 +264,20 @@ impl IndexedRows {
         Ok(Some(count))
     }
 
-    /// The raw bodies of the next extrinsics, bounded by `bound` rows and `BATCH_BYTES`; none once
-    /// all are read.
+    /// The raw bodies of the next extrinsics, bounded by `BATCH_BYTES` and by `bound` rows or those
+    /// of one block; none once all are read.
     pub(crate) fn bodies(&mut self, bound: NonZeroUsize) -> Result<Option<RecordBatch>> {
         let direction = self.cursor.direction();
-        // Bound: consumes one block's postings per pass until the row limit is reached.
-        while self.posted.len() < bound.get()
-            && let Some(lookup::Group { block, rows }) = self.cursor.next_group()?
-        {
-            let positions = lookup::ordered(rows, direction).map(|posting| (block, posting.index));
-            self.posted.extend(positions);
-        }
         if self.posted.is_empty() {
-            return Ok(None);
+            let page = self.cursor.page(&EVERY_BLOCK)?;
+            let positions = lookup::ordered(&page, direction);
+            self.posted.extend(positions.map(|posting| (posting.block, posting.index)));
         }
+        let Some(&(first, _)) = self.posted.front() else { return Ok(None) };
+        let together = self.posted.iter().take_while(|(block, _)| *block == first).count();
         let (lengths, values, read) = self
             .client
-            .extrinsics(self.posted.iter().copied().collect())
+            .extrinsics(self.posted.iter().copied().take(bound.get().max(together)).collect())
             .map_err(|error| error.into_error().at("indexed body"))?;
         let rows = lengths.len();
         let sizes = lengths.iter().flatten();
@@ -628,13 +622,13 @@ pub(crate) fn indexed_rows(
     member: Option<&[u8]>,
     reading: Reading<'_>,
 ) -> Result<Source> {
-    let Reading { context, scan: _, counters, batch_size: _ } = reading;
+    let Reading { context, scan, counters, batch_size } = reading;
     let control = context.session_config().get_extension::<StatementControl>();
     let cursor = postings.enter(blocks, Some(Entry::Extrinsics), member, control.clone())?;
     Ok(Source::Indexed(Box::new(IndexedRows {
         index,
         client: Arc::clone(cursor.client()),
-        cursor: cursor.grouped(),
+        cursor: cursor.grouped(scan.fetch, batch_size),
         posted: VecDeque::new(),
         counters,
         control,

@@ -2479,12 +2479,12 @@ async fn indexed_bodies_stream_within_batch_bytes_in_both_directions() {
         let mut groups = prepared
             .enter(range.clone(), Some(Entry::Extrinsics), Some(&tags[..2]), None)
             .unwrap()
-            .grouped();
+            .grouped(None, core::num::NonZeroUsize::new(8192).unwrap());
         let before = requests.passes();
-        for block in range {
-            let group = groups.next_group().unwrap().unwrap();
-            assert_eq!((group.block, group.rows.len()), (block, STREAMED_PER_BLOCK));
-        }
+        let page = groups.page(&range).unwrap();
+        let read: Vec<_> =
+            crate::lookup::groups(&page).map(|group| (group.block, group.rows.len())).collect();
+        assert_eq!(read, [(first, STREAMED_PER_BLOCK), (first + 1, STREAMED_PER_BLOCK)]);
         assert_eq!(requests.passes(), before + 1);
     }
     server.join().unwrap().unwrap();

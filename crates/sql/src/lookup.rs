@@ -1,4 +1,4 @@
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -20,7 +20,6 @@ use crate::relation;
 use crate::session::control::StatementControl;
 use crate::tables::Statement;
 
-const MAX_POSTINGS: NonZeroU32 = NonZeroU32::new(file::PAGE_ROWS).expect("a page holds postings");
 pub(crate) struct Prepared {
     request: Arc<Request>,
     direction: Direction,
@@ -298,13 +297,16 @@ impl PostingCursor {
             .map(|(name, _)| (name.pallet.as_str(), name.name.as_str())))
     }
 
-    pub(crate) fn grouped(self) -> GroupedCursor {
-        GroupedCursor { cursor: self, pending: Vec::new().into_iter(), rows: Vec::new() }
+    /// Reads whole blocks: as many postings as `limit` rows need first, and twice as many each
+    /// time those did not do, up to `most`.
+    pub(crate) fn grouped(self, limit: Option<usize>, most: NonZeroUsize) -> GroupedCursor {
+        let most = history::row_limit(most);
+        let first = limit.and_then(NonZeroUsize::new).map_or(most, history::row_limit);
+        GroupedCursor { cursor: self, pending: Vec::new().into_iter(), next: first.min(most), most }
     }
 
-    fn ordinals(&self) -> Result<Vec<Posting>> {
-        let (batch, read) =
-            self.index.client.ordinals(self.index.id, MAX_POSTINGS).map_err(failure)?;
+    fn ordinals(&self, limit: NonZeroU32) -> Result<Vec<Posting>> {
+        let (batch, read) = self.index.client.ordinals(self.index.id, limit).map_err(failure)?;
         if let Some(control) = &self.control {
             control.add_bytes_fetched(read);
         }
@@ -312,25 +314,33 @@ impl PostingCursor {
     }
 }
 
-/// One block's deduplicated posting identities borrowed from a [`GroupedCursor`].
-pub(crate) struct Group<'cursor> {
+/// One block's postings, in the order of the block.
+#[derive(Clone, Copy)]
+pub(crate) struct Group<'page> {
     pub block: u32,
-    pub rows: &'cursor [Posting],
+    pub rows: &'page [Posting],
 }
 
-/// One block's postings in the order a scan in `direction` delivers them.
-pub(crate) fn ordered(group: &[Posting], direction: Direction) -> impl Iterator<Item = &Posting> {
-    match direction {
-        Direction::Forward => either::Either::Left(group.iter()),
-        Direction::Reverse => either::Either::Right(group.iter().rev()),
-    }
+/// The postings of a page, block by block.
+pub(crate) fn groups(page: &[Posting]) -> impl Iterator<Item = Group<'_>> {
+    page.chunk_by(|left, right| left.block == right.block)
+        .filter_map(|rows| Some(Group { block: rows.first()?.block, rows }))
 }
 
-/// Reads one block's deduplicated occurrences from a member walk.
+/// The postings of a page in the order a scan in `direction` delivers them.
+pub(crate) fn ordered(page: &[Posting], direction: Direction) -> impl Iterator<Item = &Posting> {
+    groups(page).flat_map(move |group| match direction {
+        Direction::Forward => either::Either::Left(group.rows.iter()),
+        Direction::Reverse => either::Either::Right(group.rows.iter().rev()),
+    })
+}
+
+/// Reads a member walk by whole blocks.
 pub(crate) struct GroupedCursor {
     cursor: PostingCursor,
     pending: std::vec::IntoIter<Posting>,
-    rows: Vec<Posting>,
+    next: NonZeroU32,
+    most: NonZeroU32,
 }
 
 impl GroupedCursor {
@@ -338,27 +348,28 @@ impl GroupedCursor {
         self.cursor.direction
     }
 
-    /// The block of the next group.
+    /// The block of the next posting.
     pub(crate) fn next_block(&mut self) -> Result<Option<u32>> {
         if self.pending.as_slice().is_empty() {
-            self.pending = self.cursor.ordinals()?.into_iter();
+            self.pending = self.cursor.ordinals(self.next)?.into_iter();
+            self.next = self.next.saturating_add(self.next.get()).min(self.most);
         }
         Ok(self.pending.as_slice().first().map(|posting| posting.block))
     }
 
-    pub(crate) fn next_group(&mut self) -> Result<Option<Group<'_>>> {
-        self.rows.clear();
-        // Bound: consumes one block's occurrences from the finite cursor.
-        while self.next_block()?.is_some()
-            && let Some(posting) = self.pending.next()
+    /// The postings one reply holds of `blocks`, and the rest of the block it ends in; none once
+    /// the next posting lies outside `blocks`.
+    pub(crate) fn page(&mut self, blocks: &RangeInclusive<u32>) -> Result<Vec<Posting>> {
+        let _ = self.next_block()?;
+        let held = self.pending.len();
+        let mut page: Vec<Posting> = Vec::with_capacity(held);
+        // Bound: consumes the postings of the finite cursor.
+        while (page.len() < held || page.last().is_some_and(|posting| posting.continues))
+            && self.next_block()?.is_some_and(|block| blocks.contains(&block))
         {
-            self.rows.push(posting);
-            if !posting.continues {
-                break;
-            }
+            page.extend(self.pending.next());
         }
-        let Some(first) = self.rows.first() else { return Ok(None) };
-        Ok(Some(Group { block: first.block, rows: self.rows.as_slice() }))
+        Ok(page)
     }
 }
 
