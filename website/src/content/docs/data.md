@@ -77,7 +77,7 @@ The store records no path, so any base path works. A chain spec that changes the
 
 [Pruning](/docs/keeping) sets how much a store keeps, and [Comparison](/docs/numbers#disk) gives Finney's sizes.
 
-Where the filesystem supports it, Shukuzo punches holes where pages in `state.redb` and `store.redb` were freed, so file lengths can exceed the space they take. Measure space with `du` and `df`:
+`state.redb` and `store.redb` keep the room of rows they no longer hold and fill it with new ones, so the two files rarely get smaller. Pruned history is whole files, which are deleted. Measure space with `du` and `df`:
 
 ```sh
 df -h /var/lib/shukuzo
