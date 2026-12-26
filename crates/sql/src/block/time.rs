@@ -3,22 +3,20 @@
 use core::ops::{Bound, RangeInclusive};
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray as _, TimestampMillisecondBuilder};
+use arrow::array::{ArrayRef, TimestampMillisecondBuilder};
 use arrow::compute::SortOptions;
-use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit, UInt32Type};
-use datafusion::catalog::TableProvider;
-use datafusion::catalog::view::ViewTable;
+use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
-use datafusion::datasource;
+use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
-use datafusion::logical_expr::{self, ColumnarValue, Expr, LogicalPlanBuilder, Volatility};
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::PlanProperties;
 use shukuzo_store::{Clock, StoreError};
 
+use crate::block::set::BlockSet;
 use crate::boundary::{Client, Failure};
 use crate::error::{self, SqlError};
 use crate::relation::Span;
@@ -186,8 +184,10 @@ pub(crate) fn order(
 ) -> Result<PlanProperties> {
     let schema = properties.eq_properties.schema();
     let Some((index, _)) = schema.fields().find("timestamp") else { return Ok(properties) };
-    let _ = from(client)?;
-    // Unavailable durations prevent proof of order. Only a scan reaching them must fail.
+    // Unavailable times prevent proof of order. Only a scan reaching them must fail.
+    if from(client).is_err() {
+        return Ok(properties);
+    }
     if client.shorter_durations(blocks.clone()).map_err(timestamp)? != Some(false) {
         return Ok(properties);
     }
@@ -247,6 +247,24 @@ pub(crate) fn select(
         }
     };
     Ok(start..=after - 1)
+}
+
+/// The numbers in `blocks` that `times` admit, with those whose time the node cannot state; all of
+/// them where a shorter duration can invert their order.
+pub(crate) fn admitted(
+    client: &Client,
+    blocks: RangeInclusive<u32>,
+    times: &Span<i128>,
+) -> Result<BlockSet> {
+    let Ok(from) = from(client) else { return Ok(BlockSet::from(blocks)) };
+    let first = (*blocks.start()).max(1);
+    let end = *blocks.end();
+    let timed = first.max(from)..=end;
+    if client.shorter_durations(timed.clone()).map_err(timestamp)? != Some(false) {
+        return Ok(BlockSet::from(blocks));
+    }
+    let timed = select(client, timed, times, &"timestamp")?;
+    Ok([first..=end.min(from.saturating_sub(1)), timed].into_iter().collect())
 }
 
 fn floor(nanos: i128) -> i128 {
@@ -314,43 +332,6 @@ pub(crate) fn fields(schema: &SchemaRef) -> SchemaRef {
     let block = schema.index_of("block").expect("a timed relation has a block");
     insert(&mut fields, block, Arc::new(crate::block::BlocksColumn::Timestamp.field()));
     Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
-}
-
-/// A projection lets the planner drop the gather entirely when time is unused.
-pub(crate) fn projected(
-    table: Arc<dyn TableProvider>,
-    client: Arc<Client>,
-    writes: Option<RangeInclusive<u32>>,
-) -> Result<ViewTable> {
-    let time = logical_expr::create_udf(
-        "slot_start",
-        vec![DataType::UInt32],
-        DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC"))),
-        Volatility::Immutable,
-        Arc::new(move |arguments| {
-            let arrays = ColumnarValue::values_to_arrays(arguments)?;
-            let [blocks] = arrays.as_slice() else {
-                return Err(error::defect("slot_start takes one block"));
-            };
-            let numbers = blocks.as_primitive::<UInt32Type>();
-            let times = gather(&client, numbers.len(), numbers.iter())?;
-            Ok(ColumnarValue::Array(times))
-        }),
-    );
-    let mut input = LogicalPlanBuilder::scan("timed", datasource::provider_as_source(table), None)?;
-    if let Some(writes) = writes {
-        input = input.filter(
-            logical_expr::col("block")
-                .between(logical_expr::lit(*writes.start()), logical_expr::lit(*writes.end())),
-        )?;
-    }
-    let mut fields: Vec<_> = input.schema().columns().into_iter().map(Expr::Column).collect();
-    let block = input
-        .schema()
-        .index_of_column_by_name(None, "block")
-        .expect("a timed relation has a block");
-    insert(&mut fields, block, time.call(vec![logical_expr::col("block")]).alias("timestamp"));
-    Ok(ViewTable::new(input.project(fields)?.build()?, None))
 }
 
 /// `DataFusion`'s cast simplifier can replace a widening timestamp cast on a column with

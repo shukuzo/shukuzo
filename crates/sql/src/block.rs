@@ -277,7 +277,9 @@ impl Scan {
             return Ok(None);
         }
         let blocks = self.source.blocks.clone();
-        let Some(mut detail) = self.pruning.describe(blocks, &self.source.schema)? else {
+        let Some(mut detail) =
+            self.pruning.describe(&self.source.client, blocks, &self.source.schema)?
+        else {
             return Ok(None);
         };
         predicate::describe(
@@ -325,7 +327,7 @@ impl ExecutionPlan for Scan {
         Ok(Pruning::pushdown(
             self.clone(),
             &child_pushdown_result,
-            |name| name == "block",
+            |name| matches!(name, "block" | "timestamp"),
             |scan| &mut scan.pruning,
         ))
     }
@@ -482,7 +484,7 @@ impl BlocksTable {
         let batch_size = context.session_config().batch_size();
         let control = context.session_config().get_extension::<StatementControl>();
         table::stream(Arc::clone(&self.schema), Arc::clone(&context), move || {
-            source.blocks = pruning.blocks(source.blocks, &source.schema)?;
+            source.blocks = pruning.blocks(&source.client, source.blocks, &source.schema)?;
             let filter_columns: Vec<_> = BlocksColumn::filtered(predicate.as_deref()).collect();
             let width = source
                 .columns

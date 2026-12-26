@@ -245,13 +245,16 @@ impl TableFunctionImpl for TableFunction {
             return Err(DataFusionError::Plan(format!("{} takes one account", self.name)));
         };
         let (first, fields) = if self.name == "events" {
-            (FIRST_EXECUTED_BLOCK, events::fields(&statement.client, last, None)?)
+            (
+                FIRST_EXECUTED_BLOCK,
+                block::time::fields(&events::fields(&statement.client, last, None)?),
+            )
         } else {
             (0, crate::index::fields())
         };
         Ok(Arc::new(CatalogScan::new(
             ScanKind::Lookup { function: self.name, value: value.clone(), blocks: first..=last },
-            block::time::fields(&fields),
+            fields,
         )))
     }
 }
@@ -851,7 +854,6 @@ struct PlannedPoint {
     block: u32,
     aligned: Arc<storage::Aligned>,
     own: Arc<storage::Declaration>,
-    writes: Option<RangeInclusive<u32>>,
 }
 
 struct PlannedLookup {
@@ -1369,22 +1371,15 @@ fn plan_point_scan(
     let keys = relation::key_equalities(filters.filters, schema);
     // reason: a key the map cannot hold is refused before the statement runs.
     let _ = storage::lookup(statement, &own, &keys, storage::KeyScope::Exact)?;
-    let writes = if filters.projected_time == TimeProjection::Included || filters.times.is_some() {
+    if filters.projected_time == TimeProjection::Included || filters.times.is_some() {
         let state_start =
             statement.client.open().starting_state.clone().map_err(error::remote("timestamp"))?;
-        let narrowed_blocks =
+        let blocks =
             relation::block_bounds(filters.filters, "block", state_start..=at, UpperBound::Clamp);
-        let narrowed_blocks = select_blocks(statement, narrowed_blocks, filters.times)?;
-        block::time::require_span(&statement.client, &narrowed_blocks)?;
-        if filters.times.is_some() || narrowed_blocks != (state_start..=at) {
-            Some(narrowed_blocks)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    Ok(PlannedScan::Point(Box::new(PlannedPoint { block: at, aligned, own, writes })))
+        let blocks = select_blocks(statement, blocks, filters.times)?;
+        block::time::require_span(&statement.client, &blocks)?;
+    }
+    Ok(PlannedScan::Point(Box::new(PlannedPoint { block: at, aligned, own })))
 }
 
 fn plan_changes_scan(
@@ -1430,8 +1425,7 @@ fn build_provider(
     prepared: PlannedScan,
 ) -> Result<Arc<dyn TableProvider>> {
     let name = &scan.table_name;
-    let mut writes = None;
-    let provider: Arc<dyn TableProvider> = match prepared {
+    Ok(match prepared {
         PlannedScan::Empty { schema } => Arc::new(table::Empty::new(schema)),
         PlannedScan::Fixed(fixed) => build_fixed(statement, name, fixed)?,
         PlannedScan::Blocks { blocks } => build_blocks(statement, name, blocks)?,
@@ -1450,7 +1444,6 @@ fn build_provider(
             extrinsics.signer.as_ref(),
         )?),
         PlannedScan::Point(point) => {
-            writes = point.writes;
             Arc::new(storage::table(statement, point.block, point.aligned, &point.own)?)
         }
         PlannedScan::Changes(changes) => Arc::new(build_changes(statement, *changes)?),
@@ -1464,14 +1457,7 @@ fn build_provider(
         PlannedScan::Lookup(lookup) => {
             Arc::new(crate::index::table(statement, lookup.entry, &lookup.value, lookup.blocks)?)
         }
-    };
-    if provider.schema().index_of("block").is_ok()
-        && provider.schema().index_of("timestamp").is_err()
-    {
-        Ok(Arc::new(block::time::projected(provider, Arc::clone(&statement.client), writes)?))
-    } else {
-        Ok(provider)
-    }
+    })
 }
 
 fn build_scan_plan(
@@ -1538,7 +1524,7 @@ fn build_changes(statement: &Statement, changes: PlannedChanges) -> Result<ViewT
     if changes.blocks.is_empty() {
         let fields =
             storage::shape(&changes.name, 0..=*changes.from_range.end(), &changes.chain)?.fields();
-        return Ok(ViewTable::new(table::empty(fields)?, None));
+        return Ok(ViewTable::new(table::empty(block::time::fields(&fields))?, None));
     }
     let aligned = storage::align(
         statement,

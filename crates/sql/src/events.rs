@@ -457,8 +457,8 @@ pub(crate) fn indexed(
     written: &str,
 ) -> Result<ViewTable> {
     if blocks.is_empty() {
-        let empty = fields(&statement.client, statement.client.open().head.number, None)?;
-        return Ok(ViewTable::new(table::empty(empty)?, None));
+        let fields = fields(&statement.client, statement.client.open().head.number, None)?;
+        return Ok(ViewTable::new(table::empty(block::time::fields(&fields))?, None));
     }
     let reader = Reader::open(statement, blocks.clone(), &written)?;
     let request = Request::new(statement, &entry, Occurrence::Events, value);
@@ -467,6 +467,7 @@ pub(crate) fn indexed(
         Some((selection, direct)) => schema_of(selection, *direct, None)?,
         None => base_schema(),
     };
+    let schema = block::time::fields(&schema);
     let mut entries = input.reader.entries();
     let _ = entries.insert(entry);
     let table = EventsTable {
@@ -895,7 +896,7 @@ impl ExecutionPlan for EventsScan {
         Ok(Pruning::pushdown(
             self.clone(),
             &child_pushdown_result,
-            |name| name == "block",
+            |name| matches!(name, "block" | "timestamp"),
             |scan| &mut scan.pruning,
         ))
     }
@@ -991,7 +992,10 @@ impl EventsScan {
     }
 
     pub(crate) fn describe(&self) -> Result<Option<String>> {
-        let Some(blocks) = self.pruning.describe(self.blocks.clone(), &self.output.schema)? else {
+        let client = &self.input.reader.client;
+        let Some(blocks) =
+            self.pruning.describe(client, self.blocks.clone(), &self.output.schema)?
+        else {
             return Ok(None);
         };
         let mut detail = format!("events {blocks}");
@@ -1009,7 +1013,8 @@ impl EventsScan {
 
     /// The scan of the blocks that the filters of its parents leave.
     fn pruned(mut self) -> Result<Self> {
-        self.blocks = self.pruning.blocks(self.blocks, &self.output.schema)?;
+        self.blocks =
+            self.pruning.blocks(&self.input.reader.client, self.blocks, &self.output.schema)?;
         Ok(self)
     }
 

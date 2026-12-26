@@ -5,7 +5,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{
-    BinaryBuilder, BooleanBuilder, RecordBatch, RecordBatchOptions, StringBuilder, UInt32Builder,
+    ArrayRef, BinaryBuilder, BooleanBuilder, RecordBatch, RecordBatchOptions, StringBuilder,
+    UInt32Builder,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::view::ViewTable;
@@ -19,24 +20,25 @@ use shukuzo_store::StoreError;
 use shukuzo_store::import::{Direction, Occurrence};
 
 use crate::block::set::BlockSet;
+use crate::boundary::Client;
 use crate::lookup::{self, Request};
 use crate::predicate::{self, Predicate};
 use crate::pruning::Pruning;
 use crate::session::control::StatementControl;
 use crate::session::execution::reader::Reader;
-use crate::status;
 use crate::tables::Statement;
+use crate::{block, status};
 
 pub(crate) const NAME: &str = "keys";
 
 pub(crate) fn fields() -> SchemaRef {
-    Arc::new(Schema::new(vec![
+    block::time::fields(&Arc::new(Schema::new(vec![
         Field::new("block", DataType::UInt32, false),
         Field::new("pallet", DataType::Utf8, false),
         Field::new("name", DataType::Utf8, false),
         Field::new("key", DataType::Binary, false),
         Field::new("present", DataType::Boolean, false),
-    ]))
+    ])))
 }
 
 pub(crate) fn table(
@@ -79,6 +81,10 @@ impl Relation {
         &self.schema
     }
 
+    pub(crate) fn client(&self) -> &Client {
+        self.request.client()
+    }
+
     pub(crate) fn predicate(&self) -> Option<&Predicate> {
         self.predicate.as_deref()
     }
@@ -115,7 +121,8 @@ impl Relation {
         let batch_rows = crate::table::batch_size(&context);
         let control = context.session_config().get_extension::<StatementControl>();
         crate::table::stream(Arc::clone(&schema), context, move || {
-            let prepared = request.prepare(pruning.blocks(blocks, &schema)?, direction);
+            let blocks = pruning.blocks(request.client(), blocks, &schema)?;
+            let prepared = request.prepare(blocks, direction);
             Ok(KeyBatches {
                 prepared,
                 cursor: None,
@@ -188,11 +195,8 @@ fn batch(
     let name_column = schema.index_of("name").is_ok();
     let named = pallet_column || name_column;
     let present_column = schema.index_of("present").is_ok();
-    let block_column = schema.index_of("block").is_ok();
     for (row, _) in rows {
-        if block_column {
-            blocks.append_value(row.block);
-        }
+        blocks.append_value(row.block);
         let present = if named || present_column {
             shukuzo_store::file::storage(row.payload())
                 .map_err(crate::error::external("index posting"))?
@@ -234,22 +238,25 @@ fn batch(
             }
         }
     }
-    finish(schema, rows.len(), blocks, pallets, names, keys, presence)
+    let (client, _) = cursor.source();
+    finish(&client, schema, blocks, pallets, names, keys, presence)
 }
 
 fn finish(
+    client: &Client,
     schema: &SchemaRef,
-    count: usize,
     mut blocks: UInt32Builder,
     mut pallets: StringBuilder,
     mut names: StringBuilder,
     mut keys: BinaryBuilder,
     mut presence: BooleanBuilder,
 ) -> Result<RecordBatch> {
-    let mut columns: Vec<arrow::array::ArrayRef> = Vec::with_capacity(schema.fields().len());
+    let blocks = blocks.finish();
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
     for field in schema.fields() {
         columns.push(match field.name().as_str() {
-            "block" => Arc::new(blocks.finish()),
+            "block" => Arc::new(blocks.clone()),
+            "timestamp" => block::time::gather(client, blocks.len(), blocks.iter())?,
             "pallet" => Arc::new(pallets.finish()),
             "name" => Arc::new(names.finish()),
             "key" => Arc::new(keys.finish()),
@@ -260,6 +267,6 @@ fn finish(
     Ok(RecordBatch::try_new_with_options(
         Arc::clone(schema),
         columns,
-        &RecordBatchOptions::new().with_row_count(Some(count)),
+        &RecordBatchOptions::new().with_row_count(Some(blocks.len())),
     )?)
 }

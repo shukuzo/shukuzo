@@ -105,7 +105,7 @@ impl Projection {
                     Some(remaining) => remaining,
                     None => blocks.clone(),
                 };
-                let remaining = pruning.blocks(remaining, &source.schema)?;
+                let remaining = pruning.blocks(&source.client, remaining, &source.schema)?;
                 let first = remaining.first(self.scan.reverse);
                 self.remaining = Some(remaining);
                 first

@@ -31,6 +31,26 @@ pub(crate) enum Exact {
 }
 
 impl<T: Ord> Span<T> {
+    /// The values that compare with `value` as `op` says.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "other comparison operators stay with DataFusion evaluation"
+    )]
+    pub(crate) fn compared(op: Operator, value: T) -> Option<Self>
+    where
+        T: Clone,
+    {
+        let (low, high) = match op {
+            Operator::Eq => return Some(Self::point(value)),
+            Operator::Lt => (Bound::Unbounded, Bound::Excluded(value)),
+            Operator::LtEq => (Bound::Unbounded, Bound::Included(value)),
+            Operator::Gt => (Bound::Excluded(value), Bound::Unbounded),
+            Operator::GtEq => (Bound::Included(value), Bound::Unbounded),
+            _ => return None,
+        };
+        Some(Self { low, high })
+    }
+
     pub(crate) fn intersect(self, other: Self) -> Self {
         Self {
             low: cmp::max_by(self.low, other.low, |left, right| low_key(left).cmp(&low_key(right))),
@@ -223,16 +243,7 @@ fn compared<'filter, T: Ord + Clone, Literal: Fn(&'filter Expr) -> Option<T>>(
     match filter {
         Expr::BinaryExpr(expr) => {
             let (op, other) = comparison(expr, name)?;
-            let value = literal(other)?;
-            let (low, high) = match op {
-                Operator::Eq => (Bound::Included(value.clone()), Bound::Included(value)),
-                Operator::Lt => (Bound::Unbounded, Bound::Excluded(value)),
-                Operator::LtEq => (Bound::Unbounded, Bound::Included(value)),
-                Operator::Gt => (Bound::Excluded(value), Bound::Unbounded),
-                Operator::GtEq => (Bound::Included(value), Bound::Unbounded),
-                _ => return None,
-            };
-            Some((Span { low, high }, Exact::Yes))
+            Some((Span::compared(op, literal(other)?)?, Exact::Yes))
         }
         Expr::Between(expr) if !expr.negated && column(&expr.expr, name) => {
             let (low, high) = (literal(&expr.low)?, literal(&expr.high)?);

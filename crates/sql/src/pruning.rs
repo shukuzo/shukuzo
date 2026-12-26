@@ -1,10 +1,12 @@
 //! The filters of a scan's parents, which let the scan leave out what they reject.
+use core::ops::RangeInclusive;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::functions::core::getfield::GetFieldFunc;
+use datafusion::functions::datetime::to_timestamp::ToTimestampNanosFunc;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, CastExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNullExpr, Literal,
@@ -17,9 +19,11 @@ use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPropagation, PushedDown,
 };
 
+use crate::block;
 use crate::block::set::BlockSet;
+use crate::boundary::Client;
 use crate::predicate::Predicate;
-use crate::relation;
+use crate::relation::{self, Span};
 use crate::session::execution;
 
 /// Filters that the parents of a scan apply to its rows.
@@ -113,24 +117,43 @@ impl Pruning {
     }
 
     /// The blocks of `wanted` that the filters over `schema` admit, as far as they are computed.
-    pub(crate) fn blocks(&self, mut wanted: BlockSet, schema: &Schema) -> Result<BlockSet> {
-        for filter in self.resolved(schema)? {
-            if let Some(admitted) = folded(&filter, admitted, |op, left, right| {
-                if op == Operator::Or { left.union(&right) } else { left.intersect(&right) }
-            })? {
-                wanted = wanted.intersect(&admitted);
+    pub(crate) fn blocks(
+        &self,
+        client: &Client,
+        mut wanted: BlockSet,
+        schema: &Schema,
+    ) -> Result<BlockSet> {
+        let filters = self.resolved(schema)?;
+        // reason: a time is sought among the blocks that every filter on the number leaves, for the
+        // node may not state the time of the others.
+        for timed in [false, true] {
+            for filter in &filters {
+                let span = if timed { Some(wanted.hull()) } else { None };
+                let admitted = folded(
+                    filter,
+                    |expr| admitted(client, span.as_ref(), expr),
+                    |op, left, right| combined(op, &left, &right),
+                )?;
+                if let Some(admitted) = admitted {
+                    wanted = wanted.intersect(&admitted);
+                }
             }
         }
         Ok(wanted)
     }
 
     /// How a report names the blocks of `wanted` to read; none when there are none.
-    pub(crate) fn describe(&self, wanted: BlockSet, schema: &Schema) -> Result<Option<String>> {
-        let keys = self.computed_keys(|name| name == "block")?;
+    pub(crate) fn describe(
+        &self,
+        client: &Client,
+        wanted: BlockSet,
+        schema: &Schema,
+    ) -> Result<Option<String>> {
+        let keys = self.computed_keys(|name| matches!(name, "block" | "timestamp"))?;
         if keys == Some(1) {
             return Ok(Some(String::from("blocks depend on a filter computed during execution")));
         }
-        let wanted = self.blocks(wanted, schema)?;
+        let wanted = self.blocks(client, wanted, schema)?;
         if wanted.is_empty() {
             return Ok(None);
         }
@@ -236,7 +259,7 @@ pub(crate) fn folded<
 }
 
 /// The blocks on which a constant, a comparison or a list can hold; none when it reads others.
-fn admitted(expr: &Arc<dyn PhysicalExpr>) -> Result<Option<BlockSet>> {
+fn admitted_by_number(expr: &Arc<dyn PhysicalExpr>) -> Result<Option<BlockSet>> {
     if let Some(list) = expr.downcast_ref::<InListExpr>() {
         return listed(list);
     }
@@ -248,6 +271,50 @@ fn admitted(expr: &Arc<dyn PhysicalExpr>) -> Result<Option<BlockSet>> {
         return Ok(Some(BlockSet::default()));
     }
     Ok(expr.downcast_ref().and_then(compared))
+}
+
+fn combined(op: Operator, left: &BlockSet, right: &BlockSet) -> BlockSet {
+    if op == Operator::Or { left.union(right) } else { left.intersect(right) }
+}
+
+/// What `expr` admits by the number of a block or, among the blocks of `span`, by its time.
+fn admitted(
+    client: &Client,
+    span: Option<&RangeInclusive<u32>>,
+    expr: &Arc<dyn PhysicalExpr>,
+) -> Result<Option<BlockSet>> {
+    match (admitted_by_number(expr)?, span) {
+        (None, Some(span)) => admitted_by_time(client, span, expr),
+        (admitted, _) => Ok(admitted),
+    }
+}
+
+/// The blocks of `span` on whose time a comparison can hold; none when `expr` compares no time.
+fn admitted_by_time(
+    client: &Client,
+    span: &RangeInclusive<u32>,
+    expr: &Arc<dyn PhysicalExpr>,
+) -> Result<Option<BlockSet>> {
+    if expr.downcast_ref::<IsNullExpr>().is_some_and(|test| is_time(test.arg())) {
+        // Only genesis has no time.
+        return Ok(Some(BlockSet::from(0..=0)));
+    }
+    let Some(binary) = expr.downcast_ref::<BinaryExpr>() else { return Ok(None) };
+    let (op, other) = if is_time(binary.left()) {
+        (Some(*binary.op()), binary.right())
+    } else if is_time(binary.right()) {
+        (binary.op().swap(), binary.left())
+    } else {
+        return Ok(None);
+    };
+    let (Some(op), Some(value)) = (op, literal(other)) else { return Ok(None) };
+    if value.is_null() {
+        return Ok(Span::compared(op, 0).map(|_| BlockSet::default()));
+    }
+    match block::time::instant(value).and_then(|time| Span::compared(op, time)) {
+        Some(times) => block::time::admitted(client, span.clone(), &times).map(Some),
+        None => Ok(None),
+    }
 }
 
 fn compared(binary: &BinaryExpr) -> Option<BlockSet> {
@@ -314,6 +381,22 @@ fn is_field(mut expr: &Arc<dyn PhysicalExpr>) -> bool {
         expr = source;
     }
     expr.is::<Column>()
+}
+
+/// Whether `expr` is the time column or a cast of it that keeps every instant.
+fn is_time(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    let mut column = expr;
+    if let Some(cast) = expr.downcast_ref::<CastExpr>()
+        && matches!(cast.cast_type(), DataType::Timestamp(unit, _) if *unit != TimeUnit::Second)
+    {
+        column = cast.expr();
+    } else if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>()
+        && function.fun().inner().is::<ToTimestampNanosFunc>()
+        && let [argument] = function.args()
+    {
+        column = argument;
+    }
+    column.downcast_ref::<Column>().is_some_and(|column| column.name() == "timestamp")
 }
 
 /// Whether `expr` is the block column or a cast of it that keeps every number.

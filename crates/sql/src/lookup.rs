@@ -55,6 +55,10 @@ impl Request {
         Prepared { request: Arc::clone(self), direction, remaining: blocks, refusal: None }
     }
 
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
+    }
+
     fn source_name(&self) -> &'static str {
         match self.occurrence {
             Occurrence::Signers | Occurrence::Hashes | Occurrence::Calls => "extrinsics",
@@ -77,7 +81,8 @@ impl Prepared {
     }
 
     pub(crate) fn prune(&mut self, pruning: &Pruning, schema: &Schema) -> Result<()> {
-        self.remaining = pruning.blocks(core::mem::take(&mut self.remaining), schema)?;
+        let remaining = core::mem::take(&mut self.remaining);
+        self.remaining = pruning.blocks(&self.request.client, remaining, schema)?;
         Ok(())
     }
 

@@ -743,7 +743,11 @@ impl Scan {
         };
         let blocks = match first.point_read() {
             Some(block) => Some(session::execution::blocks(&BlockSet::from(block..=block))),
-            None => self.pruning.describe(self.source.blocks(), &self.source.schema)?,
+            None => self.pruning.describe(
+                &self.source.client,
+                self.source.blocks(),
+                &self.source.schema,
+            )?,
         };
         let Some(blocks) = blocks else { return Ok(None) };
         detail.push_str(&blocks);
@@ -903,6 +907,7 @@ impl ExecutionPlan for Scan {
             &child_pushdown_result,
             |name| match name {
                 "block" => true,
+                "timestamp" => !point,
                 "value" => point,
                 _ => name.starts_with("key_"),
             },

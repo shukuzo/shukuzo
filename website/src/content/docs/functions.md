@@ -132,7 +132,7 @@ ORDER BY block, event
 LIMIT 6
 ```
 
-`VERSION AS OF` and `TIMESTAMP AS OF` do not apply to table functions. Filter with `WHERE block ...`.
+`VERSION AS OF` and `TIMESTAMP AS OF` do not apply to table functions. Filter with `WHERE block ...` or `WHERE timestamp ...`.
 
 ## `ss58` and `from_ss58`
 

@@ -1372,6 +1372,14 @@ async fn temporal_timestamp_coverage_is_checked_when_read() {
     let error = tests::first_error(&session, "SELECT timestamp FROM blocks WHERE block = 1").await;
     let message = shukuzo_core::error::report(&error);
     assert!(message.contains("timestamp") && message.contains("block 1"), "{message}");
+    for function in ["keys", "events"] {
+        let sql = format!(
+            "EXPLAIN SELECT * FROM {function}('5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuyUpnhM') \
+             ORDER BY timestamp DESC"
+        );
+        let session = tests::session(&store).await;
+        assert!(session.stream(&sql, Vec::new()).await.is_ok(), "{sql}");
+    }
 }
 
 #[tokio::test]

@@ -2552,3 +2552,128 @@ async fn postings_answer_as_the_stored_events_do() {
         }
     }
 }
+
+/// Ten blocks eight hours apart, so blocks 3, 6 and 9 begin a day. An account holds a key from
+/// genesis on, writes it in the blocks 2, 5 and 8 and has an event in every block but genesis.
+fn timed_account() -> (Scratch, Arc<Store>, String) {
+    let metadata = records_metadata::<AccountRecord, RuntimeEvent, Transfers>(
+        "Events",
+        Some(Vec::<AccountRecord>::new().encode()),
+        9,
+    );
+    let code = shukuzo_test_support::runtime::timed_code(1, 1, metadata.into(), 8 * 3_600_000);
+    let key = |name| frame_decode::storage::encode_storage_key_prefix("System", name).to_vec();
+    let alice = AccountId32::new([7; 32]);
+    let first = [key("First"), alice.encode()].concat();
+    let mut state =
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), code), (first.clone(), 0_u32.encode())]);
+    let states: Vec<_> = (0..10_u32)
+        .map(|block| {
+            if block % 3 == 2 {
+                let _ = state.insert(first.clone(), block.encode());
+            }
+            if block > 0 {
+                let event = AccountRecord {
+                    phase: Phase::ApplyExtrinsic(0),
+                    event: RuntimeEvent::Balances(Transfers::Endowed(Some(alice.clone()))),
+                    topics: Vec::new(),
+                };
+                let _ = state.insert(key("Events"), vec![event].encode());
+            }
+            state.clone()
+        })
+        .collect();
+    let (directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    (directory, store, alice.to_ss58check())
+}
+
+/// A bound on the time selects blocks. `@` hides the time from it, so that the filter alone decides.
+#[tokio::test]
+async fn a_time_that_selects_blocks_changes_no_row() {
+    let (_directory, store, alice) = timed_account();
+    let mut session = tests::session(&store).await;
+    let day = "date_trunc('day', timestamp@)";
+    let date = "CAST(timestamp@ AS DATE)";
+    let mut filters: Vec<_> = [
+        "timestamp@ IS NULL",
+        "timestamp@ IS NOT NULL",
+        "timestamp@ IS NULL OR timestamp@ > '1970-01-03T08:00:00Z'",
+        "timestamp@ > '1970-01-03' OR block < 2",
+        "timestamp@ < '1970-01-02' AND block > 1",
+        "timestamp@ IN ('1970-01-01T08:00:00Z', '1970-01-03T16:00:00Z')",
+        "NOT (CAST(timestamp@ AS DATE) = DATE '1970-01-02')",
+        "CAST(timestamp@ AS DATE) IS NOT DISTINCT FROM NULL",
+        "CAST(timestamp@ AS DATE) BETWEEN DATE '1970-01-02' AND DATE '1970-01-03'",
+        "CAST(timestamp@ AS DATE) NOT BETWEEN DATE '1970-01-02' AND DATE '1970-01-02'",
+        "date_trunc('day', timestamp@) BETWEEN '1970-01-01' AND '1970-01-02T08:00:00Z'",
+        "date_trunc('hour', timestamp@) = '1970-01-02T08:00:00Z'",
+        "timestamp@ >= (SELECT max(timestamp) - interval '1 day' FROM blocks)",
+        "timestamp@ >= (SELECT max(timestamp) FROM blocks WHERE block > 90)",
+        "timestamp@ = (SELECT min(timestamp) FROM blocks)",
+    ]
+    .map(String::from)
+    .into();
+    for op in ["=", "<>", "<", "<=", ">", ">="] {
+        for time in ["1970-01-02T00:00:00Z", "1970-01-02T08:00:00.0001Z", "2200-01-01T00:00:00Z"] {
+            filters.push(format!("timestamp@ {op} '{time}'"));
+            filters.push(format!("TIMESTAMP '{time}' {op} {day}"));
+        }
+        for time in ["1970-01-02", "1969-12-31", "1970-01-05"] {
+            filters.push(format!("timestamp@ {op} DATE '{time}'"));
+            filters.push(format!("{date} {op} DATE '{time}'"));
+            filters.push(format!("DATE '{time}' {op} {date}"));
+            filters.push(format!("{day} {op} DATE '{time}'"));
+        }
+        filters.push(format!("{date} {op} NULL"));
+        filters.push(format!("{date} {op} '1970-01-02T08:00:00'"));
+    }
+    let tables = [
+        format!("keys('{alice}')"),
+        format!("events('{alice}')"),
+        String::from("events"),
+        String::from("changes.Balances.First"),
+        String::from("blocks"),
+    ];
+    for table in &tables {
+        let mut kept = 0;
+        for filter in &filters {
+            let sql = format!("SELECT * FROM {table} WHERE {filter} ORDER BY block");
+            let rows = tests::rows(&mut session, &sql.replace('@', "")).await;
+            let hidden = sql.replace('@', " + interval '0 days'");
+            assert_eq!(rows, tests::rows(&mut session, &hidden).await, "{sql}");
+            kept += rows.num_rows();
+        }
+        assert!(kept > 0, "{table}");
+    }
+    for table in &tables[..2] {
+        for order in ["DESC", "DESC NULLS LAST", "ASC", "ASC NULLS FIRST"] {
+            for limit in ["", "LIMIT 3", "LIMIT 2 OFFSET 2"] {
+                let sql = format!(
+                    "SELECT * FROM {table} WHERE block <> 7 ORDER BY timestamp@ {order} {limit}"
+                );
+                let rows = tests::rows(&mut session, &sql.replace('@', "")).await;
+                let hidden = sql.replace('@', " + interval '0 days'");
+                assert_eq!(rows, tests::rows(&mut session, &hidden).await, "{sql}");
+            }
+        }
+    }
+    for (sql, expected) in [
+        (
+            format!("{} ORDER BY timestamp DESC NULLS LAST LIMIT 2", tables[0]),
+            "newest first, until 2 rows",
+        ),
+        (
+            format!("{} WHERE block > 0 ORDER BY timestamp DESC LIMIT 2", tables[0]),
+            "newest first, until 2 rows",
+        ),
+        (format!("{} WHERE timestamp >= '1970-01-03'", tables[0]), "blocks 6 to 9"),
+    ] {
+        let sql = format!("EXPLAIN SELECT * FROM {sql}");
+        let mut explanation = tests::session(&store).await.stream(&sql, Vec::new()).await.unwrap();
+        let batch = explanation.try_next().await.unwrap().unwrap();
+        let reads = batch.column(1).as_string::<i32>().value(0);
+        assert!(reads.contains(expected), "{sql}: {reads}");
+    }
+}
