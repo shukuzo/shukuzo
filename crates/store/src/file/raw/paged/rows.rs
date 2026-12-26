@@ -1118,14 +1118,13 @@ impl<'file> BlockRows<'file> {
             if max < low || min > high {
                 continue;
             }
-            // reason: a Header page holds one run.
-            let runs = match fences.part(at) {
-                raw::paged::Part::Runs => usize::MAX,
-                raw::paged::Part::Header | raw::paged::Part::More | raw::paged::Part::Values => 1,
-            };
-            for run in 0..runs {
-                let loaded = self.pages.checked(|pages| pages.load(&mut self.decoding, at, run))?;
-                let Some(loaded) = loaded else { break };
+            let mut run = 0;
+            // Bound: each pass reads a later run of the page.
+            while let Some(sought) = left.first()
+                && let Some(loaded) =
+                    self.pages.checked(|pages| pages.load(&mut self.decoding, at, run, sought))?
+            {
+                run = cast::widen_u32_to_usize(loaded.at.run) + 1;
                 let key = loaded.key();
                 // Bound: each pass drops one of the finite prefixes, which ends before `key`.
                 while let [ended, later @ ..] = left

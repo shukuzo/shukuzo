@@ -1941,6 +1941,7 @@ impl<'file> Pages<'file> {
                 decoding,
                 cast::widen_u32_to_usize(at.page),
                 cast::widen_u32_to_usize(at.run),
+                &[],
             )?;
             let Some(mut loaded) = found else { return Err(StoreError::MalformedPage) };
             let chosen = pages.pick(decoding, &mut loaded, block)?;
@@ -2498,7 +2499,8 @@ impl<'file> Pages<'file> {
                 return Err(StoreError::RecordMismatch);
             }
         }
-        self.checked(|pages| pages.load(decoding, page, run))?.ok_or(StoreError::RecordMismatch)
+        self.checked(|pages| pages.load(decoding, page, run, &[]))?
+            .ok_or(StoreError::RecordMismatch)
     }
 
     /// The ordinal after the last entry starting on fenced page `page`: the next fenced page's
@@ -2595,13 +2597,14 @@ impl<'file> Pages<'file> {
         })
     }
 
-    /// Run `run` of the fenced page `page`, its arrays unresolved; `None` past a Runs page's
-    /// table.
+    /// The first run at or after run `run` of the fenced page `page` whose key is not before
+    /// `from`, its arrays unresolved; `None` past the page's runs.
     fn load(
         &mut self,
         decoding: &mut Decoding,
         page: usize,
         run: usize,
+        from: &[u8],
     ) -> Result<Option<Loaded>, StoreError> {
         match self.index.part(page) {
             Part::Runs => {
@@ -2609,9 +2612,17 @@ impl<'file> Pages<'file> {
                 // checked when it was decoded, which kept its runs' headers.
                 let (bytes, runs) = self.page(decoding, page)?.payload();
                 let runs = runs.expect("a Runs page's headers");
-                Ok(self.load_run(page, run, bytes, &runs))
+                let before = |header: &Header| header.key_in(&bytes) < from;
+                let left = runs.get(run..).unwrap_or_default();
+                // reason: a walk's next run is most often the one it seeks.
+                let passed = match left.first() {
+                    Some(next) if before(next) => left.partition_point(before),
+                    _ => 0,
+                };
+                Ok(self.load_run(page, run + passed, bytes, &runs))
             }
-            Part::Header => self.load_long(decoding, page).map(Some),
+            Part::Header if run == 0 => self.load_long(decoding, page).map(Some),
+            Part::Header => Ok(None),
             Part::More | Part::Values => {
                 unreachable!("walks and key index places reach only fenced pages")
             }
@@ -2682,7 +2693,7 @@ impl<'file> Pages<'file> {
         match self.index.part(page) {
             Part::Header => {
                 // reason: a Header page holds one run.
-                let loaded = self.load(decoding, page, 0)?.expect("a header page's run");
+                let loaded = self.load(decoding, page, 0, &[])?.expect("a header page's run");
                 Ok(if loaded.key() == key { Some(loaded) } else { None })
             }
             Part::Runs => {
@@ -3611,6 +3622,7 @@ impl<'file> RunCursor<'_, 'file> {
             &mut self.decoding,
             cast::widen_u32_to_usize(at.page),
             cast::widen_u32_to_usize(at.run),
+            &[],
         ) {
             Ok(Some(loaded)) => loaded,
             Ok(None) => return Err(self.pages.error(StoreError::MalformedPage)),
