@@ -2524,16 +2524,16 @@ pub(crate) mod tests {
         let (_directory, chain, store, headers) = finalized_chain(None, 3);
         let head = headers.last().unwrap();
         let (lease, number) = store.lease_of(&H256::repeat_byte(0xEE)).unwrap();
-        assert_eq!((lease.number(), number), (head.number, None));
+        assert_eq!((lease.number, number), (head.number, None));
         drop(lease);
         let (child, writes) = chain.child(&store, head, (b"k", vec![9; 40]), &[]);
         import(&store, &child, writes, Vec::new(), NewBlockState::Best).unwrap();
         assert_eq!(HeaderBackend::header(&*store, child.hash()).unwrap().as_ref(), Some(&child));
         let (lease, number) = store.lease_of(&child.hash()).unwrap();
-        assert_eq!((lease.number(), number), (head.number, None));
+        assert_eq!((lease.number, number), (head.number, None));
         drop(lease);
         let (lease, number) = store.lease_of(&headers[1].hash()).unwrap();
-        assert_eq!((lease.number(), number), (headers[1].number, Some(headers[1].number)));
+        assert_eq!((lease.number, number), (headers[1].number, Some(headers[1].number)));
     }
 
     /// `state_at` racing the revert of its unfinalized block answers that block's state or the
@@ -5833,15 +5833,8 @@ pub(crate) mod tests {
             crate::file::storage(value.payload()).unwrap(),
             Some(StorageBytes::hashed(vec![8; 40].as_slice()))
         );
-        let blocks = store.blocks(&head, pruned.number..=kept.number, None).unwrap();
-        assert_eq!(
-            blocks
-                .bodies(blocks.blocks(), &mut shukuzo_core::memory::Charge::default())
-                .unwrap()
-                .into_keys()
-                .collect::<Vec<_>>(),
-            [kept.number - 1, kept.number]
-        );
+        let bodies = store.read_view().bodies(pruned.number..=kept.number).unwrap();
+        assert_eq!(bodies.into_keys().collect::<Vec<_>>(), [kept.number - 1, kept.number]);
     }
 
     /// The store never prunes a header, so one it lacks was never held: a block below the first

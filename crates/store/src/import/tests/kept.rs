@@ -875,8 +875,8 @@ fn captured_reads_take_no_files_lock() {
     let blocks = 4092..=head.header().number;
     let written = entry("Written");
     let captured = store.blocks(&head, blocks.clone(), None).unwrap();
-    let history = store
-        .read_view()
+    let view = store.read_view();
+    let history = view
         .history(
             &head,
             &[crate::import::Requested {
@@ -898,7 +898,7 @@ fn captured_reads_take_no_files_lock() {
             .map(|row| row.unwrap().0.header.number)
             .collect::<Vec<_>>();
         assert_eq!(headers, blocks.clone().collect::<Vec<_>>());
-        assert!(!captured.bodies(blocks.clone(), &mut admit).unwrap().is_empty());
+        assert!(!view.bodies(blocks.clone()).unwrap().is_empty());
         for (block, account) in [(4093, 1), (*blocks.end(), 3)] {
             let (value, _) = history.point_row(
                 &written,

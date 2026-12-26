@@ -238,8 +238,7 @@ fn batch(
             }
         }
     }
-    let (client, _) = cursor.source();
-    finish(&client, schema, blocks, pallets, names, keys, presence)
+    finish(cursor.client(), schema, blocks, pallets, names, keys, presence)
 }
 
 fn finish(

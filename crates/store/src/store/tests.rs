@@ -845,7 +845,7 @@ fn aborted_removal_wakes_its_waiters() {
             let waiters: Vec<_> = (0..3)
                 .map(|number| {
                     let shared = &store;
-                    scope.spawn(move || shared.core.lease(number).number())
+                    scope.spawn(move || shared.core.lease(number).number)
                 })
                 .collect();
             queued(&store, 3);
@@ -917,7 +917,7 @@ fn a_claim_below_a_block_meets_only_the_leases_below_it() {
     let above = store.core.lease(9);
     assert_eq!(waiting(store), 0, "a lease above waits for nothing");
     std::thread::scope(|scope| {
-        let waiter = scope.spawn(move || store.core.lease(7).number());
+        let waiter = scope.spawn(move || store.core.lease(7).number);
         queued(store, 1);
         drop(claim);
         assert_eq!(waiter.join().unwrap(), 7);

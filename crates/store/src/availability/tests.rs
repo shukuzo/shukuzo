@@ -736,10 +736,7 @@ fn block_capture_ignores_unrelated_state_inventory() {
     drop(rows);
     assert_eq!(query.remaining(), query.limit());
     let blocks = store.blocks(&finalized, 1..=1, Some(&query)).unwrap();
-    assert_eq!(
-        blocks.bodies(1..=1, &mut shukuzo_core::memory::Charge::default()).unwrap(),
-        BTreeMap::from([(1, Vec::new())])
-    );
+    assert_eq!(store.read_view().bodies(1..=1).unwrap(), BTreeMap::from([(1, Vec::new())]));
     assert_eq!(
         blocks
             .headers(

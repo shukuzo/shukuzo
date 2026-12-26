@@ -1,29 +1,23 @@
 use core::fmt;
-use core::num::NonZeroUsize;
-use core::ops::{ControlFlow, RangeInclusive};
-use std::collections::BTreeMap;
+use core::ops::RangeInclusive;
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
-use shukuzo_core::merkle::Entry;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 
 use crate::StoreError;
-use crate::file::{self, Kind, Storage};
+use crate::file::{self, Kind};
 use crate::finality::{self, Finalized};
 use crate::import::Direction;
-use crate::pin::Pin;
 
-mod extrinsics;
 #[cfg(test)]
 mod tests;
 
-/// A block read with its body sources fixed at capture.
+/// The headers of a block range with their sources fixed at capture.
 pub struct Blocks {
     at: (u32, H256),
     blocks: RangeInclusive<u32>,
-    body_floor: u32,
     #[expect(
         dead_code,
         reason = "keeps the store core and its opened files alive for the lifetime of the capture"
@@ -33,7 +27,6 @@ pub struct Blocks {
     budget: Option<Arc<shukuzo_core::memory::Budget>>,
     hold: crate::store::Hold,
     headers: HeaderSources,
-    bodies: Option<BodySources>,
     appended: u64,
     #[expect(
         dead_code,
@@ -75,76 +68,6 @@ impl HeaderSources {
     }
 }
 
-/// Only files overlapping the captured body range, with the original open rows.
-struct BodySources {
-    catalogue: crate::store::Catalogue,
-    blocks: Arc<redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>>,
-    bodies: Arc<redb::ReadOnlyTable<crate::block::Key, &'static [u8]>>,
-    coverage: parking_lot::Mutex<Option<Arc<crate::availability::Rows>>>,
-}
-
-impl BodySources {
-    fn capture(
-        published: &crate::store::Committed,
-        blocks: &RangeInclusive<u32>,
-        charge: &mut shukuzo_core::memory::Charge,
-    ) -> Result<Self, StoreError> {
-        let catalogue = published.published.catalogue.blocks(
-            &[
-                Kind::Storage(Storage::Changes(Entry::Extrinsics)),
-                Kind::Storage(Storage::Snapshot(Entry::Extrinsics)),
-            ],
-            blocks,
-        );
-        charge.grow(catalogue.slice_bytes()?)?;
-        Ok(Self {
-            catalogue,
-            blocks: Arc::clone(published.block_rows()?),
-            bodies: Arc::clone(published.body_rows()?),
-            coverage: parking_lot::Mutex::new(None),
-        })
-    }
-
-    fn availability(
-        &self,
-        head: u32,
-        blocks: RangeInclusive<u32>,
-        budget: Option<&Arc<shukuzo_core::memory::Budget>>,
-    ) -> Result<Arc<crate::availability::Rows>, StoreError> {
-        let mut coverage = self.coverage.lock();
-        if let Some(rows) = coverage.as_ref() {
-            return Ok(Arc::clone(rows));
-        }
-        let rows = Arc::new(crate::availability::bodies(
-            &self.blocks,
-            &self.catalogue,
-            head,
-            blocks,
-            budget,
-        )?);
-        if budget.is_none() {
-            *coverage = Some(Arc::clone(&rows));
-        }
-        Ok(rows)
-    }
-}
-
-/// A directional part of a body read, either a gap or a kept range and its first block.
-type BodySelection = ControlFlow<RangeInclusive<u32>, (RangeInclusive<u32>, u32)>;
-
-/// One directional read of bodies, ending at a count of blocks or a byte target.
-#[derive(Clone, Copy)]
-struct BodyWalk<'walk> {
-    /// The blocks whose bodies are read.
-    blocks: &'walk RangeInclusive<u32>,
-    /// The order the blocks are read in.
-    direction: Direction,
-    /// The most bodies the read returns.
-    max_blocks: usize,
-    /// The byte target, which the last body may cross.
-    max_bytes: usize,
-}
-
 impl fmt::Debug for Blocks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Blocks").field("head", &self.at).field("blocks", &self.blocks).finish()
@@ -155,11 +78,6 @@ impl Blocks {
     /// A hold of this view's owner at `block`, for a reader of the same capture.
     pub(crate) fn hold(&self, block: u32) -> crate::store::Hold {
         self.hold.at(block)
-    }
-
-    /// The first block whose body this capture serves.
-    pub(crate) fn body_floor(&self) -> u32 {
-        self.body_floor
     }
 
     /// The captured block range.
@@ -190,75 +108,6 @@ impl Blocks {
         };
         let walk = self.walk(appended);
         HeaderSteps { captured: self, next, range, direction, reads, walk }
-    }
-
-    /// Authenticated bodies in the captured pruning window; empty bodies remain present.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn bodies(
-        &self,
-        blocks: RangeInclusive<u32>,
-        admit: &mut shukuzo_core::memory::Charge,
-    ) -> Result<BTreeMap<u32, Vec<Vec<u8>>>, StoreError> {
-        let mut kept = BTreeMap::new();
-        let mut next = blocks;
-        // Bound: each read passes the covered end until the range runs out or hits `u32::MAX`.
-        while !next.is_empty() {
-            let walk = BodyWalk {
-                blocks: &next,
-                direction: Direction::Forward,
-                max_blocks: usize::MAX,
-                max_bytes: usize::MAX,
-            };
-            let covered = self.fill_bodies(&walk, admit, None, &mut kept, None)?;
-            let Some(first) = covered.end().checked_add(1) else { break };
-            next = first..=*next.end();
-        }
-        Ok(kept)
-    }
-
-    /// A directional prefix containing complete bodies; the byte target may be crossed by
-    /// its last body, whose successor's payload is not read.
-    #[expect(
-        clippy::type_complexity,
-        reason = "one read must return both traversal progress and its native body map"
-    )]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "carries optional read counters alongside the existing batch walk parameters"
-    )]
-    pub fn bodies_batch(
-        &self,
-        blocks: RangeInclusive<u32>,
-        direction: Direction,
-        max_blocks: NonZeroUsize,
-        max_bytes: NonZeroUsize,
-        admit: &mut shukuzo_core::memory::Charge,
-        active: Option<&dyn Fn() -> bool>,
-        reads: Option<&mut file::Reads>,
-    ) -> Result<Option<(RangeInclusive<u32>, BTreeMap<u32, Vec<Vec<u8>>>)>, StoreError> {
-        if blocks.is_empty() {
-            return Ok(None);
-        }
-        let mut kept = BTreeMap::new();
-        let walk = BodyWalk {
-            blocks: &blocks,
-            direction,
-            max_blocks: max_blocks.get(),
-            max_bytes: max_bytes.get(),
-        };
-        let covered = self.fill_bodies(&walk, admit, active, &mut kept, reads)?;
-        Ok(Some((covered, kept)))
-    }
-
-    /// Binds the body coverage of a charged block capture before output admission.
-    pub(crate) fn prepare_bodies(&mut self) -> Result<(), StoreError> {
-        if let (Some(bodies), Some(budget)) = (&mut self.bodies, &self.budget) {
-            let from = (*self.blocks.start()).max(self.body_floor);
-            let coverage =
-                bodies.availability(self.at.0, from..=*self.blocks.end(), Some(budget))?;
-            *bodies.coverage.get_mut() = Some(coverage);
-        }
-        Ok(())
     }
 
     /// A walk over this capture's headers whose proofs are those of appended count `appended`.
@@ -352,148 +201,9 @@ impl Blocks {
         }
         Ok(row)
     }
-
-    fn fill_bodies(
-        &self,
-        walk: &BodyWalk<'_>,
-        admit: &mut shukuzo_core::memory::Charge,
-        active: Option<&dyn Fn() -> bool>,
-        kept: &mut BTreeMap<u32, Vec<Vec<u8>>>,
-        reads: Option<&mut file::Reads>,
-    ) -> Result<RangeInclusive<u32>, StoreError> {
-        let BodyWalk { blocks: requested, direction, max_blocks, max_bytes } = *walk;
-        crate::import::require_active(active)?;
-        let (selected, first) = match self.body_selection(requested, direction)? {
-            ControlFlow::Break(covered) => return Ok(covered),
-            ControlFlow::Continue(selection) => selection,
-        };
-        let Some(bodies) = &self.bodies else {
-            return Err(StoreError::MissingBody { block: first });
-        };
-        let Some((source, selected)) =
-            crate::import::cursor::body_source(&selected, first, direction, &bodies.catalogue)
-        else {
-            return Err(StoreError::MissingBody { block: first });
-        };
-        let part = BodyWalk { blocks: &selected, direction, max_blocks, max_bytes };
-        match source {
-            crate::import::cursor::Source::File { kind: file, record } => {
-                let pin = record.held(&self.chain.genesis_hash(), &file);
-                bodies_batch(&pin, &part, self.budget.as_ref(), active, admit, reads, kept)
-            }
-            crate::import::cursor::Source::Bodies => {
-                let last = self.read_body_rows(bodies, &part, kept, admit, active)?;
-                Ok(last.map(|last| cover(requested, direction, last)).unwrap_or(selected))
-            }
-            crate::import::cursor::Source::Generation(_)
-            | crate::import::cursor::Source::Missing => {
-                // reason: the Extrinsics source selector returns only native body files or local bodies.
-                unreachable!("non-body source for Extrinsics")
-            }
-        }
-    }
-
-    /// The part of `requested` that holds no readable body, ending the read, or the captured
-    /// range to read with the block it starts from.
-    fn body_selection(
-        &self,
-        requested: &RangeInclusive<u32>,
-        direction: Direction,
-    ) -> Result<BodySelection, StoreError> {
-        let reverse = direction == Direction::Reverse;
-        let first = if reverse { *requested.end() } else { *requested.start() };
-        let body_start = (*self.blocks.start()).max(self.body_floor);
-        let body_end = *self.blocks.end();
-        if first < body_start {
-            return Ok(ControlFlow::Break(if reverse {
-                requested.clone()
-            } else {
-                cover(requested, direction, (*requested.end()).min(body_start.saturating_sub(1)))
-            }));
-        }
-        if first > body_end {
-            return Ok(ControlFlow::Break(if reverse {
-                cover(requested, direction, (*requested.start()).max(body_end.saturating_add(1)))
-            } else {
-                requested.clone()
-            }));
-        }
-        let Some(bodies) = &self.bodies else {
-            return Err(StoreError::MissingBody { block: first });
-        };
-        let availability =
-            bodies.availability(self.at.0, body_start..=body_end, self.budget.as_ref())?;
-        // reason: the captured body rows begin at body_start, and first is within this range.
-        let index = availability.as_slice().partition_point(|row| row.at <= first) - 1;
-        let crate::availability::Row { at: start, available, absent: _ } =
-            availability.as_slice().get(index).expect("the partition index is inside the rows");
-        let end = match availability.as_slice().get(index + 1) {
-            Some(next) => next.at - 1,
-            None => body_end,
-        };
-        let selected = (*requested.start()).max(*start).max(body_start)
-            ..=(*requested.end()).min(end).min(body_end);
-        if !available.contains(&Entry::Extrinsics) {
-            let last = if reverse { *selected.start() } else { *selected.end() };
-            return Ok(ControlFlow::Break(cover(requested, direction, last)));
-        }
-        Ok(ControlFlow::Continue((selected, first)))
-    }
-
-    /// Reads the bodies of `walk`'s range from the local rows into `kept`, returning the block
-    /// whose body reached a limit, or none when the whole range was read.
-    fn read_body_rows(
-        &self,
-        tables: &BodySources,
-        walk: &BodyWalk<'_>,
-        kept: &mut BTreeMap<u32, Vec<Vec<u8>>>,
-        admit: &mut shukuzo_core::memory::Charge,
-        active: Option<&dyn Fn() -> bool>,
-    ) -> Result<Option<u32>, StoreError> {
-        let BodyWalk { blocks: selected, direction, max_blocks, max_bytes } = *walk;
-        let reverse = direction == Direction::Reverse;
-        let mut blocks = crate::import::cursor::ordered(
-            crate::block::rows_in(&tables.blocks, selected.clone(), self.at.0)?,
-            direction,
-        );
-        let mut count: usize = 0;
-        let mut bytes: usize = 0;
-        let mut expected = Some(if reverse { *selected.end() } else { *selected.start() });
-        // Bound: each pass takes one ordered row until a target, a refusal or the end of the range.
-        loop {
-            crate::import::require_active(active)?;
-            let row = blocks.next();
-            let Some(row) = row else { break };
-            let (key, row) = row?;
-            let key = key.value();
-            if expected != Some(key.number) {
-                return Err(StoreError::MissingBody { block: expected.unwrap_or(key.number) });
-            }
-            if row.value().body.is_none() {
-                return Err(StoreError::MissingBody { block: key.number });
-            }
-            let Some(body) = tables.bodies.get(key)? else { return Err(StoreError::MissingRecord) };
-            let extrinsics = crate::block::extrinsics(body.value(), crate::block::damaged)?;
-            let length = usize::try_from(extrinsics.left()).expect("a block count fits in usize");
-            let extrinsics = extrinsics.map(|extrinsic| extrinsic.map(|(encoded, _)| encoded));
-            let _ =
-                kept.insert(key.number, extrinsics::body(length, extrinsics, admit, &mut bytes)?);
-            count += 1;
-            if count >= max_blocks || bytes >= max_bytes {
-                return Ok(Some(key.number));
-            }
-            expected =
-                (if reverse { key.number.checked_sub(1) } else { key.number.checked_add(1) })
-                    .filter(|next| selected.contains(next));
-        }
-        if let Some(block) = expected {
-            return Err(StoreError::MissingBody { block });
-        }
-        Ok(None)
-    }
 }
 
-/// Captures the headers, body sources and appended proof count of `published` under `hold`.
+/// Captures the headers and appended proof count of `published` under `hold`.
 pub(crate) fn capture_view(
     view: &crate::ReadView,
     head: &Finalized,
@@ -505,29 +215,16 @@ pub(crate) fn capture_view(
     crate::availability::requested(&blocks, head)?;
     let store = view.store();
     let published = view.committed();
-    let requested = published.published.first_body(store.pruning(), view.pin_floor());
-    let body_floor = match &hold {
-        crate::store::Hold::Work(lease) => requested.min(lease.number()),
-        crate::store::Hold::Read(_) | crate::store::Hold::Captured(_) => requested,
-    };
     let mut charge = crate::import::charge(budget, size_of::<Blocks>() + 2 * size_of::<usize>())?;
-    let body_range = (*blocks.start()).max(body_floor)..=*blocks.end();
-    let bodies = if !body_range.is_empty() {
-        Some(BodySources::capture(published, &body_range, &mut charge)?)
-    } else {
-        None
-    };
     let headers = HeaderSources::capture(published, &blocks, &mut charge)?;
     Ok(Blocks {
         at: (head_number, head.hash()),
         blocks,
-        body_floor,
         core: Arc::clone(store.core()),
         chain: Arc::clone(store.chain()),
         budget: budget.cloned(),
         hold: hold.captured(),
         headers,
-        bodies,
         appended: u64::from(published.published.appended),
         charge,
     })
@@ -583,14 +280,6 @@ impl Iterator for HeaderSteps<'_> {
     }
 }
 
-/// The part of `requested` from its reading-order start through `last`.
-fn cover(requested: &RangeInclusive<u32>, direction: Direction, last: u32) -> RangeInclusive<u32> {
-    match direction {
-        Direction::Reverse => last..=*requested.end(),
-        Direction::Forward => *requested.start()..=last,
-    }
-}
-
 /// The nearest header in the captured files, in the direction of the read.
 fn closed_from(
     files: &crate::store::Catalogue,
@@ -610,37 +299,4 @@ fn closed_from(
     }
     let after = from.checked_add(1)?;
     files.nearest(&kind, after..=end, Direction::Forward).map(|((_, first), _)| *first)
-}
-
-fn bodies_batch(
-    pin: &Pin<'_>,
-    walk: &BodyWalk<'_>,
-    budget: Option<&Arc<shukuzo_core::memory::Budget>>,
-    active: Option<&dyn Fn() -> bool>,
-    admit: &mut shukuzo_core::memory::Charge,
-    reads: Option<&mut file::Reads>,
-    output: &mut BTreeMap<u32, Vec<Vec<u8>>>,
-) -> Result<RangeInclusive<u32>, StoreError> {
-    let (region, opening) = pin.region()?;
-    let workspace = pin.region_bytes(&region)?;
-    let _reader_guard = crate::import::charge(budget, workspace)?;
-    let selected = walk.blocks;
-    let single = selected.start() == selected.end();
-    let _prefix_guard = crate::import::charge(budget, usize::from(single) * size_of::<u32>())?;
-    let mut rows = file::raw::paged::rows::BlockRows::new(
-        pin.opened(&region, opening, workspace)?,
-        selected.clone(),
-        if single { Some(Arc::from([Vec::from(selected.start().to_be_bytes())])) } else { None },
-        walk.direction,
-    );
-    let covered = extrinsics::read_batch(&mut rows, walk, budget, active, admit, output);
-    if let Some(reads) = reads {
-        let seen = rows.reads();
-        reads.span_requests += seen.span_requests;
-        reads.requested_bytes += seen.requested_bytes;
-        reads.unit_decodes += seen.unit_decodes;
-        reads.cache_hits += seen.cache_hits;
-        reads.logical_decodes += seen.logical_decodes;
-    }
-    covered
 }

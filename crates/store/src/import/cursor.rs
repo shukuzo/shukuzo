@@ -1025,16 +1025,6 @@ impl Walk<'_> {
     }
 }
 
-/// Selects the next body chunk from the identities the block capture owns.
-pub(crate) fn body_source<'capture>(
-    blocks: &RangeInclusive<u32>,
-    next: u32,
-    direction: Direction,
-    catalogue: &'capture crate::store::Catalogue,
-) -> Option<(Source<'capture>, RangeInclusive<u32>)> {
-    select_source(&Storage::Changes(Entry::Extrinsics), blocks, next, direction, catalogue, &[])
-}
-
 fn select_source<'published>(
     storage: &Storage,
     blocks: &RangeInclusive<u32>,

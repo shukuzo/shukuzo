@@ -1390,14 +1390,8 @@ async fn widening_bodies_repairs_authenticated_history_across_a_restart() {
     assert_eq!(store.lowest_block().unwrap().unwrap().number, 0);
     assert_eq!(store.window().start, state_start);
     let head = store.finalized(None).unwrap().unwrap();
-    let bodies = store.blocks(&head, WIDENING_MISSING - 1..=WIDENING_MISSING, None).unwrap();
     assert_eq!(
-        bodies
-            .bodies(
-                WIDENING_MISSING - 1..=WIDENING_MISSING,
-                &mut shukuzo_core::memory::Charge::default()
-            )
-            .unwrap(),
+        store.read_view().bodies(WIDENING_MISSING - 1..=WIDENING_MISSING).unwrap(),
         std::collections::BTreeMap::from([
             (WIDENING_MISSING - 1, Vec::new()),
             (WIDENING_MISSING, vec![extrinsic.encode()])

@@ -2018,19 +2018,14 @@ fn retire_pair(store: &Store, directory: &Path, kind: &Kind) -> [std::path::Path
     [selected, other]
 }
 
-/// A cursor keeps the native body file it selected until it drops, even after the record is
-/// removed.
+/// A view keeps the native body file it names until it drops, even after the record is removed.
 #[test]
 fn a_captured_body_keeps_its_file_until_it_drops() {
     let directory = tempfile::tempdir().unwrap();
     let store = keeping(directory.path(), Pruning::default());
-    let head = store.finalized(None).unwrap().unwrap();
-    let captured = store.blocks(&head, 4000..=4000, None).unwrap();
+    let captured = store.read_view();
     let retired = retire_pair(&store, directory.path(), &bodies());
-    assert_eq!(
-        captured.bodies(4000..=4000, &mut shukuzo_core::memory::Charge::default()).unwrap(),
-        BTreeMap::from([(4000, Vec::new())]),
-    );
+    assert_eq!(captured.bodies(4000..=4000).unwrap(), BTreeMap::from([(4000, Vec::new())]));
     drop(captured);
     crate::prune::retired(&store, &store.core().files.write()).unwrap();
     assert!(!retired.iter().any(|file| file.exists()));

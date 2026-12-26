@@ -439,10 +439,9 @@ fn a_body_larger_than_a_frame_arrives_whole() {
     );
     let (socket, server) = pair(store.read_view());
     let client = Client::connect(socket).unwrap().unwrap();
-    let id = client.history(history()).unwrap();
-    let error = client.extrinsics(id, vec![(LAST + 1, 0)]).unwrap_err();
+    let error = client.extrinsics(vec![(LAST + 1, 0)]).unwrap_err();
     assert!(matches!(error, Failure::MissingHistory(_) | Failure::Status { code: _, message: _ }));
-    let (lengths, values, _) = client.extrinsics(id, vec![(FIRST, 0), (FIRST, 1)]).unwrap();
+    let (lengths, values, _) = client.extrinsics(vec![(FIRST, 0), (FIRST, 1)]).unwrap();
     assert_eq!(lengths, [Some(u32::try_from(bytes.len()).unwrap()), None]);
     assert_eq!(values, bytes);
     drop(client);

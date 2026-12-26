@@ -1650,8 +1650,8 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
     let head = store.finalized(None).unwrap().unwrap();
     let before = store.blocks(&head, header.number..=header.number, None).unwrap();
 
-    let before_bodies =
-        before.bodies(before.blocks(), &mut shukuzo_core::memory::Charge::default()).unwrap();
+    let before_view = store.read_view();
+    let before_bodies = before_view.bodies(before.blocks()).unwrap();
     assert!(
         before
             .headers(
@@ -1701,10 +1701,7 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
     assert_eq!(*flushed.lock(), (true, true));
     assert_eq!(store.core().published.load().published.appended, revision + 1);
     drop(observing);
-    assert_eq!(
-        before.bodies(before.blocks(), &mut shukuzo_core::memory::Charge::default()).unwrap(),
-        before_bodies
-    );
+    assert_eq!(before_view.bodies(before.blocks()).unwrap(), before_bodies);
     assert!(
         before
             .headers(
@@ -1722,10 +1719,7 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
     );
     let after = store.blocks(&head, header.number..=header.number, None).unwrap();
     assert_eq!(
-        after
-            .bodies(after.blocks(), &mut shukuzo_core::memory::Charge::default())
-            .unwrap()
-            .get(&header.number),
+        store.read_view().bodies(after.blocks()).unwrap().get(&header.number),
         Some(&body.iter().map(Encode::encode).collect::<Vec<_>>())
     );
     assert_eq!(

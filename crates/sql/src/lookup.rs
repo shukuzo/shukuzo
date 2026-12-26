@@ -246,8 +246,8 @@ pub(crate) struct PostingCursor {
 }
 
 impl PostingCursor {
-    pub(crate) fn source(&self) -> (Arc<Client>, RangeInclusive<u32>) {
-        (Arc::clone(&self.index.client), self.blocks.clone())
+    pub(crate) fn client(&self) -> &Arc<Client> {
+        &self.index.client
     }
 
     pub(crate) fn prefix(&self) -> &[u8] {

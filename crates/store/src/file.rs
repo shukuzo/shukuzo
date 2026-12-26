@@ -216,13 +216,6 @@ impl fmt::Debug for Extrinsics<'_> {
     }
 }
 
-impl Extrinsics<'_> {
-    /// The extrinsics the walk has left to yield, the empty body's one item counted.
-    pub(crate) fn left(&self) -> u32 {
-        self.walk.left() + u32::from(self.empty)
-    }
-}
-
 impl<'payload> Iterator for Extrinsics<'payload> {
     type Item = Result<Extrinsic<'payload>, StoreError>;
 

@@ -1067,12 +1067,6 @@ pub(crate) struct Lease {
     leases: Arc<Leases>,
 }
 
-impl Lease {
-    pub(crate) fn number(&self) -> u32 {
-        self.number
-    }
-}
-
 /// What keeps a multi-call reader's blocks between its calls. Its lease names the first block
 /// the reader serves; what a call reads below it are that block's prerequisites, which the
 /// publication the call holds keeps by rule.

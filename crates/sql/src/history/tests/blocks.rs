@@ -1,4 +1,3 @@
-use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -18,7 +17,6 @@ use serde_json::json;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::ErrorKind;
 use shukuzo_store::file::{self, Kind};
-use shukuzo_store::import::Direction;
 use sp_core::H256;
 use sp_core::crypto::AccountId32;
 use sp_runtime::generic::Preamble;
@@ -315,25 +313,6 @@ async fn preserve_closed_bodies() {
     let session =
         Session::try_new(&Head::new(Arc::clone(&store)), proven.blocks().last().unwrap().clone())
             .unwrap();
-    let captured = store.blocks(store.authority_set().head().unwrap(), 4095..=4095, None).unwrap();
-    let active = core::cell::Cell::new((true, true));
-    assert!(matches!(
-        captured.bodies_batch(
-            4095..=4095,
-            Direction::Forward,
-            NonZeroUsize::new(1).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-            &mut shukuzo_core::memory::Charge::default(),
-            Some(&|| {
-                let (first, second) = active.get();
-                active.set((second, false));
-                first
-            }),
-            None,
-        ),
-        Err(error) if error.kind() == ErrorKind::Request
-    ));
-    drop(captured);
     let context = tests::context(&session);
     register(&context, &session, "blocks", 4093..=4095);
     let rows = runtimes::collect(&context, "SELECT block, hash FROM blocks ORDER BY block").await;

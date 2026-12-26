@@ -980,7 +980,7 @@ requests! {
     StartScan scan(storage: file::Storage, blocks: BlockSet, direction: Direction, sought: Sought, wanted: Wanted, rows: NonZeroU32) -> (Blocks, Delivery);
     Visit [Clone, Copy] visit(id: Handle, rows: NonZeroU32) -> Delivery;
     BlockHeaders headers(id: Handle, ranges: Vec<Blocks>, direction: Direction) -> (Vec<Vec<u8>>, (u64, u64, u64));
-    Extrinsics extrinsics(id: Handle, posted: Vec<(u32, u32)>) -> (Vec<Option<u32>>, Vec<u8>, u64);
+    Extrinsics extrinsics(posted: Vec<(u32, u32)>) -> (Vec<Option<u32>>, Vec<u8>, u64);
     Indexed indexed_from(entry: Entry, occurrence: Occurrence, first: u32) -> Option<u32>;
     IndexSpan index_span(entry: Entry, occurrence: Occurrence, block: u32) -> Blocks;
     Extent kept_extent(entry: Entry, blocks: Blocks, direction: Direction) -> (Blocks, Option<Failure>);
@@ -1325,12 +1325,8 @@ impl Node {
     }
 
     fn extrinsics(&self, request: Extrinsics, charge: &mut Charge) -> Answer<Extrinsics> {
-        let Extrinsics { id, posted } = request;
-        let inputs = self.history_inputs(id)?;
-        let view = self.view();
-        let capture = view.history(&self.head, inputs, Some(&self.budget))?;
-        let source = capture.blocks();
-        scan::extrinsics(&source, &posted, charge)
+        let Extrinsics { posted } = request;
+        Ok(self.view().extrinsics(&posted, crate::table::BATCH_BYTES, charge)?)
     }
 
     fn handle(&mut self) -> Result<Handle, Failure> {

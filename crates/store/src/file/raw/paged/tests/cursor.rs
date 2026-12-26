@@ -467,13 +467,13 @@ fn one_block_reads_decode_only_the_pages_holding_it() {
                     prefix.map(|prefix| [prefix].into()),
                     reverse,
                 );
-                assert_eq!(rows.block().unwrap(), Some(block));
+                assert!(rows.next_bytes(&|| false).unwrap().is_some());
                 let mut found = Vec::new();
                 while let Some(page) = rows.read(crate::file::raw::paged::tests::BUDGET).unwrap() {
                     found.extend(page);
                 }
                 assert_eq!(found, expected, "block {block}, reverse {reverse:?}");
-                assert_eq!(rows.block().unwrap(), None);
+                assert_eq!(rows.next_bytes(&|| false).unwrap(), None);
                 assert_eq!(
                     rows.reads().unit_decodes,
                     holding as u64,

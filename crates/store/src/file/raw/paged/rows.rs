@@ -945,11 +945,6 @@ impl<'file> BlockRows<'file> {
         Ok(count)
     }
 
-    /// The next selected block.
-    pub(crate) fn block(&mut self) -> Result<Option<u32>, StoreError> {
-        Ok(self.next_entry()?.map(|kept| kept.block))
-    }
-
     /// Resumes block-order delivery after the logical position (block, key).
     pub(crate) fn seek_after(&mut self, block: u32, key: &[u8]) {
         self.chrono.after = Some((block, Vec::from(key)));

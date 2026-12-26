@@ -14,8 +14,7 @@ use shukuzo_store::{ReadView, StoreError, file};
 
 use crate::block::set::BlockSet;
 use crate::boundary::{
-    Answer, BlockHeaders, Blocks, Extrinsics, Failure, Handle, NextOrdinals, NextPostings, Reads,
-    Wanted,
+    Answer, BlockHeaders, Blocks, Failure, Handle, NextOrdinals, NextPostings, Reads, Wanted,
 };
 use crate::history;
 
@@ -428,48 +427,4 @@ pub(crate) fn headers(
         }
     }
     Ok((encoded, (reads.requested_bytes, reads.unit_decodes, reads.logical_decodes)))
-}
-
-/// The lengths and bytes of the extrinsics at `posted`, each a block and a position in it, up to
-/// the block whose extrinsics pass `BATCH_BYTES`; no length for a position past its block's end.
-pub(crate) fn extrinsics(
-    source: &import::Blocks,
-    posted: &[(u32, u32)],
-    charge: &mut Charge,
-) -> Answer<Extrinsics> {
-    let mut reads = file::Reads::default();
-    let mut lengths = Vec::new();
-    let mut values = Vec::new();
-    charge.reserve(&mut lengths, posted.len())?;
-    for group in posted.chunk_by(|(left, _), (right, _)| left == right) {
-        if values.len() >= crate::table::BATCH_BYTES {
-            break;
-        }
-        let block = group.first().expect("a chunk holds a position").0;
-        if !source.blocks().contains(&block) {
-            return Err(Failure::MissingHistory(block));
-        }
-        let mut scratch = charge.split(0);
-        let held = source.bodies_batch(
-            block..=block,
-            Direction::Forward,
-            NonZeroUsize::MIN,
-            NonZeroUsize::MIN,
-            &mut scratch,
-            Some(&|| charge.active()),
-            Some(&mut reads),
-        )?;
-        let body = held
-            .and_then(|(_, mut bodies)| bodies.remove(&block))
-            .ok_or(Failure::MissingHistory(block))?;
-        for (_, position) in group {
-            let found = usize::try_from(*position).ok().and_then(|at| body.get(at));
-            let encoded = found.map(Vec::as_slice).unwrap_or(&[]);
-            charge.extend(&mut values, encoded)?;
-            lengths.push(
-                found.map(|value| u32::try_from(value.len()).expect("an extrinsic fits a block")),
-            );
-        }
-    }
-    Ok((lengths, values, reads.requested_bytes))
 }

@@ -390,6 +390,8 @@ fn body_reads_allocate_only_the_returned_extrinsics() {
                 }).unwrap()
             });
             assert_eq!(copied_bytes, 0, "count={count}, length={length}");
+            let absent = block::file_body(&mut pages, &mut decoding, header.number + 1, |_, _| Ok(()));
+            assert!(matches!(absent, Err(crate::StoreError::MalformedBody)));
             let (body, decoded_bytes) = crate::tests::allocated_bytes(|| {
                 block::file_body(&mut pages, &mut decoding, header.number, |bytes, _| {
                     Ok(shukuzo_core::scale::decode_all::<Vec<OpaqueExtrinsic>>(bytes)?)

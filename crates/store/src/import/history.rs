@@ -32,7 +32,9 @@ pub struct History {
     /// The blocks through the head whose state the capture's publication keeps
     /// ([`crate::store::Published::states`]): every storage entry is kept at each of them.
     states: Option<RangeInclusive<u32>>,
-    body_source: Arc<crate::import::blocks::Blocks>,
+    block_source: Arc<crate::import::blocks::Blocks>,
+    /// The first block whose body the capture serves.
+    body_floor: u32,
     #[expect(dead_code, reason = "keeps the captured entries charged until history drops")]
     charge: shukuzo_core::memory::Charge,
 }
@@ -182,17 +184,14 @@ pub(crate) fn capture(
     drop((scoped, scoped_charge));
     let origin = published.history_start(store.chain().blocks_per_file())?;
     let states = published.published.states(head.header().number);
-    // reason: the body source lives as long as the capture and owns its hold.
-    let mut body_source = crate::import::blocks::capture_view(
+    // reason: the block source lives as long as the capture and owns its hold.
+    let block_source = crate::import::blocks::capture_view(
         view,
         head,
         blocks.clone(),
         crate::store::Hold::Captured(from),
         budget,
     )?;
-    if entries.binary_search(&Entry::Extrinsics).is_ok() {
-        body_source.prepare_bodies()?;
-    }
     Ok(History {
         core: Arc::clone(store.core()),
         sources,
@@ -202,7 +201,8 @@ pub(crate) fn capture(
         entries,
         origin,
         states,
-        body_source: Arc::new(body_source),
+        block_source: Arc::new(block_source),
+        body_floor: published.published.first_body(store.pruning(), view.pin_floor()),
         charge,
     })
 }
@@ -287,7 +287,7 @@ fn keep_input(
 impl History {
     /// Block reads share this capture's logical body availability and revisions.
     pub fn blocks(&self) -> Arc<crate::import::blocks::Blocks> {
-        Arc::clone(&self.body_source)
+        Arc::clone(&self.block_source)
     }
 
     /// Merges raw versions in key order before any caller interprets their storage types.
@@ -317,7 +317,7 @@ impl History {
                 provenance,
                 admit,
             },
-            self.body_source.hold(block),
+            self.block_source.hold(block),
             Arc::new(crate::state::kept::Publication::new(&self.core, Arc::clone(&self.sources))),
         ))
     }
@@ -358,7 +358,7 @@ impl History {
             &self.core.chain.genesis_hash(),
             storage.clone(),
             blocks.clone(),
-            self.body_source.hold(*blocks.start()),
+            self.block_source.hold(*blocks.start()),
         )
     }
 
@@ -504,12 +504,7 @@ impl History {
             (self.head.header().number, self.origin),
             budget,
         )?;
-        availability::window(
-            &mut rows,
-            self.states.as_ref(),
-            self.body_source.body_floor(),
-            *blocks.end(),
-        )?;
+        availability::window(&mut rows, self.states.as_ref(), self.body_floor, *blocks.end())?;
         Ok(rows)
     }
 }

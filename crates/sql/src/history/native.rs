@@ -25,7 +25,7 @@ use crate::boundary::scan::{self, Versions};
 use crate::boundary::{self, Client, Failure, Handle, Sought, Wanted};
 use crate::error::{self, Place as _};
 use crate::history::keys::Target;
-use crate::history::{self, Capture, Input, Read, Scan, batches};
+use crate::history::{self, Input, Read, Scan, batches};
 use crate::lookup;
 use crate::session::control::StatementControl;
 
@@ -239,8 +239,6 @@ fn undeclared(versions: &[Version<'_>], removed: Option<&str>) -> Result<()> {
 pub(crate) struct IndexedRows {
     index: usize,
     client: Arc<Client>,
-    blocks: RangeInclusive<u32>,
-    bodies: Option<Capture>,
     cursor: lookup::GroupedCursor,
     /// The blocks and positions named and not yet read.
     posted: VecDeque<(u32, u32)>,
@@ -283,18 +281,9 @@ impl IndexedRows {
         if self.posted.is_empty() {
             return Ok(None);
         }
-        let bodies = match &self.bodies {
-            Some(bodies) => bodies,
-            None => self.bodies.insert(Capture::history(
-                &self.client,
-                &Entry::Extrinsics,
-                self.blocks.clone(),
-                "indexed body",
-            )?),
-        };
         let (lengths, values, read) = self
             .client
-            .extrinsics(bodies.id, self.posted.iter().copied().collect())
+            .extrinsics(self.posted.iter().copied().collect())
             .map_err(|error| error.into_error().at("indexed body"))?;
         let rows = lengths.len();
         let sizes = lengths.iter().flatten();
@@ -642,12 +631,9 @@ pub(crate) fn indexed_rows(
     let Reading { context, scan: _, counters, batch_size: _ } = reading;
     let control = context.session_config().get_extension::<StatementControl>();
     let cursor = postings.enter(blocks, Some(Entry::Extrinsics), member, control.clone())?;
-    let (client, covered) = cursor.source();
     Ok(Source::Indexed(Box::new(IndexedRows {
         index,
-        client,
-        blocks: covered,
-        bodies: None,
+        client: Arc::clone(cursor.client()),
         cursor: cursor.grouped(),
         posted: VecDeque::new(),
         counters,

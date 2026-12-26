@@ -199,12 +199,9 @@ fn captured_bodies_preserve_bytes_and_availability() {
             crate::code::hard_forks,
         );
         {
-            let head = authority.head().unwrap().clone();
-            let bootstrap = store.blocks(&head, 0..=4092, None).unwrap();
+            let bootstrap = store.read_view();
             assert_eq!(crate::support::close(&store).unwrap(), Some(4092..=4092));
-            assert!(
-                bootstrap.bodies(bootstrap.blocks(), &mut crate::admission()).unwrap().is_empty()
-            );
+            assert!(bootstrap.bodies(1..=4092).unwrap().is_empty());
         }
         for point in 1..4 {
             crate::code::advance_body(
@@ -233,11 +230,8 @@ fn captured_bodies_preserve_bytes_and_availability() {
             .collect();
         {
             let head = authority.head().unwrap().clone();
-            let captured = store.blocks(&head, 0..=4095, None).unwrap();
-            assert_eq!(
-                captured.bodies(captured.blocks(), &mut crate::admission()).unwrap(),
-                expected
-            );
+            let captured = store.read_view();
+            assert_eq!(captured.bodies(1..=4095).unwrap(), expected);
             assert_eq!(crate::support::close(&store).unwrap(), Some(4094..=4095));
             crate::code::advance_body(
                 &store,
@@ -248,29 +242,13 @@ fn captured_bodies_preserve_bytes_and_availability() {
                 &bodies[4].1,
             );
             for _ in 0..2 {
-                assert_eq!(
-                    captured.bodies(captured.blocks(), &mut crate::admission()).unwrap(),
-                    expected
-                );
+                assert_eq!(captured.bodies(1..=4095).unwrap(), expected);
             }
             let closed = store.blocks(&head, 0..=4095, None).unwrap();
-            assert_eq!(closed.bodies(closed.blocks(), &mut crate::admission()).unwrap(), kept);
-            assert_eq!(
-                store
-                    .blocks(&head, 4094..=4094, None)
-                    .unwrap()
-                    .bodies(4094..=4094, &mut crate::admission())
-                    .unwrap(),
-                BTreeMap::from([(4094, Vec::new())])
-            );
-            assert!(
-                store
-                    .blocks(&head, 0..=4092, None)
-                    .unwrap()
-                    .bodies(0..=4092, &mut crate::admission())
-                    .unwrap()
-                    .is_empty()
-            );
+            let view = store.read_view();
+            assert_eq!(view.bodies(0..=4095).unwrap(), kept);
+            assert_eq!(view.bodies(4094..=4094).unwrap(), BTreeMap::from([(4094, Vec::new())]));
+            assert!(view.bodies(0..=4092).unwrap().is_empty());
             let file = store
                 .pin(&Kind::Storage(file::Storage::Changes(Entry::Extrinsics)), 4093)
                 .unwrap()
@@ -288,11 +266,11 @@ fn captured_bodies_preserve_bytes_and_availability() {
             )
             .unwrap();
             store.uncheck_test(&file);
-            let refused = closed.bodies(closed.blocks(), &mut crate::admission()).unwrap_err();
+            let refused = view.bodies(0..=4095).unwrap_err();
             assert_eq!(refused.kind(), ErrorKind::Damaged);
             std::os::unix::fs::FileExt::write_all_at(&damaged, &original[footer..], footer as u64)
                 .unwrap();
-            assert_eq!(closed.bodies(closed.blocks(), &mut crate::admission()).unwrap(), kept);
+            assert_eq!(view.bodies(0..=4095).unwrap(), kept);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "the test owns the threads that read one captured value concurrently."
@@ -301,10 +279,7 @@ fn captured_bodies_preserve_bytes_and_availability() {
                 for _ in 0..4 {
                     let _ = scope.spawn(|| {
                         for _ in 0..4 {
-                            assert_eq!(
-                                closed.bodies(closed.blocks(), &mut crate::admission()).unwrap(),
-                                kept
-                            );
+                            assert_eq!(view.bodies(0..=4095).unwrap(), kept);
                             assert_eq!(rows(&closed).len(), 5);
                         }
                     });
@@ -314,25 +289,17 @@ fn captured_bodies_preserve_bytes_and_availability() {
         }
         drop(store);
         let store = crate::code::open(directory.path(), &document, None);
-        let head = authority.head().unwrap().clone();
-        let captured = store.blocks(&head, 0..=4095, None).unwrap();
+        let captured = store.read_view();
         let file = store
             .pin(&Kind::Storage(file::Storage::Changes(Entry::Extrinsics)), 4093)
             .unwrap()
             .file();
         let _ = store.prune().unwrap();
         assert!(directory.path().join(file.name()).exists());
-        assert_eq!(captured.bodies(captured.blocks(), &mut crate::admission()).unwrap(), kept);
+        assert_eq!(captured.bodies(0..=4095).unwrap(), kept);
         drop(captured);
         let _ = store.prune().unwrap();
         assert!(directory.path().join(file.name()).exists());
-        assert_eq!(
-            store
-                .blocks(&head, 0..=4095, None)
-                .unwrap()
-                .bodies(0..=4095, &mut crate::admission())
-                .unwrap(),
-            kept
-        );
+        assert_eq!(store.read_view().bodies(0..=4095).unwrap(), kept);
     }
 }

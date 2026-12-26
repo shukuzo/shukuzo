@@ -688,29 +688,6 @@ pub(crate) fn transitions(
     held.is_some_and(|range| range.contains(&parent) && range.contains(blocks.end()))
 }
 
-/// The native body's availability from the captured file records and open table.
-pub(crate) fn bodies(
-    table: &redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
-    catalogue: &crate::store::Catalogue,
-    head: u32,
-    blocks: RangeInclusive<u32>,
-    budget: Option<&Arc<Budget>>,
-) -> Result<Rows, StoreError> {
-    nonempty(&blocks)?;
-    let requested = BTreeSet::from([Entry::Extrinsics]);
-    let mut rows = Rows::try_new(budget)?;
-    rows.push(
-        *blocks.start(),
-        BTreeSet::new(),
-        BTreeSet::new(),
-        crate::import::charge(budget, 0)?,
-        crate::import::charge(budget, 0)?,
-    )?;
-    let closed = filed_bodies(catalogue, &blocks);
-    native_bodies(&mut rows, table, head, closed, &blocks, &requested)?;
-    Ok(rows)
-}
-
 fn filed_bodies<'map>(
     catalogue: &'map crate::store::Catalogue,
     blocks: &RangeInclusive<u32>,

@@ -11,10 +11,14 @@ use sp_core::H256;
 use sp_runtime::generic::BlockId;
 
 use crate::finality::{self, Finalized};
+use crate::state::kept::Bodies;
 use crate::store::{self, Clock, Committed, Hold, Store};
 use crate::{StoreError, availability, import};
 
 type Outer = Option<Stored>;
+
+/// The lengths and bytes of extrinsics, and the bytes reading them took from files.
+type Extrinsics = (Vec<Option<u32>>, Vec<u8>, u64);
 
 /// A finalized block and its state root, resolved once for every state opened there.
 #[derive(Debug, Clone, Copy)]
@@ -683,6 +687,52 @@ impl ReadView {
             import::history::point::moved_rows(core, published, entry, block, admit)?;
         let count = stored.checked_add_signed(moved).ok_or(StoreError::RecordMismatch)?;
         Ok((Some(count), reads))
+    }
+
+    /// The lengths and the bytes of the extrinsics at `posted`, each a block and a position in it,
+    /// through the block whose extrinsics reach `max_bytes`, with the bytes read from files. A
+    /// position past its block's end has no length. Keep `charge` with the result.
+    pub fn extrinsics(
+        &self,
+        posted: &[(u32, u32)],
+        max_bytes: usize,
+        charge: &mut Charge,
+    ) -> Result<Extrinsics, StoreError> {
+        let head = self.head().ok_or(StoreError::MissingHead)?.0;
+        let floor = self.published.published.first_body(self.store.pruning(), self.pin_floor);
+        let mut lengths = Vec::new();
+        let mut values = Vec::new();
+        charge.reserve(&mut lengths, posted.len())?;
+        let mut bodies = Bodies::new(self.store.chain(), &self.published, charge.split(0));
+        for group in posted.chunk_by(|(left, _), (right, _)| left == right) {
+            if values.len() >= max_bytes {
+                break;
+            }
+            import::check(charge)?;
+            let block = group.first().expect("a chunk holds a position").0;
+            if !(floor..=head).contains(&block) {
+                return Err(StoreError::MissingHistory { block });
+            }
+            let read = bodies.read(block, None, |body, refuse| {
+                let walk = crate::block::extrinsics(body, refuse)?;
+                let mut working = charge.split(0);
+                let mut encoded = Vec::new();
+                working.reserve(&mut encoded, crate::cast::widen_u32_to_usize(walk.left()))?;
+                for extrinsic in walk {
+                    encoded.push(extrinsic?.0);
+                }
+                for (_, position) in group {
+                    let found = encoded.get(crate::cast::widen_u32_to_usize(*position)).copied();
+                    charge.extend(&mut values, found.unwrap_or_default())?;
+                    lengths.push(found.map(|value| {
+                        u32::try_from(value.len()).expect("an extrinsic fits a block")
+                    }));
+                }
+                Ok(())
+            })?;
+            read.ok_or(StoreError::MissingHistory { block })?;
+        }
+        Ok((lengths, values, bodies.requested()))
     }
 
     /// Caps finalized head queries on this view at `head`, matching an earlier statement head

@@ -17,7 +17,7 @@ use crate::store::{Committed, Core, Stored};
 
 pub(crate) mod holding;
 
-pub(crate) use holding::{FiledBody, HistoryAnchor, Holding, MerkleSource};
+pub(crate) use holding::{Bodies, HistoryAnchor, Holding, MerkleSource};
 
 /// The catalogue, tables and selected transition sources one reader captured. A State owns
 /// this value for its lifetime; reads never replace it with a successor publication.

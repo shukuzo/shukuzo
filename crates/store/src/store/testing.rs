@@ -2,7 +2,7 @@
 
 use core::ops::{Bound, RangeInclusive};
 use core::{fmt, slice};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -50,6 +50,34 @@ pub struct RecordEntry<'capture> {
 impl fmt::Debug for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Snapshot").finish_non_exhaustive()
+    }
+}
+
+#[expect(
+    clippy::multiple_inherent_impl,
+    reason = "the methods shared by tests live beside their support types"
+)]
+impl crate::ReadView {
+    /// The extrinsics of every body this view keeps in `blocks`, by block.
+    pub fn bodies(
+        &self,
+        blocks: RangeInclusive<u32>,
+    ) -> Result<BTreeMap<u32, Vec<Vec<u8>>>, StoreError> {
+        let store = self.store();
+        let floor = self.committed().published.first_body(store.pruning(), self.pin_floor());
+        let head = self.head().ok_or(StoreError::MissingHead)?.0;
+        let charge = Charge::default();
+        let mut bodies = crate::state::kept::Bodies::new(store.chain(), self.committed(), charge);
+        let mut kept = BTreeMap::new();
+        for block in (*blocks.start()).max(floor)..=(*blocks.end()).min(head) {
+            let body = bodies.read(block, None, |body, refuse| {
+                crate::block::extrinsics(body, refuse)?
+                    .map(|extrinsic| extrinsic.map(|(encoded, _)| Vec::from(encoded)))
+                    .collect()
+            })?;
+            let _ = body.map(|body| kept.insert(block, body));
+        }
+        Ok(kept)
     }
 }
 
@@ -159,7 +187,7 @@ impl Store {
         self.runtimes.code(&code::history::hash(blob).0, || Ok(blob))
     }
 
-    /// Captures the headers and bodies of `blocks` for one read.
+    /// Captures the headers of `blocks` for one read.
     pub fn blocks(
         self: &Arc<Self>,
         head: &Finalized,
@@ -167,10 +195,7 @@ impl Store {
         query: Option<&Arc<Budget>>,
     ) -> Result<import::Blocks, StoreError> {
         let lease = Hold::Read(self.core.lease(*blocks.start()));
-        let mut captured =
-            import::blocks::capture_view(&self.read_view(), head, blocks, lease, query)?;
-        captured.prepare_bodies()?;
-        Ok(captured)
+        import::blocks::capture_view(&self.read_view(), head, blocks, lease, query)
     }
 
     /// Selects the runtime at this kept header, even after the store advances.

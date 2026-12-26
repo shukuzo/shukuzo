@@ -107,12 +107,12 @@ fn captured_history_preserves_answers_without_holding_the_floor() {
     let head = held.finalized(None).unwrap().unwrap();
     let entry = Entry::Main(Entry::of(b"k").into_owned());
     let entries = BTreeSet::from([entry.clone(), Entry::Extrinsics]);
-    let capture = held
-        .read_view()
+    let view = held.read_view();
+    let capture = view
         .history(&head, &[crate::import::Requested { entries, blocks: old..=old }], None)
         .unwrap();
     assert_eq!(held.core().leased(), None, "a captured reader no longer leases its interval");
-    let expected = old_answers(&capture, &entry, old);
+    let expected = old_answers(&view, &capture, &entry, old);
     assert_eq!(expected.0, vec![2; 40]);
     assert_eq!(expected.1, Vec::<Vec<u8>>::new());
     let per_file = u8::try_from(held.chain().blocks_per_file()).unwrap();
@@ -127,7 +127,7 @@ fn captured_history_preserves_answers_without_holding_the_floor() {
         let held_floor = held.core().published.load().published.first_kept;
         assert_eq!(held_floor, control.core().published.load().published.first_kept);
         assert!(held_floor > old);
-        assert_eq!(old_answers(&capture, &entry, old), expected);
+        assert_eq!(old_answers(&view, &capture, &entry, old), expected);
         let held_pages = pages(&held);
         let control_pages = pages(&control);
         assert_eq!(held_pages.2, control_pages.2, "logical pages at floor {held_floor}");
@@ -145,12 +145,13 @@ fn captured_history_preserves_answers_without_holding_the_floor() {
         );
         from = through;
     }
-    drop(capture);
+    drop((capture, view));
     crate::prune::retired(&held, &held.core().files.write()).unwrap();
     assert_eq!(kept_files(held_dir.path()), kept_files(control_dir.path()));
 }
 
 fn old_answers(
+    view: &crate::ReadView,
     history: &crate::import::History,
     entry: &Entry,
     block: u32,
@@ -164,9 +165,6 @@ fn old_answers(
     );
     let row = row.unwrap().unwrap();
     let value = Vec::from(crate::file::storage(row.payload()).unwrap().unwrap().bytes);
-    let mut bodies = history
-        .blocks()
-        .bodies(block..=block, &mut shukuzo_core::memory::Charge::default())
-        .unwrap();
+    let mut bodies = view.bodies(block..=block).unwrap();
     (value, bodies.remove(&block).expect("the empty body remains present"))
 }
