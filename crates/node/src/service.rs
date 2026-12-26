@@ -244,8 +244,13 @@ pub const STATE_REQUEST_CACHE_BYTES: usize = 1 << 20;
 
 /// Wasmtime compilation and BLS share one Rayon pool to stay within one CPU budget.
 pub fn global_pool(cpus: core::num::NonZero<usize>) -> Result<(), std::io::Error> {
+    let nice = shukuzo_platform::process::thread_nice()?;
     rayon::ThreadPoolBuilder::new()
         .num_threads(cpus.get())
+        // reason: only on Linux does a thread start with the nice value of its starter.
+        .start_handler(move |_| {
+            shukuzo_platform::process::renice_thread(nice).expect("a thread can keep its priority");
+        })
         .build_global()
         // plainstyle-allow(io-error-constructor): a pool enum changes the public result type.
         .map_err(std::io::Error::other)

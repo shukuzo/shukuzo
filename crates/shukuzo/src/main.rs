@@ -899,6 +899,7 @@ fn prepare_granted_serving(
         )
     };
     let runtime = shukuzo_allocator::try_granted(&Mapping::Memory(serving.stack_bytes()), || {
+        service::global_pool(core::num::NonZero::<usize>::MIN)?;
         serving_runtime(&budget)
     })
     .ok_or(ServingError::Allocation)??;
@@ -2702,7 +2703,7 @@ mod tests {
                     let (budget, serving) = crate::serving_runtime_budget(cpus, flight, 1, &config);
                     let width = budget.lanes.fast.get();
                     let rpc = budget.lanes.control.get();
-                    assert!(width + rpc + budget.blocking_threads + 2 <= serving.threads);
+                    assert!(width + rpc + budget.blocking_threads + 3 <= serving.threads);
                     assert!(serving.stack_bytes() <= config.query_memory / 4);
                     if gib >= 4 || cores <= 16 {
                         assert_eq!(width, cores);

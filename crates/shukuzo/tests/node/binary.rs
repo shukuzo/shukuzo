@@ -813,6 +813,58 @@ fn interrupts_fail_and_recover() {
     assert!(node.stop("-INT", wait::STOP).success());
 }
 
+/// The BLS host functions compute on Rayon's global pool, which the serving process starts and
+/// counts with its other threads, so no call has to start it above the memory limit.
+#[test]
+fn a_runtime_call_multiplies_points_in_the_serving_process() {
+    let version =
+        runtime::version("points", 1, 1, &[("Core", 5), ("Metadata", 1), ("GrandpaApi", 3)]);
+    let authority: sp_consensus_grandpa::AuthorityId =
+        sp_core::ed25519::Public::from_raw([1; 32]).into();
+    let mut data = runtime::Segment::default();
+    let functions = data.exports(&[
+        ("Core_version", version.encode()),
+        ("Metadata_metadata", runtime::empty_metadata().encode().encode()),
+        ("GrandpaApi_grandpa_authorities", vec![(authority, 1_u64)].encode()),
+    ]);
+    // Two uncompressed points at infinity and two nonzero scalars.
+    let mut points = [0; 200];
+    points[0] = 2;
+    points[103] = 64;
+    points[199] = 64;
+    let mut scalars = [0; 72];
+    scalars[0] = 2;
+    scalars[8] = 1;
+    scalars[40] = 2;
+    let (points, scalars) = (data.put(&points), data.put(&scalars));
+    let code = data.module(
+        r#"(import "env" "ext_host_calls_bls12_381_msm_g1_version_1"
+            (func $msm (param i64 i64) (result i64)))"#,
+        &format!(
+            r#"{functions} (func (export "Test_msm") (param i32 i32) (result i64)
+                (call $msm (i64.const {points}) (i64.const {scalars})))"#
+        ),
+    );
+    let top = vec![(well_known_keys::CODE.to_vec(), code)];
+    let root = BlakeTwo256::trie_root(top.clone(), sp_storage::StateVersion::V1);
+    let genesis = shukuzo_test_support::history::header(0, H256::zero(), root);
+    let document = spec::document("points", top, &[spec::fork(0, (genesis.hash(), 0))]);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let chain = directory.path().join("chain.json");
+    fs::write(&chain, serde_json::to_vec(&document).unwrap()).unwrap();
+    let base = directory.path().join("store");
+    let arguments = ["--no-prometheus", "--query-memory=1G"];
+    let (node, lines) = node_with(&chain, Some(&base), &arguments, 32);
+    let [address, _] = announced(&lines);
+    let threads =
+        || testing::children(node.id()).into_iter().map(testing::threads).collect::<Vec<_>>();
+    let before = threads();
+    let sum = rpc(&address, "state_call", serde_json::json!(["Test_msm", "0x"]), wait::START);
+    assert!(sum.as_str().unwrap().starts_with("0x00"), "{sum}");
+    assert_eq!(threads(), before);
+    assert!(node.stop("-INT", wait::STOP).success());
+}
+
 /// A chain finalized from genesis whose genesis holds only Subtensor's spec-447 code, a recorded
 /// Finney vector, whose metadata declares its runtime APIs, and its genesis hash.
 static EXECUTING_CHAIN: std::sync::LazyLock<(Vec<u8>, H256)> = std::sync::LazyLock::new(|| {

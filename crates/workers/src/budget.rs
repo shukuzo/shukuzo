@@ -380,9 +380,10 @@ impl Serving {
             Term { name: "caches", bytes: shukuzo_allocator::mapped_bytes(call_memo + read_cache) },
             Term { name: "requests", bytes: shukuzo_allocator::mapped_bytes(LEAST_REQUEST_BYTES) },
         ];
-        // Each unit of width needs a runtime worker, an RPC thread and two blocking threads. Two
-        // auxiliary threads beside them wake remote calls and request memory grants asynchronously.
-        let services = METRICS_THREADS + 2;
+        // Each unit of width needs a runtime worker, an RPC thread and two blocking threads. Three
+        // auxiliary threads beside them wake remote calls, request memory grants asynchronously and
+        // compute the BLS host functions.
+        let services = METRICS_THREADS + 3;
         let stacks = query_memory.saturating_sub(total(&others)).min(query_memory / 4);
         let most = NonZero::new((stacks / THREAD_BYTES).saturating_sub(services) / 4)
             .unwrap_or(NonZero::<usize>::MIN);
