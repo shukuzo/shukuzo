@@ -1184,3 +1184,32 @@ fn background_compiles_run_below_their_caller() {
     let lowered = (nice() + 10).min(shukuzo_platform::process::MAX_NICE);
     assert_eq!(threads.broadcast(|_| nice()), [lowered; 3]);
 }
+
+#[test]
+fn an_advanced_form_compiles_before_those_that_wait() {
+    let executor = Executor::try_new(2, NonZeroU32::MIN, NonZeroU32::MIN, None).unwrap();
+    let (loaded, order) = mpsc::channel();
+    let (release, wait) = mpsc::sync_channel(1);
+    let running = executor
+        .worker_form(&[0; 32], move || {
+            wait.recv_timeout(DEADLINE).unwrap();
+            Ok(Arc::from(tagged(0)))
+        })
+        .unwrap();
+    let forms = [1, 2, 3].map(|tag: u8| {
+        let loaded = loaded.clone();
+        executor
+            .worker_form(&[tag; 32], move || {
+                loaded.send(tag).unwrap();
+                Ok(Arc::from(tagged(u32::from(tag))))
+            })
+            .unwrap()
+    });
+    executor.advance(&forms[2]);
+    release.send(()).unwrap();
+    for form in forms.iter().chain([&running]) {
+        drop(form.wait(None).unwrap());
+    }
+    drop(loaded);
+    assert_eq!(order.iter().next(), Some(3));
+}

@@ -646,6 +646,11 @@ impl Executor {
         self.shared.forms.lock().submit(&self.shared, hash, load)
     }
 
+    /// Compiles `form` before every other form that waits.
+    pub fn advance(&self, form: &PendingForm) {
+        self.shared.forms.lock().advance(form);
+    }
+
     /// Concurrent off-chain calls the executor admits, leaving one instance reserved for on-chain work.
     pub fn offchain_limit(&self) -> usize {
         usize::try_from(self.shared.instances.offchain_limit())

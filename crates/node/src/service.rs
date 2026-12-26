@@ -20,7 +20,7 @@ pub use engines::Engines;
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt as _, StreamExt as _};
 use parking_lot::Mutex;
-use sc_client_api::backend::Backend as _;
+use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use sc_client_api::execution_extensions::ExecutionExtensions;
 use sc_client_api::{BlockchainEvents as _, HeaderBackend as _};
 use sc_consensus::{BasicQueue, ImportQueue as _, LongestChain};
@@ -1690,6 +1690,21 @@ fn publish_chain_snapshot(
     chain_events.publish_current_event(writer, update);
 }
 
+/// Compiles the workers' form of the runtime at `block`, the best one, before older forms that
+/// wait, so that no call there waits for all of it. A state without code runs no calls.
+fn compile_best_form(store: &Store, block: &H256, compiled: &mut Option<[u8; H256::len_bytes()]>) {
+    let Ok(state) = store.state_at(*block, TrieCacheContext::Untrusted) else { return };
+    let Ok(selected) = state.code() else { return };
+    let code = selected.code().hash();
+    if compiled.replace(code) == Some(code) {
+        return;
+    }
+    // A call that needs a form which cannot be compiled reports the reason.
+    if let Ok(form) = store.worker_form(&code) {
+        store.chain().executor().advance(&form);
+    }
+}
+
 fn spawn_shared_page_chain(
     spawn: &dyn SpawnNamed,
     client: &Arc<Client>,
@@ -1703,6 +1718,9 @@ fn spawn_shared_page_chain(
     let mut finality = client.finality_notification_stream();
     let sync_service = Arc::clone(sync_service);
     let mut consensus = consensus.clone();
+    let mut compiled = None;
+    compile_best_form(store, &client.info().best_hash, &mut compiled);
+    let held = Arc::downgrade(store);
     spawn.spawn(
         "shared-page-chain",
         None,
@@ -1725,6 +1743,9 @@ fn spawn_shared_page_chain(
                             },
                         );
                         append_chain_event(event, &consensus, &chain_events, &writer);
+                        if import.is_new_best && let Some(open) = held.upgrade() {
+                            compile_best_form(&open, &import.hash, &mut compiled);
+                        }
                     }
                     finalized = finality.next() => {
                         let Some(finalized) = finalized else { break };

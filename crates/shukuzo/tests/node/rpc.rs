@@ -1848,6 +1848,56 @@ async fn code_without_a_form_is_refused_as_the_sdk_refuses_it() {
     node.shutdown().await;
 }
 
+/// The workers' forms of the runtime a node starts with and of one a new block brings are compiled
+/// before any call asks for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_runtime_is_compiled_before_a_call_asks() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let document = genesis_document();
+    let (config, command) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
+    let cache = service::executor_cache_directory(&config.data_path);
+    let node = configured(config, command, &document);
+    let forms = || -> Vec<String> {
+        let engines = std::fs::read_dir(&cache).unwrap();
+        engines
+            .flat_map(|engine| std::fs::read_dir(engine.unwrap().path()).unwrap())
+            .map(|form| form.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    let compiled = async |code: &[u8]| {
+        let name = format!("{}-d", hex::encode(BlakeTwo256::hash(code)));
+        until(
+            "the form is compiled",
+            forms,
+            |forms| forms.iter().any(|form| form.starts_with(&name)),
+            node.ended.clone(),
+        )
+        .await;
+    };
+    let code = metadata_runtime(2, None, Some(named_metadata("Typed")));
+    compiled(&generated::code()).await;
+    let write = [(well_known_keys::CODE, Some(code.as_slice()))];
+    let (root, transaction) = genesis_state().storage_root(write.into_iter(), StateVersion::V1);
+    let mut params = sc_consensus::BlockImportParams::new(
+        sp_consensus::BlockOrigin::NetworkBroadcast,
+        history::child(&generated::genesis(), root),
+    );
+    params.body = Some(Vec::new());
+    params.state_action = sc_consensus::StateAction::ApplyChanges(
+        sc_consensus::StorageChanges::Changes(sp_state_machine::StorageChanges {
+            main_storage_changes: vec![(well_known_keys::CODE.to_vec(), Some(code.clone()))],
+            transaction,
+            transaction_storage_root: root,
+            ..Default::default()
+        }),
+    );
+    params.fork_choice = Some(sc_consensus::ForkChoiceStrategy::Custom(true));
+    let imported = (*node.client).import_block(params).await.unwrap();
+    assert!(matches!(imported, sc_consensus::ImportResult::Imported(_)), "{imported:?}");
+    compiled(&code).await;
+    node.shutdown().await;
+}
+
 /// Canonical metadata calls keep their exact SDK answers, including missing exports and
 /// arguments rejected by the selected code. Successful raw calls persist without requiring
 /// typed metadata.

@@ -1052,6 +1052,14 @@ impl CallReply<'_> {
         };
         self.frames.reply(outcome.as_ref())
     }
+
+    /// Answers with the file of a runtime's compiled form.
+    fn form(&mut self, op: &wire::StateFormRequest) -> Result<(), FrameError> {
+        match self.services.forms.resolve(&self.services.store, &op.code_hash) {
+            Ok(file) => self.frames.reply_with_fd(Ok::<_, &WireError>(&()), Some(file.as_fd())),
+            Err(error) => self.frames.reply_with_fd(Err::<&(), _>(&error), None),
+        }
+    }
 }
 
 fn dispatch(
@@ -1069,10 +1077,7 @@ fn dispatch(
     let mut reply = CallReply { socket, frames, services, charge, decoded_bytes };
     match request {
         Request::StateCode(op) => reply.gated(op, handle_state_code),
-        Request::StateForm(op) => match services.forms.resolve(&services.store, &op.code_hash) {
-            Ok(file) => reply.frames.reply_with_fd(Ok::<_, &WireError>(&()), Some(file.as_fd())),
-            Err(error) => reply.frames.reply_with_fd(Err::<&(), _>(&error), None),
-        },
+        Request::StateForm(op) => reply.form(&op),
         Request::StateGet(op) => reply.gated(op, |op, store, budget| {
             let keys = core::slice::from_ref(&op.key);
             Ok(state_values(store, &op.block, op.child.as_deref(), keys, budget)?

@@ -276,6 +276,17 @@ pub(crate) struct Forms {
 }
 
 impl Forms {
+    /// Puts `form` before every other form that waits for its compile.
+    pub(crate) fn advance(&self, form: &PendingForm) {
+        let Some(compiler) = &self.compiler else { return };
+        if let Some(jobs) = compiler.queue.jobs.lock().as_mut()
+            && let Some(at) = jobs.iter().position(|job| Arc::ptr_eq(&job.form, &form.0))
+            && let Some(job) = jobs.remove(at)
+        {
+            jobs.push_front(job);
+        }
+    }
+
     pub(crate) fn announce(&mut self, hash: &[u8; HASH_BYTES]) -> bool {
         if let Entry::Vacant(entry) = self.codes.entry(*hash) {
             let _ = entry.insert(None);
