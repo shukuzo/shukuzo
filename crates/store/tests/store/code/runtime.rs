@@ -453,8 +453,8 @@ fn slot_starts_use_the_executing_codes_duration() {
     let clock = store.read_view().clock().unwrap();
     assert_eq!(clock.blocks(), 1..=3);
     let mut times = Vec::new();
-    clock.gather(&[(1, 3), (2, 2), (2, 1)], |time| times.push(time)).unwrap();
-    assert_eq!(times, [6000, 12000, 60000, 12000, 12000, 6000]);
+    clock.gather(&[(1, 1), (2, 3)], |time| times.push(time)).unwrap();
+    assert_eq!(times, [6000, 12000, 60000]);
     assert_eq!(clock.first(clock.blocks(), |time| time > 12000).unwrap(), 3);
     let finalized = authority.advance(&headers[4..], None).unwrap().unwrap();
     assert_matches!(
@@ -511,8 +511,8 @@ fn a_window_starts_with_the_imported_block_unless_it_changed_the_runtime() {
         } else {
             assert_eq!(clock.blocks(), 8..=9);
             let mut times = Vec::new();
-            clock.gather(&[(8, 9), (9, 8), (8, 8)], |time| times.push(time)).unwrap();
-            assert_eq!(times, [48000, 54000, 54000, 48000, 48000]);
+            clock.gather(&[(8, 9)], |time| times.push(time)).unwrap();
+            assert_eq!(times, [48000, 54000]);
         }
     }
 }

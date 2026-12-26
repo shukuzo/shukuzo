@@ -1449,3 +1449,17 @@ async fn filtered_blocks_capture_once_per_file() {
     assert_eq!(session.control().blocks_read(), 5);
     assert_eq!(captures.0.load(core::sync::atomic::Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn each_row_gets_the_time_of_its_block() {
+    let (_scratch, store) = tests::genesis_store_at(1, 9);
+    let session = tests::session(&store).await;
+    let blocks = [Some(3), Some(0), Some(9), Some(3), None, Some(2), Some(9), Some(8)];
+    let times = block::time::gather(session.client(), blocks.len(), blocks.into_iter()).unwrap();
+    let expected =
+        blocks.map(|block| block.filter(|&block| block > 0).map(|at| i64::from(at) * 1000));
+    assert_eq!(
+        times.as_primitive::<TimestampMillisecondType>().iter().collect::<Vec<_>>(),
+        expected
+    );
+}

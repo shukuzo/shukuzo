@@ -25,7 +25,7 @@ pub(crate) const FILE: &str = "block-times-1";
 pub(crate) const CRC: u8 = 16;
 const BYTES: usize = size_of::<u64>();
 const WIDTH: u64 = 8;
-const BATCH: usize = 1024;
+const BATCH: usize = 2048;
 const PAGE: usize = 65536;
 
 fn slot(header: &Header) -> Option<[u8; BYTES]> {
@@ -349,51 +349,72 @@ impl Clock {
         Ok(lower)
     }
 
-    /// Appends the time of each block of `runs`, which reach from their first block to their last
-    /// either way. Genesis has no time.
+    /// Appends the time of each block of `runs`, which ascend and share no block. Genesis has no
+    /// time. Runs of one page share its read.
     pub fn gather<F: FnMut(i64)>(
         &self,
         runs: &[(u32, u32)],
         mut append: F,
     ) -> Result<(), StoreError> {
-        let width = u32::try_from(BATCH).expect("1024 slots fit u32");
-        for &(first, last) in runs {
-            self.require(&(first.min(last)..=first.max(last)))?;
+        let mut after = 0;
+        for (position, &(first, last)) in runs.iter().enumerate() {
+            crate::import::check_batch(&self.charge, position)?;
+            if first <= after || last < first {
+                return Err(StoreError::InvalidRange);
+            }
+            self.require(&(first..=last))?;
+            after = last;
+        }
+        let width = u32::try_from(BATCH).expect("2048 slots fit u32");
+        let mut slots = [[0; BYTES]; BATCH];
+        let mut held = RangeInclusive::new(1, 0);
+        for (at, &(first, last)) in runs.iter().enumerate() {
             let mut next = first;
-            // Bound: each page ends nearer to the last block, which ends the loop.
-            loop {
-                let end =
-                    last.clamp(next.saturating_sub(width - 1), next.saturating_add(width - 1));
-                self.gather_page(next, end, &mut append)?;
-                if end == last {
-                    break;
+            // Bound: each turn ends the run or one of its pages.
+            while next <= last {
+                let page = next / width * width + (width - 1);
+                let end = last.min(page);
+                if !held.contains(&next) || !held.contains(&end) {
+                    let until = runs
+                        .iter()
+                        .skip(at + 1)
+                        .take_while(|(from, _)| (next..=page).contains(from))
+                        .fold(end, |until, &(_, to)| until.max(to.min(page)));
+                    held = next..=until;
+                    self.read_page(&held, &mut slots)?;
                 }
-                next = if first <= last { end + 1 } else { end - 1 };
+                self.append_page(next..=end, *held.start(), &slots, &mut append)?;
+                next = end + 1;
             }
         }
         Ok(())
     }
 
-    fn gather_page<F: FnMut(i64)>(
+    fn read_page(
         &self,
-        first: u32,
-        last: u32,
-        append: &mut F,
+        blocks: &RangeInclusive<u32>,
+        slots: &mut [[u8; BYTES]; BATCH],
     ) -> Result<(), StoreError> {
         crate::import::check(&self.charge)?;
-        let low = first.min(last);
-        let count = usize::try_from(first.abs_diff(last)).expect("at most 1024 slots") + 1;
-        let mut page = [0; BATCH * BYTES];
-        let bytes = page.get_mut(..count * BYTES).expect("the blocks fit one page");
-        self.read(low, bytes)?;
-        let (slots, _) = bytes.as_chunks::<BYTES>();
-        let mut run = self.run(first)?;
-        for at in 0..count {
-            let index = if first <= last { at } else { count - 1 - at };
-            let block = low + u32::try_from(index).expect("at most 1024 slots");
+        let count = usize::try_from(blocks.end() - blocks.start()).expect("at most 2048 slots") + 1;
+        let slots = slots.get_mut(..count).expect("the blocks fit one page");
+        self.read(*blocks.start(), slots.as_flattened_mut())
+    }
+
+    /// Appends the times of `blocks`, where `slots` begin with the one of `low`.
+    fn append_page<F: FnMut(i64)>(
+        &self,
+        blocks: RangeInclusive<u32>,
+        low: u32,
+        slots: &[[u8; BYTES]; BATCH],
+        append: &mut F,
+    ) -> Result<(), StoreError> {
+        let mut run = self.run(*blocks.start())?;
+        for block in blocks {
             if !run.blocks.contains(&block) {
                 run = self.run(block)?;
             }
+            let index = usize::try_from(block - low).expect("at most 2048 slots");
             let slot = *slots.get(index).expect("the page covers its blocks");
             append(start(slot, run.duration(block)?)?);
         }
@@ -461,25 +482,60 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gather_refuses_a_block_past_the_head() {
+    /// Block `n` of `head` has slot `n`.
+    fn clock(head: u32) -> Clock {
         let file = tempfile::tempfile().unwrap();
-        let bytes: Vec<u8> = (1_u64..=10).flat_map(u64::to_le_bytes).collect();
+        let bytes: Vec<u8> = (1..=u64::from(head)).flat_map(u64::to_le_bytes).collect();
         file.write_all_at(&bytes, 0).unwrap();
-        let clock = Clock {
+        Clock {
             file: Arc::new(file),
             imported: None,
             from: 1,
-            head: 10,
+            head,
             runs: Arc::from([Run {
-                blocks: 1..=10,
+                blocks: 1..=head,
                 code: Some((sp_core::H256::zero(), Duration::Declared(6_000))),
             }]),
             charge: Charge::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn gather_refuses_a_block_past_the_head() {
         assert!(matches!(
-            clock.gather(&[(11, 10)], |time| panic!("gathered {time}")),
+            clock(10).gather(&[(1, 2), (10, 11)], |time| panic!("gathered {time}")),
             Err(StoreError::MissingHistory { block: 11 })
         ));
+    }
+
+    #[test]
+    fn gather_refuses_runs_that_do_not_ascend() {
+        for runs in [vec![(0, 1)], vec![(3, 2)], vec![(1, 2), (2, 3)], vec![(4, 5), (1, 1)]] {
+            assert!(matches!(
+                clock(10).gather(&runs, |time| panic!("gathered {time}")),
+                Err(StoreError::InvalidRange)
+            ));
+        }
+    }
+
+    #[test]
+    fn gather_reads_runs_across_pages() {
+        let page = u32::try_from(BATCH).unwrap();
+        let head = 3 * page + 7;
+        let clock = clock(head);
+        for runs in [
+            vec![(1, head)],
+            vec![(1, 1), (3, 5), (9, page - 1), (page, page), (page + 2, head - 1), (head, head)],
+            vec![(5, 5), (page + 5, page + 5), (2 * page - 1, 2 * page), (2 * page + 1, head)],
+        ] {
+            let expected: Vec<_> = runs
+                .iter()
+                .flat_map(|&(first, last)| first..=last)
+                .map(|block| i64::from(block) * 6_000)
+                .collect();
+            let mut times = Vec::new();
+            clock.gather(&runs, |time| times.push(time)).unwrap();
+            assert_eq!(times, expected, "{runs:?}");
+        }
     }
 }

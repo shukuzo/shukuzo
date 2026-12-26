@@ -3,7 +3,7 @@
 use core::ops::{Bound, RangeInclusive};
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, TimestampMillisecondBuilder};
+use arrow::array::{ArrayRef, TimestampMillisecondArray};
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
 use datafusion::common::config::ConfigOptions;
@@ -326,42 +326,30 @@ pub(crate) fn gather<I: Iterator<Item = Option<u32>>>(
 ) -> Result<ArrayRef> {
     // Rows of one block share its time, and blocks that follow each other share a run.
     let mut rows = Vec::with_capacity(count);
-    let mut runs: Vec<(u32, u32)> = Vec::new();
-    let mut previous = 0;
-    for block in blocks {
-        let block = block.unwrap_or(0);
-        rows.push(block);
-        if block == 0 || block == previous {
-            continue;
+    for (row, block) in blocks.enumerate() {
+        if let Some(block) = block
+            && block != 0
+        {
+            rows.push((block, row));
         }
-        previous = block;
+    }
+    rows.sort_unstable();
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &(block, _) in &rows {
         match runs.last_mut() {
-            Some((first, last)) if extends(*first, *last, block) => *last = block,
+            Some((_, last)) if block - *last <= 1 => *last = block,
             Some(_) | None => runs.push((block, block)),
         }
     }
-    let mut times = client.gather(runs).map_err(timestamp)?.into_iter();
-    let mut builder = TimestampMillisecondBuilder::with_capacity(count);
-    let mut held = (0, 0);
-    for block in rows {
-        if block == 0 {
-            builder.append_null();
-            continue;
+    let mut gathered = client.gather(runs).map_err(timestamp)?.into_iter();
+    let mut times = vec![None; count];
+    for same in rows.chunk_by(|(left, _), (right, _)| left == right) {
+        let Some(time) = gathered.next() else { return Err(timestamp(Failure::Malformed)) };
+        for &(_, row) in same {
+            *times.get_mut(row).expect("a row for each block") = Some(time);
         }
-        if block != held.0 {
-            let Some(time) = times.next() else { return Err(timestamp(Failure::Malformed)) };
-            held = (block, time);
-        }
-        builder.append_value(held.1);
     }
-    Ok(Arc::new(builder.finish().with_timezone("UTC")))
-}
-
-/// Whether `block` follows the run from `first` to `last`. A run of one block goes either way.
-fn extends(first: u32, last: u32, block: u32) -> bool {
-    let up = first <= last && last.checked_add(1) == Some(block);
-    let down = first >= last && last.checked_sub(1) == Some(block);
-    up || down
+    Ok(Arc::new(TimestampMillisecondArray::from(times).with_timezone("UTC")))
 }
 
 fn insert<T>(fields: &mut Vec<T>, block: usize, timestamp: T) {
