@@ -58,7 +58,7 @@ const SOCKET_BYTES: usize = 131_072 + 69_632;
 /// Sockets take at most this part of the memory the node leaves, the query memory the others.
 const SOCKET_SHARE: usize = 3;
 
-/// A zygote's image, measured at 10.3 MiB. A new zygote loads while the old one still runs.
+/// A zygote's image, measured at 13.5 MiB. A new zygote loads while the old one still runs.
 const IMAGE_BYTES: usize = 16 << 20;
 
 /// The serving process's heap at rest, measured at 10 MiB, with its slabs and allocator metadata.

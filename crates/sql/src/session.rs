@@ -63,24 +63,23 @@ pub(crate) struct Declared {
     pub catalogs: Arc<dyn CatalogProviderList>,
     pub functions: Arc<Functions>,
     pub versions: Arc<planner::VersionPlanner>,
-    pub schemas: tables::PalletSchemas,
     pub wasm_used: parking_lot::Mutex<bool>,
 }
 
 impl Declared {
     pub(crate) fn load(
-        client: &Client,
+        client: &Arc<Client>,
         versions: &Arc<planner::VersionPlanner>,
+        reading: tables::Reading,
     ) -> Result<Self, DataFusionError> {
         let key = client.open().declaration_key;
-        let tables::Declarations { catalogs, functions, schemas } =
-            tables::declare(DEFAULT_CATALOG, DEFAULT_SCHEMA, client, versions)?;
+        let tables::Declarations { catalogs, functions } =
+            tables::declare(DEFAULT_CATALOG, DEFAULT_SCHEMA, client, versions, reading)?;
         Ok(Self {
             key,
             catalogs: Arc::new(catalogs),
             functions: Arc::new(functions),
             versions: Arc::clone(versions),
-            schemas,
             wasm_used: parking_lot::Mutex::new(false),
         })
     }
@@ -91,11 +90,6 @@ impl Declared {
             ParamValues::List(Vec::new()),
             Relations::Declared,
         )));
-    }
-
-    pub(crate) fn finish_statement(&self) -> bool {
-        self.schemas.clear();
-        core::mem::take(&mut *self.wasm_used.lock())
     }
 }
 

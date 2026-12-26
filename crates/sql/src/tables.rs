@@ -67,14 +67,14 @@ impl fmt::Debug for Statement {
 }
 
 /// A pallet's declared relations: their fields, for declarations and planning alike.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum Catalog {
     Chain,
     Changes,
     Arm(ArmCatalog),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum ArmCatalog {
     Calls,
     Events,
@@ -98,30 +98,22 @@ impl Catalog {
     }
 }
 
+/// When the tables of a declaration snapshot are read.
+#[derive(Clone, Copy)]
+pub(crate) enum Reading {
+    /// Before the workers fork, so that no statement reads them.
+    Ahead,
+    /// Each time a statement names one.
+    Named,
+}
+
+#[derive(Debug)]
 struct PalletSchema {
     versions: Arc<crate::session::planner::VersionPlanner>,
     pallet: Arc<str>,
-    members: Arc<BTreeSet<String>>,
     catalog: Catalog,
-    fields: parking_lot::Mutex<BTreeMap<String, Arc<dyn TableProvider>>>,
-}
-
-/// Tracks every lazily populated [`PalletSchema`] in a declaration snapshot so statements can
-/// clear cached providers before worker reuse.
-pub(crate) struct PalletSchemas(Vec<Arc<PalletSchema>>);
-
-impl PalletSchemas {
-    pub(crate) fn clear(&self) {
-        for schema in &self.0 {
-            schema.fields.lock().clear();
-        }
-    }
-}
-
-impl fmt::Debug for PalletSchema {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PalletSchema").field("pallet", &self.pallet).finish_non_exhaustive()
-    }
+    /// Each declared name, with its table where it was read ahead.
+    members: BTreeMap<String, Option<Arc<dyn TableProvider>>>,
 }
 
 /// The lightweight logical scan placed in the shared catalogue or returned by a table function.
@@ -146,7 +138,7 @@ enum ScanKind {
     Events { upper: Option<u32> },
     Calls { upper: Option<u32> },
     Extrinsics { upper: Option<u32> },
-    Point { source: Option<Point>, constraints: Option<Constraints> },
+    Point { source: Point, constraints: Option<Constraints> },
     Changes { upper: Option<u32> },
     Lookup { function: &'static str, value: ScalarValue, blocks: RangeInclusive<u32> },
 }
@@ -162,9 +154,7 @@ impl fmt::Debug for ScanKind {
                 f.debug_struct("Extrinsics").field("upper", upper).finish()
             }
             Self::Point { source, constraints: _ } => {
-                let block = source.as_ref().and_then(|source| source.block);
-                let cached = source.is_none();
-                f.debug_struct("Point").field("block", &block).field("cached", &cached).finish()
+                f.debug_struct("Point").field("block", &source.block).finish()
             }
             Self::Changes { upper } => f.debug_struct("Changes").field("upper", upper).finish(),
             Self::Lookup { function, value: _, blocks } => f
@@ -308,11 +298,10 @@ fn fixed_schema(client: &Client) -> Result<MemorySchemaProvider> {
     Ok(fixed)
 }
 
-/// Declared catalogues, runtime call bindings, and lazily populated pallet schemas.
+/// Declared catalogues and runtime call bindings.
 pub(crate) struct Declarations {
     pub catalogs: MemoryCatalogProviderList,
     pub functions: call::Functions,
-    pub schemas: PalletSchemas,
 }
 
 /// The declarations through the head: fixed relations and each pallet's entries as live
@@ -320,43 +309,35 @@ pub(crate) struct Declarations {
 pub(crate) fn declare(
     default_catalog: &str,
     default_schema: &str,
-    client: &Client,
+    client: &Arc<Client>,
     versions: &Arc<crate::session::planner::VersionPlanner>,
+    reading: Reading,
 ) -> Result<Declarations> {
-    let fixed = fixed_schema(client)?;
-    let schemas = MemoryCatalogProvider::new();
-    let _ = schemas.register_schema(default_schema, Arc::new(fixed))?;
+    let state = storage::Rows::through(Kind::Storage, client.open().head.number);
+    let ahead = match reading {
+        Reading::Ahead => Some(client),
+        Reading::Named => None,
+    };
+    let chain = MemoryCatalogProvider::new();
+    let _ = chain.register_schema(default_schema, Arc::new(fixed_schema(client)?))?;
     let changes = MemoryCatalogProvider::new();
     let mut functions = call::Functions::default();
-    let mut pallet_schemas = Vec::new();
-    let last = client.open().head.number;
-    let state = storage::Rows::through(Kind::Storage, last);
     let declared =
         client.declared_names(Kind::Storage, state..=state).map_err(error::remote("tables"))?;
     for (pallet, members) in declared {
-        let pallet: Arc<str> = Arc::from(pallet);
-        if pallet.as_ref() == "information_schema" || pallet.as_ref() == default_schema {
+        if pallet == "information_schema" || pallet == default_schema {
             return Err(DataFusionError::Plan(format!(
                 "SQL object {pallet} is declared more than once"
             )));
         }
         functions.declare(call::Function::Entry, &pallet, &members);
-        let members = Arc::new(members);
-        for (catalog, family) in [(&schemas, Catalog::Chain), (&changes, Catalog::Changes)] {
-            let schema = Arc::new(PalletSchema {
-                versions: Arc::clone(versions),
-                pallet: Arc::clone(&pallet),
-                members: Arc::clone(&members),
-                catalog: family,
-                fields: parking_lot::Mutex::default(),
-            });
-            pallet_schemas.push(Arc::clone(&schema));
-            let _ = catalog.register_schema(&pallet, schema)?;
+        for (catalog, family) in [(&chain, Catalog::Chain), (&changes, Catalog::Changes)] {
+            let schema = PalletSchema::new(versions, family, &pallet, &members, ahead);
+            let _ = catalog.register_schema(&pallet, Arc::new(schema))?;
         }
     }
-    functions.methods(client)?;
     let catalogs = MemoryCatalogProviderList::new();
-    let _ = catalogs.register_catalog(String::from(default_catalog), Arc::new(schemas));
+    let _ = catalogs.register_catalog(String::from(default_catalog), Arc::new(chain));
     let _ = catalogs.register_catalog(String::from(Catalog::Changes.name()), Arc::new(changes));
     for (kind, family) in [
         (Kind::Call, Catalog::Arm(ArmCatalog::Calls)),
@@ -369,29 +350,39 @@ pub(crate) fn declare(
             if members.is_empty() {
                 continue;
             }
-            let schema = Arc::new(PalletSchema {
-                versions: Arc::clone(versions),
-                pallet: Arc::from(pallet.as_str()),
-                members: Arc::new(members),
-                catalog: family,
-                fields: parking_lot::Mutex::default(),
-            });
-            pallet_schemas.push(Arc::clone(&schema));
-            let _ = catalog.register_schema(&pallet, schema)?;
+            let schema = PalletSchema::new(versions, family, &pallet, &members, ahead);
+            let _ = catalog.register_schema(&pallet, Arc::new(schema))?;
         }
         let _ = catalogs.register_catalog(String::from(family.name()), Arc::new(catalog));
     }
-    Ok(Declarations { catalogs, functions, schemas: PalletSchemas(pallet_schemas) })
+    // reason: read last, so that a node lost while the tables are read fails the whole load.
+    functions.methods(client)?;
+    Ok(Declarations { catalogs, functions })
 }
 
 impl PalletSchema {
-    fn columns(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
-        if !self.members.contains(name) {
-            return Ok(None);
+    fn new(
+        versions: &Arc<crate::session::planner::VersionPlanner>,
+        catalog: Catalog,
+        pallet: &str,
+        names: &BTreeSet<String>,
+        ahead: Option<&Arc<Client>>,
+    ) -> Self {
+        let mut schema = Self {
+            versions: Arc::clone(versions),
+            pallet: Arc::from(pallet),
+            catalog,
+            members: BTreeMap::new(),
+        };
+        for name in names {
+            // reason: a table that cannot be read refuses the statements that name it, no other.
+            let table = ahead.and_then(|client| schema.read(client, name).ok());
+            let _ = schema.members.insert(name.clone(), table);
         }
-        if let Some(table) = self.fields.lock().get(name) {
-            return Ok(Some(Arc::clone(table)));
-        }
+        schema
+    }
+
+    fn read(&self, client: &Arc<Client>, name: &str) -> Result<Arc<dyn TableProvider>> {
         let pallet = Arc::clone(&self.pallet);
         let entry = match self.catalog {
             Catalog::Chain => TableReference::partial(pallet, name),
@@ -399,44 +390,35 @@ impl PalletSchema {
                 TableReference::full(self.catalog.name(), pallet, name)
             }
         };
-        let Some(statement) = self.versions.statement() else {
-            return Err(error::defect("catalogue has no bound statement"));
-        };
-        let client = &statement.client;
         let (_, [execution, _]) = client.open().declaration_key;
         let head = storage::Rows::first_block(execution.expect("a listed name has a runtime"));
         if let Catalog::Arm(family) = self.catalog {
-            let arm = calls::Arm { name: entry, at: head };
-            let table = arm_table(client, family, &arm, None)?;
-            let table = Arc::clone(self.fields.lock().entry(String::from(name)).or_insert(table));
-            return Ok(Some(table));
+            return arm_table(client, family, &calls::Arm { name: entry, at: head }, None);
         }
         let history = storage::Declared::load(Arc::clone(client), &entry, head)?;
-        let (chain, own) = history.point(&entry, head)?;
-        if matches!(self.catalog, Catalog::Changes) {
-            let fields = storage::shape(&entry, 0..=head, &chain)?.fields();
-            let table: Arc<dyn TableProvider> = Arc::new(CatalogScan::new(
-                ScanKind::Changes { upper: None },
-                block::time::fields(&fields),
-            ));
-            let table = Arc::clone(self.fields.lock().entry(String::from(name)).or_insert(table));
-            return Ok(Some(table));
-        }
-        let aligned = storage::shape(&entry, head..=head, &chain)?;
-        let fields = block::time::fields(&aligned.fields());
-        let constraints = point_constraints(&own);
-        let uncached: Arc<dyn TableProvider> = Arc::new(CatalogScan::new(
-            ScanKind::Point {
-                source: Some(Point { block: None, own, aligned }),
-                constraints: constraints.clone(),
-            },
-            Arc::clone(&fields),
-        ));
-        let cached: Arc<dyn TableProvider> =
-            Arc::new(CatalogScan::new(ScanKind::Point { source: None, constraints }, fields));
-        let _ = self.fields.lock().entry(String::from(name)).or_insert(cached);
-        Ok(Some(uncached))
+        storage_table(&history, &entry, head, None)
     }
+}
+
+/// The table of a storage entry or of its changes, typed at `block`.
+fn storage_table(
+    history: &storage::Declared,
+    name: &TableReference,
+    block: u32,
+    upper: Option<u32>,
+) -> Result<Arc<dyn TableProvider>> {
+    let (chain, own) = history.point(name, block)?;
+    let changes = name.catalog() == Some(Catalog::Changes.name());
+    let blocks = if changes { 0..=block } else { block..=block };
+    let aligned = storage::shape(name, blocks, &chain)?;
+    let fields = block::time::fields(&aligned.fields());
+    let kind = if changes {
+        ScanKind::Changes { upper }
+    } else {
+        let constraints = point_constraints(&own);
+        ScanKind::Point { source: Point { block: upper, own, aligned }, constraints }
+    };
+    Ok(Arc::new(CatalogScan::new(kind, fields)))
 }
 
 fn arm_table(
@@ -460,7 +442,7 @@ fn arm_table(
 
 impl SchemaProvider for PalletSchema {
     fn table_names(&self) -> Vec<String> {
-        self.members.iter().cloned().collect()
+        self.members.keys().cloned().collect()
     }
 
     fn table<'schema: 'async_trait, 'name: 'async_trait, 'async_trait>(
@@ -470,7 +452,16 @@ impl SchemaProvider for PalletSchema {
     where
         Self: 'async_trait,
     {
-        Box::pin(async move { self.columns(name) })
+        Box::pin(async move {
+            let Some(table) = self.members.get(name) else { return Ok(None) };
+            if let Some(table) = table {
+                return Ok(Some(Arc::clone(table)));
+            }
+            let Some(statement) = self.versions.statement() else {
+                return Err(error::defect("catalogue has no bound statement"));
+            };
+            self.read(&statement.client, name).map(Some)
+        })
     }
 
     fn table_type<'schema: 'async_trait, 'name: 'async_trait, 'async_trait>(
@@ -486,7 +477,7 @@ impl SchemaProvider for PalletSchema {
     }
 
     fn table_exist(&self, name: &str) -> bool {
-        self.members.contains(name)
+        self.members.contains_key(name)
     }
 }
 
@@ -515,24 +506,7 @@ impl Statement {
         name: &TableReference,
         block: u32,
     ) -> Result<Arc<dyn TableProvider>> {
-        let (chain, own) = self.storage_declarations(name, block)?.point(name, block)?;
-        if name.catalog() == Some(Catalog::Changes.name()) {
-            let fields = storage::shape(name, 0..=block, &chain)?.fields();
-            return Ok(Arc::new(CatalogScan::new(
-                ScanKind::Changes { upper: Some(block) },
-                block::time::fields(&fields),
-            )));
-        }
-        let aligned = storage::shape(name, block..=block, &chain)?;
-        let fields = block::time::fields(&aligned.fields());
-        let constraints = point_constraints(&own);
-        Ok(Arc::new(CatalogScan::new(
-            ScanKind::Point {
-                source: Some(Point { block: Some(block), own, aligned }),
-                constraints,
-            },
-            fields,
-        )))
+        storage_table(&self.storage_declarations(name, block)?, name, block, Some(block))
     }
 
     pub(crate) fn arm_provider(
@@ -1219,7 +1193,7 @@ fn plan_scan(
             plan_extrinsics_scan(statement, catalog_scan, name, *upper, &filters, projection)
         }
         ScanKind::Point { source, constraints: _ } => {
-            plan_point_scan(statement, &catalog_scan.schema, name, source.as_ref(), &filters)
+            plan_point_scan(statement, &catalog_scan.schema, source, &filters)
         }
         ScanKind::Changes { upper } => {
             plan_changes_scan(statement, &catalog_scan.schema, name, *upper, &filters, projection)
@@ -1386,19 +1360,11 @@ fn plan_extrinsics_scan(
 fn plan_point_scan(
     statement: &Statement,
     schema: &SchemaRef,
-    name: &TableReference,
-    source: Option<&Point>,
+    source: &Point,
     filters: &ScanFilters<'_>,
 ) -> Result<PlannedScan> {
     let last = statement.client.open().head.number;
-    let Point { block, own, aligned } = match source {
-        Some(point) => point.clone(),
-        None => {
-            let (chain, own) = statement.storage_declarations(name, last)?.point(name, last)?;
-            let aligned = storage::shape(name, last..=last, &chain)?;
-            Point { block: None, own, aligned }
-        }
-    };
+    let Point { block, own, aligned } = source.clone();
     let at = block.unwrap_or(last);
     let keys = relation::key_equalities(filters.filters, schema);
     // reason: a key the map cannot hold is refused before the statement runs.

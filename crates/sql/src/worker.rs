@@ -39,6 +39,7 @@ use crate::error::Refusal;
 use crate::session::control::{Cost, StatementControl};
 use crate::session::planner::{ParameterFields, VersionPlanner};
 use crate::session::{self, Declared, Session};
+use crate::tables::Reading;
 use crate::{flight, status};
 
 /// Failure returned when loading a zygote or serving a worker call.
@@ -125,8 +126,7 @@ fn load_with(socket: UnixStream, executor: Worker) -> Result<Loaded, WorkerError
     let mut state = session::template(ss58_format, &control, &versions)?;
     let declared = match client {
         Some(client) => {
-            let declared = Arc::new(Declared::load(&client, &versions)?);
-            drop(client);
+            let declared = Arc::new(Declared::load(&Arc::new(client), &versions, Reading::Ahead)?);
             state.register_catalog_list(Arc::clone(&declared.catalogs));
             Some(declared)
         }
@@ -197,7 +197,10 @@ fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<bool, WorkerError> {
     let outcome = session::control::contained(|| run_task(loaded, &client, task));
     loaded.versions.clear();
     loaded.control.reset();
-    let wasm_attempted = loaded.declared.as_deref().is_some_and(Declared::finish_statement);
+    let wasm_attempted = loaded
+        .declared
+        .as_deref()
+        .is_some_and(|declared| core::mem::take(&mut *declared.wasm_used.lock()));
     let clean_completion = matches!(outcome, Ok(Ok(_)));
     let terminal = match outcome {
         Ok(Ok(terminal)) => terminal,
@@ -234,7 +237,9 @@ fn select_declared(loaded: &Loaded, client: &Arc<Client>) -> Result<Arc<Declared
     {
         return Ok(Arc::clone(existing));
     }
-    Declared::load(client, &loaded.versions).map(Arc::new).map_err(|error| sql_error(&error))
+    Declared::load(client, &loaded.versions, Reading::Named)
+        .map(Arc::new)
+        .map_err(|error| sql_error(&error))
 }
 
 fn open_session(loaded: &Loaded, declared: Arc<Declared>, client: &Arc<Client>) -> Session {
@@ -889,11 +894,16 @@ fn matching(names: Vec<String>, pattern: Option<&str>) -> Result<Vec<String>, St
 pub(crate) mod tests {
     use std::os::unix::net::UnixStream;
 
+    use datafusion::catalog::CatalogProviderList;
     use shukuzo_executor::Worker;
 
     use crate::worker::{Loaded, WorkerError, load_with};
 
     pub(crate) fn load_in_process(socket: UnixStream) -> Result<Loaded, WorkerError> {
         load_with(socket, Worker::in_process()?)
+    }
+
+    pub(crate) fn catalogs(loaded: &Loaded) -> &dyn CatalogProviderList {
+        loaded.declared.as_ref().unwrap().catalogs.as_ref()
     }
 }

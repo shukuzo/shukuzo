@@ -406,14 +406,46 @@ fn invalid_entry(spec: u32, key: Option<u32>) -> Vec<u8> {
     shukuzo_test_support::runtime::metadata_code(spec, 1, native.into())
 }
 
-#[tokio::test]
-async fn point_schema_and_rows_refuse_the_same_unread_declaration() {
+/// A store whose head runtime declares `Ledger.Invalid` with a type its metadata does not hold.
+fn unread_entry() -> (shukuzo_test_utils::directory::Scratch, Arc<shukuzo_store::Store>) {
     let first = invalid_entry(7, None);
     let last = invalid_entry(8, Some(u32::MAX));
     let states = [first, last.clone(), last]
         .map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
-    let (_directory, store, _, _) =
+    let (directory, store, _, _) =
         tests::imported(Vec::from(states), Default::default(), None, &[], false);
+    (directory, store)
+}
+
+/// No statement is bound here, so a table that still has to be read refuses.
+#[tokio::test]
+async fn the_head_tables_a_node_reads_are_held_before_a_statement_names_them() {
+    let (_directory, store) = unread_entry();
+    let loaded = crate::flight::tests::load(
+        &store,
+        crate::boundary::ReadGate::new(core::num::NonZeroUsize::MIN),
+    );
+    let mut refused = Vec::new();
+    for catalog in ["chain", "changes", "calls", "events"] {
+        let pallets = crate::worker::tests::catalogs(&loaded).catalog(catalog).unwrap();
+        let mut held = 0;
+        for pallet in pallets.schema_names() {
+            let tables = pallets.schema(&pallet).unwrap();
+            for name in tables.table_names() {
+                match tables.table(&name).await {
+                    Ok(table) => held += usize::from(table.is_some()),
+                    Err(_) => refused.push(format!("{catalog}.{pallet}.{name}")),
+                }
+            }
+        }
+        assert!(held > 0, "{catalog} holds its tables");
+    }
+    assert_eq!(refused, ["chain.Ledger.Invalid", "changes.Ledger.Invalid"]);
+}
+
+#[tokio::test]
+async fn point_schema_and_rows_refuse_the_same_unread_declaration() {
+    let (_directory, store) = unread_entry();
     let session = tests::session(&store).await;
     let sql = r#"SELECT * FROM "Ledger"."Invalid""#;
     let rows = session.prepare(sql, Vec::new()).await.expect_err("unread point");
@@ -433,6 +465,12 @@ async fn point_schema_and_rows_refuse_the_same_unread_declaration() {
         assert_eq!(crate::error::wording(&error).to_string(), expected);
     }
     assert_eq!(crate::error::wording(&filtered).to_string(), format!("changes.{expected}"));
+    let served = crate::boundary::QueryPayload::Sql {
+        sql: String::from(sql),
+        parameters: Default::default(),
+    };
+    let served = crate::flight::tests::describe_schema(&store, None, served).await.unwrap_err();
+    assert_eq!(served.message(), expected);
 }
 
 #[tokio::test]
@@ -995,6 +1033,10 @@ async fn an_empty_event_scan_keeps_the_versioned_schema_under_an_unread_head() {
     let last = BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::runtimes::legacy_code(2))]);
     let (_directory, store, _, _) =
         tests::imported(vec![first, last.clone(), last], Default::default(), None, &[], false);
+    let sql = String::from("SELECT hash FROM blocks");
+    let served = crate::boundary::QueryPayload::Sql { sql, parameters: Default::default() };
+    let served = crate::flight::tests::describe_schema(&store, None, served).await.unwrap();
+    assert_eq!(served.field(0).data_type(), &DataType::FixedSizeBinary(32));
     let mut session = tests::session(&store).await;
     refusal(
         &session,

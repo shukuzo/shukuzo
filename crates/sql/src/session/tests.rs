@@ -58,7 +58,7 @@ impl Head {
         };
         let control = Arc::new(StatementControl::default());
         let versions = Arc::new(planner::VersionPlanner::default());
-        let declared = Arc::new(Declared::load(&client, &versions)?);
+        let declared = Arc::new(Declared::load(&client, &versions, tables::Reading::Named)?);
         declared.bind_catalog(&client);
         let relation: Arc<dyn RelationPlanner> = Arc::<planner::VersionPlanner>::clone(&versions);
         let mut state = SessionStateBuilder::new_from_existing(self.state.clone())

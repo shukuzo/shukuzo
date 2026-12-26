@@ -23,7 +23,7 @@ use crate::boundary::{
     self, AnswerFrame, FlightWire, Publication, QueryPayload, ReadGate, Task, Terminal,
 };
 use crate::flight::{self, Metrics};
-use crate::worker;
+use crate::worker::{self, Loaded};
 
 mod answers;
 
@@ -35,29 +35,33 @@ pub(crate) fn status(schema: &Schema) -> serde_json::Value {
     serde_json::from_str(&schema.metadata()[crate::status::STATUS]).unwrap()
 }
 
-/// Runs one worker task against `store` over a local socket pair through the real worker protocol.
-pub(crate) async fn run_task(
-    store: &Arc<Store>,
-    at: Option<BlockId<Block>>,
-    task: Task,
-) -> (Vec<FlightData>, Option<Terminal>) {
+/// What a zygote loads from `store` before its workers fork.
+pub(crate) fn load(store: &Arc<Store>, reads: ReadGate) -> Loaded {
     let (decl_node, decl_worker) = UnixStream::pair().unwrap();
     let store_decl = Arc::clone(store);
-    let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
-    let reads_decl = reads.clone();
     let decl_handle = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
         rt.block_on(boundary::serve_declaration(
             decl_node,
             &store_decl,
-            reads_decl,
+            reads,
             rt.handle().clone(),
         ))
         .unwrap();
     });
     let loaded = worker::tests::load_in_process(decl_worker).unwrap();
     decl_handle.join().unwrap();
+    loaded
+}
 
+/// Runs one worker task against `store` over a local socket pair through the real worker protocol.
+pub(crate) async fn run_task(
+    store: &Arc<Store>,
+    at: Option<BlockId<Block>>,
+    task: Task,
+) -> (Vec<FlightData>, Option<Terminal>) {
+    let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
+    let loaded = load(store, reads.clone());
     let (call_node, call_worker) = UnixStream::pair().unwrap();
     let call_node = Arc::new(call_node);
     let forms = boundary::forms_for(store, &call_node, |socket| socket);

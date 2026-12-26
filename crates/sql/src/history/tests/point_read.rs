@@ -1146,7 +1146,7 @@ async fn fixed_binary_accepts_exact_0x_hex_and_refuses_malformed_text() {
         let error = session.prepare(&sql, Vec::new()).await.err().unwrap();
         assert_eq!(
             crate::error::wording(&error).to_string(),
-            format!("{name}.key_0 requires the Blake2_128 digest")
+            "Measure.Digest.key_0 requires the Blake2_128 digest"
         );
     }
     let digest_hex = format!("0x{}", hex::encode(digest));
