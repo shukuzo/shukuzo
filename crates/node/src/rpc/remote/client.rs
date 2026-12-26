@@ -815,6 +815,7 @@ impl RemoteClient {
         head_role: HeadRole,
         tree_route: Option<Arc<sp_blockchain::TreeRoute<Block>>>,
         sync: ImportSync,
+        code_hash: Option<&H256>,
     ) -> Result<(), BoundaryError> {
         let hash = header.hash();
         let number = header.number;
@@ -823,7 +824,7 @@ impl RemoteClient {
                 self.deliver_live_storage(&hash, head_role)?;
                 self.broadcast_shared_head(&hash, &header, head_role);
                 if head_role == HeadRole::NewBest {
-                    self.check_runtime_version_update(&hash)?;
+                    self.check_runtime_version_update(&hash, code_hash)?;
                 }
             }
             ImportSync::MajorSync => {
@@ -983,7 +984,11 @@ impl RemoteClient {
         }
     }
 
-    fn check_runtime_version_update(&self, hash: &H256) -> Result<(), BoundaryError> {
+    fn check_runtime_version_update(
+        &self,
+        hash: &H256,
+        code_hash: Option<&H256>,
+    ) -> Result<(), BoundaryError> {
         {
             let mut feeds = self.feeds.lock();
             if !feeds.runtime_version.has_subscribers() {
@@ -991,7 +996,11 @@ impl RemoteClient {
                 feeds.runtime_version.cached = None;
                 return Ok(());
             }
-            if feeds.runtime_version.cached.as_ref().is_some_and(|entry| entry.block == *hash) {
+            if let Some(cached) = feeds.runtime_version.cached.as_mut()
+                && (cached.block == *hash
+                    || code_hash.is_some_and(|code| code.0 == cached.update.code_hash))
+            {
+                cached.block = *hash;
                 feeds.runtime_version.last_delivered = Some(*hash);
                 return Ok(());
             }
@@ -1106,7 +1115,14 @@ impl RemoteClient {
         };
         let head_role = if import.is_new_best { HeadRole::NewBest } else { HeadRole::Fork };
         let origin = BlockOrigin::from(import.origin);
-        match self.notify_block_import(header, origin, head_role, tree_route, sync) {
+        match self.notify_block_import(
+            header,
+            origin,
+            head_role,
+            tree_route,
+            sync,
+            import.code_hash.as_ref(),
+        ) {
             Ok(()) => {}
             Err(error) if is_block_gone(&error) => return Ok(ChainOutcome::Lagged),
             Err(error) => return Err(error),
@@ -1956,6 +1972,7 @@ mod tests {
                 HeadRole::NewBest,
                 None,
                 ImportSync::Live,
+                Some(&H256([2; 32])),
             )
             .unwrap();
 
@@ -1971,5 +1988,20 @@ mod tests {
         assert_eq!(third_head, second_hash);
         assert_eq!(third_initial.unwrap().code_hash, [2; 32]);
         assert_eq!(state_code_calls.load(Ordering::SeqCst), 2);
+
+        // Only a block that may hold other code is asked for its version.
+        for (number, code, calls) in [(3, Some(H256([2; 32])), 2), (4, None, 3)] {
+            client
+                .notify_block_import(
+                    test_header(number),
+                    BlockOrigin::NetworkBroadcast,
+                    HeadRole::NewBest,
+                    None,
+                    ImportSync::Live,
+                    code.as_ref(),
+                )
+                .unwrap();
+            assert_eq!(state_code_calls.load(Ordering::SeqCst), calls);
+        }
     }
 }

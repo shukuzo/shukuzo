@@ -2258,6 +2258,7 @@ mod tests {
                 origin: WireBlockOrigin::Own,
                 is_new_best: true,
                 is_major_syncing: false,
+                code_hash: None,
             }),
             Some(&shared_page.writer),
             event_meta,

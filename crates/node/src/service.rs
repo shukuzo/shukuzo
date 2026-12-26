@@ -1740,6 +1740,9 @@ fn spawn_shared_page_chain(
                                 origin: crate::boundary::wire::WireBlockOrigin::from(import.origin),
                                 is_new_best: import.is_new_best,
                                 is_major_syncing: sync_service.is_major_syncing(),
+                                code_hash: held
+                                    .upgrade()
+                                    .and_then(|kept| kept.unfinalized_code(&import.hash)),
                             },
                         );
                         append_chain_event(event, &consensus, &chain_events, &writer);

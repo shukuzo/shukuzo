@@ -430,6 +430,7 @@ impl RemoteFixture {
                             origin: crate::boundary::wire::WireBlockOrigin::Own,
                             is_new_best: true,
                             is_major_syncing: false,
+                            code_hash: None,
                         },
                     );
                     let _ = watched_events.append_and_publish_event(

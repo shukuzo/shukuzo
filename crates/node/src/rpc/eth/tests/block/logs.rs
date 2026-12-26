@@ -1093,6 +1093,7 @@ impl EthHarness {
                 HeadRole::NewBest,
                 None,
                 ImportSync::Live,
+                None,
             )
             .unwrap();
         eth_hash

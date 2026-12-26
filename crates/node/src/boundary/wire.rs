@@ -369,6 +369,8 @@ pub struct BlockImportRecord {
     pub is_new_best: bool,
     /// Whether the node was performing major synchronization at import time.
     pub is_major_syncing: bool,
+    /// The hash of the block's `:code`, unless its state was finalized or dropped by then.
+    pub code_hash: Option<H256>,
 }
 
 /// One chain lifecycle event recorded in the node's bounded chain event log.

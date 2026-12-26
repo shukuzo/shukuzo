@@ -3922,6 +3922,31 @@ impl Store {
         ReadView::new(self)
     }
 
+    /// The number of the finalized block `hash`, or none for a block above the finalized head or
+    /// one the store does not know.
+    pub fn finalized_number(&self, hash: &H256) -> Result<Option<u32>, StoreError> {
+        if *hash == self.chain().genesis_hash() {
+            return Ok(Some(0));
+        }
+        if self.tree.read().unfinalized(hash).is_some() {
+            return Ok(None);
+        }
+        self.core.published.load().finalized_number(hash)
+    }
+
+    /// The identity of the code that runs at the unfinalized block `hash`, if the node has its state
+    /// and has loaded the code it holds.
+    pub fn unfinalized_code(&self, hash: &H256) -> Option<H256> {
+        let (number, held) = {
+            let tree = self.tree.read();
+            let block = tree.get(hash)?;
+            (block.header.number, block.state.as_ref()?.0.code?)
+        };
+        let code = self.runtimes.cached(&held.0)?;
+        let selection = code::Selection::new(self.chain(), &self.runtimes, number, code);
+        Some(H256(selection.code().hash()))
+    }
+
     /// Streams one bounded page of the top-level storage mutations applied by `hash`, in key order
     /// from the first one after `after`, to `receive(key, value)`, charging allocations against
     /// `charge` and releasing every store view and lease before returning.

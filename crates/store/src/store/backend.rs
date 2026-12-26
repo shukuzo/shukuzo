@@ -3685,6 +3685,8 @@ pub(crate) mod tests {
         let pending =
             Backend::state_at(&*store, second.hash(), TrieCacheContext::Untrusted).unwrap();
         check(&pending, &second, Some(from), substituted);
+        assert_eq!(store.unfinalized_code(&first.hash()), Some(H256(original)));
+        assert_eq!(store.unfinalized_code(&second.hash()), Some(H256(substituted)));
         finalize(&store, &[&first], signed.justify(&first), Vec::new()).unwrap();
         let held = Backend::state_at(&*store, first.hash(), TrieCacheContext::Untrusted).unwrap();
         check(&held, &first, None, original);

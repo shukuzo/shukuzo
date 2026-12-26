@@ -905,6 +905,7 @@ mod tests {
                     head_role,
                     None,
                     ImportSync::Live,
+                    None,
                 )
                 .unwrap();
         }
@@ -1515,6 +1516,7 @@ mod tests {
                 HeadRole::NewBest,
                 None,
                 ImportSync::MajorSync,
+                None,
             )
             .unwrap();
 

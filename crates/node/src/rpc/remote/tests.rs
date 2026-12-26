@@ -727,6 +727,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
             HeadRole::NewBest,
             None,
             ImportSync::MajorSync,
+            None,
         )
         .unwrap();
     assert_eq!(block_changes_pages.load(Ordering::SeqCst), 0);
@@ -742,6 +743,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
             HeadRole::Fork,
             None,
             ImportSync::Live,
+            None,
         )
         .unwrap();
     assert_eq!(block_changes_pages.load(Ordering::SeqCst), 2);
@@ -756,6 +758,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
             HeadRole::NewBest,
             None,
             ImportSync::Live,
+            None,
         )
         .unwrap();
     assert_eq!(block_changes_pages.load(Ordering::SeqCst), 4);
@@ -1204,6 +1207,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
                                 origin: WireBlockOrigin::NetworkBroadcast,
                                 is_new_best: true,
                                 is_major_syncing: false,
+                                code_hash: None,
                             }),
                         },
                         ChainEventRecord {
@@ -1215,6 +1219,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
                                 origin: WireBlockOrigin::NetworkBroadcast,
                                 is_new_best: true,
                                 is_major_syncing: false,
+                                code_hash: None,
                             }),
                         },
                         ChainEventRecord {
@@ -1240,6 +1245,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
                             origin: WireBlockOrigin::NetworkBroadcast,
                             is_new_best: true,
                             is_major_syncing: false,
+                            code_hash: None,
                         }),
                     }],
                     has_more: false,
