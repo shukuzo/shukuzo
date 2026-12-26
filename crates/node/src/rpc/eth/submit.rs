@@ -8,7 +8,6 @@ use parity_scale_codec::Encode;
 use sc_transaction_pool_api::error::{Error, IntoPoolError};
 use sc_transaction_pool_api::{InPoolTransaction as _, TransactionPool as _};
 use serde::Deserialize;
-use serde_json::Value;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
 use sp_runtime::OpaqueExtrinsic;
@@ -51,7 +50,7 @@ pub(crate) fn module(
     let _ = module.register_async_method("eth_pendingTransactions", async |_, context, ext| {
         let (calls, pool) = context.as_ref();
         let filtered = transactions(calls, pool, &ext).await?;
-        filtered.into_iter().map(transaction::pending).collect::<Result<Vec<Value>, RpcError>>()
+        filtered.iter().map(transaction::pending).collect::<Result<Vec<_>, RpcError>>()
     })?;
     let _ = module.register_async_method(
         "eth_getTransactionByHash",
@@ -65,7 +64,7 @@ pub(crate) fn module(
             }
             let pending = transactions(calls, pool, &ext).await?;
             pending
-                .into_iter()
+                .iter()
                 .find(|candidate| candidate.hash() == named.hash)
                 .map(transaction::pending)
                 .transpose()

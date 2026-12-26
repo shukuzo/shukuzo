@@ -1,19 +1,20 @@
 use ethereum::{BlockV3, EnvelopedEncodable as _};
 use jsonrpsee::Extensions;
 use rlp::Encodable;
-use serde_json::{Map, Value, json};
+use serde::Serialize;
+use serde_json::value::RawValue;
 use shukuzo_core::block::Header;
 use shukuzo_core::block::ethereum::Log;
 use shukuzo_store::ethereum::{Lookup, Scope, Target};
 use sp_blockchain::HeaderBackend as _;
-use sp_core::{Bytes, H256, U256};
+use sp_core::{Bytes, H160, H256, U256};
 
 use crate::boundary::wire::EthLookupRequest;
 use crate::rpc::eth::block::format::Transactions;
 use crate::rpc::eth::transaction::{Status, Transacted};
 use crate::rpc::eth::wire::BlockNumberOrHash;
 use crate::rpc::eth::{EthError, stored};
-use crate::rpc::{RpcError, RuntimeCalls};
+use crate::rpc::{Hex, RpcError, RuntimeCalls};
 
 pub(crate) mod format;
 pub(crate) mod methods;
@@ -232,45 +233,66 @@ pub(crate) async fn header(
     calls: &RuntimeCalls,
     extensions: &Extensions,
     native: &H256,
-) -> Result<Value, RpcError> {
+) -> Result<Box<RawValue>, RpcError> {
     let calls = calls.clone();
     let target = *native;
     crate::rpc::concurrency::read(extensions, move || {
         let header = header_at(&calls, &target)?
             .ok_or(EthError::Internal("Ethereum block is unavailable"))?;
         let encoded = rlp::encode(&header);
-        Ok(Value::Object(header_json(
-            &header,
-            &H256::from(sp_core::keccak_256(&encoded)),
-            encoded.len(),
-        )))
+        let hash = H256::from(sp_core::keccak_256(&encoded));
+        serde_json::value::to_raw_value(&HeaderRow::new(&header, Some(&hash), encoded.len()))
+            .map_err(RpcError::Encode)
     })
     .await
 }
 
-fn header_json(header: &ethereum::Header, hash: &H256, size: usize) -> Map<String, Value> {
-    Map::from_iter([
-        (String::from("hash"), json!(hash)),
-        (String::from("parentHash"), json!(header.parent_hash)),
-        (String::from("sha3Uncles"), json!(header.ommers_hash)),
-        (String::from("author"), json!(header.beneficiary)),
-        (String::from("miner"), json!(header.beneficiary)),
-        (String::from("stateRoot"), json!(header.state_root)),
-        (String::from("transactionsRoot"), json!(header.transactions_root)),
-        (String::from("receiptsRoot"), json!(header.receipts_root)),
-        (String::from("number"), json!(header.number)),
-        (String::from("gasUsed"), json!(header.gas_used)),
-        (String::from("gasLimit"), json!(header.gas_limit)),
-        (
-            String::from("extraData"),
-            Value::String(sp_core::bytes::to_hex(&header.extra_data, false)),
-        ),
-        (String::from("logsBloom"), json!(header.logs_bloom)),
-        (String::from("timestamp"), json!(U256::from(header.timestamp / 1000))),
-        (String::from("difficulty"), json!(header.difficulty)),
-        (String::from("nonce"), json!(header.nonce)),
-        (String::from("size"), json!(U256::from(size))),
-    ])
+/// The header fields of a block answer. A pending block has no hash, miner or nonce yet.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HeaderRow<'block> {
+    hash: Option<&'block H256>,
+    parent_hash: &'block H256,
+    #[serde(rename = "sha3Uncles")]
+    uncles_hash: &'block H256,
+    author: &'block H160,
+    miner: Option<&'block H160>,
+    state_root: &'block H256,
+    transactions_root: &'block H256,
+    receipts_root: &'block H256,
+    number: &'block U256,
+    gas_used: &'block U256,
+    gas_limit: &'block U256,
+    extra_data: Hex<&'block [u8]>,
+    logs_bloom: Hex<&'block [u8]>,
+    timestamp: U256,
+    difficulty: &'block U256,
+    nonce: Option<Hex<&'block [u8]>>,
+    size: U256,
+}
+
+impl<'block> HeaderRow<'block> {
+    fn new(header: &'block ethereum::Header, hash: Option<&'block H256>, size: usize) -> Self {
+        Self {
+            hash,
+            parent_hash: &header.parent_hash,
+            uncles_hash: &header.ommers_hash,
+            author: &header.beneficiary,
+            miner: hash.map(|_| &header.beneficiary),
+            state_root: &header.state_root,
+            transactions_root: &header.transactions_root,
+            receipts_root: &header.receipts_root,
+            number: &header.number,
+            gas_used: &header.gas_used,
+            gas_limit: &header.gas_limit,
+            extra_data: Hex(&header.extra_data),
+            logs_bloom: Hex(&header.logs_bloom.0),
+            timestamp: U256::from(header.timestamp / 1000),
+            difficulty: &header.difficulty,
+            nonce: hash.map(|_| Hex(header.nonce.0.as_slice())),
+            size: U256::from(size),
+        }
+    }
 }
 
 /// The selected native identity. Only an absent height or conclusive hash miss returns none.

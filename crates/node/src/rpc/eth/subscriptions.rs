@@ -768,12 +768,7 @@ impl Subscriptions {
             .load_or_spawn(block, subscription, || {
                 let calls = self.calls.clone();
                 let neutral = neutral_extensions(calls.memo.serving());
-                async move {
-                    let value = block::header(&calls, &neutral, &block).await?;
-                    serde_json::value::to_raw_value(&value)
-                        .map(cost_raw_value)
-                        .map_err(RpcError::Encode)
-                }
+                async move { block::header(&calls, &neutral, &block).await.map(cost_raw_value) }
             })
             .await
     }

@@ -315,7 +315,8 @@ fn pending_recovers_each_signed_envelope_and_has_no_inclusion_coordinates() {
             }
         };
         let hash = transaction.hash();
-        let answer = crate::rpc::eth::transaction::pending(transaction).unwrap();
+        let answer = crate::rpc::eth::transaction::pending(&transaction).unwrap();
+        let answer: Value = serde_json::from_str(answer.get()).unwrap();
         assert_eq!(answer["from"], signer);
         assert_eq!(answer["hash"], json!(hash));
         assert_eq!(answer["gasPrice"], json!(price));

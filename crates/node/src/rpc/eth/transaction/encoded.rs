@@ -1,11 +1,12 @@
 //! JSON fields carried by the signed envelope, shared by pending and included transactions.
 use ethereum::eip2930::TransactionSignature;
 use ethereum::{AccessList, AuthorizationList, TransactionAction, TransactionV3};
-use serde_json::{Map, Value, json};
+use serde::Serialize;
+use serde_json::value::RawValue;
 use sp_core::{H160, H256, U256};
 
-use crate::rpc::RpcError;
 use crate::rpc::eth::EthError;
+use crate::rpc::{Hex, RpcError};
 
 const SIGNATURE_LENGTH: usize = 65;
 
@@ -15,7 +16,7 @@ struct Terms<'envelope> {
     nonce: U256,
     gas: U256,
     value: U256,
-    input: &'envelope [u8],
+    input: Hex<&'envelope [u8]>,
     chain: Option<u64>,
 }
 
@@ -26,72 +27,109 @@ pub(crate) struct Inclusion {
     pub created: Option<H160>,
 }
 
-/// The terms and inclusion fields of a transaction whose sender and price are known.
-/// Standalone pool transactions have no block coordinates or contract creation address.
-pub(crate) fn fields(
-    transaction: &TransactionV3,
+/// A transaction in an answer. One from the pool has no block coordinates and no contract
+/// creation address.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Row<'envelope> {
+    #[serde(rename = "type")]
+    kind: U256,
+    hash: H256,
+    block_hash: Option<H256>,
+    block_number: Option<U256>,
+    transaction_index: Option<U256>,
+    creates: Option<H160>,
+    to: Option<H160>,
+    nonce: U256,
+    value: U256,
+    gas: U256,
+    gas_price: U256,
+    input: Hex<&'envelope [u8]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chain_id: Option<U256>,
+    #[serde(flatten)]
+    signed: Signed<'envelope>,
+    from: H160,
+}
+
+/// The signature, and the terms only typed envelopes carry.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Signed<'envelope> {
+    #[serde(rename = "v")]
+    recovery: U256,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    y_parity: Option<U256>,
+    #[serde(rename = "r")]
+    first: U256,
+    #[serde(rename = "s")]
+    second: U256,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_list: Option<&'envelope AccessList>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_fee_per_gas: Option<U256>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_priority_fee_per_gas: Option<U256>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authorization_list: Option<&'envelope AuthorizationList>,
+}
+
+/// The row of a transaction whose sender and price are known.
+pub(crate) fn row<'envelope>(
+    transaction: &'envelope TransactionV3,
     hash: &H256,
     included: Option<Inclusion>,
     price: &U256,
-) -> Map<String, Value> {
+    from: &H160,
+) -> Row<'envelope> {
     let Terms { kind, action, nonce, gas, value, input, chain } = terms(transaction);
-    let destination = match action {
+    let to = match action {
         TransactionAction::Call(to) => Some(to),
         TransactionAction::Create => None,
     };
-    let mut fields = Map::from_iter([
-        (String::from("type"), json!(U256::from(kind))),
-        (String::from("hash"), json!(hash)),
-        (String::from("blockHash"), json!(included.as_ref().map(|at| at.block))),
-        (String::from("blockNumber"), json!(included.as_ref().map(|at| at.number))),
-        (
-            String::from("transactionIndex"),
-            json!(included.as_ref().map(|at| U256::from(at.position))),
-        ),
-        (String::from("creates"), json!(included.and_then(|at| at.created))),
-        (String::from("to"), json!(destination)),
-        (String::from("nonce"), json!(nonce)),
-        (String::from("value"), json!(value)),
-        (String::from("gas"), json!(gas)),
-        (String::from("gasPrice"), json!(price)),
-        (String::from("input"), Value::String(sp_core::bytes::to_hex(input, false))),
-    ]);
-    if let Some(chain) = chain {
-        drop(fields.insert(String::from("chainId"), json!(U256::from(chain))));
-    }
-    match transaction {
-        TransactionV3::Legacy(envelope) => {
-            fields.extend([
-                (String::from("v"), json!(U256::from(envelope.signature.v()))),
-                (
-                    String::from("r"),
-                    json!(U256::from_big_endian(envelope.signature.r().as_bytes())),
-                ),
-                (
-                    String::from("s"),
-                    json!(U256::from_big_endian(envelope.signature.s().as_bytes())),
-                ),
-            ]);
+    let signed = match transaction {
+        TransactionV3::Legacy(envelope) => Signed {
+            recovery: U256::from(envelope.signature.v()),
+            y_parity: None,
+            first: U256::from_big_endian(envelope.signature.r().as_bytes()),
+            second: U256::from_big_endian(envelope.signature.s().as_bytes()),
+            access_list: None,
+            max_fee_per_gas: None,
+            max_priority_fee_per_gas: None,
+            authorization_list: None,
+        },
+        TransactionV3::EIP2930(envelope) => typed(&envelope.signature, &envelope.access_list),
+        TransactionV3::EIP1559(envelope) => {
+            let mut signed = typed(&envelope.signature, &envelope.access_list);
+            signed.max_fee_per_gas = Some(envelope.max_fee_per_gas);
+            signed.max_priority_fee_per_gas = Some(envelope.max_priority_fee_per_gas);
+            signed
         }
-        TransactionV3::EIP2930(envelope) => {
-            typed(&mut fields, &envelope.signature, &envelope.access_list, None, None)
+        TransactionV3::EIP7702(envelope) => {
+            let mut signed = typed(&envelope.signature, &envelope.access_list);
+            signed.max_fee_per_gas = Some(envelope.max_fee_per_gas);
+            signed.max_priority_fee_per_gas = Some(envelope.max_priority_fee_per_gas);
+            signed.authorization_list = Some(&envelope.authorization_list);
+            signed
         }
-        TransactionV3::EIP1559(envelope) => typed(
-            &mut fields,
-            &envelope.signature,
-            &envelope.access_list,
-            Some((&envelope.max_fee_per_gas, &envelope.max_priority_fee_per_gas)),
-            None,
-        ),
-        TransactionV3::EIP7702(envelope) => typed(
-            &mut fields,
-            &envelope.signature,
-            &envelope.access_list,
-            Some((&envelope.max_fee_per_gas, &envelope.max_priority_fee_per_gas)),
-            Some(&envelope.authorization_list),
-        ),
+    };
+    Row {
+        kind: U256::from(kind),
+        hash: *hash,
+        block_hash: included.as_ref().map(|at| at.block),
+        block_number: included.as_ref().map(|at| at.number),
+        transaction_index: included.as_ref().map(|at| U256::from(at.position)),
+        creates: included.and_then(|at| at.created),
+        to,
+        nonce,
+        value,
+        gas,
+        gas_price: *price,
+        input,
+        chain_id: chain.map(U256::from),
+        signed,
+        from: *from,
     }
-    fields
 }
 
 fn terms(transaction: &TransactionV3) -> Terms<'_> {
@@ -102,7 +140,7 @@ fn terms(transaction: &TransactionV3) -> Terms<'_> {
             nonce: envelope.nonce,
             gas: envelope.gas_limit,
             value: envelope.value,
-            input: &envelope.input,
+            input: Hex(&envelope.input),
             chain: envelope.signature.chain_id(),
         },
         TransactionV3::EIP2930(envelope) => Terms {
@@ -111,7 +149,7 @@ fn terms(transaction: &TransactionV3) -> Terms<'_> {
             nonce: envelope.nonce,
             gas: envelope.gas_limit,
             value: envelope.value,
-            input: &envelope.input,
+            input: Hex(&envelope.input),
             chain: Some(envelope.chain_id),
         },
         TransactionV3::EIP1559(envelope) => Terms {
@@ -120,7 +158,7 @@ fn terms(transaction: &TransactionV3) -> Terms<'_> {
             nonce: envelope.nonce,
             gas: envelope.gas_limit,
             value: envelope.value,
-            input: &envelope.input,
+            input: Hex(&envelope.input),
             chain: Some(envelope.chain_id),
         },
         TransactionV3::EIP7702(envelope) => Terms {
@@ -129,42 +167,32 @@ fn terms(transaction: &TransactionV3) -> Terms<'_> {
             nonce: envelope.nonce,
             gas: envelope.gas_limit,
             value: envelope.value,
-            input: &envelope.data,
+            input: Hex(&envelope.data),
             chain: Some(envelope.chain_id),
         },
     }
 }
 
-fn typed(
-    answer: &mut Map<String, Value>,
+fn typed<'envelope>(
     sig: &TransactionSignature,
-    access: &AccessList,
-    fees: Option<(&U256, &U256)>,
-    authorizations: Option<&AuthorizationList>,
-) {
+    access: &'envelope AccessList,
+) -> Signed<'envelope> {
     let parity = U256::from(u8::from(sig.odd_y_parity()));
-    answer.extend([
-        (String::from("v"), json!(parity)),
-        (String::from("yParity"), json!(parity)),
-        (String::from("r"), json!(U256::from_big_endian(sig.r().as_bytes()))),
-        (String::from("s"), json!(U256::from_big_endian(sig.s().as_bytes()))),
-        (String::from("accessList"), json!(access)),
-    ]);
-    if let Some((cap, tip)) = fees {
-        answer.extend([
-            (String::from("maxFeePerGas"), json!(cap)),
-            (String::from("maxPriorityFeePerGas"), json!(tip)),
-        ]);
-    }
-    if let Some(list) = authorizations {
-        drop(answer.insert(String::from("authorizationList"), json!(list)));
+    Signed {
+        recovery: parity,
+        y_parity: Some(parity),
+        first: U256::from_big_endian(sig.r().as_bytes()),
+        second: U256::from_big_endian(sig.s().as_bytes()),
+        access_list: Some(access),
+        max_fee_per_gas: None,
+        max_priority_fee_per_gas: None,
+        authorization_list: None,
     }
 }
 
-/// The recovered sender and pending gas bid. Taking the transaction consumes its payload in
-/// the signing message without copying its input, access list, or authorization list.
-pub(crate) fn pending(transaction: TransactionV3) -> Result<Value, RpcError> {
-    let (sig, price) = match &transaction {
+/// A pool transaction with its recovered sender and pending gas bid.
+pub(crate) fn pending(transaction: &TransactionV3) -> Result<Box<RawValue>, RpcError> {
+    let (sig, price) = match transaction {
         TransactionV3::Legacy(envelope) => (
             signature(
                 envelope.signature.r(),
@@ -183,8 +211,7 @@ pub(crate) fn pending(transaction: TransactionV3) -> Result<Value, RpcError> {
             (typed_signature(&envelope.signature), envelope.max_fee_per_gas)
         }
     };
-    let mut fields = fields(&transaction, &transaction.hash(), None, &price);
-    let message = match transaction {
+    let message = match transaction.clone() {
         TransactionV3::Legacy(envelope) => envelope.to_message().hash(),
         TransactionV3::EIP2930(envelope) => envelope.to_message().hash(),
         TransactionV3::EIP1559(envelope) => envelope.to_message().hash(),
@@ -195,13 +222,9 @@ pub(crate) fn pending(transaction: TransactionV3) -> Result<Value, RpcError> {
             "Ethereum transaction signature does not recover a sender",
         )));
     };
-    drop(
-        fields.insert(
-            String::from("from"),
-            json!(H160::from(H256::from(sp_core::keccak_256(&public)))),
-        ),
-    );
-    Ok(Value::Object(fields))
+    let from = H160::from(H256::from(sp_core::keccak_256(&public)));
+    serde_json::value::to_raw_value(&row(transaction, &transaction.hash(), None, &price, &from))
+        .map_err(RpcError::Encode)
 }
 
 fn typed_signature(sig: &TransactionSignature) -> [u8; SIGNATURE_LENGTH] {
