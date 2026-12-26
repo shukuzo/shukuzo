@@ -161,26 +161,6 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         .set_block_data(headers[2].clone(), Some(Vec::new()), None, None, NewBlockState::Final)
         .unwrap();
     store.commit_operation(operation).unwrap();
-    let _ = shukuzo_store::testing::record_ancestry(
-        &store,
-        headers[..2].iter().rev().map(|header| (header.clone(), Vec::new())).collect(),
-    )
-    .unwrap();
-    for kind in [
-        shukuzo_store::file::Kind::Chain(shukuzo_store::file::Chain::Merkle),
-        shukuzo_store::file::Kind::Storage(shukuzo_store::file::Storage::Snapshot(Entry::Main(
-            Entry::of(well_known_keys::CODE).into_owned(),
-        ))),
-    ] {
-        let _ = shukuzo_store::close::testing::copy_test(
-            &source,
-            &store,
-            &kind,
-            0,
-            &Arc::new(Budget::try_new(32 << 20).unwrap()),
-        )
-        .unwrap();
-    }
     let service::Service {
         task_manager,
         parts:
@@ -196,18 +176,6 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
                 start: _,
             },
     } = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
-    // Files below the received state do not extend state coverage.
-    assert_matches!(
-        client.state_at(headers[0].hash()).unwrap_err(),
-        sp_blockchain::Error::UnknownBlock(_)
-    );
-    let last = client.state_at(headers[2].hash()).unwrap();
-    assert_matches!(
-        client.state_at(headers[1].hash()).unwrap_err(),
-        sp_blockchain::Error::UnknownBlock(_)
-    );
-    assert!(!shukuzo_store::testing::archive_history_complete(&store).unwrap());
-    drop(last);
     let executor = task_manager.spawn_handle();
     let remote = crate::rpc::tests::RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let mut replaced = crate::rpc::storage_diff_module(StorageDiff {
@@ -240,6 +208,54 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
     )
     .unwrap();
     let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
+    let query_storage = async |keys: Value| {
+        let params = json!([keys, headers[0].hash(), headers[2].hash()]);
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"state_queryStorage","params":params})
+            .to_string();
+        let [actual, expected] = [&replaced, &sdk].map(async |module| {
+            wait::completed("the JSON-RPC request returns", module.raw_json_request(&request, 1))
+                .await
+                .unwrap()
+                .0
+        });
+        let actual = actual.await;
+        assert_eq!(actual, expected.await);
+        serde_json::from_str::<Value>(&actual).unwrap()
+    };
+    // The parent of the received block has yet to be fetched.
+    assert!(query_storage(json!([])).await["error"].is_object());
+    let _ = shukuzo_store::testing::record_ancestry(
+        &store,
+        headers[..2].iter().rev().map(|header| (header.clone(), Vec::new())).collect(),
+    )
+    .unwrap();
+    for kind in [
+        shukuzo_store::file::Kind::Chain(shukuzo_store::file::Chain::Merkle),
+        shukuzo_store::file::Kind::Storage(shukuzo_store::file::Storage::Snapshot(Entry::Main(
+            Entry::of(well_known_keys::CODE).into_owned(),
+        ))),
+    ] {
+        let _ = shukuzo_store::close::testing::copy_test(
+            &source,
+            &store,
+            &kind,
+            0,
+            &Arc::new(Budget::try_new(32 << 20).unwrap()),
+        )
+        .unwrap();
+    }
+    // Files below the received state do not extend state coverage.
+    assert_matches!(
+        client.state_at(headers[0].hash()).unwrap_err(),
+        sp_blockchain::Error::UnknownBlock(_)
+    );
+    let last = client.state_at(headers[2].hash()).unwrap();
+    assert_matches!(
+        client.state_at(headers[1].hash()).unwrap_err(),
+        sp_blockchain::Error::UnknownBlock(_)
+    );
+    assert!(!shukuzo_store::testing::archive_history_complete(&store).unwrap());
+    drop(last);
     // The public SDK endpoint owns the count; the backend owns exclusive continuation.
     for (prefix, expected) in [
         (
@@ -280,25 +296,8 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         assert_eq!(expected[0]["event"], "storageDiffError");
         assert_eq!(events(&replaced, &request).await, expected);
     }
-    for keys in [json!(["0x6b"]), json!([])] {
-        let request = json!({"jsonrpc":"2.0","id":1,"method":"state_queryStorage","params":[keys,headers[0].hash(),headers[2].hash()]}).to_string();
-        let actual =
-            wait::completed("the JSON-RPC request returns", replaced.raw_json_request(&request, 1))
-                .await
-                .unwrap()
-                .0;
-        let expected =
-            wait::completed("the JSON-RPC request returns", sdk.raw_json_request(&request, 1))
-                .await
-                .unwrap()
-                .0;
-        assert_eq!(actual, expected);
-        if keys.as_array().unwrap().is_empty() {
-            assert_eq!(serde_json::from_str::<Value>(&actual).unwrap()["result"], json!([]));
-        } else {
-            assert!(serde_json::from_str::<Value>(&actual).unwrap()["error"].is_object());
-        }
-    }
+    assert!(query_storage(json!(["0x6b"])).await["error"].is_object());
+    assert_eq!(query_storage(json!([])).await["result"], json!([]));
     drop((replaced, sdk, client, store));
     shukuzo_test_support::service::shutdown(task_manager).await;
 }

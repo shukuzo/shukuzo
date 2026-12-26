@@ -1,6 +1,6 @@
 //! Stateless node-side boundary server answering every `wire::Request` without pinning state.
 
-use core::ops::ControlFlow;
+use core::ops::{ControlFlow, RangeInclusive};
 use core::pin::Pin;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
@@ -38,7 +38,7 @@ use shukuzo_store::runtime::RecordedVersion;
 use shukuzo_store::{BlockTrie, Store, StoreError, ethereum};
 use shukuzo_wasm_form::{FormFile, PeerWeight};
 use shukuzo_workers::shared_page::{ChainEventUpdate, SharedPageWriter};
-use sp_blockchain::{Backend as _, HeaderBackend as _};
+use sp_blockchain::{Backend as _, HeaderBackend as _, HeaderMetadata as _};
 use sp_core::H256;
 use sp_keystore::KeystorePtr;
 use sp_runtime::OpaqueExtrinsic;
@@ -57,14 +57,15 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 use crate::boundary::wire::{
-    self, AuxGetRequest, BlockChangesReply, BlockChangesRequest, BodyRawRequest, ChainEventKind,
-    ChainEventRecord, ChainEventsReply, FlightEnding, FlightExecReply, FlightExecRequest,
-    FlightExit, HaveStateRequest, PoolRemoveRequest, PoolStatusesReply, PoolStatusesRequest,
-    PoolSubmitReply, PoolSubmitRequest, PooledTransaction, ReadAt, Request, ServiceCallReply,
-    ServiceCallRequest, StateAvailability, StateCodeReply, StateCodeRequest, StateHashRequest,
-    StateNodeRequest, StatePageReply, StatePageRequest, StateProofRequest, StateSizeReply,
-    StateSizeRequest, StorageChangesReply, StorageChangesRequest, TransitionKeysReply,
-    TransitionKeysRequest, WireBlockchainError, WireError, WirePoolError, WireRefusal,
+    self, AuxGetRequest, BlockChangesReply, BlockChangesRequest, BodyRawRequest, BranchReply,
+    BranchRequest, ChainEventKind, ChainEventRecord, ChainEventsReply, FlightEnding,
+    FlightExecReply, FlightExecRequest, FlightExit, HaveStateRequest, PoolRemoveRequest,
+    PoolStatusesReply, PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, PooledTransaction,
+    ReadAt, Request, ServiceCallReply, ServiceCallRequest, StateAvailability, StateCodeReply,
+    StateCodeRequest, StateHashRequest, StateNodeRequest, StatePageReply, StatePageRequest,
+    StateProofRequest, StateSizeReply, StateSizeRequest, StorageChangesReply,
+    StorageChangesRequest, StorageWrite, TransitionKeysReply, TransitionKeysRequest,
+    WireBlockchainError, WireError, WirePoolError, WireRefusal,
 };
 use crate::boundary::{self, UnsafeGate};
 use crate::informant::Status;
@@ -1108,6 +1109,7 @@ fn dispatch(
         Request::BlockHash(op) => {
             reply.gated(op, |op, store, _| store.hash(op.number).map_err(map_blockchain_wire_error))
         }
+        Request::Branch(op) => reply.gated(op, |op, store, _| handle_branch(op, store)),
         Request::BodyRaw(op) => reply.gated(op, handle_body_raw),
         Request::Justifications(op) => reply.gated(op, |op, store, _| {
             store.justifications(op.block).map_err(map_blockchain_wire_error)
@@ -1568,6 +1570,31 @@ fn empty_storage_changes() -> StorageChangesReply {
     StorageChangesReply { entries: Vec::new(), has_more: false }
 }
 
+/// The blocks of `to`'s lineage that `Store::hash` does not name: those from `to`, the last of
+/// `blocks`, down to the finalized chain, newest first.
+fn branch(store: &Store, to: &H256, blocks: RangeInclusive<u32>) -> Result<Vec<H256>, WireError> {
+    let mut branch = Vec::new();
+    let mut next = *to;
+    for _ in blocks {
+        if store.finalized_number(&next).map_err(map_store_error)?.is_some() {
+            break;
+        }
+        branch.push(next);
+        next = store.header_metadata(next).map_err(map_blockchain_wire_error)?.parent;
+    }
+    Ok(branch)
+}
+
+fn handle_branch(op: &BranchRequest, store: &Store) -> Result<BranchReply, WireError> {
+    let Some(to) = store.number(op.to).map_err(map_blockchain_wire_error)? else {
+        return Err(unknown_block(&op.to));
+    };
+    Ok(BranchReply {
+        branch: branch(store, &op.to, op.from..=to)?,
+        lowest: store.lowest_number().unwrap_or(0),
+    })
+}
+
 fn handle_storage_changes(
     op: &StorageChangesRequest,
     store: &Store,
@@ -1589,20 +1616,29 @@ fn handle_storage_changes(
     else {
         return Ok(None);
     };
+    let branch = branch(store, &op.to, start..=to_num)?;
     let mut entries = Vec::new();
     let mut used: usize = 0;
     let mut has_more = false;
     for version in versions {
         let (number, value) = version.map_err(map_store_error)?;
-        let encoded_len = (number, &value).encoded_size();
+        let depth = usize::try_from(to_num - number).expect("a block number fits in usize");
+        let block = match branch.get(depth) {
+            Some(hash) => *hash,
+            None => store
+                .hash(number)
+                .map_err(map_blockchain_wire_error)?
+                .expect("the finalized chain holds every block with state"),
+        };
+        let write = StorageWrite { number, block, value };
+        let encoded_len = write.encoded_size();
         if !entries.is_empty() && used.saturating_add(encoded_len) > MAX_PAGE_PAYLOAD_BYTES {
             has_more = true;
             break;
         }
-        let mem_bytes =
-            size_of::<(u32, Option<Vec<u8>>)>() + value.as_ref().map(Vec::len).unwrap_or(0);
+        let mem_bytes = size_of::<StorageWrite>() + write.value.as_ref().map(Vec::len).unwrap_or(0);
         charge.grow(mem_bytes).map_err(map_memory_error)?;
-        entries.push((number, value));
+        entries.push(write);
         used = used.saturating_add(encoded_len);
     }
     drop(state);
@@ -2520,7 +2556,11 @@ mod tests {
                 })
                 .unwrap()
                 .unwrap();
-            assert_eq!(storage_changes.entries, vec![(2, Some(Vec::from(b"v_alpha")))]);
+            let value = Some(Vec::from(b"v_alpha"));
+            assert_eq!(
+                storage_changes.entries,
+                [StorageWrite { number: 2, block: block_hash, value }]
+            );
             let storage_empty = client
                 .call(StorageChangesRequest {
                     child: None,

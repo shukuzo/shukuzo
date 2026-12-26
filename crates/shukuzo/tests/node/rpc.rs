@@ -1035,6 +1035,7 @@ async fn query_storage_answers_as_the_sdk() {
     let sdk = node.sdk(&flags, DenyUnsafe::No);
     let (first, long, absent) = (b"first".as_slice(), [7; 40], b"absent".as_slice());
     let mut state = genesis_state();
+    let mut before = state.clone();
     let mut blocks = vec![generated::genesis()];
     let point = b"point".as_slice();
     let chain: [Writes<'_>; 8] = [
@@ -1049,9 +1050,16 @@ async fn query_storage_answers_as_the_sdk() {
     ];
     for changes in chain {
         let parent = blocks.last().unwrap().clone();
+        before = state.clone();
         blocks.push(node.import(&parent, &mut state, writes(None, changes), NewBlockState::Best));
     }
     let hash = |number: usize| blocks[number].hash();
+    let displaced = node.import(
+        &blocks[7],
+        &mut before,
+        writes(None, &[(first, Some(b"d"))]),
+        NewBlockState::Normal,
+    );
     node.client.finalize_block(hash(8), None, true).unwrap();
     let fork = node.import(
         &blocks[8],
@@ -1079,6 +1087,11 @@ async fn query_storage_answers_as_the_sdk() {
         json!([[], hash(5), unknown]),
         json!([[], hash(8), hash(5)]),
         json!([[], fork.hash(), best.hash()]),
+        json!([[key(first), key(&long)], hash(5), fork.hash()]),
+        json!([[key(first)], hash(8), fork.hash()]),
+        json!([[key(first)], fork.hash(), fork.hash()]),
+        json!([[key(first)], hash(5), displaced.hash()]),
+        json!([[], displaced.hash(), best.hash()]),
         json!([[key(first)], hash(8), hash(5)]),
         json!([[key(first)], fork.hash(), best.hash()]),
         json!([[key(first)], unknown, hash(8)]),

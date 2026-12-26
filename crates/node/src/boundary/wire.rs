@@ -65,6 +65,8 @@ pub enum Request {
     BlockNumber(BlockNumberRequest),
     /// Resolve one canonical block number to its block hash.
     BlockHash(BlockHashRequest),
+    /// Name the blocks between a block and the finalized chain.
+    Branch(BranchRequest),
     /// Read raw encoded extrinsics of a block body.
     BodyRaw(BodyRawRequest),
     /// Read finality justifications for a block.
@@ -120,6 +122,7 @@ impl Request {
             | Self::Header(_)
             | Self::BlockNumber(_)
             | Self::BlockHash(_)
+            | Self::Branch(_)
             | Self::BodyRaw(_)
             | Self::Justifications(_)
             | Self::TreeLinks(_)
@@ -504,11 +507,22 @@ pub struct StorageChangesRequest {
     pub cursor: Option<u32>,
 }
 
+/// A write of a storage key, and the value it left.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct StorageWrite {
+    /// The number of the block that wrote it.
+    pub number: u32,
+    /// The hash of that block.
+    pub block: H256,
+    /// The value after the block, or `None` where it deleted the key.
+    pub value: Option<Vec<u8>>,
+}
+
 /// Reply for `StorageChanges`. `None` signals incomplete transition coverage (`ControlFlow::Break`).
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub struct StorageChangesReply {
-    /// `(block_number, value)` pairs for blocks where the key changed.
-    pub entries: Vec<(u32, Option<Vec<u8>>)>,
+    /// The writes of the key, oldest first.
+    pub entries: Vec<StorageWrite>,
     /// Whether additional changes remain after the last entry.
     pub has_more: bool,
 }
@@ -583,6 +597,30 @@ pub struct BlockHashRequest {
 impl Operation for BlockHashRequest {
     type Reply = Option<H256>;
     const REQUEST: fn(Self) -> Request = Request::BlockHash;
+}
+
+/// Request for `Branch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
+pub struct BranchRequest {
+    /// Number of the lowest block asked for.
+    pub from: u32,
+    /// Block hash identifying the lineage.
+    pub to: H256,
+}
+
+/// Reply for `Branch`.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct BranchReply {
+    /// The blocks from `to` down to the finalized chain or `from`, newest first. `BlockHash` names
+    /// those below.
+    pub branch: Vec<H256>,
+    /// The lowest block down to which the store holds the whole finalized chain.
+    pub lowest: u32,
+}
+
+impl Operation for BranchRequest {
+    type Reply = BranchReply;
+    const REQUEST: fn(Self) -> Request = Request::Branch;
 }
 
 /// Request for `BodyRaw`.

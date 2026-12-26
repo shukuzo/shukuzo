@@ -65,8 +65,8 @@ use substrate_prometheus_endpoint::Registry;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::boundary::wire::{
-    BodyRawRequest, ServiceCallReply, ServiceCallRequest, StorageChangesRequest,
-    TransitionKeysRequest, WireError,
+    BodyRawRequest, BranchReply, BranchRequest, ServiceCallReply, ServiceCallRequest,
+    StorageChangesRequest, StorageWrite, TransitionKeysRequest, WireError,
 };
 use crate::boundary::{BoundaryClient, BoundaryError};
 use crate::rpc::remote::archive::Reads;
@@ -468,7 +468,7 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
         spawner.clone(),
         Arc::clone(&memo),
         Arc::clone(&chain_spec_id),
-        hasher,
+        QueryStorage { client: Arc::clone(&client), hasher, open: query_storage_rpc },
     )?;
     let chain_head = remote::chain_head::module(
         &client,
@@ -670,13 +670,12 @@ fn replaced(
     executor: SpawnTaskHandle,
     memo: Arc<memo::Memo>,
     chain_spec_id: Arc<str>,
-    hasher: shukuzo_store::SeedableRandomState,
+    query_storage: QueryStorage,
 ) -> Result<RpcModule<()>, sc_service::Error> {
     let bodies = BlockReads::new(Arc::clone(client));
     let calls = RuntimeCalls { client: Arc::clone(client), memo, chain_spec_id };
     let replacements = [
-        query_storage_module(QueryStorage { client: Arc::clone(client), hasher })
-            .map_err(application)?,
+        query_storage_module(query_storage).map_err(application)?,
         kept_block_module(bodies.clone()).map_err(application)?,
         answer::pool_exempt(
             state_metadata_module(calls.clone()).map_err(application)?,
@@ -1463,13 +1462,10 @@ struct ChangeSet {
 /// last change lacks.
 const CHANGE_SET_BYTES: usize = 91;
 
-type LastValues<'key> =
-    HashMap<&'key StorageKey, Option<bytes::Bytes>, shukuzo_store::SeedableRandomState>;
-
-/// The changes one query answers, by the block's offset in its walk, refused by the change whose
-/// JSON no longer fits the response.
+/// The changes one query answers, by block number, refused by the change whose JSON no longer fits
+/// the response.
 struct Changes {
-    sets: BTreeMap<usize, ChangeSet>,
+    sets: BTreeMap<u32, ChangeSet>,
     bytes: usize,
     limit: answer::ResponseLimit,
 }
@@ -1480,51 +1476,47 @@ impl Changes {
         Self { sets: BTreeMap::new(), bytes: 1, limit }
     }
 
-    /// Notes that `key` holds `value` at `hashes[offset]`.
+    /// Notes that `key` holds `value` since the block `number`, whose hash is `block`.
     fn record(
         &mut self,
-        hashes: &[H256],
-        offset: usize,
+        number: u32,
+        block: &H256,
         key: &StorageKey,
         value: Option<bytes::Bytes>,
     ) -> Result<(), RpcError> {
-        let block = *hashes.get(offset).expect("a version lies inside the walked blocks");
-        let set = match self.sets.entry(offset) {
-            btree_map::Entry::Occupied(set) => set.into_mut(),
-            btree_map::Entry::Vacant(place) => {
-                self.bytes += CHANGE_SET_BYTES;
-                place.insert(ChangeSet { block, changes: Vec::new() })
-            }
-        };
         // `["0x..","0x.."],`, or `null` for the value.
         let digits = value.as_ref().map(|held| 2 * held.len()).unwrap_or(0);
         self.bytes += 12 + 2 * key.0.len() + digits;
+        let change = StorageChange { key: Hex(key.0.clone()), value: value.map(Hex) };
+        match self.sets.entry(number) {
+            btree_map::Entry::Occupied(set) => set.into_mut().changes.push(change),
+            btree_map::Entry::Vacant(place) => {
+                self.bytes += CHANGE_SET_BYTES;
+                let _ = place.insert(ChangeSet { block: *block, changes: vec![change] });
+            }
+        }
         if !self.limit.fits(self.bytes) {
             return Err(RpcError::Exceeded { maximum: self.limit.maximum() });
         }
-        set.changes.push(StorageChange { key: Hex(key.0.clone()), value: value.map(Hex) });
         Ok(())
     }
 
-    /// Records those of `read` that differ from the `last` value of their key.
-    fn record_differing<'key, I: Iterator<Item = (&'key StorageKey, Option<bytes::Bytes>)>>(
+    /// [`Changes::record`] where `value` is not what the block before left.
+    fn record_change(
         &mut self,
-        hashes: &[H256],
-        offset: usize,
-        read: I,
-        last: &mut LastValues<'key>,
+        number: u32,
+        block: &H256,
+        key: &StorageKey,
+        value: Option<bytes::Bytes>,
+        previous: Option<Option<bytes::Bytes>>,
     ) -> Result<(), RpcError> {
-        for (key, value) in read {
-            if last.get(key) == Some(&value) {
-                continue;
-            }
-            if hashes.len() > 1 {
-                let _ = last.insert(key, value.clone());
-            }
-            self.record(hashes, offset, key, value)?;
+        if previous == Some(value.clone()) {
+            Ok(())
+        } else {
+            self.record(number, block, key, value)
         }
-        Ok(())
     }
+}
 
     fn into_sets(self) -> Vec<ChangeSet> {
         self.sets.into_values().collect()
@@ -1613,9 +1605,8 @@ impl QueryStorage {
     }
 }
 
-/// `state_queryStorage` over the boundary: header walk from `to` back to `from`, `StateGet` at
-/// `from`, and paged `StorageChanges` at `to` without per-block preflight `HaveState` IPCs.
-/// Uncovered transition ranges fall back to the SDK value walk.
+/// `state_queryStorage` over the boundary: each key's value at `from` and its changes up to `to`,
+/// or, where the node's change rows do not cover the range, the SDK's walk over the values.
 fn query_storage(
     client: &RemoteClient,
     hasher: shukuzo_store::SeedableRandomState,
@@ -1625,12 +1616,12 @@ fn query_storage(
     keys: &[StorageKey],
     mut changes: Changes,
 ) -> Result<Vec<ChangeSet>, RpcError> {
-    let Some(walk) = block_walk(client, stopped, from, to)? else { return Ok(Vec::new()) };
+    let range = block_range(client, from, to)?;
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    if walk.hashes.len() == 1 {
-        return query_storage_values(client, hasher, stopped, &walk.hashes, keys, changes);
+    if range.from.number == range.to.number {
+        return query_storage_values(client, hasher, stopped, &range, keys, changes);
     }
     let limit = changes.limit;
     let mut seen = HashSet::with_hasher(hasher);
@@ -1641,10 +1632,10 @@ fn query_storage(
         if !seen.insert(key) {
             continue;
         }
-        if !query_key_changes(client, stopped, &walk, from, key, &mut changes)? {
+        if !query_key_changes(client, stopped, &range, key, &mut changes)? {
             drop(changes);
             let restarted = Changes::new(limit);
-            return query_storage_values(client, hasher, stopped, &walk.hashes, keys, restarted);
+            return query_storage_values(client, hasher, stopped, &range, keys, restarted);
         }
     }
     if stopped.is_closed() {
@@ -1653,23 +1644,23 @@ fn query_storage(
     Ok(changes.into_sets())
 }
 
-/// Fetches initial value at `from` and paged transitions for one key; returns `false` when the
-/// node's transition history does not cover the range and the caller must fall back to value walk.
+/// Records the value of `key` at the first block of `range` and its changes in the later ones;
+/// returns `false` when the node's change rows do not cover the range.
 fn query_key_changes(
     client: &RemoteClient,
     stopped: &oneshot::Sender<()>,
-    walk: &Walk,
-    from: &H256,
+    range: &Range,
     key: &StorageKey,
     changes: &mut Changes,
 ) -> Result<bool, RpcError> {
     let boundary = client.backend().boundary();
+    let Range { from, to, branch: _ } = range;
     let mut previous =
-        client.backend().storage_sync(from, None, &key.0).map_err(|error| match error {
+        client.backend().storage_sync(&from.hash, None, &key.0).map_err(|error| match error {
             remote::cache::FlightError::Boundary(inner) => boundary_state_error(&inner),
             remote::cache::FlightError::Aborted => store_error(error.into_blockchain_error()),
         })?;
-    changes.record(&walk.hashes, 0, key, previous.clone())?;
+    changes.record(from.number, &from.hash, key, previous.clone())?;
     let mut cursor = None;
     // Bound: each `has_more` page strictly advances `cursor` within `from+1..=to`.
     loop {
@@ -1680,16 +1671,22 @@ fn query_key_changes(
             .call(StorageChangesRequest {
                 child: None,
                 key: key.0.clone(),
-                after_number: walk.from.number,
-                to: walk.to.hash,
+                after_number: from.number,
+                to: to.hash,
                 cursor,
             })
             .map_err(|error| boundary_state_error(&error))?
         else {
             return Ok(false);
         };
-        let last_number = reply.entries.last().map(|(number, _)| *number);
-        apply_storage_change_page(stopped, walk, key, reply.entries, &mut previous, changes)?;
+        let last_number = reply.entries.last().map(|write| write.number);
+        for StorageWrite { number, block, value } in reply.entries {
+            if value.as_deref() == previous.as_deref() {
+                continue;
+            }
+            previous = value.map(bytes::Bytes::from);
+            changes.record(number, &block, key, previous.clone())?;
+        }
         if !reply.has_more {
             return Ok(true);
         }
@@ -1706,30 +1703,6 @@ fn query_key_changes(
     }
 }
 
-fn apply_storage_change_page(
-    stopped: &oneshot::Sender<()>,
-    walk: &Walk,
-    key: &StorageKey,
-    entries: Vec<(u32, Option<Vec<u8>>)>,
-    previous: &mut Option<bytes::Bytes>,
-    changes: &mut Changes,
-) -> Result<(), RpcError> {
-    for (number, value) in entries {
-        if stopped.is_closed() {
-            return Ok(());
-        }
-        if value.as_deref() == previous.as_deref() {
-            continue;
-        }
-        let value = value.map(bytes::Bytes::from);
-        let offset = usize::try_from(number - walk.from.number)
-            .expect("a block offset of the walk fits in usize");
-        changes.record(&walk.hashes, offset, key, value.clone())?;
-        *previous = value;
-    }
-    Ok(())
-}
-
 fn boundary_state_error(error: &BoundaryError) -> RpcError {
     match error {
         BoundaryError::Remote(WireError::UnsafeDenied) => {
@@ -1742,21 +1715,28 @@ fn boundary_state_error(error: &BoundaryError) -> RpcError {
     }
 }
 
-/// The metadata of the two ends of a walk and the hashes of the blocks between them.
-struct Walk {
+/// Two blocks of one lineage.
+struct Range {
     from: CachedHeaderMetadata<Block>,
     to: CachedHeaderMetadata<Block>,
-    hashes: Vec<H256>,
+    /// The blocks from `to` down to the finalized chain, newest first.
+    branch: Vec<H256>,
 }
 
-/// The metadata of `from` and `to`, or the best block, and the hashes of the blocks between them,
-/// oldest first; `None` once `stopped` closes.
-fn block_walk(
-    client: &RemoteClient,
-    stopped: &oneshot::Sender<()>,
-    from: &H256,
-    to: Option<&H256>,
-) -> Result<Option<Walk>, RpcError> {
+impl Range {
+    /// The hash of the block `number` on the lineage of `to`.
+    fn hash(&self, client: &RemoteClient, number: u32) -> Result<Option<H256>, RpcError> {
+        let depth = usize::try_from(self.to.number - number).expect("a block number fits in usize");
+        match self.branch.get(depth) {
+            Some(hash) => Ok(Some(*hash)),
+            None => client.hash(number).map_err(store_error),
+        }
+    }
+}
+
+/// The range from `from` to `to`, or to the best block, or the SDK's error where the two are no
+/// lineage.
+fn block_range(client: &RemoteClient, from: &H256, to: Option<&H256>) -> Result<Range, RpcError> {
     let to = match to {
         Some(to) => *to,
         None => client.info().best_hash,
@@ -1771,28 +1751,29 @@ fn block_walk(
             String::from("from number > to number"),
         ));
     }
-    let mut hashes = vec![to_meta.hash];
-    let mut last = to_meta.clone();
-    // Bound: each parent lowers the height by one until the start height or cancellation.
-    while last.number > from_meta.number {
-        if stopped.is_closed() {
-            return Ok(None);
-        }
-        let header = client
+    let BranchReply { branch, lowest } = client
+        .backend()
+        .boundary()
+        .call(BranchRequest { from: from_meta.number, to })
+        .map_err(|error| boundary_state_error(&error))?;
+    let range = Range { from: from_meta, to: to_meta, branch };
+    // A warp start has yet to fetch the parent of its lowest block.
+    if (range.from.number + 1..=range.to.number).contains(&lowest)
+        && let Some(hash) = range.hash(client, lowest)?
+    {
+        let last = client.header_metadata(hash).map_err(store_error)?;
+        let _ = client
             .header_metadata(last.parent)
-            .map_err(|error| invalid_block_range(&last, &to_meta, format!("{error}")))?;
-        hashes.push(header.hash);
-        last = header;
+            .map_err(|error| invalid_block_range(&last, &range.to, format!("{error}")))?;
     }
-    if last.hash != from_meta.hash {
+    if range.hash(client, range.from.number)? != Some(range.from.hash) {
         return Err(invalid_block_range(
-            &from_meta,
-            &to_meta,
+            &range.from,
+            &range.to,
             String::from("from and to are on different forks"),
         ));
     }
-    hashes.reverse();
-    Ok(Some(Walk { from: from_meta, to: to_meta, hashes }))
+    Ok(range)
 }
 
 /// The SDK's `Error::Client` over `error`.
@@ -1809,12 +1790,12 @@ fn invalid_block(from: &H256, to: &H256, error: &sp_blockchain::Error) -> RpcErr
     })
 }
 
-/// The SDK value walk when authenticated transition sources do not cover the range.
+/// The SDK's walk over the values of every block in `range`.
 fn query_storage_values(
     client: &RemoteClient,
     hasher: shukuzo_store::SeedableRandomState,
     stopped: &oneshot::Sender<()>,
-    hashes: &[H256],
+    range: &Range,
     keys: &[StorageKey],
     mut changes: Changes,
 ) -> Result<Vec<ChangeSet>, RpcError> {
@@ -1828,20 +1809,24 @@ fn query_storage_values(
     let (full, rest) = unique.as_chunks::<{ remote::client::STORAGE_BATCH_CHUNK }>();
     let trailing = if rest.is_empty() { None } else { Some(rest) };
     let mut last = HashMap::with_hasher(hasher);
-    for (offset, hash) in hashes.iter().enumerate() {
+    for number in range.from.number..=range.to.number {
+        let hash = range.hash(client, number)?.expect("a lineage names each of its blocks");
         for chunk in full.iter().map(<[_; _]>::as_slice).chain(trailing) {
             if stopped.is_closed() {
                 return Ok(Vec::new());
             }
             let Some(values) = client
                 .backend()
-                .storage_batch_sync(hash, None, chunk, &|| stopped.is_closed())
+                .storage_batch_sync(&hash, None, chunk, &|| stopped.is_closed())
                 .map_err(|error| boundary_state_error(&error))?
             else {
                 return Ok(Vec::new());
             };
             // reason: `storage_batch_sync` returns one value per requested key in order.
-            changes.record_differing(hashes, offset, chunk.iter().zip(values), &mut last)?;
+            for (key, value) in chunk.iter().zip(values) {
+                let previous = last.insert(key, value.clone());
+                changes.record_change(number, &hash, key, value, previous)?;
+            }
         }
     }
     if stopped.is_closed() {
