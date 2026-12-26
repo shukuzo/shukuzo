@@ -1900,7 +1900,7 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
         crate::rpc::server::bind(&config, NonZero::<usize>::MIN).unwrap(),
         &runtime,
         served,
-        crate::rpc::keys::Keys::new(Arc::clone(&remote.client)).entries(),
+        crate::rpc::keys::Keys::new(Arc::clone(&remote.client), clock).entries(),
         Arc::clone(&pool),
     );
     let hash = store.chain().genesis_hash();
@@ -1988,7 +1988,7 @@ async fn queued_paged_read(cancelled: bool) {
     let starts = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&starts);
     let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
-    let keys = crate::rpc::keys::Keys::new(Arc::clone(&remote.client));
+    let keys = crate::rpc::keys::Keys::new(Arc::clone(&remote.client), clock);
     let producer: Arc<crate::rpc::answer::Producer> =
         Arc::new(move |params, extensions, writer| {
             let _ = counted.fetch_add(1, Ordering::Relaxed);
@@ -2124,10 +2124,12 @@ async fn storage_reads_answer_as_the_sdk() {
         }
     };
     for key in ["0x61", "0xff"] {
-        for method in ["state_getStorageHash", "state_getStorageSize"] {
-            check(method, serde_json::json!({"key":key,"hash":hash}), serde_json::json!([key]))
-                .await;
-        }
+        check(
+            "state_getStorageHash",
+            serde_json::json!({"key":key,"hash":hash}),
+            serde_json::json!([key]),
+        )
+        .await;
         for child in [
             child.prefixed_storage_key(),
             sp_storage::ChildInfo::new_default(b"absent").prefixed_storage_key(),
@@ -2168,7 +2170,7 @@ async fn key_methods_answer_as_the_sdk() {
     let mut sdk = state.into_rpc().remove_context();
     sdk.merge(child.into_rpc().remove_context()).unwrap();
     let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
-    let ours = crate::rpc::keys::Keys::new(Arc::clone(&remote.client)).entries();
+    let ours = crate::rpc::keys::Keys::new(Arc::clone(&remote.client), clock).entries();
     let genesis = store.chain().genesis_hash();
     let hex = |bytes: &[u8]| format!("0x{}", hex::encode(bytes));
     let held: Vec<Vec<u8>> =
@@ -2189,6 +2191,10 @@ async fn key_methods_answer_as_the_sdk() {
             requests.push((method, serde_json::json!([prefix, genesis])));
             requests.push((method, serde_json::json!([prefix])));
         }
+        for method in ["state_getStorageSize", "state_getStorageSizeAt"] {
+            requests.push((method, serde_json::json!([prefix, genesis])));
+            requests.push((method, serde_json::json!({"key":prefix})));
+        }
         let child = serde_json::json!(hex(b":child_storage:default:absent"));
         requests.push(("childstate_getKeys", serde_json::json!([child, prefix, genesis])));
         for start in &starts {
@@ -2206,7 +2212,9 @@ async fn key_methods_answer_as_the_sdk() {
     }
     requests.push(("state_getKeysPaged", serde_json::json!([null, 3, null, genesis])));
     requests.push(("childstate_getKeys", serde_json::json!([hex(b"a"), "0x", genesis])));
-    requests.push(("state_getKeys", serde_json::json!(["0x", sp_core::H256::repeat_byte(7)])));
+    for method in ["state_getKeys", "state_getStorageSize"] {
+        requests.push((method, serde_json::json!(["0x", sp_core::H256::repeat_byte(7)])));
+    }
     for method in ["state_getKeys", "state_getPairs"] {
         for params in [
             serde_json::json!({"prefix":"0x", "hash":genesis}),
@@ -2427,7 +2435,7 @@ fn enumeration_refuses_before_collecting(method: &'static str) {
                     let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
                     let allocated = Arc::new(AtomicU64::new(0));
                     let ours = counting(
-                        crate::rpc::keys::Keys::new(Arc::clone(&remote.client)).entries(),
+                        crate::rpc::keys::Keys::new(Arc::clone(&remote.client), clock).entries(),
                         &allocated,
                     );
                     let id = || Id::Str("keys\"\n".into());
@@ -2514,7 +2522,7 @@ async fn key_methods_answer_the_sdks_whole_list() {
     .remove_context();
     let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
     let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
-    let ours = crate::rpc::keys::Keys::new(Arc::clone(&remote.client)).entries();
+    let ours = crate::rpc::keys::Keys::new(Arc::clone(&remote.client), clock).entries();
     let genesis = store.chain().genesis_hash();
     for method in ["state_getKeys", "state_getPairs"] {
         let request = serde_json::json!({

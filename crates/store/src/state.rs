@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use hash_db::Prefix;
-use shukuzo_core::memory::Charge;
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{self, Element, Entry, Key, MerkleValues, StorageBytes};
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
@@ -757,6 +757,16 @@ impl BlockTrie {
         // reason: a publication holds its base and every block with state that its tree answers.
         let branch = Arc::clone(held.branch(&top).expect("the last block is held"));
         Ok(self.extended(blocks, branch))
+    }
+
+    /// This state, just opened, with what its reads hold charged to `budget`, whose reader they
+    /// answer to between batches.
+    pub fn charged(self, budget: Option<&Arc<Budget>>) -> Self {
+        let mut flat = self.trie.into_storage();
+        let publication =
+            Arc::into_inner(flat.publication).expect("no read of a new state shares it");
+        flat.publication = Arc::new(publication.charged(budget));
+        Self::over(flat)
     }
 
     /// The last of `blocks`, or this state's block where there are none, each extending the one

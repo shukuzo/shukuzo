@@ -572,7 +572,7 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
     replace(&mut module, native_subscriptions).map_err(application)?;
 
     let mut entries = point::entries(Arc::clone(&client));
-    entries.extend(keys::Keys::new(Arc::clone(&client)).entries());
+    entries.extend(keys::Keys::new(Arc::clone(&client), clock).entries());
     discovery(&mut module, entries.iter().map(|(name, _)| *name), Arc::clone(client.shared_page()))
         .map_err(application)?;
     Ok(RemoteRpc::new(module, entries, hasher))

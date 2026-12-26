@@ -95,6 +95,8 @@ pub enum Request {
     StateGetBatch(StateGetBatchRequest),
     /// The trie nodes that prove a batch of top-level or child storage values.
     StateProof(StateProofRequest),
+    /// One step over the values under a prefix, answering their total length.
+    StateSize(StateSizeRequest),
 }
 
 impl Request {
@@ -110,6 +112,7 @@ impl Request {
             | Self::StatePage(_)
             | Self::StateNode(_)
             | Self::StateProof(_)
+            | Self::StateSize(_)
             | Self::HaveState(_)
             | Self::BlockChanges(_)
             | Self::ChainEvents(_)
@@ -291,6 +294,31 @@ pub struct StateProofRequest {
 impl Operation for StateProofRequest {
     type Reply = Vec<Vec<u8>>;
     const REQUEST: fn(Self) -> Request = Request::StateProof;
+}
+
+/// Request for `StateSize`.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct StateSizeRequest {
+    /// Block hash to read state at.
+    pub block: H256,
+    /// Prefix of the keys whose values are counted.
+    pub prefix: Vec<u8>,
+    /// First key of this step; keys before the prefix start at the prefix.
+    pub start: Vec<u8>,
+}
+
+/// Reply for `StateSize`.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct StateSizeReply {
+    /// Bytes of the values this step counted.
+    pub bytes: u64,
+    /// The key the next step starts at, or none after the last.
+    pub next: Option<Vec<u8>>,
+}
+
+impl Operation for StateSizeRequest {
+    type Reply = StateSizeReply;
+    const REQUEST: fn(Self) -> Request = Request::StateSize;
 }
 
 /// State availability of a block on the node.

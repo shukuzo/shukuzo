@@ -986,6 +986,11 @@ pub(crate) struct Writer<W> {
 }
 
 impl<W: AsRef<[Extensions]>> Writer<W> {
+    /// Whether the client still waits for the answer.
+    pub(crate) fn is_awaited(&self) -> bool {
+        !self.charge.account.credit.lock().finished
+    }
+
     pub(crate) fn value<T: serde::Serialize>(&mut self, value: &T) -> Result<(), RpcError> {
         match serde_json::to_writer(&mut *self, value) {
             Ok(()) => Ok(()),

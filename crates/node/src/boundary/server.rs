@@ -1,5 +1,6 @@
 //! Stateless node-side boundary server answering every `wire::Request` without pinning state.
 
+use core::ops::ControlFlow;
 use core::pin::Pin;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
@@ -61,9 +62,9 @@ use crate::boundary::wire::{
     FlightExit, HaveStateRequest, PoolRemoveRequest, PoolStatusesReply, PoolStatusesRequest,
     PoolSubmitReply, PoolSubmitRequest, PooledTransaction, ReadAt, Request, ServiceCallReply,
     ServiceCallRequest, StateAvailability, StateCodeReply, StateCodeRequest, StateHashRequest,
-    StateNodeRequest, StatePageReply, StatePageRequest, StateProofRequest, StorageChangesReply,
-    StorageChangesRequest, TransitionKeysReply, TransitionKeysRequest, WireBlockchainError,
-    WireError, WirePoolError, WireRefusal,
+    StateNodeRequest, StatePageReply, StatePageRequest, StateProofRequest, StateSizeReply,
+    StateSizeRequest, StorageChangesReply, StorageChangesRequest, TransitionKeysReply,
+    TransitionKeysRequest, WireBlockchainError, WireError, WirePoolError, WireRefusal,
 };
 use crate::boundary::{self, UnsafeGate};
 use crate::informant::Status;
@@ -1088,10 +1089,11 @@ fn dispatch(
             read_at(store, &op.block, value.unwrap_or(None))
         }),
         Request::StateGetBatch(op) => reply.gated(op, handle_state_get_batch),
-        Request::StateHash(op) => reply.gated(op, |op, store, _| handle_state_hash(op, store)),
+        Request::StateHash(op) => reply.gated(op, handle_state_hash),
         Request::StatePage(op) => reply.gated(op, handle_state_page),
         Request::StateNode(op) => reply.gated(op, handle_state_node),
         Request::StateProof(op) => reply.gated(op, handle_state_proof),
+        Request::StateSize(op) => reply.gated(op, handle_state_size),
         Request::HaveState(op) => reply.gated(op, |op, store, _| handle_have_state(op, store)),
         Request::BlockChanges(op) => reply.gated(op, handle_block_changes),
         Request::StorageChanges(op) => reply.gated(op, handle_storage_changes),
@@ -1171,10 +1173,11 @@ fn unknown_block(hash: &H256) -> WireError {
     )))
 }
 
-fn open_state(store: &Store, hash: &H256) -> Result<BlockTrie, WireError> {
-    store
+fn open_state(store: &Store, hash: &H256, charge: &Charge) -> Result<BlockTrie, WireError> {
+    let state = store
         .state_at(*hash, TrieCacheContext::Untrusted)
-        .map_err(|error| map_state_error(store, hash, error))
+        .map_err(|error| map_state_error(store, hash, error))?;
+    Ok(state.charged(charge.budget()))
 }
 
 fn has_block_header(store: &Store, hash: &H256) -> bool {
@@ -1262,7 +1265,7 @@ fn handle_state_code(
     store: &Store,
     charge: &mut Charge,
 ) -> Result<ReadAt<StateCodeReply>, WireError> {
-    let trie = open_state(store, &op.block)?;
+    let trie = open_state(store, &op.block, charge)?;
     let root = *trie.root();
     let selected = trie.callable_code().map_err(map_code_error)?;
     let code = selected.code();
@@ -1322,8 +1325,12 @@ fn state_values(
         .map_err(|error| map_value_error(store, block, error))
 }
 
-fn handle_state_hash(op: &StateHashRequest, store: &Store) -> Result<Option<H256>, WireError> {
-    let trie = open_state(store, &op.block)?;
+fn handle_state_hash(
+    op: &StateHashRequest,
+    store: &Store,
+    charge: &mut Charge,
+) -> Result<Option<H256>, WireError> {
+    let trie = open_state(store, &op.block, charge)?;
     let hash = match &op.child {
         None => trie.storage_hash(&op.key).map_err(map_store_error)?,
         Some(child_key) => {
@@ -1342,7 +1349,7 @@ fn handle_state_page(
 ) -> Result<StatePageReply, WireError> {
     let limit =
         usize::try_from(op.max_bytes).unwrap_or(MAX_PAGE_PAYLOAD_BYTES).min(MAX_PAGE_PAYLOAD_BYTES);
-    let trie = open_state(store, &op.block)?;
+    let trie = open_state(store, &op.block, charge)?;
     let child = op.child.as_deref().map(ChildInfo::new_default);
     let mut args = IterArgs::default();
     args.prefix = if op.prefix.is_empty() { None } else { Some(op.prefix.as_slice()) };
@@ -1395,7 +1402,7 @@ fn handle_state_node(
     if odd.is_some_and(|byte| byte & 15 != 0) {
         return Err(WireError::InvalidRequest(String::from("invalid trie prefix nibble")));
     }
-    let trie = open_state(store, &op.block)?;
+    let trie = open_state(store, &op.block, charge)?;
     let node = trie
         .read_node(None, &op.node_hash, &(bytes.as_slice(), *odd), charge)
         .map_err(map_store_error)?;
@@ -1464,7 +1471,7 @@ fn handle_state_proof(
     charge: &mut Charge,
 ) -> Result<Vec<Vec<u8>>, WireError> {
     check_batch(&op.keys)?;
-    let trie = open_state(store, &op.block)?;
+    let trie = open_state(store, &op.block, charge)?;
     let child = op.child.as_deref().map(ChildInfo::new_default);
     let held = Mutex::new(HeldNodes { nodes: BTreeMap::new(), charge, failure: None });
     let nodes = ProofNodes { trie: &trie, held };
@@ -1489,6 +1496,30 @@ fn handle_state_proof(
             Err(map_blockchain_wire_error(sp_blockchain::Error::Execution(Box::new(error))))
         }
     }
+}
+
+/// Counts the rows a page of `StatePage` could carry, so that a step holds its read as briefly.
+fn handle_state_size(
+    op: &StateSizeRequest,
+    store: &Store,
+    charge: &mut Charge,
+) -> Result<StateSizeReply, WireError> {
+    let trie = open_state(store, &op.block, charge)?;
+    let mut reply = StateSizeReply { bytes: 0, next: None };
+    let mut read: usize = 0;
+    let _ = trie
+        .visit_rows(None, &op.prefix, &op.start, charge, |key, value| {
+            let row = key.len() + value.len();
+            if read > 0 && read + row > MAX_PAGE_PAYLOAD_BYTES {
+                reply.next = Some(Vec::from(key));
+                return ControlFlow::Break(());
+            }
+            read += row;
+            reply.bytes += crate::cast::widen_usize_to_u64(value.len());
+            ControlFlow::Continue(())
+        })
+        .map_err(|error| map_value_error(store, &op.block, error))?;
+    Ok(reply)
 }
 
 fn handle_have_state(op: &HaveStateRequest, store: &Store) -> Result<StateAvailability, WireError> {
@@ -1548,7 +1579,7 @@ fn handle_storage_changes(
         return Ok(Some(empty_storage_changes()));
     }
     let child = op.child.as_deref().map(ChildInfo::new_default);
-    let state = open_state(store, &op.to)?;
+    let state = open_state(store, &op.to, charge)?;
     let Some(versions) =
         state.storage_changes(child.as_ref(), &op.key, start..=to_num).map_err(map_store_error)?
     else {
@@ -1579,8 +1610,8 @@ fn handle_transition_keys(
     store: &Store,
     charge: &mut Charge,
 ) -> Result<Option<TransitionKeysReply>, WireError> {
-    let from_state = open_state(store, &op.from)?;
-    let to_state = open_state(store, &op.to)?;
+    let from_state = open_state(store, &op.from, charge)?;
+    let to_state = open_state(store, &op.to, charge)?;
     let Some(candidates) =
         to_state.transition_keys(&from_state, op.ancestor).map_err(map_store_error)?
     else {
