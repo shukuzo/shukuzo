@@ -564,7 +564,10 @@ async fn a_drained_subscription_reply_releases_the_request_answer_account() {
 #[tokio::test(start_paused = true)]
 async fn an_in_process_subscription_waits_while_the_serving_pool_is_busy() {
     let mut node = tests::native();
-    let _ = installed(&node, 11, Some(receipts(11)));
+    let (_, mut heads) = node.remote.client.subscribe_best_heads();
+    let first = installed(&node, 11, Some(receipts(11)));
+    while heads.recv().await.unwrap().0 != first {}
+    drop(heads);
     let _tasks = subscriptions(&mut node);
     let rpc = sc_service::RpcHandlers::new(Arc::new(node.module.clone()), Vec::new());
     let (answer, mut events) = rpc
