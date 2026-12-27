@@ -473,14 +473,10 @@ fn stopped() -> SdkError {
 
 /// Byte footprint of one wire `PooledTransaction`, including its struct header and owned buffers.
 pub(crate) fn pooled_transaction_bytes(transaction: &Valid) -> usize {
-    let requires_bytes: usize =
-        transaction.requires().iter().map(|tag| size_of::<TransactionTag>() + tag.len()).sum();
-    let provides_bytes: usize =
-        transaction.provides().iter().map(|tag| size_of::<TransactionTag>() + tag.len()).sum();
+    let tag = transaction.provides().first().map(Vec::len).unwrap_or(0);
     size_of::<PooledTransaction>()
         .saturating_add(transaction.data().encoded_size())
-        .saturating_add(requires_bytes)
-        .saturating_add(provides_bytes)
+        .saturating_add(tag)
 }
 
 /// Converts one pool-validated transaction into its wire `PooledTransaction`.
@@ -488,11 +484,7 @@ pub(crate) fn encode_pooled_transaction(transaction: &Valid) -> PooledTransactio
     PooledTransaction {
         hash: *transaction.hash(),
         extrinsic: transaction.data().encode(),
-        priority: *transaction.priority(),
-        longevity: *transaction.longevity(),
-        requires: Vec::from(transaction.requires()),
-        provides: Vec::from(transaction.provides()),
-        propagate: transaction.is_propagable(),
+        first_provides: transaction.provides().first().cloned(),
     }
 }
 

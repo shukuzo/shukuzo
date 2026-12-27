@@ -352,9 +352,8 @@ async fn ready_events_retain_the_promoted_extrinsic_until_it_is_confirmed() {
     let queued = OpaqueExtrinsic::decode(&mut snapshot.future[0].extrinsic.as_slice()).unwrap();
     assert_eq!(queued, development::extrinsic(38));
     let entry = &snapshot.future[0];
-    let tags = entry.requires.iter().chain(&entry.provides);
-    let tags: usize = tags.map(|tag| size_of_val(tag) + tag.len()).sum();
-    assert_eq!(charge.bytes(), size_of_val(entry) + entry.extrinsic.len() + tags);
+    let tag = entry.first_provides.as_ref().unwrap();
+    assert_eq!(charge.bytes(), size_of_val(entry) + entry.extrinsic.len() + tag.len());
     let before = pool.poll_ready(0, &mut charge).unwrap();
     assert_eq!(before.entries.len(), 0);
     let block = node.block(base, vec![development::extrinsic(37)]);

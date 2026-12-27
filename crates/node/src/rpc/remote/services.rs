@@ -62,20 +62,18 @@ pub struct PoolInventory {
     pub transactions: Vec<Arc<RemoteTransaction>>,
 }
 
-/// Transaction record held by `RemotePool` snapshots and removal replies.
+/// Transaction record held by `RemotePool` snapshots and removal replies: what the JSON-RPC methods
+/// read. Priority, longevity, requirements and propagation stay in the node, which alone orders
+/// and gossips.
 #[derive(Debug, Clone)]
 pub struct RemoteTransaction {
     hash: H256,
     data: Arc<OpaqueExtrinsic>,
-    priority: TransactionPriority,
-    longevity: u64,
-    requires: Vec<TransactionTag>,
-    provides: Vec<TransactionTag>,
-    propagate: bool,
+    first_provides: Option<TransactionTag>,
 }
 
 const _: () = assert!(
-    size_of::<RemoteTransaction>() <= 128,
+    size_of::<RemoteTransaction>() <= 64,
     "RemoteTransaction stays compact inside cached pool snapshot vectors"
 );
 
@@ -84,15 +82,7 @@ impl RemoteTransaction {
     pub fn decode(wire: PooledTransaction) -> Result<Self, BoundaryError> {
         let data = OpaqueExtrinsic::from_bytes(&wire.extrinsic)
             .map_err(|_error| BoundaryError::Frame(FrameError::Malformed))?;
-        Ok(Self {
-            hash: wire.hash,
-            data: Arc::new(data),
-            priority: wire.priority,
-            longevity: wire.longevity,
-            requires: wire.requires,
-            provides: wire.provides,
-            propagate: wire.propagate,
-        })
+        Ok(Self { hash: wire.hash, data: Arc::new(data), first_provides: wire.first_provides })
     }
 }
 
@@ -109,23 +99,23 @@ impl InPoolTransaction for RemoteTransaction {
     }
 
     fn priority(&self) -> &TransactionPriority {
-        &self.priority
+        &0
     }
 
     fn longevity(&self) -> &u64 {
-        &self.longevity
+        &u64::MAX
     }
 
     fn requires(&self) -> &[TransactionTag] {
-        &self.requires
+        &[]
     }
 
     fn provides(&self) -> &[TransactionTag] {
-        &self.provides
+        self.first_provides.as_slice()
     }
 
     fn is_propagable(&self) -> bool {
-        self.propagate
+        true
     }
 }
 

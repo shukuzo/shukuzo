@@ -953,20 +953,12 @@ pub struct PooledTransaction {
     pub hash: H256,
     /// SCALE-encoded opaque extrinsic bytes.
     pub extrinsic: Vec<u8>,
-    /// Transaction priority.
-    pub priority: TransactionPriority,
-    /// Remaining longevity in blocks.
-    pub longevity: u64,
-    /// Tags required before inclusion.
-    pub requires: Vec<TransactionTag>,
-    /// Tags provided upon inclusion.
-    pub provides: Vec<TransactionTag>,
-    /// Whether the transaction may be gossiped.
-    pub propagate: bool,
+    /// The first tag it provides: the sender and nonce of a signed one.
+    pub first_provides: Option<TransactionTag>,
 }
 
 const _: () = assert!(
-    size_of::<PooledTransaction>() <= 160,
+    size_of::<PooledTransaction>() <= 80,
     "PooledTransaction stays compact inside pool snapshot vectors"
 );
 

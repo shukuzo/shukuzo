@@ -196,11 +196,7 @@ fn remote_pool_per_tx_statuses_ready_revision_cache_and_report_invalid() {
     let removed_tx = PooledTransaction {
         hash: first_tx,
         extrinsic: extrinsic_bytes.clone(),
-        priority: 42,
-        longevity: 10,
-        requires: Vec::new(),
-        provides: vec![vec![1]],
-        propagate: true,
+        first_provides: Some(vec![1]),
     };
     let removed_reply = removed_tx.clone();
     let snapshot_calls = Arc::new(AtomicUsize::new(0));
@@ -434,7 +430,7 @@ fn remote_pool_per_tx_statuses_ready_revision_cache_and_report_invalid() {
     .collect();
     let removed = pool.report_invalid(Some(block_at), reports);
     assert_eq!(removed.len(), 1);
-    assert_eq!((*removed[0].hash(), *removed[0].priority()), (first_tx, 42));
+    assert_eq!((*removed[0].hash(), removed[0].provides()), (first_tx, [vec![1]].as_slice()));
 }
 
 #[test]
