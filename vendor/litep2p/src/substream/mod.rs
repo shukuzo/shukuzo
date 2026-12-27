@@ -22,7 +22,8 @@
 //! Substream-related helper code.
 
 use crate::{
-    codec::ProtocolCodec, error::SubstreamError, transport::tcp, types::SubstreamId, PeerId,
+    codec::ProtocolCodec, error::SubstreamError, protocol::Direction, transport::tcp,
+    types::SubstreamId, yamux, PeerId,
 };
 
 #[cfg(feature = "quic")]
@@ -33,8 +34,12 @@ use crate::transport::webrtc;
 use crate::transport::websocket;
 
 use bytes::{Buf, Bytes, BytesMut};
-use futures::{Sink, Stream};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use futures::{future::BoxFuture, FutureExt, Sink, Stream};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    sync::{Semaphore, SemaphorePermit},
+    time::{Instant, Interval},
+};
 use unsigned_varint::{decode, encode};
 
 use std::{
@@ -44,6 +49,7 @@ use std::{
     io::ErrorKind,
     pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
 
 /// Logging target for the file.
@@ -191,8 +197,121 @@ impl fmt::Debug for SubstreamType {
     }
 }
 
-/// Backpressure boundary for `Sink`.
+/// Bytes of messages a substream holds in either direction before it waits.
 const BACKPRESSURE_BOUNDARY: usize = 65536;
+
+/// The first allocation for a message.
+const FIRST_READ: usize = 4096;
+
+/// How long an unfinished message keeps its room while others wait for theirs.
+const TURN: Duration = Duration::from_secs(15);
+
+/// Room for the unfinished messages of all inbound substreams, in bytes.
+static ROOM: Semaphore = Semaphore::const_new(yamux::CONNECTION_WINDOW);
+
+/// Room of one message, given back when it is complete.
+struct Room {
+    _bytes: SemaphorePermit<'static>,
+    turn: Interval,
+}
+
+impl Room {
+    async fn take(size: usize) -> Self {
+        let bytes = size.min(yamux::CONNECTION_WINDOW) as u32;
+        Self {
+            _bytes: ROOM.acquire_many(bytes).await.expect("semaphore is never closed"),
+            turn: tokio::time::interval_at(Instant::now() + TURN, TURN),
+        }
+    }
+}
+
+/// How much of a message may be read.
+enum Share {
+    /// What every substream may hold.
+    Boundary,
+    /// Waiting for room for all of it.
+    Requested(BoxFuture<'static, Room>),
+    /// All of an inbound message.
+    Room(Room),
+}
+
+/// A message of which a part has arrived.
+struct Message {
+    size: usize,
+    buffer: BytesMut,
+    filled: usize,
+    share: Share,
+}
+
+impl Message {
+    fn new(size: usize) -> Self {
+        Self {
+            size,
+            buffer: BytesMut::zeroed(size.min(FIRST_READ)),
+            filled: 0,
+            share: Share::Boundary,
+        }
+    }
+
+    fn grow(&mut self, len: usize) {
+        let mut buffer = BytesMut::zeroed(len.min(self.size));
+        buffer[..self.filled].copy_from_slice(&self.buffer);
+        self.buffer = buffer;
+    }
+
+    /// Wait until more of the message may be read.
+    fn poll_room(&mut self, direction: Direction, cx: &mut Context<'_>) -> Poll<()> {
+        loop {
+            match &mut self.share {
+                Share::Boundary if self.filled < self.buffer.len() => return Poll::Ready(()),
+                Share::Boundary if self.filled < BACKPRESSURE_BOUNDARY =>
+                    self.grow((2 * self.filled).min(BACKPRESSURE_BOUNDARY)),
+                Share::Boundary => match direction {
+                    Direction::Inbound =>
+                        self.share = Share::Requested(Room::take(self.size).boxed()),
+                    Direction::Outbound(_) => self.grow(self.size),
+                },
+                Share::Requested(room) => {
+                    self.share = Share::Room(futures::ready!(room.poll_unpin(cx)));
+                    self.grow(self.size);
+                }
+                Share::Room(_) => return Poll::Ready(()),
+            }
+        }
+    }
+
+    /// Whether the turn is over and no room is left, as when others wait for it.
+    fn is_due(&mut self, cx: &mut Context<'_>) -> bool {
+        let Share::Room(room) = &mut self.share else {
+            return false;
+        };
+        while room.turn.poll_tick(cx).is_ready() {
+            if ROOM.available_permits() == 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// What has arrived on a substream of length-prefixed messages.
+enum Incoming {
+    /// The first bytes of a length.
+    Length {
+        bytes: [u8; 10],
+        filled: usize,
+    },
+    Message(Message),
+    /// A message was refused or cut off, nothing after it is read.
+    Ended,
+}
+
+impl Incoming {
+    const NEXT: Self = Self::Length {
+        bytes: [0; 10],
+        filled: 0,
+    };
+}
 
 /// `Litep2p` substream type.
 ///
@@ -221,10 +340,9 @@ pub struct Substream {
 
     read_buffer: BytesMut,
     offset: usize,
-    pending_frames: VecDeque<BytesMut>,
-    current_frame_size: Option<usize>,
 
-    size_vec: BytesMut,
+    direction: Direction,
+    incoming: Incoming,
 }
 
 impl fmt::Debug for Substream {
@@ -243,6 +361,7 @@ impl Substream {
     fn new(
         peer: PeerId,
         substream_id: SubstreamId,
+        direction: Direction,
         substream: SubstreamType,
         codec: ProtocolCodec,
     ) -> Self {
@@ -256,12 +375,11 @@ impl Substream {
                 _ => BytesMut::new(),
             },
             offset: 0usize,
-            pending_frames: VecDeque::new(),
-            current_frame_size: None,
+            direction,
+            incoming: Incoming::NEXT,
             pending_out_bytes: 0usize,
             pending_out_frames: VecDeque::new(),
             pending_out_frame: None,
-            size_vec: BytesMut::zeroed(10),
         }
     }
 
@@ -269,12 +387,19 @@ impl Substream {
     pub(crate) fn new_tcp(
         peer: PeerId,
         substream_id: SubstreamId,
+        direction: Direction,
         substream: tcp::Substream,
         codec: ProtocolCodec,
     ) -> Self {
         tracing::trace!(target: LOG_TARGET, ?peer, ?codec, "create new substream for tcp");
 
-        Self::new(peer, substream_id, SubstreamType::Tcp(substream), codec)
+        Self::new(
+            peer,
+            substream_id,
+            direction,
+            SubstreamType::Tcp(substream),
+            codec,
+        )
     }
 
     /// Create new [`Substream`] for WebSocket.
@@ -282,6 +407,7 @@ impl Substream {
     pub(crate) fn new_websocket(
         peer: PeerId,
         substream_id: SubstreamId,
+        direction: Direction,
         substream: websocket::Substream,
         codec: ProtocolCodec,
     ) -> Self {
@@ -290,6 +416,7 @@ impl Substream {
         Self::new(
             peer,
             substream_id,
+            direction,
             SubstreamType::WebSocket(substream),
             codec,
         )
@@ -333,9 +460,81 @@ impl Substream {
         Self::new(
             peer,
             substream_id,
+            Direction::Inbound,
             SubstreamType::Mock(substream),
             ProtocolCodec::Unspecified,
         )
+    }
+
+    /// Read the next length-prefixed message, of at most `max_size` bytes.
+    pub(crate) fn poll_message(
+        &mut self,
+        max_size: Option<usize>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<BytesMut, SubstreamError>>> {
+        delegate_poll_next!(&mut self.substream, cx);
+
+        loop {
+            match &mut self.incoming {
+                Incoming::Length { bytes, filled } => {
+                    let mut read_buf = ReadBuf::new(&mut bytes[*filled..=*filled]);
+
+                    match futures::ready!(poll_read!(&mut self.substream, cx, &mut read_buf)) {
+                        Err(error) =>
+                            return self.end(match error.into() {
+                                error @ SubstreamError::NegotiationError(_) => Some(error),
+                                _ => None,
+                            }),
+                        Ok(_) if read_buf.filled().is_empty() => return self.end(None),
+                        Ok(_) => *filled += 1,
+                    }
+
+                    match read_payload_size(&bytes[..*filled]) {
+                        Err(ReadError::NotEnoughBytes) => {}
+                        Ok((0, _)) => {
+                            self.incoming = Incoming::NEXT;
+                            return Poll::Ready(Some(Ok(BytesMut::new())));
+                        }
+                        Ok((size, _)) if max_size.is_none_or(|max_size| size <= max_size) =>
+                            self.incoming = Incoming::Message(Message::new(size)),
+                        Ok(_) | Err(_) => return self.refuse_message(),
+                    }
+                }
+                Incoming::Message(message) => {
+                    futures::ready!(message.poll_room(self.direction, cx));
+
+                    let mut read_buf = ReadBuf::new(&mut message.buffer[message.filled..]);
+                    let read = poll_read!(&mut self.substream, cx, &mut read_buf);
+                    match read.map_ok(|()| read_buf.filled().len()) {
+                        Poll::Pending if message.is_due(cx) => return self.refuse_message(),
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(_) | Ok(0)) => return self.end(None),
+                        Poll::Ready(Ok(read)) => message.filled += read,
+                    }
+
+                    if message.filled == message.size {
+                        let buffer = std::mem::take(&mut message.buffer);
+                        self.incoming = Incoming::NEXT;
+                        return Poll::Ready(Some(Ok(buffer)));
+                    }
+                }
+                Incoming::Ended => return Poll::Ready(None),
+            }
+        }
+    }
+
+    fn refuse_message(&mut self) -> Poll<Option<Result<BytesMut, SubstreamError>>> {
+        let error = SubstreamError::ReadFailure(Some(self.substream_id));
+        self.end(Some(error))
+    }
+
+    /// Give back what the unfinished message holds.
+    fn end(
+        &mut self,
+        error: Option<SubstreamError>,
+    ) -> Poll<Option<Result<BytesMut, SubstreamError>>> {
+        self.incoming = Incoming::Ended;
+        Poll::Ready(error.map(Err))
     }
 
     /// Close the substream.
@@ -565,109 +764,7 @@ impl Stream for Substream {
                         Err(error) => return Poll::Ready(Some(Err(error.into()))),
                     }
                 }
-                ProtocolCodec::UnsignedVarint(max_size) => {
-                    loop {
-                        // return all pending frames first
-                        if let Some(frame) = this.pending_frames.pop_front() {
-                            return Poll::Ready(Some(Ok(frame)));
-                        }
-
-                        match this.current_frame_size.take() {
-                            Some(frame_size) => {
-                                let mut read_buf =
-                                    ReadBuf::new(&mut this.read_buffer[this.offset..]);
-                                this.current_frame_size = Some(frame_size);
-
-                                match futures::ready!(poll_read!(
-                                    &mut this.substream,
-                                    cx,
-                                    &mut read_buf
-                                )) {
-                                    Err(_error) => return Poll::Ready(None),
-                                    Ok(_) => {
-                                        let nread = match read_buf.filled().len() {
-                                            0 => return Poll::Ready(None),
-                                            nread => nread,
-                                        };
-
-                                        this.offset += nread;
-
-                                        if this.offset == frame_size {
-                                            let out_frame = std::mem::replace(
-                                                &mut this.read_buffer,
-                                                BytesMut::new(),
-                                            );
-                                            this.offset = 0;
-                                            this.current_frame_size = None;
-
-                                            return Poll::Ready(Some(Ok(out_frame)));
-                                        } else {
-                                            this.current_frame_size = Some(frame_size);
-                                            continue;
-                                        }
-                                    }
-                                }
-                            }
-                            None => {
-                                let mut read_buf =
-                                    ReadBuf::new(&mut this.size_vec[this.offset..this.offset + 1]);
-
-                                match futures::ready!(poll_read!(
-                                    &mut this.substream,
-                                    cx,
-                                    &mut read_buf
-                                )) {
-                                    Err(error) =>
-                                        return Poll::Ready(match error.into() {
-                                            error @ SubstreamError::NegotiationError(_) =>
-                                                Some(Err(error)),
-                                            _ => None,
-                                        }),
-                                    Ok(_) => {
-                                        if read_buf.filled().is_empty() {
-                                            return Poll::Ready(None);
-                                        }
-                                        this.offset += 1;
-
-                                        match read_payload_size(&this.size_vec[..this.offset]) {
-                                            Err(ReadError::NotEnoughBytes) => continue,
-                                            Err(_) =>
-                                                return Poll::Ready(Some(Err(
-                                                    SubstreamError::ReadFailure(Some(
-                                                        this.substream_id,
-                                                    )),
-                                                ))),
-                                            Ok((size, num_bytes)) => {
-                                                debug_assert_eq!(num_bytes, this.offset);
-
-                                                if let Some(max_size) = max_size {
-                                                    if size > max_size {
-                                                        return Poll::Ready(Some(Err(
-                                                            SubstreamError::ReadFailure(Some(
-                                                                this.substream_id,
-                                                            )),
-                                                        )));
-                                                    }
-                                                }
-
-                                                this.offset = 0;
-                                                // Handle empty payloads detected as 0-length frame.
-                                                // The offset must be cleared to 0 to not interfere
-                                                // with next framing.
-                                                if size == 0 {
-                                                    return Poll::Ready(Some(Ok(BytesMut::new())));
-                                                }
-
-                                                this.current_frame_size = Some(size);
-                                                this.read_buffer = BytesMut::zeroed(size);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                ProtocolCodec::UnsignedVarint(max_size) => return this.poll_message(max_size, cx),
                 ProtocolCodec::Unspecified => panic!("codec is unspecified"),
             }
         }
@@ -856,14 +953,17 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{mock::substream::MockSubstream, PeerId};
     use futures::{FutureExt, SinkExt, StreamExt};
     use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
     /// A substream and the remote's end of it.
-    async fn substream(codec: ProtocolCodec) -> (Substream, crate::yamux::Stream) {
+    pub(crate) async fn substream(
+        codec: ProtocolCodec,
+        direction: Direction,
+    ) -> (Substream, crate::yamux::Stream) {
         use crate::yamux::{Config, Connection, Control, Mode};
 
         let (near, far) = tokio::io::duplex(1024);
@@ -901,6 +1001,7 @@ mod tests {
             Substream::new_tcp(
                 PeerId::random(),
                 SubstreamId::from(0usize),
+                direction,
                 substream,
                 codec,
             ),
@@ -910,7 +1011,8 @@ mod tests {
 
     #[tokio::test]
     async fn payload_of_fixed_size_arrives_in_parts() {
-        let (mut substream, mut remote) = substream(ProtocolCodec::Identity(2000)).await;
+        let codec = ProtocolCodec::Identity(2000);
+        let (mut substream, mut remote) = substream(codec, Direction::Inbound).await;
         tokio::spawn(async move {
             for part in [[1u8; 1000], [2u8; 1000]] {
                 futures::AsyncWriteExt::write_all(&mut remote, &part).await.unwrap();
@@ -923,14 +1025,89 @@ mod tests {
 
     #[tokio::test]
     async fn empty_message_is_its_length_alone() {
-        let (mut substream, _remote) = substream(ProtocolCodec::UnsignedVarint(None)).await;
+        let codec = ProtocolCodec::UnsignedVarint(None);
+        let (mut substream, _remote) = substream(codec, Direction::Inbound).await;
         substream.feed(Bytes::new()).await.unwrap();
         assert_eq!(substream.pending_out_frames, [Bytes::from_static(&[0])]);
     }
 
+    /// Send the length of a message and the first `part` bytes of it.
+    async fn send_part(remote: &mut crate::yamux::Stream, size: usize, part: usize) {
+        let mut buffer = encode::usize_buffer();
+        let length = encode::usize(size, &mut buffer);
+        futures::AsyncWriteExt::write_all(remote, length).await.unwrap();
+        futures::AsyncWriteExt::write_all(remote, &vec![1; part]).await.unwrap();
+    }
+
+    async fn is_unfinished(substream: &mut Substream, secs: u64) -> bool {
+        tokio::time::timeout(Duration::from_secs(secs), substream.next()).await.is_err()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn buffer_of_a_message_grows_as_it_arrives() {
+        let codec = ProtocolCodec::UnsignedVarint(None);
+        let (mut substream, mut remote) = substream(codec, Direction::Inbound).await;
+        send_part(&mut remote, 16 << 20, 5000).await;
+
+        assert!(is_unfinished(&mut substream, 1).await);
+        assert!(matches!(
+            &substream.incoming,
+            Incoming::Message(message) if message.filled == 5000 && message.buffer.len() == 8192
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn large_inbound_messages_share_their_room() {
+        let codec = ProtocolCodec::UnsignedVarint(None);
+        let size = BACKPRESSURE_BOUNDARY + 2;
+        let (mut answer, mut from_answer) =
+            substream(codec, Direction::Outbound(SubstreamId::from(0usize))).await;
+        let (mut request, mut from_request) = substream(codec, Direction::Inbound).await;
+        send_part(&mut from_answer, size, size).await;
+        send_part(&mut from_request, size, size).await;
+
+        let room = ROOM.acquire_many(yamux::CONNECTION_WINDOW as u32).await.unwrap();
+        assert_eq!(answer.next().await.unwrap().unwrap(), vec![1; size]);
+        assert!(is_unfinished(&mut request, 60).await);
+        drop(room);
+        assert_eq!(request.next().await.unwrap().unwrap(), vec![1; size]);
+
+        // an unfinished message keeps its room until others need it, what has arrived is read first
+        send_part(&mut from_request, size, size - 1).await;
+        assert!(is_unfinished(&mut request, 60).await);
+        let others = tokio::spawn(ROOM.acquire_many(yamux::CONNECTION_WINDOW as u32));
+        futures::AsyncWriteExt::write_all(&mut from_request, &[1]).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(request.next().await.unwrap().unwrap(), vec![1; size]);
+        drop(others.await.unwrap());
+
+        send_part(&mut from_request, size, size - 1).await;
+        assert!(is_unfinished(&mut request, 60).await);
+        let others = tokio::spawn(ROOM.acquire_many(yamux::CONNECTION_WINDOW as u32));
+        assert_eq!(
+            request.next().await.unwrap(),
+            Err(SubstreamError::ReadFailure(Some(SubstreamId::from(0usize))))
+        );
+        others.await.unwrap().unwrap();
+        assert!(request.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn message_that_is_cut_off_is_dropped() {
+        let codec = ProtocolCodec::UnsignedVarint(None);
+        let (mut substream, mut remote) =
+            substream(codec, Direction::Outbound(SubstreamId::from(0usize))).await;
+        send_part(&mut remote, 16 << 20, 100_000).await;
+        futures::AsyncWriteExt::close(&mut remote).await.unwrap();
+
+        assert!(substream.next().await.is_none());
+        assert!(matches!(substream.incoming, Incoming::Ended));
+    }
+
     #[tokio::test]
     async fn messages_wait_for_a_remote_that_does_not_read() {
-        let (mut substream, _remote) = substream(ProtocolCodec::UnsignedVarint(None)).await;
+        let codec = ProtocolCodec::UnsignedVarint(None);
+        let (mut substream, _remote) = substream(codec, Direction::Inbound).await;
         let message = Bytes::from(vec![0u8; BACKPRESSURE_BOUNDARY]);
 
         let mut accepted = 0;

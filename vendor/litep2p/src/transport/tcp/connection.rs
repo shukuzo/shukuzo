@@ -626,6 +626,7 @@ impl TcpConnection {
                 let substream = substream::Substream::new_tcp(
                     self.peer,
                     substream_id,
+                    direction,
                     Substream::new(socket, bandwidth_sink, substream.permit),
                     self.protocol_set.protocol_codec(&protocol),
                 );

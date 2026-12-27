@@ -548,6 +548,7 @@ impl WebSocketConnection {
                             let substream = substream::Substream::new_websocket(
                                 self.peer,
                                 substream_id,
+                                direction,
                                 Substream::new(socket, bandwidth_sink, substream.permit),
                                 self.protocol_set.protocol_codec(&protocol)
                             );
