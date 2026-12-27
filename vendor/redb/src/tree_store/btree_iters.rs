@@ -95,7 +95,11 @@ impl Iterator for AllPageNumbersBtreeIter {
                     self.pending.push(accessor.child_page(child).unwrap());
                 }
             }
-            _ => unreachable!(),
+            node_type => {
+                return Some(Err(crate::StorageError::Corrupted(format!(
+                    "Unexpected node type {node_type}"
+                ))));
+            }
         }
         Some(Ok(page_number))
     }

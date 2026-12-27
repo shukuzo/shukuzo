@@ -13,7 +13,9 @@
 #[cfg(feature = "experimental-api-5")]
 use redb::ReadableTable;
 use redb::backends::InMemoryBackend;
-use redb::{Database, ReadableDatabase, StorageBackend, TableDefinition};
+use redb::{
+    Database, DatabaseError, ReadableDatabase, StorageBackend, StorageError, TableDefinition,
+};
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
@@ -36,6 +38,8 @@ struct CrashState {
     unsynced: Vec<u8>,
     // The offset of every write.
     writes: Vec<u64>,
+    // Total bytes read from the backend.
+    read_bytes: usize,
 }
 
 impl CrashState {
@@ -82,6 +86,10 @@ impl CrashBackend {
     fn take_writes(&self) -> Vec<u64> {
         std::mem::take(&mut self.state.lock().unwrap().writes)
     }
+
+    fn take_read_bytes(&self) -> usize {
+        std::mem::take(&mut self.state.lock().unwrap().read_bytes)
+    }
 }
 
 impl StorageBackend for CrashBackend {
@@ -90,7 +98,8 @@ impl StorageBackend for CrashBackend {
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), std::io::Error> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        state.read_bytes += out.len();
         let offset = usize::try_from(offset).unwrap();
         if offset + out.len() > state.live.len() {
             return Err(std::io::Error::from(ErrorKind::UnexpectedEof));
@@ -155,13 +164,15 @@ fn workload(db: &Database) {
     txn.commit().unwrap();
 }
 
+fn open(image: &[u8]) -> Result<Database, DatabaseError> {
+    let backend = InMemoryBackend::new();
+    backend.set_len(image.len() as u64).unwrap();
+    backend.write(0, image).unwrap();
+    Database::builder().create_with_backend(backend)
+}
+
 fn recover(image: &[u8]) -> Database {
-    let recovered = InMemoryBackend::new();
-    recovered.set_len(image.len() as u64).unwrap();
-    recovered.write(0, image).unwrap();
-    Database::builder()
-        .create_with_backend(recovered)
-        .expect("database must be recoverable after a crash during a commit")
+    open(image).expect("database must be recoverable after a crash during a commit")
 }
 
 const EVICTING_KEYS: u64 = 4000;
@@ -276,4 +287,117 @@ fn crash_during_growing_commit_is_recoverable() {
         assert_eq!(table.get(&0).unwrap().unwrap().value(), [0u8; 100]);
     }
     assert!(db.check_integrity().unwrap());
+}
+
+#[test]
+fn open_reports_a_changed_system_page() {
+    let backend = CrashBackend::default();
+    let db = Database::builder()
+        .create_with_backend(backend.clone())
+        .unwrap();
+    let mut txn = db.begin_write().unwrap();
+    txn.set_quick_repair(true);
+    txn.commit().unwrap();
+    // Snapshot before clean shutdown so recovery_required remains set.
+    let mut crashed = backend.state.lock().unwrap().durable.clone();
+    drop(db);
+    let mut clean = backend.state.lock().unwrap().durable.clone();
+
+    let mut reported = 0;
+    for page in (4096..crashed.len()).step_by(4096) {
+        for offset in [0, 2, 4, 8, 64] {
+            crashed[page + offset] ^= 0xff;
+            match open(&crashed) {
+                Ok(_) => {}
+                Err(DatabaseError::Storage(StorageError::Corrupted(_))) => reported += 1,
+                Err(error) => panic!("crashed page {page}+{offset}: {error}"),
+            }
+            crashed[page + offset] ^= 0xff;
+        }
+    }
+    assert!(reported > 0);
+
+    // On a clean stop, an invalid node type byte still reports corruption without full verification.
+    let mut clean_reported = 0;
+    for page in (4096..clean.len()).step_by(4096) {
+        clean[page] ^= 0xff;
+        match open(&clean) {
+            Ok(_) => {}
+            Err(DatabaseError::Storage(StorageError::Corrupted(_))) => clean_reported += 1,
+            Err(error) => panic!("clean page {page}: {error}"),
+        }
+        clean[page] ^= 0xff;
+    }
+    assert!(clean_reported > 0);
+
+    // Requesting checksum verification on a clean stop detects interior system page changes.
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut verified_reported = 0;
+    for page in (4096..clean.len()).step_by(4096) {
+        for offset in [0, 2, 4, 8, 64] {
+            clean[page + offset] ^= 0xff;
+            std::fs::write(file.path(), &clean).unwrap();
+            match Database::builder().open_read_only_with_recovery(file.path(), true) {
+                Ok(_) => {}
+                Err(DatabaseError::Storage(StorageError::Corrupted(_))) => verified_reported += 1,
+                Err(error) => panic!("verified page {page}+{offset}: {error}"),
+            }
+            clean[page + offset] ^= 0xff;
+        }
+    }
+    assert!(verified_reported > 0);
+}
+
+#[test]
+fn clean_open_does_not_scan_freed_system_tables() {
+    let backend = CrashBackend::default();
+    let db = Database::builder()
+        .create_with_backend(backend.clone())
+        .unwrap();
+    let txn = db.begin_write().unwrap();
+    {
+        let mut table = txn.open_table(TABLE).unwrap();
+        let value = [0xAB; 4096];
+        for k in 0..4000u64 {
+            table.insert(&k, value.as_slice()).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+    // Hold a persistent savepoint so freeing the rows records ~32 KiB in DATA_FREED_TABLE.
+    let txn = db.begin_write().unwrap();
+    let _savepoint = txn.persistent_savepoint().unwrap();
+    txn.commit().unwrap();
+    let mut txn = db.begin_write().unwrap();
+    txn.set_quick_repair(true);
+    {
+        let mut table = txn.open_table(TABLE).unwrap();
+        for k in 0..4000u64 {
+            table.remove(&k).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+    let crashed = backend.state.lock().unwrap().durable.clone();
+    drop(db);
+    let clean = backend.state.lock().unwrap().durable.clone();
+
+    let open_bytes = |image: &[u8]| {
+        let probe = CrashBackend::default();
+        probe.set_len(image.len() as u64).unwrap();
+        probe.write(0, image).unwrap();
+        let _ = probe.take_read_bytes();
+        let db = Database::builder()
+            .set_cache_size(0)
+            .create_with_backend(probe.clone())
+            .unwrap();
+        let bytes = probe.take_read_bytes();
+        drop(db);
+        bytes
+    };
+
+    let clean_bytes = open_bytes(&clean);
+    let crashed_bytes = open_bytes(&crashed);
+    assert!(
+        crashed_bytes >= clean_bytes + 32_768,
+        "expected clean open ({clean_bytes} B) to skip DATA_FREED_TABLE scanned on recovery ({crashed_bytes} B)"
+    );
 }

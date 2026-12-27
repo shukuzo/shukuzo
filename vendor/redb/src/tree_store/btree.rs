@@ -142,7 +142,11 @@ impl UntypedBtree {
                     self.visit_pages_helper(child_path, visitor)?;
                 }
             }
-            _ => unreachable!(),
+            node_type => {
+                return Err(StorageError::Corrupted(format!(
+                    "Unexpected node type {node_type}"
+                )));
+            }
         }
 
         Ok(())
@@ -1113,7 +1117,11 @@ impl<K: Key, V: Value> Btree<K, V> {
                     let accessor = BranchAccessor::new(page, K::fixed_width());
                     accessor.child_for_key::<K>(query).1
                 }
-                _ => unreachable!(),
+                node_type => {
+                    return Err(StorageError::Corrupted(format!(
+                        "Unexpected node type {node_type}"
+                    )));
+                }
             };
             descended = Some(self.mem.get_page(child_page, self.hint)?);
         }
@@ -1159,7 +1167,9 @@ impl<K: Key, V: Value> Btree<K, V> {
                 let child_page = accessor.child_page(0).unwrap();
                 self.first_helper(self.mem.get_page(child_page, self.hint)?, depth + 1)
             }
-            _ => unreachable!(),
+            node_type => Err(StorageError::Corrupted(format!(
+                "Unexpected node type {node_type}"
+            ))),
         }
     }
 
@@ -1199,7 +1209,9 @@ impl<K: Key, V: Value> Btree<K, V> {
                 let child_page = accessor.child_page(accessor.count_children() - 1).unwrap();
                 self.last_helper(self.mem.get_page(child_page, self.hint)?, depth + 1)
             }
-            _ => unreachable!(),
+            node_type => Err(StorageError::Corrupted(format!(
+                "Unexpected node type {node_type}"
+            ))),
         }
     }
 
@@ -1362,7 +1374,9 @@ fn stats_helper(
                 fragmented_bytes,
             })
         }
-        _ => unreachable!(),
+        node_type => Err(StorageError::Corrupted(format!(
+            "Unexpected node type {node_type}"
+        ))),
     }
 }
 

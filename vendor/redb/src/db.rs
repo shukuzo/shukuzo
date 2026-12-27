@@ -1250,6 +1250,12 @@ impl Database {
             Arc::new(TransactionGuard::untracked()),
             resolver.clone(),
         )?;
+        // On recovery after an unclean stop, verify the system tables before reading allocator state
+        if mem.needs_recovery() && !system_table_tree.verify_checksums()? {
+            return Err(StorageError::Corrupted(
+                "System tables are corrupted".to_string(),
+            ));
+        }
         let Some(allocator_state_table) = system_table_tree
             .get_table::<AllocatorStateKey, &[u8]>(ALLOCATOR_STATE_TABLE_NAME, TableType::Normal)
             .map_err(|e| e.into_storage_error_or_corrupted("Unexpected TableError"))?

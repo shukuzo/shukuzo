@@ -539,6 +539,7 @@ pub(crate) struct TransactionalMemory {
     // code path where there is no locking
     region_size: u64,
     region_header_with_padding_size: u64,
+    needs_recovery: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -728,6 +729,7 @@ impl TransactionalMemory {
             page_size: page_size.try_into().unwrap(),
             region_size,
             region_header_with_padding_size: region_header_size,
+            needs_recovery,
         })
     }
 
@@ -845,6 +847,10 @@ impl TransactionalMemory {
 
     pub(crate) fn used_two_phase_commit(&self) -> bool {
         self.state.lock().unwrap().header.two_phase_commit
+    }
+
+    pub(crate) fn needs_recovery(&self) -> bool {
+        self.needs_recovery
     }
 
     pub(crate) fn allocator_hash(&self) -> u128 {

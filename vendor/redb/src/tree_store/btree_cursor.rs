@@ -164,7 +164,11 @@ where
                 let child_index = child_to_visit::<K>(&accessor, position);
                 (child_index, accessor.child_page(child_index).unwrap())
             }
-            _ => unreachable!(),
+            node_type => {
+                return Err(StorageError::Corrupted(format!(
+                    "Unexpected node type {node_type}"
+                )));
+            }
         };
         if path.len() >= MAX_BTREE_DEPTH {
             return Err(StorageError::Corrupted(
