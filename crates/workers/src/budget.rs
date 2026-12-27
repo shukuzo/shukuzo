@@ -1,4 +1,4 @@
-//! The node's memory plan, derived from machine memory, cgroup v2 limits and the open-file limit.
+//! The node's memory plan, derived from machine memory, cgroup limits and the open-file limit.
 
 use core::fmt;
 use core::num::NonZero;
@@ -95,7 +95,7 @@ const CONTROL_READ_BYTES: u64 = 16 << 10;
 /// Failure to plan the node's memory from host limits and the operator's options.
 #[derive(Debug)]
 pub enum BudgetError {
-    /// A cgroup v2 limit file contained an unparseable byte count.
+    /// A cgroup limit file contained an unparseable byte count.
     CgroupLimitInvalid {
         /// Path of the malformed control file.
         path: PathBuf,
@@ -165,11 +165,11 @@ pub enum Source {
         /// Total machine memory in bytes.
         total: usize,
     },
-    /// A cgroup v2 limit file (`memory.max` or `memory.high`).
+    /// A cgroup's limit file.
     Cgroup {
-        /// Control file name (`"memory.max"` or `"memory.high"`).
+        /// Its name.
         file: &'static str,
-        /// Smallest cgroup v2 limit in bytes.
+        /// The smallest limit in bytes.
         limit: usize,
     },
 }
@@ -462,9 +462,13 @@ fn read_bounded(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
-fn parse_cgroup_v2_path(text: &str) -> Option<&str> {
+/// The process's cgroup in the hierarchy whose controllers are `named`.
+fn parse_cgroup_path<F: Fn(&str) -> bool>(text: &str, named: F) -> Option<&str> {
     for line in text.lines() {
-        if let Some(path) = line.strip_prefix("0::") {
+        if let Some((_, entry)) = line.split_once(':')
+            && let Some((controllers, path)) = entry.split_once(':')
+            && named(controllers)
+        {
             return Some(path.trim_ascii());
         }
     }
@@ -493,19 +497,25 @@ fn apply_cgroup_limits(
     best: &mut usize,
     source: &mut Source,
 ) -> Result<(), BudgetError> {
-    if !cgroup_root.join("cgroup.controllers").exists() {
-        return Ok(());
-    }
     let Ok(cgroup_text) = read_bounded(cgroup_file) else { return Ok(()) };
-    let Some(relative) = parse_cgroup_v2_path(&cgroup_text) else { return Ok(()) };
-    let mut current = PathBuf::from(cgroup_root);
+    let (root, relative, files) = if cgroup_root.join("cgroup.controllers").exists() {
+        let relative = parse_cgroup_path(&cgroup_text, str::is_empty);
+        (cgroup_root.to_path_buf(), relative, &["memory.max", "memory.high"][..])
+    } else {
+        // Version 1, which RHEL 8 mounts, has a hierarchy of its own for memory.
+        let relative =
+            parse_cgroup_path(&cgroup_text, |names| names.split(',').any(|name| name == "memory"));
+        (cgroup_root.join("memory"), relative, &["memory.limit_in_bytes"][..])
+    };
+    let Some(relative) = relative else { return Ok(()) };
+    let mut current = root.clone();
     let trimmed = relative.trim_start_matches('/');
     if !trimmed.is_empty() {
         current.push(trimmed);
     }
-    // Bound: walks from the process's cgroup directory up to cgroup_root.
+    // Bound: walks from the process's cgroup directory up to the root of the hierarchy.
     loop {
-        for file in ["memory.max", "memory.high"] {
+        for &file in files {
             if let Some(limit) = read_cgroup_limit(&current.join(file))?
                 && limit < *best
             {
@@ -513,7 +523,7 @@ fn apply_cgroup_limits(
                 *source = Source::Cgroup { file, limit };
             }
         }
-        if current == cgroup_root {
+        if current == root {
             break;
         }
         let Some(parent) = current.parent() else { break };
@@ -574,12 +584,25 @@ mod tests {
         let (limit, source) = budget::available_memory(8 << 30, &cgroup_file, &root).unwrap();
         assert_eq!(limit, 8 << 30);
         assert_eq!(source, Source::Machine { total: 8 << 30 });
+    }
 
-        // cgroup v1 line only -> ignores cgroup, uses machine.
-        fs::write(&cgroup_file, "1:memory:/docker/abc\n").unwrap();
-        let (limit, source) = budget::available_memory(32 << 30, &cgroup_file, &root).unwrap();
-        assert_eq!(limit, 32 << 30);
-        assert_eq!(source, Source::Machine { total: 32 << 30 });
+    /// A container sees its own cgroup at the root of the hierarchy and its path on the host.
+    #[test]
+    fn picks_the_memory_limit_of_a_cgroup_v1_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let cgroup_file = dir.path().join("cgroup");
+        let memory = dir.path().join("memory");
+        fs::create_dir(&memory).unwrap();
+        fs::write(&cgroup_file, "5:cpu,cpuacct:/\n4:memory:/docker/abc\n0::/\n").unwrap();
+        let read = || budget::available_memory(32 << 30, &cgroup_file, dir.path()).unwrap();
+
+        // The kernel's word for no limit.
+        fs::write(memory.join("memory.limit_in_bytes"), "9223372036854771712\n").unwrap();
+        assert_eq!(read(), (32 << 30, Source::Machine { total: 32 << 30 }));
+
+        fs::write(memory.join("memory.limit_in_bytes"), format!("{}\n", 4_u64 << 30)).unwrap();
+        let file = "memory.limit_in_bytes";
+        assert_eq!(read(), (4 << 30, Source::Cgroup { file, limit: 4 << 30 }));
     }
 
     const GIB: usize = 1 << 30;
