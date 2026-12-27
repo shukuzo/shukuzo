@@ -29,6 +29,20 @@ fn crafted(
     file
 }
 
+/// The directory record of the region of `role` that `descriptor` declares from `base` on.
+fn record(entry: Option<Entry>, role: RegionRole, base: u64, descriptor: Descriptor) -> Vec<u8> {
+    let region = packed::Region {
+        key: RegionKey { entry, role, from: descriptor.domain.first },
+        first: Vec::new(),
+        base,
+        length: descriptor.sections.iter().map(|(length, _)| length).sum(),
+        format: packed::directory::Format::Paged { descriptor },
+    };
+    let mut record = Vec::new();
+    region.encode_to(&mut record);
+    record
+}
+
 /// A region whose row header passes the reader budget refuses at the open, before any of its
 /// pages is read: within the budget, the open reads its index, whose bytes are not one.
 #[test]
@@ -53,6 +67,28 @@ fn received_open_bounds_its_readers_before_reading() {
     assert!(matches!(past, Err(StoreError::InsufficientMemory)), "{past:?}");
     let within = open(4);
     assert!(matches!(within, Err(StoreError::ChecksumMismatch)), "{within:?}");
+}
+
+/// The regions of a file count against the reader budget as its directory is read: the one that
+/// passes it refuses, before the record after it is decoded.
+#[test]
+fn received_open_counts_its_regions_as_the_directory_is_read() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = Signed::new().open(directory.path(), None);
+    let chain = store.chain();
+    let range = Range::Changes(BLOCKS);
+    let bound = packed::Binding { chain: chain.genesis_hash(), kind: packed::Kind::Changes, range }
+        .bytes(chain.blocks_per_file());
+    let half = crate::testing::declared(&BLOCKS, Some(replay::REPLAY_BYTES as u64 / 2));
+    let region = |child: u8| {
+        let base = bound.len() as u64 + 128 * u64::from(child);
+        record(Some(Entry::Child(vec![child].into())), RegionRole::Changes, base, half.clone())
+    };
+    let records = [region(0), region(1), vec![0xFF]];
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&crate::testing::leaf_file(&bound, &[0; 256], half.domain, &records)).unwrap();
+    let refused = Received::open(file, BLOCKS, 0, chain);
+    assert!(matches!(refused, Err(StoreError::InsufficientMemory)), "{refused:?}");
 }
 
 /// A received file binds its chain, kind and range, and the open refuses any other. Its blocks

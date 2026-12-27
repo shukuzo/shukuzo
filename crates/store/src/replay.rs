@@ -12,9 +12,9 @@ use sp_state_machine::{ChildStorageCollection, StorageCollection};
 
 use crate::chain::Chain;
 use crate::file::packed::{self, Directory, RegionRole};
-use crate::file::raw::Pages;
 use crate::file::raw::paged::Keys;
-use crate::file::raw::paged::rows::BlockRows;
+use crate::file::raw::paged::rows::{self, BlockRows};
+use crate::file::raw::{self, Pages, Workspace};
 use crate::file::{Input, Range};
 use crate::{StoreError, cast};
 
@@ -32,6 +32,8 @@ pub const REPLAY_BYTES: usize = 1 << 30;
 pub const BLOCK_BYTES: usize = 256 << 20;
 /// What a collection holds of a row beside its key and value bytes.
 const ROW_BYTES: usize = size_of::<(Vec<u8>, Option<Vec<u8>>)>();
+/// What the collections hold of a child trie beside its key bytes and rows.
+const CHILD_BYTES: usize = size_of::<(Vec<u8>, StorageCollection)>();
 
 /// The bytes of the footer checksum that ends a file.
 const CRC_BYTES: u64 = 4;
@@ -77,10 +79,11 @@ const _: () = assert!(size_of::<Region>() == 720, "a region holds its block read
 
 impl Received {
     /// Opens `file` as `chain`'s Changes file over `range`, to read its blocks from `first` on.
-    /// Its regions' readers together hold at most [`REPLAY_BYTES`], the file's Keys dictionary
-    /// counted once: each region's reader takes what it holds at least and a share of the rest in
-    /// proportion to what a pass of all its rows holds, all bound by the descriptors before any
-    /// page is read. A region whose rows fit its share is read once.
+    /// Its regions together hold at most [`REPLAY_BYTES`], the file's Keys dictionary counted
+    /// once: each region's reader takes what it holds at least and a share of the rest in
+    /// proportion to what a pass of all its rows holds. The descriptors count against the bound
+    /// as the directory is read, before any of them is kept or a page is read. A region whose rows
+    /// fit its share is read once.
     pub fn open(
         file: fs::File,
         range: RangeInclusive<u32>,
@@ -97,14 +100,31 @@ impl Received {
         if binding.kind != packed::Kind::Changes || binding.range != Range::Changes(range.clone()) {
             return Err(StoreError::BindingMismatch);
         }
+        let mut count = 0;
+        let mut want: u128 = 0;
+        let (mut held, mut shared): (usize, usize) = (0, 0);
+        let mut spare = REPLAY_BYTES;
+        directory.visit(&file, |region| {
+            if region.key().role == RegionRole::Changes {
+                let descriptor = region.descriptor()?;
+                let (least, wanted) = rows::budget_need(descriptor)?;
+                let dictionary = raw::host_len(descriptor.dictionary_bytes()?)?;
+                let kept = size_of::<Region>() + child(region).map(<[_]>::len).unwrap_or(0);
+                count += 1;
+                want += cast::widen_usize_to_u128(wanted);
+                held = held.saturating_add(least - dictionary).saturating_add(kept);
+                shared = shared.max(dictionary);
+                let Some(left) = REPLAY_BYTES.checked_sub(held.saturating_add(shared)) else {
+                    return Err(StoreError::InsufficientMemory);
+                };
+                spare = left;
+            }
+            Ok(())
+        })?;
         let blocks = first..=*range.end();
         let file = Arc::new(file);
         let mut keys = None;
-        let mut changes = Vec::new();
-        let mut least: usize = 0;
-        let mut want: usize = 0;
-        let mut dictionaries: usize = 0;
-        let mut largest = 0;
+        let mut regions = Vec::with_capacity(count);
         // Regions are visited in key order, the file's dictionary before any entry's region.
         directory.visit(&file, |region| {
             if let Some(dictionary) = region.dictionary() {
@@ -112,38 +132,21 @@ impl Received {
             }
             if region.key().role == RegionRole::Changes {
                 let descriptor = region.descriptor()?;
-                let (minimum, wanted) = crate::file::raw::paged::rows::budget_need(descriptor)?;
-                let dictionary = crate::file::raw::host_len(descriptor.dictionary_bytes()?)?;
-                least = least.saturating_add(minimum);
-                want = want.saturating_add(wanted);
-                dictionaries = dictionaries.saturating_add(dictionary);
-                largest = largest.max(dictionary);
-                let child = match &region.key().entry {
-                    Some(Entry::Child(child)) => Some(Vec::from(&**child)),
-                    Some(Entry::Main(_) | Entry::Extrinsics | Entry::Index(_)) | None => None,
-                };
-                changes.push(((child, region.base(), descriptor.clone()), (minimum, wanted)));
+                let (least, wanted) = rows::budget_need(descriptor)?;
+                let share = least + portion(spare, wanted, want);
+                let input = Input::Shared(Arc::clone(&file));
+                let dictionary = if descriptor.dictionary.0 == 0 { None } else { keys.take() };
+                let pages =
+                    Pages::open(input, region.base(), descriptor.clone(), dictionary, share, None)?;
+                // The file's regions share the dictionary the first of them read and prepared.
+                if let Some(prepared) = pages.keys() {
+                    keys = Some(prepared);
+                }
+                let rows = BlockRows::budgeted(pages, blocks.clone());
+                regions.push(Region { child: child(region).map(Vec::from), rows });
             }
             Ok(())
         })?;
-        // Every region's least charges the dictionary they share; all but one come back.
-        let shared = dictionaries - largest;
-        let Some(spare) = REPLAY_BYTES.saturating_add(shared).checked_sub(least) else {
-            return Err(StoreError::InsufficientMemory);
-        };
-        let mut regions = Vec::new();
-        for ((child, base, descriptor), (at_least, wanted)) in changes {
-            let share = at_least + portion(spare, wanted, want);
-            let input = Input::Shared(Arc::clone(&file));
-            let dictionary = if descriptor.dictionary.0 == 0 { None } else { keys.take() };
-            let pages = Pages::open(input, base, descriptor, dictionary, share, None)?;
-            // The file's regions share the dictionary the first of them read and prepared.
-            if let Some(prepared) = pages.keys() {
-                keys = Some(prepared);
-            }
-            let rows = BlockRows::budgeted(pages, blocks.clone());
-            regions.push(Region { child, rows });
-        }
         Ok(Self { regions, blocks })
     }
 
@@ -172,7 +175,7 @@ impl Received {
         if self.blocks.next() != Some(number) {
             return Err(StoreError::InvalidRange);
         }
-        let mut held: usize = 0;
+        let mut held = Workspace::bounded(BLOCK_BYTES);
         let mut main = Vec::new();
         let mut children = Vec::new();
         for Region { child, rows } in &mut self.regions {
@@ -181,17 +184,18 @@ impl Received {
                 Some(_) => Vec::new(),
             };
             rows.visit_block(number, &mut |key, payload| {
-                let value = crate::file::storage(payload)?.map(|stored| Vec::from(stored.bytes));
-                held = held
-                    .checked_add(key.len() + value.as_deref().unwrap_or(&[]).len() + ROW_BYTES)
-                    .filter(|held| *held <= BLOCK_BYTES)
-                    .ok_or(StoreError::BlockTooLarge { block: number, bound: BLOCK_BYTES })?;
-                block.push((Vec::from(key), value));
+                let value = crate::file::storage(payload)?.map(|stored| stored.bytes);
+                let bytes = key.len() + value.map(<[_]>::len).unwrap_or(0) + ROW_BYTES;
+                hold(&mut held, bytes, number)?;
+                block.push((Vec::from(key), value.map(Vec::from)));
                 Ok(())
             })?;
             match child {
                 None => main = block,
-                Some(child) if !block.is_empty() => children.push((child.clone(), block)),
+                Some(child) if !block.is_empty() => {
+                    hold(&mut held, child.len() + CHILD_BYTES, number)?;
+                    children.push((child.clone(), block));
+                }
                 Some(_) => {}
             }
         }
@@ -199,9 +203,21 @@ impl Received {
     }
 }
 
+/// Holds `bytes` more of the changes of `block`, whose collections hold at most [`BLOCK_BYTES`].
+fn hold(held: &mut Workspace, bytes: usize, block: u32) -> Result<(), StoreError> {
+    held.hold(bytes).map_err(|_error| StoreError::BlockTooLarge { block, bound: BLOCK_BYTES })
+}
+
+/// The key of the child trie whose changes `region` holds; `None` for main storage.
+fn child(region: &packed::Region) -> Option<&[u8]> {
+    match &region.key().entry {
+        Some(Entry::Child(child)) => Some(child),
+        Some(Entry::Main(_) | Entry::Extrinsics | Entry::Index(_)) | None => None,
+    }
+}
+
 /// `part`'s portion of `spare`, in proportion to `whole`, of which `part` is a part.
-fn portion(spare: usize, part: usize, whole: usize) -> usize {
-    let portion = cast::widen_usize_to_u128(spare) * cast::widen_usize_to_u128(part)
-        / cast::widen_usize_to_u128(whole).max(1);
+fn portion(spare: usize, part: usize, whole: u128) -> usize {
+    let portion = cast::widen_usize_to_u128(spare) * cast::widen_usize_to_u128(part) / whole.max(1);
     usize::try_from(portion).expect("a portion of spare fits as spare does")
 }
