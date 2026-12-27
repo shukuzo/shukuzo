@@ -288,27 +288,30 @@ async fn verify_bytes(root: &H256, cursor: Cursor, bytes: Vec<u8>) -> Result<Rep
     crate::blocking::run(move || verify(&state_root, &response, &cursor, size)).await?
 }
 
-/// Moves `start` back a little and returns whether that was possible. The rows after the old start
-/// are among those after the new one.
-fn earlier(start: &mut Vec<Vec<u8>>) -> bool {
-    // Bound: each pass ends or takes an empty key from the start.
-    while let Some(key) = start.last_mut() {
-        match key.pop() {
-            Some(0) => return true,
-            Some(byte) => {
-                key.extend([byte - 1, u8::MAX]);
-                return true;
+/// The starts before `start`, the nearest first. Each is a byte shorter than the one before it. The
+/// nearest is filled to 32 bytes, the two hashes a storage key begins with, so it skips next to none.
+fn earlier(mut start: Vec<Vec<u8>>) -> impl Iterator<Item = Vec<Vec<u8>>> {
+    if let Some(key) = start.last_mut()
+        && let Some(last @ 1..) = key.last_mut()
+    {
+        *last -= 1;
+        key.resize(key.len().max(H256::len_bytes()), u8::MAX);
+    }
+    core::iter::successors(Some(start), |start| {
+        let mut start = start.clone();
+        // Bound: each pass ends or takes an empty key from the start.
+        while let Some(key) = start.last_mut() {
+            if key.pop().is_some() {
+                return Some(start);
             }
-            None => {
-                let _ = start.pop();
-                // The start of a child trie lies after the main keys below the child's own.
-                if start.is_empty() {
-                    return true;
-                }
+            let _ = start.pop();
+            // The start of a child trie lies after the main keys below the child's own.
+            if start.is_empty() {
+                return Some(start);
             }
         }
-    }
-    false
+        None
+    })
 }
 
 /// The peers a reception may ask, dialled where they are not connected, and what is known of them.
@@ -432,14 +435,13 @@ impl Reception {
         let served = self.served.contains(peer);
         let peer = peer.to_bytes();
         let start = crate::blocking::run(move || {
-            let mut start = cursor;
-            // Bound: each pass leaves a start the peer was sent as often as the SDK allows.
-            while !counts.reserve(&peer, number, &block, &start)? {
-                if !served || !earlier(&mut start) {
-                    return Ok(None);
+            let before = if served { Some(earlier(cursor.clone())) } else { None };
+            for start in core::iter::once(cursor).chain(before.into_iter().flatten()) {
+                if counts.reserve(&peer, number, &block, &start)? {
+                    return Ok(Some(start));
                 }
             }
-            Ok::<_, shukuzo_store::StoreError>(Some(start))
+            Ok::<_, shukuzo_store::StoreError>(None)
         })
         .await?
         .map_err(Box::new)?;

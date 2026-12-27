@@ -951,6 +951,35 @@ async fn a_peer_that_served_is_asked_from_earlier_starts() {
     }
 }
 
+/// The starts before one, each sent at most twice, end at the first key of the state.
+#[tokio::test]
+async fn the_starts_before_a_start_end_at_the_first_key() {
+    let (_directory, store, _) = open();
+    let peer = PeerId::random();
+    let header = store.chain().genesis().clone();
+    let mut reception =
+        Reception::new(Pool::try_new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
+    let _ = reception.served.insert(peer);
+    let counts = Arc::new(
+        shukuzo_store::execution::Requests::open(store, crate::service::STATE_REQUEST_CACHE_BYTES)
+            .unwrap(),
+    );
+    for cursor in [vec![vec![0x80]], vec![vec![7; 40], vec![1, 0]]] {
+        let mut starts = Vec::new();
+        while let Some(start) = reception.start(&counts, &peer, cursor.clone()).await.unwrap() {
+            starts.push(start);
+            assert!(starts.len() < 200, "{:?}", starts.last());
+        }
+        assert_eq!(starts[0], cursor);
+        assert!(
+            starts
+                .iter()
+                .rev()
+                .is_sorted_by_key(|start| { Reached::At(Cursor::from_vec(start.clone())) })
+        );
+    }
+}
+
 #[test]
 fn state_proof_refusals_match_sdk_without_advancing_the_cursor() {
     let mut source = sp_state_machine::new_in_mem::<BlakeTwo256>();
@@ -1190,6 +1219,10 @@ async fn a_refusal_beside_others_only_lowers_the_number_in_flight() {
     reception.answered(answer, &peers).await.unwrap();
     assert!(reception.assign(&known.lock()).is_none());
     assert!(reception.holds.pending());
+    let before = receiver.network().peer_reputation(&peer);
+    known.lock().clear();
+    reception.silent(&peer, Duration::ZERO, &RequestFailure::Refused, &peers);
+    assert!(receiver.network().peer_reputation(&peer) < before);
 }
 
 /// The requests in flight at once a node allows by default.
