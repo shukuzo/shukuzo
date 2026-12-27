@@ -138,17 +138,18 @@ fn attach(linker: &Linker<Bound<Guest, Growing>>, file: FormFile) -> Result<Link
     let bytes = usize::try_from(metadata.len()).map_err(form::access)?;
     let apart = Apart::default();
     let mapping = Mapping::File { bytes, apart: &apart };
-    let Some(linked) = shukuzo_allocator::try_granted(&mapping, || file.link(linker.engine()))
-    else {
+    let linked = shukuzo_allocator::try_granted(&mapping, || {
+        let module =
+            file.link(linker.engine()).map_err(|error| crate::format_module_error(&error))?;
+        crate::instance_pre(linker, &module, MissingImports::Reject).map_err(crate::Refused::wasm)
+    });
+    let Some(linked) = linked else {
         return Err(WasmError::Other(format!(
             "cannot create module: {}",
             rustix::io::Errno::NOMEM
         )));
     };
-    let module = linked.map_err(|error| crate::format_module_error(&error))?;
-    crate::instance_pre(linker, &module, MissingImports::Reject)
-        .map(|form| Linked { instance: form, apart })
-        .map_err(crate::Refused::wasm)
+    linked.map(|instance| Linked { instance, apart })
 }
 
 struct Embedded;

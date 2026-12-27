@@ -3,7 +3,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Barrier};
 
-use shukuzo_allocator::Mapping;
+use shukuzo_allocator::{Apart, Mapping};
 use shukuzo_platform::memory;
 
 #[test]
@@ -296,4 +296,85 @@ fn freed_memory_is_kept_within_the_floor() {
         assert!(shukuzo_allocator::reset_to_frozen());
         shukuzo_allocator::rearm().unwrap();
     }
+}
+
+const APART_CHILD: &str = "SHUKUZO_TEST_APART";
+const RANGE_BYTES: usize = 4 << 30;
+
+/// Maps a range of addresses that no access reaches.
+fn range() -> *mut core::ffi::c_void {
+    #[expect(unsafe_code, reason = "UNSAFE-2 entry 1: map a range as an instance's memory does")]
+    // SAFETY: the kernel chooses the place, so the range replaces no other mapping.
+    let mapped = unsafe {
+        rustix::mm::mmap_anonymous(
+            core::ptr::null_mut(),
+            RANGE_BYTES,
+            rustix::mm::ProtFlags::empty(),
+            rustix::mm::MapFlags::PRIVATE,
+        )
+    };
+    mapped.unwrap()
+}
+
+fn unmap(range: *mut core::ffi::c_void) {
+    #[expect(unsafe_code, reason = "UNSAFE-2 entry 1: unmap that range")]
+    // SAFETY: nothing refers to the range, and it is unmapped once.
+    unsafe { rustix::mm::munmap(range, RANGE_BYTES) }.unwrap();
+}
+
+/// The grant covers what the process has mapped while a range that stands apart comes and goes.
+#[test]
+fn a_range_apart_leaves_the_grant_as_it_goes() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test re-runs itself to own a fresh grant ledger"
+    )]
+    let parent = std::env::var_os(APART_CHILD).is_none();
+    if parent {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_range_apart_leaves_the_grant_as_it_goes", "--nocapture"])
+            .env(APART_CHILD, "1")
+            .env(memory::JEMALLOC_OPTIONS, memory::BOUNDED_JEMALLOC)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let (socket, peer) = UnixStream::pair().unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&asked);
+    let ready = Arc::new(Barrier::new(2));
+    let started = Arc::clone(&ready);
+    let _pool = std::thread::Builder::new().spawn(move || serve(peer, &counter, &started)).unwrap();
+    let _ = ready.wait();
+    shukuzo_allocator::install(socket, 32 << 20).unwrap();
+    let body = vec![1_u8; 256 << 20];
+    assert!(shukuzo_allocator::settle());
+    let asks = asked.load(Ordering::Relaxed);
+
+    let apart = Apart::default();
+    let mapping = Mapping::Reserved { bytes: 0, rest: RANGE_BYTES, apart: &apart };
+    let mapped = shukuzo_allocator::try_granted(&mapping, || Ok::<_, ()>(range())).unwrap();
+    apart.unmap();
+    unmap(mapped.unwrap());
+    assert!(shukuzo_allocator::settle());
+    drop(apart);
+
+    let apart = Apart::default();
+    let mapping = Mapping::Reserved { bytes: 0, rest: RANGE_BYTES, apart: &apart };
+    let failed = shukuzo_allocator::try_granted(&mapping, || {
+        unmap(range());
+        Err::<(), ()>(())
+    });
+    assert_eq!(failed, Some(Err(())));
+    assert!(shukuzo_allocator::settle());
+    drop(apart);
+
+    assert_eq!(asked.load(Ordering::Relaxed), asks, "the grant covers the body throughout");
+    assert!(shukuzo_allocator::data_bytes().unwrap() >= body.len());
 }

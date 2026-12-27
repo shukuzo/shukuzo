@@ -8,7 +8,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::{CStr, c_uint, c_void};
 use core::ptr;
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::io::{self, Error};
 use std::os::fd::{BorrowedFd, FromRawFd as _, IntoRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -131,39 +131,86 @@ pub enum Mapping<'thing> {
 
 /// Address space of one mapped thing that the kernel counts and the pool grants nothing for.
 ///
-/// It must outlive the thing: the kernel refuses a limit below its count.
+/// It outlives the thing, whose owner says with [`Apart::unmap`] that the thing goes.
 #[derive(Default)]
 #[clippy::has_significant_drop]
-pub struct Apart(
-    #[expect(clippy::disallowed_types, reason = "one number, updated under GRANT")] AtomicUsize,
-);
+pub struct Apart {
+    #[expect(clippy::disallowed_types, reason = "one number, updated under GRANT")]
+    bytes: AtomicUsize,
+    /// Whether the thing is being mapped or unmapped, so that the kernel may count less of it.
+    #[expect(clippy::disallowed_types, reason = "one state, updated under GRANT")]
+    flies: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+enum After {
+    Stand,
+    End,
+}
 
 impl Apart {
     /// Counts `bytes` of it as memory from now on, inside the attempt that they were granted for.
     pub fn commit(&self, bytes: usize) {
-        // reason: only the owner of the thing changes the number.
-        let held = self.0.load(Ordering::Relaxed);
-        let bytes = bytes.min(held);
-        if bytes == 0 {
-            return;
-        }
         let mut lock = ledger();
-        // reason: only changes under the `GRANT` lock.
-        self.0.store(held - bytes, Ordering::Relaxed);
-        let rest = lock.apart - bytes;
-        if lock.leave_apart(rest).is_err() {
+        let rest = self.held().saturating_sub(bytes);
+        if self.hold(&mut lock, rest).is_err() {
             exit_grant();
         }
-        // The thing is unmapped before its account ends. A look between the two missed `bytes`,
-        // which are no new block of the allocator.
-        let Ok(count) = lock.count() else { exit_grant() };
-        lock.update_tracked(count, 0);
+    }
+
+    /// Says that the thing is about to be unmapped, after which this ends.
+    pub fn unmap(&self) {
+        let mut lock = ledger();
+        if self.held() != 0 {
+            self.take_off(&mut lock);
+        }
+    }
+
+    fn held(&self) -> usize {
+        // reason: only changes under the `GRANT` lock.
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Changes the number here and in the ledger.
+    fn hold(&self, lock: &mut Ledger, bytes: usize) -> io::Result<()> {
+        let held = self.held();
+        if bytes == held {
+            return Ok(());
+        }
+        lock.leave_apart(lock.apart - held + bytes)?;
+        // reason: only changes under the `GRANT` lock.
+        self.bytes.store(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn take_off(&self, lock: &mut Ledger) {
+        // reason: only changes under the `GRANT` lock.
+        if !self.flies.swap(true, Ordering::Relaxed) {
+            lock.in_flight += 1;
+        }
+    }
+
+    /// Ends the flight, keeping the count apart if `after` is [`After::Stand`].
+    fn land(&self, after: After) {
+        {
+            let mut lock = ledger();
+            if matches!(after, After::End) && self.hold(&mut lock, 0).is_err() {
+                exit_grant();
+            }
+            // reason: only changes under the `GRANT` lock.
+            if self.flies.swap(false, Ordering::Relaxed) {
+                lock.in_flight -= 1;
+            }
+        }
+        settle_down_nonblocking();
     }
 }
 
 impl Drop for Apart {
     fn drop(&mut self) {
-        self.commit(usize::MAX);
+        if *self.flies.get_mut() || *self.bytes.get_mut() != 0 {
+            self.land(After::End);
+        }
     }
 }
 
@@ -946,25 +993,16 @@ fn exchange(socket: BorrowedFd<'_>, op: u8, first: usize, second: usize) -> Opti
     usize::try_from(u64::from_le_bytes(reply)).ok()
 }
 
+/// Lands a reservation on every exit path, keeping `Apart` in sync with `GRANT`.
 #[clippy::has_significant_drop]
-struct InFlight {
-    /// Bytes that stand apart no longer than the attempt.
-    apart: usize,
+struct Land<'apart> {
+    apart: &'apart Apart,
+    after: After,
 }
 
-impl Drop for InFlight {
+impl Drop for Land<'_> {
     fn drop(&mut self) {
-        {
-            let mut lock = ledger();
-            lock.in_flight -= 1;
-            if self.apart != 0 {
-                let rest = lock.apart - self.apart;
-                if lock.leave_apart(rest).is_err() {
-                    exit_grant();
-                }
-            }
-        }
-        settle_down_nonblocking();
+        self.apart.land(self.after);
     }
 }
 
@@ -976,44 +1014,32 @@ pub fn try_granted<T, E, F: FnOnce() -> Result<T, E>>(
     mapping: &Mapping<'_>,
     attempt: F,
 ) -> Option<Result<T, E>> {
-    let (bytes, apart, thing) = match *mapping {
-        Mapping::Memory(bytes) => (bytes, 0, None),
-        Mapping::File { bytes, apart } => {
-            (0, bytes.next_multiple_of(param::page_size()), Some(apart))
-        }
-        Mapping::Reserved { bytes, rest, apart } => (
-            bytes,
-            if shukuzo_platform::memory::COUNTS_ADDRESS_SPACE { rest } else { 0 },
-            Some(apart),
-        ),
-    };
-    let _in_flight_guard = {
-        let mut socket = None;
-        match settle_with(&mut socket, |_, _| bytes, Some(OP_UP)) {
-            Settlement::Refused => return None,
-            Settlement::Inactive(mut lock) => {
-                lock.in_flight += 1;
-                InFlight { apart: 0 }
-            }
-            Settlement::Ready { mut lock, count } => {
-                if apart != 0 {
-                    let total = lock.apart + apart;
-                    lock.leave_apart(total).ok()?;
-                }
-                lock.update_tracked(count, bytes);
-                lock.in_flight += 1;
-                match thing {
-                    Some(thing) if shukuzo_platform::memory::COUNTS_ADDRESS_SPACE => {
-                        // reason: only changes under the `GRANT` lock.
-                        let _ = thing.0.fetch_add(apart, Ordering::Relaxed);
-                        InFlight { apart: 0 }
-                    }
-                    _ => InFlight { apart },
-                }
-            }
+    let own = Apart::default();
+    let (bytes, rest, thing) = match *mapping {
+        Mapping::Memory(bytes) => (bytes, 0, &own),
+        Mapping::File { bytes, apart } => (0, bytes.next_multiple_of(param::page_size()), apart),
+        Mapping::Reserved { bytes, rest, apart } => {
+            (bytes, if shukuzo_platform::memory::COUNTS_ADDRESS_SPACE { rest } else { 0 }, apart)
         }
     };
-    Some(attempt())
+    let mut socket = None;
+    match settle_with(&mut socket, |_, _| bytes, Some(OP_UP)) {
+        Settlement::Refused => return None,
+        Settlement::Inactive(mut lock) => thing.take_off(&mut lock),
+        Settlement::Ready { mut lock, count } => {
+            thing.hold(&mut lock, rest).ok()?;
+            lock.update_tracked(count, bytes);
+            thing.take_off(&mut lock);
+        }
+    }
+    drop(socket);
+    let mut guard = Land { apart: thing, after: After::End };
+    let outcome = attempt();
+    if outcome.is_ok() && shukuzo_platform::memory::COUNTS_ADDRESS_SPACE {
+        guard.after = After::Stand;
+    }
+    drop(guard);
+    Some(outcome)
 }
 
 fn observe_base_rise(count: usize, expected: usize) {

@@ -307,6 +307,7 @@ struct HeapEnd(usize);
 
 /// Only an allocation by the host can raise the limit after creation.
 #[derive(Default)]
+#[clippy::has_significant_drop]
 pub struct Growing {
     memory: Option<(Memory, RawView)>,
     heap_end: HeapEnd,
@@ -318,11 +319,21 @@ impl Growing {
     /// A memory whose size `admit` accepts before it is mapped. A growth that then fails returns
     /// to the size before it. What `admit` owns lives as long as the instance.
     pub fn admitted<F: FnMut(usize) -> bool + Send + 'static>(admit: F) -> Self {
-        Self { admit: Some(Box::new(admit)), ..Self::default() }
+        let mut view = Self::default();
+        view.admit = Some(Box::new(admit));
+        view
     }
 
     fn admits(&mut self, bytes: usize) -> bool {
         self.admit.as_mut().is_none_or(|admit| admit(bytes))
+    }
+}
+
+impl Drop for Growing {
+    /// A store drops its data before it unmaps its memories
+    /// (`wasmtime-50.0.4/src/runtime/store.rs:2496-2506`).
+    fn drop(&mut self) {
+        self.apart.unmap();
     }
 }
 

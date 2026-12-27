@@ -121,10 +121,17 @@ pub struct Worker {
 }
 
 /// A runtime ready for calls in this worker.
+#[clippy::has_significant_drop]
 pub struct Linked {
     instance: InstancePre<Bound<Guest, Growing>>,
-    #[expect(dead_code, reason = "the count of the form's file ends after the file's mapping")]
+    /// It ends after the file's mapping.
     apart: shukuzo_allocator::Apart,
+}
+
+impl Drop for Linked {
+    fn drop(&mut self) {
+        self.apart.unmap();
+    }
 }
 
 /// One shared completion per authenticated code, including a refusal.

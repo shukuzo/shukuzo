@@ -20,5 +20,8 @@ shukuzo-platform.workspace = true
 tikv-jemalloc-sys.workspace = true
 tikv-jemallocator.workspace = true
 
+[dev-dependencies]
+rustix = { workspace = true, features = ["mm"] }
+
 [lints]
 workspace = true
