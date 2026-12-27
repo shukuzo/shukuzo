@@ -81,15 +81,17 @@ async fn transactions(
     ext: &Extensions,
 ) -> Result<Vec<TransactionV3>, RpcError> {
     let pool = Arc::clone(pool);
-    let Some(inventory) = calls
-        .read(ext, move |_calls| pool.inventory().map_err(crate::rpc::eth::runtime::error))
-        .await?
-    else {
-        return Ok(Vec::new());
-    };
-    let native: Vec<_> =
-        inventory.transactions.iter().map(|transaction| transaction.data().as_ref()).collect();
-    filtered(calls, ext, &inventory.at, &native).await
+    let inventory = calls
+        .read(ext, move |_calls| pool.inventory().map_err(crate::rpc::pool_boundary_error))
+        .await?;
+    let Some(at) = inventory.at else { return Ok(Vec::new()) };
+    let native: Vec<_> = inventory
+        .ready
+        .iter()
+        .chain(&inventory.future)
+        .map(|transaction| transaction.data().as_ref())
+        .collect();
+    filtered(calls, ext, &at, &native).await
 }
 
 /// Extracts signed Ethereum envelopes using the runtime that validated these native extrinsics.

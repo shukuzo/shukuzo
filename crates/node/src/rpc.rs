@@ -2,11 +2,11 @@
 //!
 //! One concrete serving pipeline builds the SDK's `gen_rpc_module` over `RemoteClient`,
 //! `RemoteBackend`, and `RemotePool`, replaces `state_queryStorage`/`state_queryStorageAt`,
-//! `chain_getBlock`, `state_getMetadata`, `state_call`, `payment_*`, Subtensor's runtime API
-//! methods, `archive_v1_*`, Ethereum/Frontier methods, and `system_health`, and forwards
-//! node-owned service methods discovered from bootstrap over `ServiceCall`. Point reads (`point`)
-//! and key enumerations (`keys`) are withdrawn from the module and dispatched directly by the
-//! JSON-RPC server.
+//! `state_getMetadata`, `state_call`, `payment_*`, Subtensor's runtime API methods,
+//! `archive_v1_*`, Ethereum/Frontier methods, and `system_health`, and forwards node-owned service
+//! methods discovered from bootstrap over `ServiceCall`. The JSON-RPC server dispatches its own
+//! `entries` before the module: point reads (`point`), lists of keys (`keys`), blocks and their
+//! bodies, pending extrinsics and Ethereum logs.
 
 pub(crate) mod answer;
 pub(crate) mod babe;
@@ -68,10 +68,12 @@ use crate::boundary::wire::{
     StorageChangesRequest, StorageWrite, TransitionKeysRequest, WireError,
 };
 use crate::boundary::{self, BoundaryClient, BoundaryError};
+use crate::rpc::answer::{Allocation, Producer};
 use crate::rpc::remote::archive::{Page, Reader, Reads};
 use crate::rpc::remote::backend::{RemoteStorageIter, RemoteTrie};
 use crate::rpc::remote::client::RemoteClient;
 use crate::rpc::remote::services::{RemotePool, RemoteSystem};
+use crate::rpc::server::{Entries, Entry};
 
 /// Even on one CPU, each server starts at least two workers.
 const MIN_WORKERS: NonZero<usize> = NonZero::new(2).unwrap();
@@ -319,14 +321,14 @@ fn p2p(addresses: &[Multiaddr], flag: &str) -> std::io::Result<Vec<crate::listen
 /// Complete serving-process JSON-RPC assembly: method table, direct entries, and per-process hasher.
 pub struct RemoteRpc {
     module: RpcModule<()>,
-    entries: server::Entries,
+    entries: Entries,
     hasher: shukuzo_store::SeedableRandomState,
 }
 
 impl RemoteRpc {
     pub(crate) const fn new(
         module: RpcModule<()>,
-        entries: server::Entries,
+        entries: Entries,
         hasher: shukuzo_store::SeedableRandomState,
     ) -> Self {
         Self { module, entries, hasher }
@@ -338,9 +340,7 @@ impl RemoteRpc {
     }
 
     /// Consumes the assembled serving-process JSON-RPC module, direct entries, and hasher.
-    pub(crate) fn into_parts(
-        self,
-    ) -> (RpcModule<()>, server::Entries, shukuzo_store::SeedableRandomState) {
+    pub(crate) fn into_parts(self) -> (RpcModule<()>, Entries, shukuzo_store::SeedableRandomState) {
         (self.module, self.entries, self.hasher)
     }
 }
@@ -537,23 +537,31 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
     .map_err(application)?;
     replace(&mut module, subscriptions).map_err(application)?;
 
-    let filters = eth::filters::module(
+    let (filters, filter_logs) = eth::filters::module(
         calls.clone(),
         Arc::clone(&pool),
         Arc::new(spawner),
-        internal_filters,
+        internal_filters.clone(),
         clock,
         filter_seed,
     )
     .map_err(application)?;
     replace(&mut module, filters).map_err(application)?;
+    let _ = module.extensions_mut().insert(internal_filters);
+
+    let mut entries = point::entries(Arc::clone(&client));
+    entries.extend(keys::Keys::new(Arc::clone(&client), clock).entries());
+    entries.extend(subscriptions::entries(&client));
+    entries.extend([filter_logs, eth::logs::entry(calls.clone(), clock)]);
+    entries.push(pending_extrinsics(Arc::clone(&pool)));
+    entries.extend(BlockReads::new(Arc::clone(&client)).entries(&module));
 
     let ethereum = eth::module(
         &Arc::new(eth::simulation::Simulation {
             calls,
             pool: Arc::clone(&pool),
-            serving,
-            input: budget,
+            serving: Arc::clone(&serving),
+            input: Arc::clone(&budget),
             shield: Arc::new(stc_shield::MemoryShieldKeystore::new()),
             timestamp: || {
                 sp_timestamp::InherentDataProvider::from_system_time().timestamp().as_millis()
@@ -561,7 +569,6 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
         }),
         system,
         format!("{impl_name}/{impl_version}"),
-        clock,
     )
     .map_err(application)?;
     replace(&mut module, ethereum).map_err(application)?;
@@ -569,9 +576,9 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
     let native_subscriptions = subscriptions::module(Arc::clone(&client)).map_err(application)?;
     replace(&mut module, native_subscriptions).map_err(application)?;
 
-    let mut entries = point::entries(Arc::clone(&client));
-    entries.extend(keys::Keys::new(Arc::clone(&client), clock).entries());
-    entries.extend(subscriptions::entries(&client));
+    let native_entries = answer::native_module(&entries, &budget, &serving).map_err(application)?;
+    replace(&mut module, native_entries).map_err(application)?;
+
     discovery(&mut module, entries.iter().map(|(name, _)| *name), Arc::clone(client.shared_page()))
         .map_err(application)?;
     Ok(RemoteRpc::new(module, entries, hasher))
@@ -640,9 +647,9 @@ pub(crate) fn application<Cause: core::error::Error + Send + Sync + 'static>(
 }
 
 /// `rpc_methods`, listing the module's methods and the server's `entries`.
-fn discovery<Entries: Iterator<Item = &'static str>>(
+fn discovery<Names: Iterator<Item = &'static str>>(
     module: &mut RpcModule<()>,
-    entries: Entries,
+    entries: Names,
     shared_page: Arc<SharedPageReader>,
 ) -> Result<(), RegisterMethodError> {
     let mut names: Vec<_> = module.method_names().chain(entries).collect();
@@ -672,16 +679,9 @@ fn replaced(
     hasher: shukuzo_store::SeedableRandomState,
     query_storage_rpc: bool,
 ) -> Result<RpcModule<()>, sc_service::Error> {
-    let bodies = BlockReads::new(Arc::clone(client));
     let calls = RuntimeCalls { client: Arc::clone(client), memo, chain_spec_id };
     let replacements = [
-        query_storage_module(QueryStorage {
-            client: Arc::clone(client),
-            hasher,
-            open: query_storage_rpc,
-        })
-        .map_err(application)?,
-        kept_block_module(bodies.clone()).map_err(application)?,
+        query_storage_module(query_storage).map_err(application)?,
         answer::pool_exempt(
             state_metadata_module(calls.clone()).map_err(application)?,
             &["state_getMetadata", "state_call"],
@@ -702,7 +702,6 @@ fn replaced(
         return Ok(module);
     }
     let archive_replacements = [
-        archive_body_module(bodies).map_err(application)?,
         answer::pool_exempt(archive_call_module(calls).map_err(application)?, &["archive_v1_call"]),
         remote::archive::module(Arc::clone(client), executor.clone()).map_err(application)?,
         storage_diff_module(StorageDiff { client: Arc::clone(client), executor })
@@ -789,8 +788,15 @@ async fn admitted<T: Send + 'static, F: FnOnce() -> Result<T, RpcError> + Send +
     .map_err(RpcError::Task)?
 }
 
-fn pool_boundary_error(error: BoundaryError) -> RpcError {
-    if matches!(error, BoundaryError::Remote(WireError::Limit)) {
+pub(crate) const fn is_busy_boundary(error: &BoundaryError) -> bool {
+    matches!(
+        error,
+        BoundaryError::Remote(WireError::Limit) | BoundaryError::Frame(FrameError::Limit)
+    )
+}
+
+pub(crate) fn pool_boundary_error(error: BoundaryError) -> RpcError {
+    if is_busy_boundary(&error) {
         return RpcError::Busy;
     }
     RpcError::Boundary(Box::new(error))
@@ -850,9 +856,6 @@ impl BlockingRuntime {
     }
 
     fn register_author(module: &mut RpcModule<Self>) -> Result<(), RegisterMethodError> {
-        let _ = module.register_blocking_method("author_pendingExtrinsics", |_, context, _| {
-            context.pending_extrinsics()
-        })?;
         let _ = module
             .register_blocking_method("author_removeExtrinsic", |params, context, ext| {
                 context.remove_extrinsic(&params, &ext)
@@ -861,7 +864,7 @@ impl BlockingRuntime {
     }
 
     fn next_index(&self, account: &AccountId32) -> Result<u32, RpcError> {
-        let ready = self.pool.ready_transactions().map_err(pool_boundary_error)?;
+        let inventory = self.pool.inventory().map_err(pool_boundary_error)?;
         let best = self.client.info().best_hash;
         let mut nonce =
             self.client.runtime_api().account_nonce(best, account.clone()).map_err(|error| {
@@ -873,18 +876,13 @@ impl BlockingRuntime {
             })?;
         let mut tag = (account, nonce).encode();
         // reason: ready transactions of one account come in nonce order.
-        for transaction in ready {
+        for transaction in &inventory.ready {
             if transaction.provides().first() == Some(&tag) {
                 nonce += 1;
                 tag = (account, nonce).encode();
             }
         }
         Ok(nonce)
-    }
-
-    fn pending_extrinsics(&self) -> Result<Vec<sp_core::Bytes>, RpcError> {
-        let ready = self.pool.ready_transactions().map_err(pool_boundary_error)?;
-        Ok(ready.into_iter().map(|tx| sp_core::Bytes(tx.data().encode())).collect())
     }
 
     fn remove_extrinsic(
@@ -921,11 +919,22 @@ impl BlockingRuntime {
     }
 }
 
+/// `author_pendingExtrinsics`: the ready transactions, each written as it is encoded.
+fn pending_extrinsics(pool: Arc<RemotePool>) -> (&'static str, Entry) {
+    let producer: Arc<Producer> = Arc::new(move |_, _, writer| {
+        let inventory = pool.inventory().map_err(pool_boundary_error)?;
+        writer.list(&inventory.ready, |writer, transaction| {
+            writer.bytes(&transaction.data().encode())
+        })
+    });
+    ("author_pendingExtrinsics", Entry::Native(producer))
+}
+
 /// SDK methods that call the runtime or block on the transaction pool worker directly on the
-/// caller's thread (`system_accountNextIndex`, `system_dryRun`, `author_pendingExtrinsics`,
-/// `author_removeExtrinsic`): the runtime-calling methods are pool-exempt async methods that
-/// acquire an off-chain runtime slot before a serving-pool permit and run on a blocking thread,
-/// while the author pool methods use normal pool admission on a blocking thread.
+/// caller's thread (`system_accountNextIndex`, `system_dryRun`, `author_removeExtrinsic`): the
+/// runtime-calling methods are pool-exempt async methods that acquire an off-chain runtime slot
+/// before a serving-pool permit and run on a blocking thread, while the author pool method uses
+/// normal pool admission on a blocking thread.
 fn blocking_runtime_methods(
     client: Arc<RemoteClient>,
     pool: Arc<RemotePool>,
@@ -937,10 +946,8 @@ fn blocking_runtime_methods(
     let mut module = RpcModule::new(context);
     BlockingRuntime::register_system(&mut module)?;
     BlockingRuntime::register_author(&mut module)?;
-    let pool_exempt: Vec<_> = module
-        .method_names()
-        .filter(|name| !matches!(*name, "author_removeExtrinsic" | "author_pendingExtrinsics"))
-        .collect();
+    let pool_exempt: Vec<_> =
+        module.method_names().filter(|name| *name != "author_removeExtrinsic").collect();
     Ok(answer::pool_exempt(module.remove_context(), &pool_exempt))
 }
 
@@ -1044,23 +1051,48 @@ impl BlockReads {
             .map_err(|error| Box::new(error.into_blockchain_error()))?;
         Ok(raw.map(|extrinsics| extrinsics.into_iter().map(Hex).collect()))
     }
+
+    /// `ChainApi::block` (`substrate/client/rpc-api/src/chain/mod.rs:33-35`), and
+    /// `ArchiveApi::archive_v1_body` (`substrate/client/rpc-spec-v2/src/archive/api.rs:42-43`)
+    /// where `module` has the archive methods.
+    fn entries(self, module: &jsonrpsee::Methods) -> Entries {
+        let blocks = self.clone();
+        let block: Arc<Producer> = Arc::new(move |params, extensions, writer| {
+            let HashParams { hash } = parameters(&params, |sequence| {
+                Ok(HashParams { hash: sequence.optional_next().map_err(Box::new)? })
+            })?;
+            let hash = match hash {
+                Some(hash) => hash,
+                None => blocks.client.info().best_hash,
+            };
+            let block = blocks.read(&hash)?;
+            let _room_guard = block
+                .as_ref()
+                .map(|kept| Allocation::held(extensions, bytes_of(&kept.block.extrinsics)))
+                .transpose()?;
+            writer.value(&block)
+        });
+        let mut entries = vec![("chain_getBlock", Entry::Native(block))];
+        if module.method("archive_v1_body").is_some() {
+            let body: Arc<Producer> = Arc::new(move |params, extensions, writer| {
+                let ArchiveBodyParams { hash } =
+                    parameters(&params, ArchiveBodyParams::positional)?;
+                let extrinsics = self.raw_extrinsics(&hash).map_err(|error| read_block(*error))?;
+                let _room_guard = extrinsics
+                    .as_ref()
+                    .map(|raw| Allocation::held(extensions, bytes_of(raw)))
+                    .transpose()?;
+                writer.value(&extrinsics)
+            });
+            entries.push(("archive_v1_body", Entry::Native(body)));
+        }
+        entries
+    }
 }
 
-/// `ChainApi::block` (`substrate/client/rpc-api/src/chain/mod.rs:33-35`).
-fn kept_block_module(context: BlockReads) -> Result<RpcModule<()>, RegisterMethodError> {
-    let mut module = RpcModule::new(context);
-    let _ = module.register_blocking_method("chain_getBlock", |params, bodies, _| {
-        let hash = parameters(&params, |sequence| {
-            Ok(HashParams { hash: sequence.optional_next().map_err(Box::new)? })
-        })?
-        .hash;
-        let hash = match hash {
-            Some(hash) => hash,
-            None => bodies.client.info().best_hash,
-        };
-        bodies.read(&hash)
-    })?;
-    Ok(module.remove_context())
+/// What the `extrinsics` of a block take in memory.
+fn bytes_of(extrinsics: &[Hex<Vec<u8>>]) -> usize {
+    extrinsics.iter().map(|Hex(raw)| size_of_val(raw) + raw.len()).sum()
 }
 
 /// A failed read of `chain_getBlock`, as the SDK's chain API reports it.
@@ -1077,16 +1109,6 @@ impl ArchiveBodyParams {
     fn positional(sequence: &mut ParamsSequence<'_>) -> Result<Self, Box<ErrorObjectOwned>> {
         Ok(Self { hash: sequence.next().map_err(Box::new)? })
     }
-}
-
-/// `ArchiveApi::archive_v1_body` (`substrate/client/rpc-spec-v2/src/archive/api.rs:42-43`).
-fn archive_body_module(context: BlockReads) -> Result<RpcModule<()>, RegisterMethodError> {
-    let mut module = RpcModule::new(context);
-    let _ = module.register_blocking_method("archive_v1_body", |params, bodies, _| {
-        let ArchiveBodyParams { hash } = parameters(&params, ArchiveBodyParams::positional)?;
-        bodies.raw_extrinsics(&hash).map_err(|error| read_block(*error))
-    })?;
-    Ok(module.remove_context())
 }
 
 pub(crate) const ARCHIVE_CALL_ENVELOPE: usize = br#"{"success":true,"value":}"#.len();
@@ -1699,10 +1721,8 @@ fn query_key_changes(
 ) -> Result<bool, RpcError> {
     let boundary = client.backend().boundary();
     let Range { from, to, branch: _ } = range;
-    let mut previous = client
-        .backend()
-        .storage_sync(&from.hash, None, &key.0)
-        .map_err(|error| store_error(error.into_blockchain_error()))?;
+    let mut previous =
+        client.backend().storage_sync(&from.hash, None, &key.0).map_err(flight_state_error)?;
     changes.record(from.number, &from.hash, key, previous.clone())?;
     let mut reached = from.number;
     // Bound: each step reads the blocks after `reached` and moves it to the last one it read.
@@ -1728,6 +1748,20 @@ fn query_key_changes(
         changes.settle()?;
     }
     Ok(true)
+}
+
+pub(crate) fn boundary_state_error(error: &BoundaryError) -> RpcError {
+    if is_busy_boundary(error) {
+        return RpcError::Busy;
+    }
+    store_error(error.to_blockchain_error())
+}
+
+pub(crate) fn flight_state_error(error: remote::cache::FlightError) -> RpcError {
+    match error {
+        remote::cache::FlightError::Boundary(inner) => boundary_state_error(&inner),
+        remote::cache::FlightError::Aborted => store_error(error.into_blockchain_error()),
+    }
 }
 
 /// Two blocks of one lineage.

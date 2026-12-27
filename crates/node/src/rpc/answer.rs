@@ -2,7 +2,7 @@ use core::hash::BuildHasherDefault;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::hash::DefaultHasher;
-use std::io::{self, Write as _};
+use std::io;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -11,8 +11,6 @@ use jsonrpsee::types::{ErrorObjectOwned, Id, Params, ResponsePayload};
 use jsonrpsee::{Extensions, RpcModule};
 use parking_lot::Mutex;
 use shukuzo_core::memory::{Budget, Charge};
-use shukuzo_store::StoreError;
-use shukuzo_workers::budget;
 
 use crate::rpc::concurrency::{self, Connection, Permits};
 use crate::rpc::server::input::Receipt;
@@ -124,7 +122,7 @@ async fn run_native(
         response.budget.admit_with(bytes, || extensions.get::<Permits>().is_some()).await
     {
         drop(extensions);
-        if error.kind() == io::ErrorKind::TimedOut {
+        if matches!(error, RpcError::AnswerTimeout) {
             return response.busy(&id.value).await;
         }
         return Err(RpcError::Busy);
@@ -286,6 +284,7 @@ pub(crate) struct Account {
 struct Credit {
     charge: Charge,
     used: usize,
+    listed: usize,
     finished: bool,
     returned: bool,
     growing: bool,
@@ -312,20 +311,30 @@ impl Drop for Growing<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Purpose {
+    Answer,
+    Listed,
+}
+
+enum Admitted {
+    Taken(Allocation),
+    Wait(usize),
+}
+
 enum Returned {
     Admitted(Allocation),
     Need { own: usize, extra: usize },
     Refused,
 }
 
-fn cancelled() -> io::Error {
-    // plainstyle-allow(io-error-constructor): `RpcError::Exceeded` would hide cancellation.
-    io::Error::other("answer cancelled")
-}
-
 impl Account {
     pub(crate) const fn root(&self) -> &Arc<Budget> {
         &self.root
+    }
+
+    pub(crate) fn is_awaited(&self) -> bool {
+        !self.credit.lock().finished
     }
 
     fn new(memory: usize, root: Arc<Budget>, charge: Charge) -> Self {
@@ -335,6 +344,7 @@ impl Account {
             credit: Mutex::new(Credit {
                 charge,
                 used: 0,
+                listed: 0,
                 finished: false,
                 returned: false,
                 growing: false,
@@ -357,27 +367,32 @@ impl Account {
             .saturating_add(memory.saturating_mul(Rendering::Sdk.factor()))
     }
 
-    async fn completion(&self, extra: usize) -> io::Result<()> {
+    async fn completion(&self, extra: usize, beside: usize) -> Result<(), RpcError> {
         let cancellation = self.cancelled.notified();
         tokio::pin!(cancellation);
         let _ = cancellation.as_mut().enable();
         let mut growing = {
             let mut credit = self.credit.lock();
             if credit.finished {
-                return Err(cancelled());
+                return Err(RpcError::Busy);
             }
             if credit.growing {
-                return Err(cancelled());
+                return Err(RpcError::Busy);
             }
             credit.growing = true;
             let own = credit.charge.bytes();
             Growing { account: self, charge: credit.charge.split(own), granted: false }
         };
+        let own = growing.charge.bytes().saturating_add(beside);
         let result = tokio::select! {
             biased;
-            () = &mut cancellation => Err(cancelled()),
-            grown = growing.charge.grow_wait(extra) => {
-                grown.map_err(StoreError::from).map_err(io::Error::other)
+            () = &mut cancellation => Err(RpcError::Busy),
+            grown = self.root.charge_wait_for(own, extra) => match grown {
+                Ok(added) => {
+                    growing.charge.absorb(added);
+                    Ok(())
+                }
+                Err(_) => Err(RpcError::Busy),
             }
         };
         if result.is_ok() {
@@ -386,51 +401,48 @@ impl Account {
         drop(growing);
         result?;
         if self.credit.lock().finished {
-            return Err(cancelled());
+            return Err(RpcError::Busy);
         }
         Ok(())
     }
 
-    fn admit(&self, bytes: usize) -> impl Future<Output = io::Result<()>> {
+    fn admit(&self, bytes: usize) -> impl Future<Output = Result<(), RpcError>> {
         self.admit_with(bytes, || false)
     }
 
-    async fn admit_with<F: FnOnce() -> bool>(
+    fn admit_with<F: FnOnce() -> bool>(
         &self,
         bytes: usize,
         holds_permits: F,
-    ) -> io::Result<()> {
+    ) -> impl Future<Output = Result<(), RpcError>> {
+        self.admit_for(bytes, 0, holds_permits)
+    }
+
+    async fn admit_for<F: FnOnce() -> bool>(
+        &self,
+        bytes: usize,
+        beside: usize,
+        holds_permits: F,
+    ) -> Result<(), RpcError> {
         let extra = {
             let mut credit = self.credit.lock();
-            let extra = self.extra(&credit, bytes)?;
-            if extra == 0 {
-                return Ok(());
-            }
-            if credit.finished {
-                return Err(cancelled());
-            }
-            let holds_permits = holds_permits();
-            let extra = if holds_permits {
-                SMALL_BYTES
-                    .saturating_add(self.allowance())
-                    .saturating_sub(credit.charge.bytes())
-                    .max(extra)
-            } else {
-                extra
-            };
-            if credit.charge.try_grow(extra).is_ok() {
-                return Ok(());
-            }
-            extra
+            self.try_admit(&mut credit, bytes, holds_permits, Purpose::Answer)?
         };
+        if extra == 0 {
+            return Ok(());
+        }
+        self.wait(extra, beside).await
+    }
+
+    async fn wait(&self, extra: usize, beside: usize) -> Result<(), RpcError> {
         // reason: the waiting state belongs only to a call that needs it, and is always bounded
         // by `TARGET` so requests holding input credit on the shared root never deadlock.
         let waiting = Box::write(Box::new_uninit(), async {
             tokio::task::coop::unconstrained(async {
                 tokio::select! {
                     biased;
-                    () = tokio::time::sleep(concurrency::TARGET) => Err(io::Error::from(io::ErrorKind::TimedOut)),
-                    admitted = self.completion(extra) => admitted,
+                    () = tokio::time::sleep(concurrency::TARGET) => Err(RpcError::AnswerTimeout),
+                    admitted = self.completion(extra, beside) => admitted,
                 }
             })
             .await
@@ -438,13 +450,71 @@ impl Account {
         Box::into_pin(waiting).await
     }
 
-    fn extra(&self, credit: &Credit, bytes: usize) -> io::Result<usize> {
+    /// Waits for `extra` bytes on a blocking thread when the non-blocking fast path did not fit.
+    // reason: inlining reserved the executor's 776-byte frame on every write to a native answer.
+    #[cold]
+    #[inline(never)]
+    fn wait_blocking(&self, extra: usize) -> Result<(), RpcError> {
+        futures::executor::block_on(self.wait(extra, 0))
+    }
+
+    fn try_admit<F: FnOnce() -> bool>(
+        &self,
+        credit: &mut Credit,
+        bytes: usize,
+        holds_permits: F,
+        purpose: Purpose,
+    ) -> Result<usize, RpcError> {
+        if credit.finished {
+            return Err(RpcError::Busy);
+        }
+        let extra = self.extra(credit, bytes, purpose)?;
+        if extra == 0 {
+            return Ok(0);
+        }
+        let extra = if holds_permits() {
+            SMALL_BYTES
+                .saturating_add(self.allowance())
+                .saturating_sub(credit.charge.bytes())
+                .max(extra)
+        } else {
+            extra
+        };
+        if credit.charge.try_grow(extra).is_ok() {
+            return Ok(0);
+        }
+        Ok(extra)
+    }
+
+    fn try_allocate<F: FnOnce() -> bool>(
+        self: &Arc<Self>,
+        bytes: usize,
+        holds_permits: F,
+        purpose: Purpose,
+    ) -> Result<Admitted, RpcError> {
+        let mut credit = self.credit.lock();
+        let extra = self.try_admit(&mut credit, bytes, holds_permits, purpose)?;
+        if extra > 0 {
+            return Ok(Admitted::Wait(extra));
+        }
+        credit.used += bytes;
+        if matches!(purpose, Purpose::Listed) {
+            credit.listed += bytes;
+        }
+        Ok(Admitted::Taken(Allocation { account: Arc::clone(self), bytes, purpose }))
+    }
+
+    fn extra(&self, credit: &Credit, bytes: usize, purpose: Purpose) -> Result<usize, RpcError> {
         let sum = credit.used.checked_add(bytes).and_then(|sum| sum.checked_add(Self::metadata()));
-        // plainstyle-allow(io-error-constructor): `RpcError::Exceeded` would hide size overflow.
-        let Some(required) = sum else { return Err(io::Error::other("answer size overflow")) };
-        if required > Self::ceiling(self.memory) {
-            // plainstyle-allow(io-error-constructor): `RpcError::Exceeded` would name the response limit instead of the workspace bound.
-            return Err(io::Error::other("answer workspace exceeds its allowance"));
+        let Some(required) = sum else { return Err(RpcError::Busy) };
+        let listed = match purpose {
+            Purpose::Answer => 0,
+            Purpose::Listed => bytes,
+        };
+        let ceiling =
+            Self::ceiling(self.memory).saturating_add(credit.listed).saturating_add(listed);
+        if required > ceiling {
+            return Err(RpcError::Busy);
         }
         Ok(required.saturating_sub(credit.charge.bytes()))
     }
@@ -454,59 +524,89 @@ impl Account {
         if credit.finished {
             return Returned::Refused;
         }
-        let Ok(extra) = self.extra(&credit, bytes) else { return Returned::Refused };
+        let Ok(extra) = self.extra(&credit, bytes, Purpose::Answer) else {
+            return Returned::Refused;
+        };
         if extra == 0 || credit.charge.try_grow(extra).is_ok() {
             credit.returned = true;
             credit.used += bytes;
-            return Returned::Admitted(Allocation { account: Arc::clone(self), bytes });
+            return Returned::Admitted(Allocation {
+                account: Arc::clone(self),
+                bytes,
+                purpose: Purpose::Answer,
+            });
         }
         Returned::Need { own: credit.charge.bytes(), extra }
     }
 
-    fn absorb_and_return(self: &Arc<Self>, added: Charge, bytes: usize) -> io::Result<Allocation> {
+    fn absorb_and_return(
+        self: &Arc<Self>,
+        added: Charge,
+        bytes: usize,
+    ) -> Result<Allocation, RpcError> {
         let mut credit = self.credit.lock();
         if credit.finished {
-            return Err(cancelled());
+            return Err(RpcError::Busy);
         }
         credit.charge.absorb(added);
-        let extra = self.extra(&credit, bytes)?;
+        let extra = self.extra(&credit, bytes, Purpose::Answer)?;
         if extra > 0 {
-            // plainstyle-allow(io-error-constructor): another wrapper would change the writer's error source.
-            credit.charge.try_grow(extra).map_err(StoreError::from).map_err(io::Error::other)?;
+            credit.charge.try_grow(extra).map_err(|_error| RpcError::Busy)?;
         }
         credit.returned = true;
         credit.used += bytes;
-        Ok(Allocation { account: Arc::clone(self), bytes })
+        Ok(Allocation { account: Arc::clone(self), bytes, purpose: Purpose::Answer })
     }
 
-    fn returned(self: &Arc<Self>, bytes: usize) -> io::Result<Allocation> {
+    fn returned(self: &Arc<Self>, bytes: usize) -> Result<Allocation, RpcError> {
         match self.try_returned_or_need(bytes) {
             Returned::Admitted(allocation) => Ok(allocation),
-            Returned::Need { own: _, extra: _ } | Returned::Refused => Err(cancelled()),
+            Returned::Need { own: _, extra: _ } | Returned::Refused => Err(RpcError::Busy),
         }
     }
 
-    fn charge(self: &Arc<Self>, bytes: usize) -> io::Result<Allocation> {
+    fn charge(self: &Arc<Self>, bytes: usize) -> Result<Allocation, RpcError> {
+        self.charge_entry(bytes, Purpose::Answer)
+    }
+
+    fn charge_entry(
+        self: &Arc<Self>,
+        bytes: usize,
+        purpose: Purpose,
+    ) -> Result<Allocation, RpcError> {
         let mut credit = self.credit.lock();
         if credit.finished {
-            return Err(cancelled());
+            return Err(RpcError::Busy);
         }
         let available = credit.charge.bytes();
         if credit.used + bytes + Self::metadata() > available {
-            // plainstyle-allow(io-error-constructor): `RpcError::Exceeded` would hide the missing credit.
-            return Err(io::Error::other("answer allocation has no completion credit"));
+            return Err(RpcError::Busy);
         }
         credit.used += bytes;
-        Ok(Allocation { account: Arc::clone(self), bytes })
+        if matches!(purpose, Purpose::Listed) {
+            credit.listed += bytes;
+        }
+        Ok(Allocation { account: Arc::clone(self), bytes, purpose })
     }
 
-    fn release(&self, bytes: usize) {
+    fn release(&self, bytes: usize, purpose: Purpose) {
         let mut credit = self.credit.lock();
         credit.used -= bytes;
+        let listed = matches!(purpose, Purpose::Listed);
+        if listed {
+            credit.listed -= bytes;
+        }
         if credit.finished {
             Self::trim(&mut credit, Self::metadata());
         } else if credit.returned {
             Self::trim(&mut credit, SMALL_BYTES);
+        } else if listed {
+            let retained =
+                (credit.used + Self::metadata()).max(SMALL_BYTES.saturating_add(self.allowance()));
+            let held = credit.charge.bytes();
+            if held > retained {
+                credit.charge.shrink(held - retained);
+            }
         }
     }
 
@@ -527,32 +627,110 @@ impl Account {
     }
 }
 
+/// Bytes of an answer's room, returned to it on drop.
 #[clippy::has_significant_drop]
-struct Allocation {
+pub(crate) struct Allocation {
     account: Arc<Account>,
     bytes: usize,
+    purpose: Purpose,
 }
 
 impl Allocation {
-    fn grow(&mut self, bytes: usize) -> io::Result<()> {
-        let mut added = self.account.charge(bytes)?;
+    /// Takes `bytes` of the room of the call that `extensions` belong to, for what its answer is
+    /// written from.
+    pub(crate) fn held(extensions: &Extensions, bytes: usize) -> Result<Self, RpcError> {
+        Self::take(extensions, bytes, Purpose::Answer)
+    }
+
+    /// Takes `bytes` of the call's account for a parsed request key list, lifting the workspace
+    /// ceiling for its lifetime and returning excess root credit on drop.
+    pub(crate) fn listed(extensions: &Extensions, bytes: usize) -> Result<Self, RpcError> {
+        Self::take(extensions, bytes, Purpose::Listed)
+    }
+
+    /// As [`Allocation::held`], for a call that must not block its thread.
+    pub(crate) async fn admitted(extensions: &Extensions, bytes: usize) -> Result<Self, RpcError> {
+        let budget = &Response::of(extensions).budget;
+        let admitted = budget.try_allocate(bytes, || false, Purpose::Answer)?;
+        let extra = match admitted {
+            Admitted::Taken(allocation) => return Ok(allocation),
+            Admitted::Wait(extra) => extra,
+        };
+        budget.wait(extra, 0).await?;
+        budget.charge(bytes)
+    }
+
+    pub(crate) const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Holds `bytes` more.
+    pub(crate) fn hold(&mut self, extensions: &Extensions, bytes: usize) -> Result<(), RpcError> {
+        let mut added = Self::held(extensions, bytes)?;
         self.bytes += core::mem::take(&mut added.bytes);
         Ok(())
     }
 
-    fn shrink(&mut self, bytes: usize) {
+    pub(crate) fn shrink(&mut self, bytes: usize) {
         self.bytes -= bytes;
-        self.account.release(bytes);
+        self.account.release(bytes, self.purpose);
     }
 
-    fn bytes(&self) -> usize {
-        self.bytes
+    fn take(extensions: &Extensions, bytes: usize, purpose: Purpose) -> Result<Self, RpcError> {
+        let budget = &Response::of(extensions).budget;
+        let admitted =
+            budget.try_allocate(bytes, || extensions.get::<Permits>().is_some(), purpose)?;
+        let extra = match admitted {
+            Admitted::Taken(allocation) => return Ok(allocation),
+            Admitted::Wait(extra) => extra,
+        };
+        budget.wait_blocking(extra)?;
+        budget.charge_entry(bytes, purpose)
+    }
+
+    fn grow(&mut self, bytes: usize) -> Result<(), RpcError> {
+        let mut added = self.account.charge(bytes)?;
+        self.bytes += core::mem::take(&mut added.bytes);
+        Ok(())
+    }
+}
+
+/// A value that the SDK writes into an answer, with the room it holds until then.
+pub(crate) struct Held<T>(Arc<(T, Allocation)>);
+
+impl<T> Clone for Held<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Held<T> {
+    /// Admits the SDK's copies of a `value` that takes `length` bytes in the answer: its buffer
+    /// doubles, beside the one it replaces.
+    pub(crate) async fn admitted(
+        extensions: &Extensions,
+        value: T,
+        length: usize,
+        room: Allocation,
+    ) -> Result<Self, RpcError> {
+        let response = Response::of(extensions);
+        if !response.fits(length) {
+            return Err(RpcError::Exceeded { maximum: response.maximum });
+        }
+        response.budget.admit(3 * length).await?;
+        Ok(Self(Arc::new((value, room))))
+    }
+}
+
+impl<T: serde::Serialize> serde::Serialize for Held<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.0.serialize(serializer)
     }
 }
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        self.account.release(self.bytes);
+        self.account.release(self.bytes, self.purpose);
     }
 }
 
@@ -712,7 +890,7 @@ impl Request {
         reservation: &Serialization,
         reply: usize,
         entry: usize,
-    ) -> io::Result<()> {
+    ) -> Result<(), RpcError> {
         let bytes = 2 * (reply + Writer::metadata()) + entry;
         let shortfall = bytes.saturating_sub(reservation.charge.lock().bytes);
         self.budget.admit(shortfall).await?;
@@ -760,14 +938,16 @@ impl Request {
         Ok(self.finish_answer(PendingAnswer { bytes, error: None, notify: None }, charge))
     }
 
-    /// Admits `total` bytes asynchronously and writes the pre-sized answer in one allocation.
+    /// Admits `total` bytes asynchronously beside `beside` bytes the caller holds on the same
+    /// root, and writes the pre-sized answer in one allocation.
     pub(crate) async fn answer_async<F: FnOnce(&mut Vec<u8>)>(
         &self,
         total: usize,
+        beside: usize,
         write: F,
     ) -> Result<Answer, RpcError> {
         self.budget
-            .admit(total.saturating_add(Writer::metadata()))
+            .admit_for(total.saturating_add(Writer::metadata()), beside, || false)
             .await
             .map_err(|_error| RpcError::Busy)?;
         self.try_answer(total, write)
@@ -872,6 +1052,11 @@ impl ResponseLimit {
 }
 
 impl Response {
+    /// The response of the call that `extensions` belong to.
+    pub(crate) fn of(extensions: &Extensions) -> &Self {
+        extensions.get().expect("dispatch installs the response")
+    }
+
     pub(crate) const fn limit(&self) -> ResponseLimit {
         ResponseLimit::new(self.maximum, self.envelope)
     }
@@ -913,13 +1098,8 @@ impl Response {
             .and_then(|one| one.checked_mul(2))
             .and_then(|two| two.checked_add(entry));
         let Some(bytes) = bytes else { return Err(RpcError::Exceeded { maximum: self.maximum }) };
-        self.budget
-            .admit(bytes)
-            .await
-            .map_err(|error| workspace_error(error.kind(), self.maximum))?;
-        let Ok(charge) = self.budget.charge(bytes) else {
-            return Err(RpcError::Exceeded { maximum: self.maximum });
-        };
+        self.budget.admit(bytes).await?;
+        let charge = self.budget.charge(bytes)?;
         Ok(Serialization { charge: Arc::new(Mutex::new(charge)), maximum: self.maximum })
     }
 
@@ -965,7 +1145,11 @@ impl Serialization {
             let added = core::mem::take(&mut extra.bytes);
             core::mem::take(&mut workspace.bytes) + added
         };
-        Ok(Allocation { account: Arc::clone(&workspace.account), bytes: taken })
+        Ok(Allocation {
+            account: Arc::clone(&workspace.account),
+            bytes: taken,
+            purpose: Purpose::Answer,
+        })
     }
 }
 
@@ -987,12 +1171,123 @@ pub(crate) fn encoded(
     }
 }
 
-fn workspace_error(kind: io::ErrorKind, maximum: usize) -> RpcError {
-    if kind == io::ErrorKind::TimedOut {
-        RpcError::AnswerTimeout
-    } else {
-        RpcError::Exceeded { maximum }
+#[derive(serde::Deserialize)]
+struct NativeBody {
+    result: Option<Box<serde_json::value::RawValue>>,
+    error: Option<ErrorObjectOwned>,
+}
+
+struct Native {
+    producer: Arc<Producer>,
+    root: Arc<Budget>,
+    serving: Arc<tokio::sync::Semaphore>,
+}
+
+impl Native {
+    async fn run(
+        &self,
+        id: Id<'static>,
+        params: Params<'static>,
+        max_response_size: usize,
+        mut extensions: Extensions,
+    ) -> MethodResponse {
+        let (request, response) =
+            match self.admit(&id, &params, max_response_size, &mut extensions).await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    return Self::error(id, ErrorObjectOwned::from(error), max_response_size)
+                        .with_extensions(extensions);
+                }
+            };
+        let answered = native(&self.producer, id.clone(), params, response, extensions).await;
+        drop(request);
+        let answer = match answered {
+            Ok(answer) => answer,
+            Err(error) => return Self::error(id, ErrorObjectOwned::from(error), max_response_size),
+        };
+        let NativeBody { result, error } = match serde_json::from_slice(&answer.into_bytes()) {
+            Ok(body) => body,
+            Err(error) => {
+                return Self::error(
+                    id,
+                    ErrorObjectOwned::from(RpcError::Encode(error)),
+                    max_response_size,
+                );
+            }
+        };
+        match error {
+            Some(error) => Self::error(id, error, max_response_size),
+            None => MethodResponse::response(
+                id,
+                server::ResponsePayload::success(result),
+                max_response_size,
+            ),
+        }
     }
+
+    async fn admit(
+        &self,
+        id: &Id<'_>,
+        params: &Params<'_>,
+        max_response_size: usize,
+        extensions: &mut Extensions,
+    ) -> Result<(Option<Request>, Response), RpcError> {
+        if let Some(existing) = extensions.get::<Response>() {
+            return Ok((None, existing.clone()));
+        }
+        let body_len = params.as_str().map(str::len).unwrap_or(0);
+        let connection = Connection::new(Arc::clone(&self.serving), 1);
+        let request =
+            Request::admitted(max_response_size, body_len, connection, &self.root).await?;
+        let response = request.response(id)?;
+        let _ = extensions.insert(response.clone());
+        Ok((Some(request), response))
+    }
+
+    fn error(id: Id<'static>, error: ErrorObjectOwned, max_response_size: usize) -> MethodResponse {
+        MethodResponse::response(id, server::ResponsePayload::<()>::error(error), max_response_size)
+    }
+}
+
+async fn run_native_method(
+    method: Arc<Native>,
+    id: Id<'static>,
+    params: Params<'static>,
+    max_response_size: usize,
+    extensions: Extensions,
+) -> MethodResponse {
+    method.run(id, params, max_response_size, extensions).await
+}
+
+/// Registers every native entry of `entries` as a method on a module, for callers that dispatch
+/// through `RpcModule` rather than the server's entry table.
+pub(crate) fn native_module(
+    entries: &[(&'static str, crate::rpc::server::Entry)],
+    root: &Arc<Budget>,
+    serving: &Arc<tokio::sync::Semaphore>,
+) -> Result<RpcModule<()>, jsonrpsee::core::RegisterMethodError> {
+    let mut module = RpcModule::new(());
+    for (name, entry) in entries {
+        let crate::rpc::server::Entry::Native(producer) = entry else { continue };
+        let method = Arc::new(Native {
+            producer: Arc::clone(producer),
+            root: Arc::clone(root),
+            serving: Arc::clone(serving),
+        });
+        let callback = server::MethodCallback::Async(Arc::new(
+            move |id, params, _connection, max_response_size, extensions| {
+                Box::pin(run_native_method(
+                    Arc::clone(&method),
+                    id,
+                    params,
+                    max_response_size,
+                    extensions,
+                ))
+            },
+        ));
+        let _ = module.verify_and_insert(name, callback)?;
+    }
+    Ok(module)
 }
 
 pub(crate) struct Writer<W> {
@@ -1005,31 +1300,59 @@ pub(crate) struct Writer<W> {
 impl<W: AsRef<[Extensions]>> Writer<W> {
     /// Whether the client still waits for the answer.
     pub(crate) fn is_awaited(&self) -> bool {
-        !self.charge.account.credit.lock().finished
+        self.charge.account.is_awaited()
     }
 
     pub(crate) fn value<T: serde::Serialize>(&mut self, value: &T) -> Result<(), RpcError> {
-        match serde_json::to_writer(&mut *self, value) {
+        let mut sink = Sink { writer: self, error: None };
+        match serde_json::to_writer(&mut sink, value) {
             Ok(()) => Ok(()),
-            Err(error) if let Some(kind) = error.io_error_kind() => {
-                Err(workspace_error(kind, self.maximum))
-            }
-            Err(error) => Err(RpcError::Encode(error)),
+            Err(error) => Err(match sink.error {
+                Some(write_error) => write_error,
+                None => RpcError::Encode(error),
+            }),
         }
     }
 
     pub(crate) fn append(&mut self, bytes: &[u8]) -> Result<(), RpcError> {
-        self.write_all(bytes).map_err(|error| workspace_error(error.kind(), self.maximum))
+        self.reserve(bytes.len())?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
     }
 
     pub(crate) fn bytes(&mut self, value: &[u8]) -> Result<(), RpcError> {
         let sum = value.len().checked_mul(2).and_then(|bytes| bytes.checked_add(4));
         let Some(length) = sum else { return Err(RpcError::Exceeded { maximum: self.maximum }) };
-        self.reserve(length).map_err(|error| workspace_error(error.kind(), self.maximum))?;
+        self.make_room(length)?;
         self.bytes.extend_from_slice(b"\"0x");
         hex(&mut self.bytes, value);
         self.bytes.push(b'"');
         Ok(())
+    }
+
+    /// Room for `additional` bytes, taken at once by a method that knows its answer's length.
+    pub(crate) fn make_room(&mut self, additional: usize) -> Result<(), RpcError> {
+        self.reserve(additional)
+    }
+
+    /// Writes `items` as a JSON list, each by `write`.
+    pub(crate) fn list<
+        T,
+        I: IntoIterator<Item = T>,
+        F: FnMut(&mut Self, T) -> Result<(), RpcError>,
+    >(
+        &mut self,
+        items: I,
+        mut write: F,
+    ) -> Result<(), RpcError> {
+        self.append(b"[")?;
+        for (index, item) in items.into_iter().enumerate() {
+            if index > 0 {
+                self.append(b",")?;
+            }
+            write(self, item)?;
+        }
+        self.append(b"]")
     }
 
     pub(crate) fn replace_last(&mut self, byte: u8) {
@@ -1060,16 +1383,13 @@ impl<W: AsRef<[Extensions]>> Writer<W> {
     }
 
     fn try_new(budget: &Arc<Account>, maximum: usize, work: W) -> Result<Self, RpcError> {
-        let Ok(charge) = budget.charge(Writer::metadata()) else {
-            return Err(RpcError::Exceeded { maximum });
-        };
+        let charge = budget.charge(Writer::metadata())?;
         Ok(Self { bytes: Vec::new(), charge, maximum, work })
     }
 
-    fn capacity(&self, additional: usize) -> io::Result<Option<usize>> {
+    fn capacity(&self, additional: usize) -> Result<Option<usize>, RpcError> {
         let sum = self.bytes.len().checked_add(additional).filter(|length| *length <= self.maximum);
-        // plainstyle-allow(io-error-constructor): moving this into `Write` would duplicate it in `append_wait`.
-        let Some(length) = sum else { return Err(io::Error::other("response exceeds max limit")) };
+        let Some(length) = sum else { return Err(RpcError::Exceeded { maximum: self.maximum }) };
         if length <= self.bytes.capacity() {
             return Ok(None);
         }
@@ -1083,31 +1403,28 @@ impl<W: AsRef<[Extensions]>> Writer<W> {
         Ok(Some(capacity))
     }
 
-    fn reserve(&mut self, additional: usize) -> io::Result<()> {
+    fn reserve(&mut self, additional: usize) -> Result<(), RpcError> {
         let Some(capacity) = self.capacity(additional)? else { return Ok(()) };
-        self.grow_blocking(capacity)
-    }
-
-    // reason: inlining reserved the executor's 776-byte frame on every write to a native answer.
-    #[cold]
-    #[inline(never)]
-    fn grow_blocking(&mut self, capacity: usize) -> io::Result<()> {
-        let account = Arc::clone(&self.charge.account);
-        match self.work.as_ref().first() {
-            Some(extensions) => futures::executor::block_on(
-                account.admit_with(capacity, || extensions.get::<Permits>().is_some()),
-            ),
-            None => futures::executor::block_on(account.admit(capacity)),
-        }?;
+        let extra = {
+            let mut credit = self.charge.account.credit.lock();
+            self.charge.account.try_admit(
+                &mut credit,
+                capacity,
+                || self.work.as_ref().first().is_some_and(|ext| ext.get::<Permits>().is_some()),
+                Purpose::Answer,
+            )?
+        };
+        if extra > 0 {
+            self.charge.account.wait_blocking(extra)?;
+        }
         self.grow(capacity)
     }
 
-    fn grow(&mut self, capacity: usize) -> io::Result<()> {
+    fn grow(&mut self, capacity: usize) -> Result<(), RpcError> {
         self.charge.grow(capacity)?;
-        if let Err(error) = self.bytes.try_reserve_exact(capacity - self.bytes.len()) {
+        if self.bytes.try_reserve_exact(capacity - self.bytes.len()).is_err() {
             self.charge.shrink(capacity);
-            // plainstyle-allow(io-error-constructor): another wrapper would change the reservation error source.
-            return Err(io::Error::other(error));
+            return Err(RpcError::Busy);
         }
         let released = self.charge.bytes() - capacity - Writer::metadata();
         self.charge.shrink(released);
@@ -1123,6 +1440,30 @@ impl<W: AsRef<[Extensions]>> Writer<W> {
     }
 }
 
+struct Sink<'writer, W> {
+    writer: &'writer mut Writer<W>,
+    error: Option<RpcError>,
+}
+
+impl<W: AsRef<[Extensions]>> io::Write for Sink<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        if let Err(error) = self.writer.append(buf) {
+            self.error = Some(error);
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Writer<[Extensions; 0]> {
     const fn metadata() -> usize {
         // reason: bytes::Bytes::from_owner adds one reference count beside the writer.
@@ -1134,23 +1475,6 @@ impl Writer<[Extensions; 0]> {
 impl AsRef<[u8]> for Writer<[Extensions; 0]> {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
-    }
-}
-
-impl<W: AsRef<[Extensions]>> io::Write for Writer<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.write_all(buf)?;
-        Ok(buf.len())
-    }
-
-    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        self.reserve(buf.len())?;
-        self.bytes.extend_from_slice(buf);
-        Ok(())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -1230,10 +1554,13 @@ pub(crate) mod tests {
             self.bytes() - self.credit.lock().used
         }
 
+        /// An account that holds its whole ceiling, of a root with room for what a call
+        /// charges beside it.
         fn funded(maximum: usize, body: usize) -> Arc<Self> {
             let memory = Request::memory(maximum, body);
-            let root = Arc::new(Budget::try_new(Self::ceiling(memory)).unwrap());
-            let charge = root.charge(root.limit()).unwrap();
+            let ceiling = Self::ceiling(memory);
+            let root = Arc::new(Budget::try_new(ceiling.saturating_add(1 << 20)).unwrap());
+            let charge = root.charge(ceiling).unwrap();
             Arc::new(Self::new(memory, root, charge))
         }
     }
@@ -1283,6 +1610,17 @@ pub(crate) mod tests {
             ("native", crate::rpc::server::Entry::Native(Arc::clone(&producer))),
             ("alias", crate::rpc::server::Entry::Native(producer)),
         ]
+    }
+
+    /// A module that answers as the server does from its native `entries`, for a call whose
+    /// extensions hold its [`Response`].
+    pub(crate) fn serving<E: IntoIterator<Item = (&'static str, crate::rpc::server::Entry)>>(
+        entries: E,
+    ) -> RpcModule<()> {
+        let entries: Vec<_> = entries.into_iter().collect();
+        let root = Arc::new(Budget::try_new(1 << 20).unwrap());
+        let serving = Arc::new(tokio::sync::Semaphore::new(1));
+        native_module(&entries, &root, &serving).unwrap()
     }
 
     pub(crate) fn sdk_module() -> RpcModule<()> {
@@ -1370,7 +1708,7 @@ pub(crate) mod tests {
             } else {
                 tokio::time::advance(concurrency::TARGET / 2).await;
                 let Err(error) = waiting.await else { panic!("held workspace was admitted") };
-                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                assert!(matches!(error, RpcError::AnswerTimeout));
                 drop(held);
             }
             drop(work);
@@ -1404,7 +1742,7 @@ pub(crate) mod tests {
         });
         pending.await.unwrap();
         tokio::time::advance(concurrency::TARGET).await;
-        assert_eq!(worker.await.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(matches!(worker.await.unwrap(), Err(RpcError::AnswerTimeout)));
         drop(held);
         assert_eq!(root.remaining(), root.limit());
     }
@@ -1425,7 +1763,7 @@ pub(crate) mod tests {
             assert!(futures::poll!(pending.as_mut()).is_pending());
             tokio::time::advance(concurrency::TARGET).await;
             let Err(error) = pending.await else { panic!("held workspace was admitted") };
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(matches!(error, RpcError::AnswerTimeout));
             drop(work);
             RpcError::Busy
         };
@@ -1452,7 +1790,7 @@ pub(crate) mod tests {
         let connection = response(TEST_MAXIMUM, &Id::Null).connection;
         let request = Request::admitted(TEST_MAXIMUM, 0, connection, &root).await.unwrap();
         let account = Arc::clone(&request.budget);
-        let mut completing = Box::pin(account.completion(2 * TEST_MAXIMUM));
+        let mut completing = Box::pin(account.completion(2 * TEST_MAXIMUM, 0));
         assert!(futures::FutureExt::now_or_never(completing.as_mut()).is_none());
         assert_eq!(root.remaining(), 0);
         drop(request);
@@ -1518,8 +1856,8 @@ pub(crate) mod tests {
         let budget = Arc::clone(response.budget());
         let mut writer = Writer::start(&response, &id, []).unwrap();
         let (written, peak) = allocations::peak(|| {
-            serde_json::to_writer(&mut writer, &payload).unwrap();
-            writer.write_all(b"}")
+            writer.value(&payload)?;
+            writer.append(b"}")
         });
         written.unwrap();
         assert!(peak.unwrap() <= 3 * maximum);
@@ -1550,7 +1888,7 @@ pub(crate) mod tests {
             let mut writer = Writer::start(&response, &id, []).unwrap();
             let capacity = writer.bytes.capacity();
             let remaining = budget.remaining();
-            let (written, peak) = allocations::peak(|| writer.write_all(&payload));
+            let (written, peak) = allocations::peak(|| writer.append(&payload));
             assert!(written.is_err());
             assert!(peak.unwrap() <= 1024);
             assert_eq!(writer.bytes.capacity(), capacity);
@@ -1713,11 +2051,68 @@ pub(crate) mod tests {
         let connection = Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1);
         let request = Request::admitted(maximum, 0, connection, &root).await.unwrap();
         let half = maximum / 2;
-        let first = request.answer_async(half, |output| output.resize(half, b'a')).await.unwrap();
+        let first =
+            request.answer_async(half, 0, |output| output.resize(half, b'a')).await.unwrap();
         request.trim().await.unwrap();
         request.budget.admit_with(SMALL_BYTES, || true).await.unwrap();
         assert_eq!(root.remaining(), 0);
         drop((first, request));
+        assert_eq!(root.remaining(), root.limit());
+    }
+
+    #[tokio::test]
+    async fn memory_refusal_and_cancellation_report_busy_never_exceeded() {
+        let root = Arc::new(Budget::try_new(SMALL_BYTES + 2 * TEST_MAXIMUM).unwrap());
+        let connection = Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1);
+        let request = Request::admitted(TEST_MAXIMUM, 0, connection.clone(), &root).await.unwrap();
+        let mut ext = Extensions::new();
+        let _ = ext.insert(request.response(&Id::Number(1)).unwrap());
+
+        // Allocation larger than the root budget fails immediately with Busy, not Exceeded.
+        assert!(matches!(Allocation::held(&ext, 1 << 20), Err(RpcError::Busy)));
+        assert!(matches!(Allocation::listed(&ext, 1 << 20), Err(RpcError::Busy)));
+        assert!(matches!(Allocation::admitted(&ext, 1 << 20).await, Err(RpcError::Busy)));
+
+        // Held::admitted returns Busy when the workspace cannot fit the copies on root.
+        let room = Allocation::held(&ext, 0).unwrap();
+        assert!(matches!(Held::admitted(&ext, 0_u8, 3500, room).await, Err(RpcError::Busy)));
+
+        // Dropping the request cancels further account allocations with Busy.
+        drop(request);
+        assert!(matches!(Allocation::held(&ext, 64), Err(RpcError::Busy)));
+        drop(ext);
+        assert_eq!(root.remaining(), root.limit());
+
+        // `answer_async` with `beside` fails immediately instead of waiting on its own bytes.
+        let request = Request::admitted(TEST_MAXIMUM, 0, connection, &root).await.unwrap();
+        let beside = TEST_MAXIMUM + SMALL_BYTES;
+        let _held = root.charge(beside).unwrap();
+        let refusal = tokio::time::timeout(
+            core::time::Duration::from_millis(50),
+            request.answer_async(TEST_MAXIMUM, beside, |_| {}),
+        )
+        .await
+        .expect("beside bytes must not cause a self-wait");
+        assert!(matches!(refusal, Err(RpcError::Busy)));
+        drop((_held, request));
+        assert_eq!(root.remaining(), root.limit());
+    }
+
+    #[tokio::test]
+    async fn listed_allocation_lifts_ceiling_and_releases_excess_on_drop() {
+        let root = Arc::new(Budget::try_new(SMALL_BYTES + 16 * TEST_MAXIMUM).unwrap());
+        let connection = Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1);
+        let request = Request::admitted(TEST_MAXIMUM, 0, connection, &root).await.unwrap();
+        let mut ext = Extensions::new();
+        let _ = ext.insert(request.response(&Id::Number(1)).unwrap());
+        let above_ceiling = Account::ceiling(TEST_MAXIMUM) + TEST_MAXIMUM;
+        let guard = Allocation::listed(&ext, above_ceiling).unwrap();
+        let held = Allocation::held(&ext, TEST_MAXIMUM).unwrap();
+        assert!(root.remaining() < root.limit() - above_ceiling);
+        drop(guard);
+        let retained = root.limit() - root.remaining();
+        assert!(retained <= SMALL_BYTES + Request::allowance(TEST_MAXIMUM, 0, Rendering::Native));
+        drop((held, request, ext));
         assert_eq!(root.remaining(), root.limit());
     }
 }

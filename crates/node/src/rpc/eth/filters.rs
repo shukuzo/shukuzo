@@ -13,7 +13,7 @@ pub(crate) const MAX_FILTERS: usize = 4_096;
 /// Dedicated memory budget for Ethereum filter state and `eth_subscribe("logs")` filters.
 pub(crate) const FILTER_BUDGET_BYTES: usize = 32 << 20;
 use route::Head;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_store::ethereum::{Scope, Target};
@@ -21,11 +21,13 @@ use sp_blockchain::HeaderBackend as _;
 use sp_core::{H256, U256};
 use tokio::sync::broadcast;
 
+use crate::rpc::answer::{Allocation, Held, Producer, Response};
 use crate::rpc::eth::logs::{self, Filter};
 use crate::rpc::eth::receipt::LogInclusion;
 use crate::rpc::eth::wire::Index;
 use crate::rpc::eth::{EthError, block, submit};
 use crate::rpc::remote::services::{ReadyEvent, RemotePool};
+use crate::rpc::server::Entry;
 use crate::rpc::{RpcError, RuntimeCalls};
 
 mod registry;
@@ -71,13 +73,14 @@ pub(crate) fn module(
     local: Owner,
     clock: fn() -> Instant,
     seed: [u64; 2],
-) -> Result<RpcModule<()>, RegisterMethodError> {
-    let mut module = RpcModule::new(Filters {
+) -> Result<(RpcModule<()>, (&'static str, Entry)), RegisterMethodError> {
+    let context = Arc::new(Filters {
         calls,
         pool,
         leases: Arc::new(registry::Registry::new(spawner, seed)),
         clock,
     });
+    let mut module = RpcModule::from_arc(Arc::clone(&context));
     let _ = module.extensions_mut().insert(local);
     let _ = module.register_method("eth_newFilter", |params, filters, ext| {
         filters.create(ext, params.as_str().unwrap_or(""), |_| {
@@ -106,13 +109,11 @@ pub(crate) fn module(
         filters.leases.uninstall(id(&params)?)
     })?;
     polls(&mut module)?;
-    Ok(crate::rpc::answer::pool_exempt(module.remove_context(), &["eth_getFilterChanges"]))
-}
-
-fn polls(module: &mut RpcModule<Filters>) -> Result<(), RegisterMethodError> {
-    let _ = module.register_blocking_method("eth_getFilterLogs", |params, filters, ext| {
+    let module =
+        crate::rpc::answer::pool_exempt(module.remove_context(), &["eth_getFilterChanges"]);
+    let logs: Arc<Producer> = Arc::new(move |params, ext, writer| {
         let id = id(&params)?;
-        let lease = filters.leases.lease(id)?;
+        let lease = context.leases.lease(id)?;
         let Some(filter) = lease.filter() else {
             return Err(RpcError::Refuse(Box::new(ErrorObjectOwned::owned(
                 -32603,
@@ -120,10 +121,14 @@ fn polls(module: &mut RpcModule<Filters>) -> Result<(), RegisterMethodError> {
                 None::<()>,
             ))));
         };
-        let rows = logs::query(&filters.calls, &ext, filter, filters.clock)?;
-        filters.leases.renewed(id);
-        Ok(rows)
-    })?;
+        let rows = logs::query(&context.calls, ext, filter, context.clock)?;
+        context.leases.renewed(id);
+        rows.write(writer)
+    });
+    Ok((module, ("eth_getFilterLogs", Entry::Native(logs))))
+}
+
+fn polls(module: &mut RpcModule<Filters>) -> Result<(), RegisterMethodError> {
     let _ =
         module.register_async_method("eth_getFilterChanges", async |params, filters, ext| {
             let id = id(&params)?;
@@ -175,41 +180,49 @@ impl Filters {
     }
 }
 
+/// What a poll answers.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Changes {
+    Hashes(Vec<H256>),
+    Logs(Vec<Box<RawValue>>),
+}
+
 async fn changes(
     calls: &RuntimeCalls,
     ext: &Extensions,
     filter: Option<&Arc<Filter>>,
     progress: &mut Progress,
     clock: fn() -> Instant,
-) -> Result<Box<RawValue>, RpcError> {
+) -> Result<Held<Changes>, RpcError> {
     match (progress, filter) {
         (Progress::Pending { events, waiting, lost, charge }, _) => {
-            let maximum = logs::limit(ext).maximum();
-            pending(calls, ext, events, waiting, lost, charge, maximum).await
+            pending(calls, ext, events, waiting, lost, charge).await
         }
         (Progress::Chain { created, previous, delivered: _ }, None) => {
-            let maximum = logs::limit(ext).maximum();
+            let maximum = Response::of(ext).maximum();
             let best = Head::best(calls);
             let last_head = *previous;
             let floor = if last_head.is_none() { *created } else { 0 };
-            let hashes = calls
+            let extensions = ext.clone();
+            let (hashes, room) = calls
                 .read(ext, move |calls| {
                     let route =
                         route::to(&calls, last_head.as_ref(), &best, floor, maximum, clock)?;
-                    let mut hashes = Vec::with_capacity(route.enacted.len());
-                    for head in route.enacted {
-                        push_hash(
-                            &mut hashes,
-                            &block::ethereum_hash(&calls, &head.hash)?,
-                            maximum,
-                        )?;
+                    let count = route.enacted.len();
+                    if hash_list(count) > maximum {
+                        return Err(RpcError::Exceeded { maximum });
                     }
-                    Ok(hashes)
+                    let bytes = count.saturating_mul(size_of::<Head>() + size_of::<H256>());
+                    let room = Allocation::held(&extensions, bytes)?;
+                    let hashes = read_enacted_hashes(&calls, &extensions, route.enacted)?;
+                    Ok((hashes, room))
                 })
                 .await?;
-            let raw = encode(ext, &hashes)?;
+            let length = hash_list(hashes.len());
+            let answer = Held::admitted(ext, Changes::Hashes(hashes), length, room).await?;
             *previous = Some(best);
-            Ok(raw)
+            Ok(answer)
         }
         (Progress::Chain { created, previous, delivered }, Some(filter)) => {
             log_changes(calls, ext, *created, previous, delivered, filter, clock).await
@@ -217,22 +230,27 @@ async fn changes(
     }
 }
 
-fn push_hash(hashes: &mut Vec<H256>, hash: &H256, maximum: usize) -> Result<(), RpcError> {
-    // A quoted 32-byte hex hash occupies 68 bytes; add one separator per preceding hash.
-    if 1 + (hashes.len() + 1).saturating_mul(69) > maximum {
-        return Err(RpcError::Exceeded { maximum });
+/// Reads the Ethereum hashes for each enacted block while the caller is still waiting.
+fn read_enacted_hashes(
+    calls: &RuntimeCalls,
+    extensions: &Extensions,
+    enacted: Vec<Head>,
+) -> Result<Vec<H256>, RpcError> {
+    let response = Response::of(extensions);
+    let mut hashes = Vec::with_capacity(enacted.len());
+    for head in enacted {
+        if !response.is_awaited() {
+            return Err(RpcError::Busy);
+        }
+        hashes.push(block::ethereum_hash(calls, &head.hash)?);
     }
-    hashes.push(*hash);
-    Ok(())
+    Ok(hashes)
 }
 
-fn encode<S: serde::Serialize>(ext: &Extensions, result: &S) -> Result<Box<RawValue>, RpcError> {
-    let raw = serde_json::value::to_raw_value(result).map_err(RpcError::Encode)?;
-    let limit = logs::limit(ext);
-    if !limit.fits(raw.get().len()) {
-        return Err(RpcError::Exceeded { maximum: limit.maximum() });
-    }
-    Ok(raw)
+/// The length of a JSON list of `count` hashes: each takes 68 bytes, and all but the first a
+/// separator.
+fn hash_list(count: usize) -> usize {
+    2 + count.saturating_mul(69).saturating_sub(1)
 }
 
 const LOST_PENDING: &str = "pending transaction filter lost readiness events";
@@ -244,8 +262,7 @@ async fn pending(
     waiting: &mut Vec<ReadyEvent>,
     lost: &mut bool,
     charge: &mut Charge,
-    maximum: usize,
-) -> Result<Box<RawValue>, RpcError> {
+) -> Result<Held<Changes>, RpcError> {
     if *lost {
         return Err(RpcError::from(EthError::Internal(LOST_PENDING)));
     }
@@ -273,18 +290,24 @@ async fn pending(
             waiting.push(item);
         }
     }
-    let mut hashes = Vec::new();
+    // The filter answers at most one transaction for each extrinsic.
+    let room = Allocation::admitted(ext, waiting.len() * size_of::<H256>()).await?;
+    let mut hashes = Vec::with_capacity(waiting.len());
+    let response = Response::of(ext);
     // The filter maps each extrinsic alone, so one call per block keeps the arrival order.
     for group in waiting.chunk_by(|left, right| left.at == right.at) {
         let Some(first) = group.first() else { continue };
         let extrinsics: Vec<_> = group.iter().map(|event| event.extrinsic.as_ref()).collect();
-        for transaction in submit::filtered(calls, ext, &first.at, &extrinsics).await? {
-            push_hash(&mut hashes, &transaction.hash(), maximum)?;
+        let transactions = submit::filtered(calls, ext, &first.at, &extrinsics).await?;
+        hashes.extend(transactions.iter().map(ethereum::TransactionV3::hash));
+        if !response.fits(hash_list(hashes.len())) {
+            return Err(RpcError::Exceeded { maximum: response.maximum() });
         }
     }
-    let raw = encode(ext, &hashes)?;
+    let length = hash_list(hashes.len());
+    let answer = Held::admitted(ext, Changes::Hashes(hashes), length, room).await?;
     waiting.clear();
-    Ok(raw)
+    Ok(answer)
 }
 
 async fn log_changes(
@@ -295,11 +318,11 @@ async fn log_changes(
     delivered: &mut Option<u32>,
     filter: &Arc<Filter>,
     clock: fn() -> Instant,
-) -> Result<Box<RawValue>, RpcError> {
-    let response = logs::limit(ext);
+) -> Result<Held<Changes>, RpcError> {
+    let extensions = ext.clone();
     let (last_head, first_delivered) = (*previous, *delivered);
     let filter = Arc::clone(filter);
-    let (upper, next_floor, rows) = calls
+    let (upper, next_floor, output) = calls
         .read(ext, move |calls| {
             let tip = calls.client.info();
             let floor = logs::lower_bound(&calls, &tip, filter.lower_bound(), created)?;
@@ -325,9 +348,9 @@ async fn log_changes(
             } else {
                 None
             };
-            let route =
-                route::to(&calls, last_head.as_ref(), &upper, floor, response.maximum(), clock)?;
-            let mut output = logs::Output::started(clock);
+            let maximum = Response::of(&extensions).maximum();
+            let route = route::to(&calls, last_head.as_ref(), &upper, floor, maximum, clock)?;
+            let mut output = logs::Output::started(&extensions, clock)?;
             let retracted = route
                 .retracted
                 .iter()
@@ -335,17 +358,21 @@ async fn log_changes(
                 .map(|head| (head, LogInclusion::Removed));
             let enacted = route.enacted.iter().map(|head| (head, LogInclusion::Included));
             for (head, presence) in retracted.chain(enacted) {
+                if !Response::of(&extensions).is_awaited() {
+                    return Err(RpcError::Busy);
+                }
                 if exact.is_none_or(|expected| expected == Some(head.hash)) {
-                    let _ = output.block(&calls, response, &filter, &head.hash, presence)?;
+                    let _ = output.block(&calls, &extensions, &filter, &head.hash, presence)?;
                 }
             }
-            Ok((upper, route.delivered(first_delivered), output.into_rows()))
+            Ok((upper, route.delivered(first_delivered), output))
         })
         .await?;
-    let raw = encode(ext, &rows)?;
+    let (rows, length, room) = output.into_parts();
+    let answer = Held::admitted(ext, Changes::Logs(rows), length, room).await?;
     *previous = Some(upper);
     *delivered = next_floor;
-    Ok(raw)
+    Ok(answer)
 }
 
 #[cfg(test)]
@@ -366,10 +393,10 @@ mod tests {
         let mut charge = budget.charge(0).unwrap();
 
         for _ in 0..2 {
-            let error =
-                pending(&calls, &ext, &mut rx, &mut waiting, &mut lost, &mut charge, 1 << 20)
-                    .await
-                    .unwrap_err();
+            let error = pending(&calls, &ext, &mut rx, &mut waiting, &mut lost, &mut charge)
+                .await
+                .err()
+                .unwrap();
             let object = ErrorObjectOwned::from(error);
             assert_eq!(object.code(), -32603);
             assert_eq!(object.message(), LOST_PENDING);

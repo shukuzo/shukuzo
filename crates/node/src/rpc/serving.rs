@@ -81,7 +81,7 @@ impl Services {
         ));
         let executor = RemoteCallExecutor::try_new(Arc::clone(&backend), receive_form)?;
         let client = Arc::new(RemoteClient::new(backend, executor, Arc::clone(shared_page)));
-        let pool = Arc::new(RemotePool::new(boundary.clone(), Arc::clone(shared_page)));
+        let pool = Arc::new(RemotePool::new(memory, boundary.clone(), Arc::clone(shared_page)));
         let system = Arc::new(RemoteSystem::new(boundary.clone(), Arc::clone(shared_page)));
         Ok(Self { client, pool, system })
     }

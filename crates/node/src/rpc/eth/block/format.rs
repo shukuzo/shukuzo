@@ -112,8 +112,8 @@ pub(crate) async fn speculative(
     crate::blocking::run(move || {
         let _permits_guard = permits;
         let best = calls.client.info().best_hash;
-        let inventory = pool.inventory().map_err(crate::rpc::eth::runtime::error)?;
-        pending_at(&calls, &best, inventory.as_ref(), detail)
+        let inventory = pool.inventory().map_err(crate::rpc::pool_boundary_error)?;
+        pending_at(&calls, &best, &inventory, detail)
     })
     .await
     .map_err(RpcError::Task)?
@@ -124,12 +124,11 @@ const PENDING_BLOCK: &str = "EthereumRuntimeRPCApi_pending_block";
 fn pending_at(
     calls: &RuntimeCalls,
     best: &H256,
-    inventory: Option<&PoolInventory>,
+    inventory: &PoolInventory,
     detail: Transactions,
 ) -> Result<Option<Box<RawValue>>, RpcError> {
     let mut state = Execution::try_new(calls, best)?;
-    let txs = inventory.map(|inv| inv.transactions.as_slice()).unwrap_or(&[]);
-    let Ok(count) = u32::try_from(txs.len()) else {
+    let Ok(count) = u32::try_from(inventory.ready.len() + inventory.future.len()) else {
         return Err(RpcError::from(EthError::Internal(
             "Pending Ethereum block has too many extrinsics",
         )));
@@ -137,7 +136,7 @@ fn pending_at(
     let count = Compact(count);
     let mut input = Vec::with_capacity(count.encoded_size());
     count.encode_to(&mut input);
-    for transaction in txs {
+    for transaction in inventory.ready.iter().chain(&inventory.future) {
         transaction.data().encode_to(&mut input);
     }
     let (block, statuses): (Option<BlockV3>, Option<Vec<Status>>) =

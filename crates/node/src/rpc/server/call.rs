@@ -3259,7 +3259,7 @@ pub(crate) mod tests {
         let entries = crate::rpc::point::entries(RemoteClient::point_client());
         let mut calls = calls(jsonrpsee::RpcModule::new(()), entries, SMALL_MAXIMUM);
         calls.answers =
-            Arc::new(Budget::try_new(crate::rpc::answer::SMALL_BYTES + SMALL_MAXIMUM).unwrap());
+            Arc::new(Budget::try_new(crate::rpc::answer::SMALL_BYTES + 2 * SMALL_MAXIMUM).unwrap());
         let mut request =
             String::from(r#"{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[["#);
         for index in 0..100_usize {

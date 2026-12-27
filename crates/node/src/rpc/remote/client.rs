@@ -36,9 +36,9 @@ use tokio::sync::broadcast;
 
 use crate::boundary::wire::{
     self, BlockChangesRequest, BlockImportRecord, ChainEventKind, ChainEventsRequest,
-    StateAvailability, StateHashRequest, StateProofRequest, WireBlockchainError, WireError,
+    StateAvailability, StateHashRequest, WireBlockchainError, WireError,
 };
-use crate::boundary::{self, BoundaryError, OnFatal};
+use crate::boundary::{BoundaryError, OnFatal};
 use crate::rpc::answer::ResponseLimit;
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
 use crate::rpc::remote::cache::FlightError;
@@ -271,6 +271,12 @@ pub(crate) enum StorageSnapshotError {
     Closed,
     /// Encoded snapshot would exceed the caller's configured response byte limit.
     Exceeded { maximum: usize },
+}
+
+impl StorageSnapshotError {
+    fn from_boundary(error: BoundaryError) -> Self {
+        if crate::rpc::is_busy_boundary(&error) { Self::Busy } else { Self::Boundary(error) }
+    }
 }
 
 impl From<BoundaryError> for StorageSnapshotError {
@@ -737,7 +743,8 @@ impl RemoteClient {
                 chunk.iter().map(|key| StorageKey(Vec::from(*key))).collect();
             let batch = self
                 .backend
-                .storage_batch_sync(block, None, &batch_keys, closed)?
+                .storage_batch_sync(block, None, &batch_keys, closed)
+                .map_err(StorageSnapshotError::from_boundary)?
                 .ok_or(StorageSnapshotError::Closed)?;
             collector.append_chunk(batch_keys, counts, batch)?;
         }
@@ -1279,32 +1286,6 @@ impl RemoteClient {
             }
         }
     }
-
-    /// The nodes that prove `keys`, asked for in batches the node answers.
-    fn prove(
-        &self,
-        block: &H256,
-        child: Option<&ChildInfo>,
-        keys: &mut dyn Iterator<Item = &[u8]>,
-    ) -> Result<StorageProof, Box<sp_blockchain::Error>> {
-        let mut nodes = Vec::new();
-        // Bound: one step per page of keys; a page that is not full is the last.
-        loop {
-            let page: Vec<Vec<u8>> = (&mut *keys).take(boundary::PAGE).map(Vec::from).collect();
-            let more = page.len() == boundary::PAGE;
-            let child = child.map(|child| Vec::from(child.storage_key()));
-            let request = StateProofRequest { block: *block, child, keys: page };
-            nodes.extend(
-                self.backend
-                    .boundary()
-                    .call(request)
-                    .map_err(|error| Box::new(error.into_blockchain_error()))?,
-            );
-            if !more {
-                return Ok(StorageProof::new(nodes));
-            }
-        }
-    }
 }
 
 struct DeduplicatedKeys<'keys> {
@@ -1342,9 +1323,7 @@ impl SnapshotCollector {
                     return Err(StorageSnapshotError::Exceeded { maximum: self.limit.maximum() });
                 }
             }
-            let raw_bytes =
-                key.0.len().saturating_add(value.as_ref().map(bytes::Bytes::len).unwrap_or(0));
-            self.held.grow(raw_bytes).map_err(|_error| StorageSnapshotError::Busy)?;
+            self.held.grow(key.0.len()).map_err(|_error| StorageSnapshotError::Busy)?;
             self.unique.push((key.0, value));
         }
         Ok(())
@@ -1737,19 +1716,19 @@ impl StorageProvider<Block, RemoteBackend> for RemoteClient {
 impl ProofProvider<Block> for RemoteClient {
     fn read_proof(
         &self,
-        hash: H256,
-        keys: &mut dyn Iterator<Item = &[u8]>,
+        _hash: H256,
+        _keys: &mut dyn Iterator<Item = &[u8]>,
     ) -> sp_blockchain::Result<StorageProof> {
-        self.prove(&hash, None, keys).map_err(|error| *error)
+        Err(BoundaryError::Unsupported.into_blockchain_error())
     }
 
     fn read_child_proof(
         &self,
-        hash: H256,
-        child_info: &ChildInfo,
-        keys: &mut dyn Iterator<Item = &[u8]>,
+        _hash: H256,
+        _child_info: &ChildInfo,
+        _keys: &mut dyn Iterator<Item = &[u8]>,
     ) -> sp_blockchain::Result<StorageProof> {
-        self.prove(&hash, Some(child_info), keys).map_err(|error| *error)
+        Err(BoundaryError::Unsupported.into_blockchain_error())
     }
 
     fn execution_proof(

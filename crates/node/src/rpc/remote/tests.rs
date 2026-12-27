@@ -338,7 +338,7 @@ fn remote_pool_per_tx_statuses_ready_revision_cache_and_report_invalid() {
     snap.ready_revision = 9;
     snap.pool_maintained_number = 4;
     snap.pool_maintained_hash = block_at.0;
-    let pool = RemotePool::new(BoundaryClient::new(transport), make_reader(&snap));
+    let pool = RemotePool::new(&memory(), BoundaryClient::new(transport), make_reader(&snap));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
     // Reject InBlock before touching transport.
@@ -367,8 +367,8 @@ fn remote_pool_per_tx_statuses_ready_revision_cache_and_report_invalid() {
 
     // PoolSnapshot is cached strictly by ready_revision; ready_at(old_block) returns immediately
     // because pool_maintained already matches best_hash.
-    let inventory = pool.inventory().unwrap().unwrap();
-    assert_eq!((inventory.at, inventory.transactions.len()), (block_at, 1));
+    let inventory = pool.inventory().unwrap();
+    assert_eq!((inventory.at, inventory.ready.len()), (Some(block_at), 1));
     let ready_iter =
         runtime.block_on(pool.ready_at_with_timeout(block_at, Duration::from_millis(50)));
     assert_eq!(ready_iter.count(), 1);
@@ -864,7 +864,7 @@ fn build_client_bundle(
         RemoteCallExecutor::new(Arc::clone(&backend), worker, receive_form, extensions);
     let client =
         Arc::new(RemoteClient::new(Arc::clone(&backend), remote_executor, Arc::clone(&reader)));
-    let pool = Arc::new(RemotePool::new(boundary, reader));
+    let pool = Arc::new(RemotePool::new(&memory(), boundary, reader));
     (backend, client, pool)
 }
 
@@ -1921,7 +1921,11 @@ async fn async_single_flight_coalesces_misses_and_wakes_waiters_on_panic_and_err
         }));
     }
     for task in err_tasks {
-        let error = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_blockchain_error();
         assert!(format!("{error}").contains("State already discarded"));
     }
 
@@ -2025,10 +2029,11 @@ fn storage_batch_uses_one_ipc_populates_cache_and_splits_on_limit() {
     assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
     assert_eq!(first[7].as_deref(), Some(&[7_u8, 0xFF][..]));
 
-    // Second batch for the same 100 keys hits cache with 0 IPCs.
+    // Second batch for the same 100 keys hits cache with 0 IPCs, and still observes cancellation.
     let second = backend.storage_batch_sync(&block, None, &keys, &|| false).unwrap().unwrap();
     assert_eq!(second, first);
     assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
+    assert!(backend.storage_batch_sync(&block, None, &keys, &|| true).unwrap().is_none());
 
     // Mixed hit + miss fetches ONLY the 2 cold keys in ONE IPC.
     let mut mixed = keys.clone();
@@ -2056,13 +2061,18 @@ fn storage_batch_uses_one_ipc_populates_cache_and_splits_on_limit() {
     }
 }
 
+/// A process budget that no test fills.
+pub(crate) fn memory() -> Arc<Budget> {
+    Arc::new(Budget::try_new(1 << 30).unwrap())
+}
+
 impl RemoteClient {
     pub(crate) fn point_client() -> Arc<Self> {
         Self::point_client_with_pool().0
     }
 
     pub(crate) fn point_client_with_pool() -> (Arc<Self>, Arc<RemotePool>) {
-        Self::point_client_within(&Arc::new(Budget::try_new(1 << 30).unwrap()))
+        Self::point_client_within(&memory())
     }
 
     /// A client whose process budget is `memory`.
@@ -2086,7 +2096,7 @@ impl RemoteClient {
             RemoteCallExecutor::try_new(Arc::clone(&backend), Arc::new(|_, _| panic!("unused")))
                 .unwrap();
         let client = Arc::new(Self::new(backend, executor, Arc::clone(&reader)));
-        (client, Arc::new(RemotePool::new(boundary, reader)))
+        (client, Arc::new(RemotePool::new(memory, boundary, reader)))
     }
 }
 

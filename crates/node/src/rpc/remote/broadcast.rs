@@ -288,7 +288,8 @@ mod tests {
         });
         let (client, _) = RemoteClient::point_client_with_pool();
         let reader = tests::make_reader(&Snapshot::initial(&[1; 32], 0));
-        let pool = Arc::new(RemotePool::new(BoundaryClient::new(transport), reader));
+        let pool =
+            Arc::new(RemotePool::new(&tests::memory(), BoundaryClient::new(transport), reader));
         let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
         let broadcasts = Broadcasts {
             client,
@@ -336,7 +337,8 @@ mod tests {
         });
         let (client, _) = RemoteClient::point_client_with_pool();
         let reader = tests::make_reader(&Snapshot::initial(&[1; 32], 0));
-        let pool = Arc::new(RemotePool::new(BoundaryClient::new(transport), reader));
+        let pool =
+            Arc::new(RemotePool::new(&tests::memory(), BoundaryClient::new(transport), reader));
         let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
         let module = module(client, pool, tasks.spawn_handle()).unwrap();
         let call = async |method: &str, params: serde_json::Value| -> serde_json::Value {

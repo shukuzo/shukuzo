@@ -241,18 +241,7 @@ async fn log_filters_reject_contradictory_selectors_and_overlong_alternatives() 
 async fn polling_a_fork_retracts_only_delivered_logs_and_enacts_the_new_branch_in_order() {
     let mut node = tests::native();
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-    let filters = crate::rpc::eth::filters::module(
-        node.calls(),
-        Arc::clone(&node.remote.pool),
-        Arc::new(tasks.spawn_handle()),
-        crate::rpc::eth::filters::Owner {
-            maximum: 4,
-            budget: crate::rpc::server::tests::input().unwrap(),
-        },
-        crate::rpc::tests::clock,
-        [7, 19],
-    )
-    .unwrap();
+    let filters = node.filters(&tasks);
     node.module.merge(filters).unwrap();
     let common = tests::read::import_storage(&node, code(11, Some(receipts(11))));
     let _ = installed(&node, 12, Some(receipts(12)));
@@ -464,14 +453,7 @@ async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
     let node = tests::native();
     let number = installed(&node, 11, Some(receipts(11)));
     let pool = Arc::new(Semaphore::new(2));
-    let input = crate::rpc::server::tests::input().unwrap();
-    let simulation = crate::rpc::tests::simulation(
-        node.calls(),
-        Arc::clone(&node.remote.pool),
-        Arc::clone(&pool),
-        input,
-    );
-    let mut module = crate::rpc::eth::read::stored(simulation, gated).unwrap();
+    let mut module = RpcModule::new(());
     let _ = module.register_method("ping", |_, _, _| true).unwrap();
     let runtime = tokio::runtime::Handle::current();
     let configuration = crate::rpc::server::tests::configuration();
@@ -479,7 +461,7 @@ async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
         crate::rpc::server::bind(&configuration, core::num::NonZero::<usize>::MIN).unwrap(),
         &runtime,
         module,
-        Vec::new(),
+        vec![crate::rpc::eth::logs::entry(node.calls(), gated)],
         Arc::clone(&pool),
     );
     let address = server.listen_addrs()[0];
@@ -952,18 +934,7 @@ async fn reorg_emits_removed_true_logs_and_canonical_replacement_to_multiple_sub
 async fn pool_exempt_reads_wait_for_serving_pool_permits() {
     let mut node = tests::native();
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-    let filters = crate::rpc::eth::filters::module(
-        node.calls(),
-        Arc::clone(&node.remote.pool),
-        Arc::new(tasks.spawn_handle()),
-        crate::rpc::eth::filters::Owner {
-            maximum: 4,
-            budget: crate::rpc::server::tests::input().unwrap(),
-        },
-        crate::rpc::tests::clock,
-        [7, 19],
-    )
-    .unwrap();
+    let filters = node.filters(&tasks);
     crate::rpc::replace(&mut node.module, filters).unwrap();
     let _ = tests::read::import_storage(&node, tests::block::code(10, None));
 
@@ -1162,7 +1133,8 @@ fn eth_harness() -> EthHarness {
     )
     .unwrap();
     let client = Arc::new(RemoteClient::new(backend, executor, Arc::clone(&reader)));
-    let pool = Arc::new(RemotePool::new(boundary.clone(), Arc::clone(&reader)));
+    let pool =
+        Arc::new(RemotePool::new(&remote::tests::memory(), boundary.clone(), Arc::clone(&reader)));
     let system = Arc::new(RemoteSystem::new(boundary, reader));
     let serving = Arc::new(Semaphore::new(8));
     let memo = Arc::new(memo::Memo::new(
@@ -1359,4 +1331,118 @@ async fn concurrent_eth_syncing_subscribers_share_one_sync_state_ipc() {
         1,
         "{count} syncing subscribers must share exactly one system_syncState IPC"
     );
+}
+
+#[test]
+fn stored_rollback_releases_room_held_for_earlier_steps() {
+    let first_number = crate::boundary::step_end(0, u32::MAX);
+    let second_number = first_number + 1;
+    let first_header = Header {
+        parent_hash: sp_core::H256::zero(),
+        number: first_number,
+        state_root: sp_core::H256::repeat_byte(1),
+        extrinsics_root: sp_core::H256::repeat_byte(2),
+        digest: Digest::default(),
+    };
+    let first_hash = first_header.hash();
+    let second_header = Header {
+        parent_hash: first_hash,
+        number: second_number,
+        state_root: sp_core::H256::repeat_byte(3),
+        extrinsics_root: sp_core::H256::repeat_byte(4),
+        digest: Digest::default(),
+    };
+    let second_hash = second_header.hash();
+    let first_block_bytes = mined(11).encode();
+    let first_receipt_bytes = receipts(11).encode();
+    let second_block_bytes = ethereum(12, None).encode();
+    let second_receipt_bytes = Vec::<ReceiptV4>::new().encode();
+    let steps = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&steps);
+    let transport = remote::tests::scripted(move |request, _| match request {
+        Request::EthLogs(_) => match seen.fetch_add(1, Ordering::Relaxed) {
+            0 => Ok(Some(crate::boundary::wire::EthLogsReply {
+                blocks: vec![first_hash],
+                next: None,
+            })
+            .encode()),
+            _ => Ok(None::<crate::boundary::wire::EthLogsReply>.encode()),
+        },
+        Request::BlockHash(query) if query.number == second_number => {
+            Ok(Some(second_hash).encode())
+        }
+        Request::Header(query) if query.block == first_hash => {
+            Ok(remote::tests::unfinalized(Some(first_header.clone())))
+        }
+        Request::Header(query) if query.block == second_hash => {
+            Ok(remote::tests::unfinalized(Some(second_header.clone())))
+        }
+        Request::StateGet(get)
+            if get.block == first_hash
+                && get.key == shukuzo_core::block::ethereum::CURRENT_BLOCK =>
+        {
+            Ok(remote::tests::unfinalized(Some(first_block_bytes.clone())))
+        }
+        Request::StateGet(get)
+            if get.block == first_hash
+                && get.key == shukuzo_core::block::ethereum::CURRENT_RECEIPTS =>
+        {
+            Ok(remote::tests::unfinalized(Some(first_receipt_bytes.clone())))
+        }
+        Request::StateGet(get)
+            if get.block == second_hash
+                && get.key == shukuzo_core::block::ethereum::CURRENT_BLOCK =>
+        {
+            Ok(remote::tests::unfinalized(Some(second_block_bytes.clone())))
+        }
+        Request::StateGet(get)
+            if get.block == second_hash
+                && get.key == shukuzo_core::block::ethereum::CURRENT_RECEIPTS =>
+        {
+            Ok(remote::tests::unfinalized(Some(second_receipt_bytes.clone())))
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let mut snapshot = Snapshot::initial(&[0; 32], 0);
+    snapshot.best_hash = second_hash.0;
+    snapshot.best_number = second_number;
+    snapshot.finalized_hash = second_hash.0;
+    snapshot.finalized_number = second_number;
+    let reader = remote::tests::make_reader(&snapshot);
+    let backend = Arc::new(RemoteBackend::new(BoundaryClient::new(transport), Arc::clone(&reader)));
+    let executor = RemoteCallExecutor::try_new(
+        Arc::clone(&backend),
+        Arc::new(|_, _| panic!("unexpected form")),
+    )
+    .unwrap();
+    let client = Arc::new(RemoteClient::new(backend, executor, reader));
+    let memo = Arc::new(memo::Memo::new(
+        1 << 20,
+        Arc::new(Semaphore::new(1)),
+        Arc::new(Semaphore::new(1)),
+        shukuzo_store::SeedableRandomState::fixed(),
+    ));
+    let calls = RuntimeCalls { client, memo, chain_spec_id: Arc::from("test") };
+    let response = crate::rpc::answer::tests::response(1 << 20, &jsonrpsee::types::Id::Number(1));
+    let mut ext = jsonrpsee::Extensions::new();
+    let _ = ext.insert(response.clone());
+    let filter = serde_json::from_value::<crate::rpc::eth::logs::RawFilter>(json!({
+        "fromBlock": format!("{first_number:#x}"),
+        "toBlock": format!("{second_number:#x}"),
+    }))
+    .unwrap()
+    .into_filter()
+    .unwrap();
+    let output =
+        crate::rpc::eth::logs::query(&calls, &ext, &filter, crate::rpc::tests::clock).unwrap();
+    let (rows, _bytes, room) = output.into_parts();
+    assert_eq!(steps.load(Ordering::Relaxed), 2);
+    assert_eq!(rows.len(), 4);
+    let expected: usize = rows
+        .iter()
+        .map(|row| size_of::<Box<serde_json::value::RawValue>>() + row.get().len())
+        .sum();
+    assert_eq!(room.bytes(), expected);
+    drop(room);
+    assert_eq!(response.budget().remaining(), response.budget().bytes());
 }

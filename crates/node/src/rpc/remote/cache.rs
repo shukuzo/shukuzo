@@ -13,9 +13,10 @@ use std::sync::Arc;
 
 use parking_lot::{Condvar, Mutex};
 use shukuzo_core::block::Header;
-use shukuzo_core::memory::Budget;
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_store::SeedableRandomState;
 use shukuzo_store::cache::{Lease, PoolKey, Resident, SharedPool};
+use shukuzo_store::frame::FrameError;
 use shukuzo_workers::shared_page::Snapshot;
 use sp_core::H256;
 use sp_runtime::generic::DigestItem;
@@ -164,7 +165,7 @@ impl Resident for CachedEntry {
             Self::Header(header) => header_bytes(header),
             Self::BlockHash(_) | Self::CanonicalNumber(_) => 0,
             Self::Storage(value) => {
-                value.as_ref().map(|bytes| leased_bytes(bytes.len())).unwrap_or(0)
+                value.as_ref().map(|bytes| Leased::<Lease>::bytes(bytes.len())).unwrap_or(0)
             }
             Self::StateCode { reply, version_json } => {
                 version_bytes(&reply.version.0, version_json.len())
@@ -189,25 +190,33 @@ pub(crate) fn leased<K: PoolKey, V: Resident, S: BuildHasher + Clone>(
     pool: &SharedPool<K, V, S>,
     value: bytes::Bytes,
 ) -> Result<bytes::Bytes, bytes::Bytes> {
-    match pool.lease(leased_bytes(value.len())) {
+    match pool.lease(Leased::<Lease>::bytes(value.len())) {
         Some(lease) => Ok(bytes::Bytes::from_owner(Leased { value, lease })),
         None => Err(value),
     }
 }
 
-/// The bytes behind a leased value: its own allocation and the owner that leases it.
-pub(crate) const fn leased_bytes(length: usize) -> usize {
-    shared(length) + shared(size_of::<Leased>())
+/// `value` as `lease` accounts it, until its last reader drops it.
+pub(crate) fn charged(value: bytes::Bytes, lease: Charge) -> bytes::Bytes {
+    bytes::Bytes::from_owner(Leased { value, lease })
 }
 
-struct Leased {
+/// A value and the `lease` that accounts its bytes.
+pub(crate) struct Leased<L> {
     value: bytes::Bytes,
     #[expect(dead_code, reason = "the last reader of the value returns its bytes on drop")]
-    lease: Lease,
+    lease: L,
+}
+
+impl<L> Leased<L> {
+    /// The bytes behind a value of `length` bytes: its own allocation and this owner.
+    pub(crate) const fn bytes(length: usize) -> usize {
+        shared(length) + shared(size_of::<Self>())
+    }
 }
 
 // plainstyle-allow(banned-trait-impl): `bytes::Bytes::from_owner` takes the leased value as its owner and requires `AsRef<[u8]>`.
-impl AsRef<[u8]> for Leased {
+impl<L> AsRef<[u8]> for Leased<L> {
     fn as_ref(&self) -> &[u8] {
         &self.value
     }
@@ -427,6 +436,7 @@ pub(crate) struct ReadCache {
     entries: SharedPool<CacheKey, CachedEntry, SeedableRandomState>,
     hasher: SeedableRandomState,
     pending: PendingReads,
+    memory: Arc<Budget>,
 }
 
 impl ReadCache {
@@ -447,6 +457,7 @@ impl ReadCache {
                 values: InFlight::new(hasher),
                 codes: InFlight::new(hasher),
             },
+            memory: Arc::clone(memory),
         })
     }
 
@@ -562,17 +573,31 @@ impl ReadCache {
         }
     }
 
-    /// Caches a storage value and returns it as the cache accounts it.
-    pub(crate) fn put_storage(&self, read: Arc<StorageRead>, value: StorageBytes) -> StorageBytes {
+    /// Caches a storage value and returns it as the cache accounts it, or charged alone when the
+    /// cache lacks the room.
+    pub(crate) fn put_storage(
+        &self,
+        read: Arc<StorageRead>,
+        value: StorageBytes,
+    ) -> Result<StorageBytes, BoundaryError> {
         let value = match value {
             Some(bytes) => match leased(&self.entries, bytes) {
                 Ok(bytes) => Some(bytes),
-                Err(bytes) => return Some(bytes),
+                Err(bytes) => return self.uncached(bytes).map(Some),
             },
             None => None,
         };
         self.insert(&CacheKey::Storage(read), &CachedEntry::Storage(value.clone()));
-        value
+        Ok(value)
+    }
+
+    /// A value the cache does not keep, charged until its last reader drops it.
+    pub(crate) fn uncached(&self, value: bytes::Bytes) -> Result<bytes::Bytes, BoundaryError> {
+        let lease = self
+            .memory
+            .charge(Leased::<Charge>::bytes(value.len()))
+            .map_err(|_error| BoundaryError::Frame(FrameError::Limit))?;
+        Ok(charged(value, lease))
     }
 
     /// Looks up a cached `StateCodeReply` if proven live and unpruned against `snap`.
@@ -702,7 +727,9 @@ mod tests {
             cache.put_finalized_block_hash(number, &H256::from_low_u64_be(u64::from(number)));
         }
         let code = bytes::Bytes::from(vec![0xAB; 2 << 20]);
-        let _ = cache.put_storage(StorageRead::new(&block, None, b":code"), Some(code.clone()));
+        let _ = cache
+            .put_storage(StorageRead::new(&block, None, b":code"), Some(code.clone()))
+            .unwrap();
         cache.put_finalized_block_hash(50_001, &H256::from_low_u64_be(50_001));
         assert_eq!(cache.storage(&block, None, b":code", &snap), Some(Some(code)));
         assert!(cache.used_bytes() <= 16 << 20);
@@ -717,7 +744,7 @@ mod tests {
         let put = |key: u8| {
             let read = StorageRead::new(&H256::zero(), None, &[key]);
             let value = Some(bytes::Bytes::from(vec![key; VALUE]));
-            cache.put_storage(read, value).unwrap()
+            cache.put_storage(read, value).unwrap().unwrap()
         };
         let held: Vec<_> = (0..3).map(put).collect();
         let _ = (3..32).map(put).count();
@@ -735,7 +762,7 @@ mod tests {
         let put = |key: u8, bytes: usize| {
             let read = StorageRead::new(&H256::zero(), None, &[key]);
             let value = Some(bytes::Bytes::from(vec![key; bytes]));
-            cache.put_storage(read, value).unwrap()
+            cache.put_storage(read, value).unwrap().unwrap()
         };
         let charged = || widen(memory.limit() - memory.remaining());
         let held: Vec<_> = (0..3).map(|key| put(key, VALUE)).collect();

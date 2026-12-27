@@ -14,11 +14,11 @@ use jsonrpsee::types::error::ErrorCode;
 use jsonrpsee::types::{ErrorObjectOwned, Id, Params};
 use parity_scale_codec::{Encode as _, Output};
 use sc_rpc_api::chain;
-use sc_rpc_api::state::Error;
 use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer as _};
 use serde_json::value::RawValue;
 use shukuzo_core::block::Header;
+use shukuzo_core::memory::Charge;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
 use sp_core::storage::StorageKey;
@@ -27,7 +27,7 @@ use sp_runtime::generic::DigestItem;
 
 use crate::rpc::answer::{Answer, Request, Response};
 use crate::rpc::concurrency::Permits;
-use crate::rpc::remote::cache::StorageBytes;
+use crate::rpc::remote::cache::{Leased, StorageBytes};
 use crate::rpc::remote::client::RemoteClient;
 use crate::rpc::server::{Entries, Entry};
 use crate::rpc::{HashParams, RpcError};
@@ -161,8 +161,12 @@ impl Prepared {
             #[cfg(test)]
             Self::RenderList { render } => tests::render_list(render, permits.await).await?,
         };
+        let beside = match &found {
+            Found::Storage(Some(value)) => Leased::<Charge>::bytes(value.len()),
+            Found::Header(_) | Found::Block(_) | Found::Storage(None) | Found::Json(_) => 0,
+        };
         let total = found.envelope_len(id, limit)?;
-        request.answer_async(total, |output| found.write_envelope(id, output)).await
+        request.answer_async(total, beside, |output| found.write_envelope(id, output)).await
     }
 }
 
@@ -186,7 +190,7 @@ impl Read {
                 .storage_async(permits, &hash, None, key.0)
                 .await
                 .map(Found::Storage)
-                .map_err(|error| crate::rpc::state_error(Error::Client(error))),
+                .map_err(crate::rpc::flight_state_error),
             Self::RuntimeVersion { client, hash } => {
                 let code = client
                     .backend()
@@ -648,5 +652,36 @@ pub(crate) mod tests {
         assert_eq!(root.remaining(), remaining);
         drop(request);
         assert_eq!(root.remaining(), root.limit());
+    }
+
+    #[tokio::test]
+    async fn uncached_storage_refusal_reports_busy() {
+        let block = H256::repeat_byte(9);
+        let transport = crate::rpc::remote::tests::scripted(move |request, _| match request {
+            crate::boundary::wire::Request::StateGet(_) => {
+                Ok(crate::rpc::remote::tests::unfinalized(Some(vec![0xAA_u8; 8192])))
+            }
+            other => panic!("unexpected request: {other:?}"),
+        });
+        let memory = Arc::new(shukuzo_core::memory::Budget::try_new(1024).unwrap());
+        let reader = crate::rpc::remote::tests::make_reader(
+            &shukuzo_workers::shared_page::Snapshot::initial(&[1; 32], 0),
+        );
+        let backend = Arc::new(crate::rpc::remote::backend::RemoteBackend::within(
+            &memory,
+            crate::boundary::BoundaryClient::new(transport),
+            Arc::clone(&reader),
+            512,
+            shukuzo_store::SeedableRandomState::fixed(),
+        ));
+        let executor = crate::rpc::remote::executor::RemoteCallExecutor::try_new(
+            Arc::clone(&backend),
+            Arc::new(|_, _| panic!("unexpected form")),
+        )
+        .unwrap();
+        let client = Arc::new(RemoteClient::new(backend, executor, reader));
+        let read = Read::Storage { client, hash: block, key: StorageKey(Vec::from(b"k")) };
+        let error = read.found(crate::rpc::tests::point_permits().await).await.err().unwrap();
+        assert!(matches!(error, RpcError::Busy));
     }
 }

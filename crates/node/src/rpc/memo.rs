@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use futures::future::Either;
 use parking_lot::Mutex;
-use shukuzo_core::memory::Budget;
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_store::SeedableRandomState;
-use shukuzo_store::cache::{PoolKey, Resident, SharedPool};
+use shukuzo_store::cache::{Lease, PoolKey, Resident, SharedPool};
 use sp_core::H256;
 use substrate_prometheus_endpoint::prometheus::core::{Collector, Desc};
 use substrate_prometheus_endpoint::prometheus::proto::MetricFamily;
@@ -17,7 +17,7 @@ use tokio::time::Instant;
 
 use crate::rpc::answer::Response;
 use crate::rpc::concurrency::{self, Permits, Subscription};
-use crate::rpc::remote::cache::{self, ReadCache};
+use crate::rpc::remote::cache::{self, Leased, ReadCache};
 
 mod pending;
 pub(crate) use pending::{PendingKey, PendingPrefix};
@@ -92,7 +92,7 @@ struct KeptAnswer(bytes::Bytes);
 
 impl Resident for KeptAnswer {
     fn bytes(&self) -> usize {
-        cache::leased_bytes(self.0.len())
+        Leased::<Lease>::bytes(self.0.len())
     }
 
     fn leased(&self) -> usize {
@@ -146,6 +146,7 @@ impl core::fmt::Display for Hex<'_> {
 pub(crate) struct Memo {
     /// One shard, so that eviction follows the use of all answers.
     answers: Arc<Answers>,
+    memory: Arc<Budget>,
     /// Locked before `answers`, so that a call finds either the producer or its answer.
     running: Mutex<Producers>,
     pool: Arc<Semaphore>,
@@ -161,6 +162,8 @@ type Producers = HashMap<Arc<Key>, watch::Receiver<Publication>, SeedableRandomS
 enum Outcome {
     Pending,
     Abandoned,
+    /// The elected producer timed out waiting for admission before running.
+    Refused,
     Answer(Result<bytes::Bytes, Failure>),
 }
 
@@ -285,6 +288,7 @@ impl Memo {
         let capacity = u64::try_from(capacity).expect("a byte count fits in sixty-four bits");
         Self {
             answers: Arc::new(SharedPool::within(memory, capacity, 1, None, hasher)),
+            memory: Arc::clone(memory),
             running: Mutex::new(HashMap::with_hasher(hasher)),
             pool,
             runtime,
@@ -373,17 +377,15 @@ impl Memo {
                 Entry::Waiting { receiver, producer } => (receiver, producer),
             };
             let queued = self.produce(producer, response, &mut prepare).await;
-            let retry_refused = match wait(receiver, queued, response).await {
-                Ok(Some(answer)) => {
+            let retry_refused = match wait(receiver, queued, response).await? {
+                Wait::Answer(answer) => {
                     if let Some(connection) = response.connection() {
                         connection.ready().await;
                     }
                     return Ok(answer);
                 }
-                Ok(None) => false,
-                // reason: another connection's producer can refuse before starting.
-                Err(Failure::Busy) if matches!(response, Output::Subscription(_)) => true,
-                Err(error) => return Err(error),
+                Wait::Abandoned => false,
+                Wait::Retry => true,
             };
             if retry_refused {
                 tokio::task::consume_budget().await;
@@ -410,13 +412,17 @@ impl Memo {
         answer.map(|KeptAnswer(answer)| answer)
     }
 
-    fn retain(&self, key: Arc<Key>, answer: bytes::Bytes) -> bytes::Bytes {
+    /// Keeps the answer, or charges it alone when the memo lacks the room.
+    async fn retain(&self, key: Arc<Key>, answer: bytes::Bytes) -> Result<bytes::Bytes, Failure> {
         let answer = match cache::leased(&self.answers, answer) {
             Ok(answer) => answer,
-            Err(answer) => return answer,
+            Err(answer) => {
+                let charge = self.memory.charge_async(Leased::<Charge>::bytes(answer.len())).await;
+                return Ok(cache::charged(answer, charge.map_err(|_error| Failure::Busy)?));
+            }
         };
         self.answers.replace(0, &KeptKey(key), &KeptAnswer(answer.clone()));
-        answer
+        Ok(answer)
     }
 
     /// Finds or elects a producer while still holding the lock from the cache lookup.
@@ -460,7 +466,7 @@ impl Memo {
             {
                 Ok(permits) => permits,
                 Err(_) => {
-                    running.finish(Outcome::Answer(Err(Failure::Busy)));
+                    running.finish(Outcome::Refused);
                     return None;
                 }
             },
@@ -494,8 +500,8 @@ impl Memo {
                     }
                     match executed {
                         Ok(answer) => {
-                            let answer = running.memo.retain(Arc::clone(&running.key), answer);
-                            Outcome::Answer(Ok(answer))
+                            let kept = Arc::clone(&running.key);
+                            Outcome::Answer(running.memo.retain(kept, answer).await)
                         }
                         Err(error) => Outcome::Answer(Err(Failure::Execution(Arc::from(error)))),
                     }
@@ -533,7 +539,13 @@ fn counts_as_execution(executed: &Result<bytes::Bytes, Box<sp_blockchain::Error>
         )
 }
 
-/// The answer of the running producer, or `None` when it was abandoned and the call must elect again.
+enum Wait {
+    Answer(bytes::Bytes),
+    Abandoned,
+    Retry,
+}
+
+/// The answer of the running producer, or whether the call must elect again.
 #[expect(
     clippy::disallowed_methods,
     reason = "a waiter raises the producer's panic again at its own call, as the task's join would"
@@ -542,7 +554,7 @@ async fn wait(
     mut receiver: watch::Receiver<Publication>,
     queued: Option<Queued>,
     response: Output<'_>,
-) -> Result<Option<bytes::Bytes>, Failure> {
+) -> Result<Wait, Failure> {
     let since = matches!(response, Output::Subscription(_)).then(Instant::now);
     // Bound: the producer publishes an answer or abandonment before its sender drops.
     loop {
@@ -563,7 +575,14 @@ async fn wait(
             }
             Outcome::Abandoned => {
                 drop(queued);
-                return Ok(None);
+                return Ok(Wait::Abandoned);
+            }
+            Outcome::Refused => {
+                drop(queued);
+                if matches!(response, Output::Subscription(_)) {
+                    return Ok(Wait::Retry);
+                }
+                return Err(Failure::Busy);
             }
             Outcome::Answer(Err(Failure::Join(error))) if error.is_panic() => {
                 std::panic::resume_unwind(Box::new(error));
@@ -572,7 +591,7 @@ async fn wait(
                 drop(queued);
                 let answer = answer?;
                 response.admit(&answer)?;
-                return Ok(Some(answer));
+                return Ok(Wait::Answer(answer));
             }
         }
     }
@@ -616,7 +635,7 @@ pub(crate) mod tests {
             runtime: Arc<tokio::sync::Semaphore>,
             hasher: shukuzo_store::SeedableRandomState,
         ) -> Self {
-            let memory = Arc::new(Budget::try_new(capacity.max(1)).unwrap());
+            let memory = Arc::new(Budget::try_new(capacity + CALL_MEMO_BYTES).unwrap());
             Self::within(&memory, capacity, pool, runtime, hasher)
         }
 
@@ -730,6 +749,27 @@ pub(crate) mod tests {
         assert!(matches!(follow, Err(Failure::Busy)));
         let bytes = continued.unwrap();
         assert_eq!(bytes.as_ref(), b"ok");
+    }
+
+    #[tokio::test]
+    async fn a_subscription_does_not_retry_when_retaining_the_answer_is_refused() {
+        let memory = Arc::new(Budget::try_new(1024).unwrap());
+        let memo = Arc::new(Memo::within(
+            &memory,
+            512,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            shukuzo_store::SeedableRandomState::fixed(),
+        ));
+        let subscription =
+            crate::rpc::concurrency::Subscription::new(None, Arc::clone(memo.serving()));
+        let outcome = memo
+            .call(key("oversized"), Output::Subscription(&subscription), |_| {
+                Ok(bytes::Bytes::from(vec![7; 4096]))
+            })
+            .await;
+        assert!(matches!(outcome, Err(Failure::Busy)));
+        assert_eq!(memo.executions(), 1);
     }
 
     #[tokio::test]
@@ -872,16 +912,19 @@ pub(crate) mod tests {
         let hasher = shukuzo_store::SeedableRandomState::fixed();
         let memo = Memo::within(&memory, 8192, permit(), permit(), hasher);
         let used = || memory.limit() - memory.remaining();
-        let retain = |method, length| memo.retain(Arc::new(key(method)), vec![7; length].into());
+        let retain = |method, length| {
+            let answer = memo.retain(Arc::new(key(method)), vec![7; length].into());
+            answer.now_or_never().expect("the budget has no grower to wait for")
+        };
         let kept = |method| memo.kept(&memo.running.lock(), &key(method)).is_some();
 
-        let held = retain("held", 3000);
+        let held = retain("held", 3000).unwrap();
         // reason: a borrower keeps the cache's allowance even after its entry is evicted.
-        assert_eq!(retain("cannot_fit", 6000), vec![7; 6000]);
+        assert!(matches!(retain("cannot_fit", 6000), Err(Failure::Busy)));
         assert!(!kept("held") && !kept("cannot_fit"));
         let evicted = used();
         assert!((3000..6000).contains(&evicted));
-        assert_eq!(retain("cannot_fit", 6000), vec![7; 6000]);
+        assert!(matches!(retain("cannot_fit", 6000), Err(Failure::Busy)));
         assert_eq!(used(), evicted, "a refused answer takes no room");
         let other = held.clone();
         drop(held);
@@ -889,7 +932,7 @@ pub(crate) mod tests {
         drop(other);
         assert!(used() < 1000);
 
-        let held = retain("after_release", 6000);
+        let held = retain("after_release", 6000).unwrap();
         assert!(kept("after_release"));
         drop(memo);
         assert!(used() > 6000);

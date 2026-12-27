@@ -11,8 +11,8 @@ use jsonrpsee::core::client::{TransportReceiverT as _, TransportSenderT as _};
 use jsonrpsee::core::server::{ConnectionId, MethodCallback, MethodResponse, ResponsePayload};
 use jsonrpsee::types::{ErrorObjectOwned, Id, Params};
 use parity_scale_codec::Encode as _;
+use sc_client_api::StorageProvider as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-use sc_client_api::{ProofProvider, StorageProvider as _};
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_api::chain::ChainApiServer as _;
 use sc_rpc_api::child_state::ChildStateApiServer as _;
@@ -800,7 +800,6 @@ async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
         ),
         Arc::clone(&remote.system),
         "Shukuzo/1".into(),
-        clock,
     )
     .unwrap();
     let (server, methods) = start_test_server(bound, &runtime, module, Vec::new(), pool);
@@ -1940,14 +1939,7 @@ async fn storage_reads_answer_as_the_sdk() {
     let mut keys: Vec<Vec<u8>> =
         (0..1000_u32).map(|key| [&[0xFE][..], &key.to_be_bytes()].concat()).collect();
     keys.extend([b"a".to_vec(), b":code".to_vec()]);
-    for count in [0, 1, 1000, keys.len()] {
-        let prove = |client: &dyn ProofProvider<shukuzo_core::block::Block>| {
-            let keys = || keys.iter().take(count).map(Vec::as_slice);
-            let main = client.read_proof(hash, &mut keys()).unwrap();
-            (main, client.read_child_proof(hash, &child, &mut keys()).unwrap())
-        };
-        assert_eq!(prove(&*remote.client), prove(&*client), "{count} keys");
-    }
+    keys.extend_from_within(998..);
     let executor = Arc::new(sp_core::testing::TaskExecutor::new());
     let (state, children) = sc_rpc::state::new_full::<
         shukuzo_store::Store,
@@ -1965,6 +1957,56 @@ async fn storage_reads_answer_as_the_sdk() {
     served.merge(children.into_rpc()).unwrap();
     let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
     let _ = served.extensions_mut().insert(DenyUnsafe::No);
+    let ours = crate::rpc::keys::Keys::new(Arc::clone(&remote.client), clock).entries();
+    let hex = |bytes: &[u8]| format!("0x{}", hex::encode(bytes));
+    let keys: Vec<String> = keys.iter().map(|key| hex(key)).collect();
+    let listed = |count: usize| serde_json::json!(&keys[..count]);
+    let absent = sp_storage::ChildInfo::new_default(b"absent").prefixed_storage_key();
+    let children = [child.prefixed_storage_key(), absent.clone()];
+    let unknown = sp_core::H256::repeat_byte(7);
+    let mut requests = Vec::new();
+    for count in [0, 1, 1000, keys.len()] {
+        requests.push(("state_getReadProof", serde_json::json!([listed(count), hash])));
+        for child in &children {
+            for method in ["state_getChildReadProof", "childstate_getStorageEntries"] {
+                requests.push((method, serde_json::json!([child, listed(count), hash])));
+            }
+        }
+    }
+    requests.extend([
+        ("state_getReadProof", serde_json::json!([listed(2)])),
+        ("state_getReadProof", serde_json::json!({"keys":listed(2), "hash":hash})),
+        ("state_getReadProof", serde_json::json!({"hash":hash})),
+        ("state_getReadProof", serde_json::json!([])),
+        ("state_getReadProof", serde_json::json!([["0x61", "zz"]])),
+    ]);
+    for keys in [listed(0), listed(1)] {
+        requests.push(("state_getReadProof", serde_json::json!([keys, unknown])));
+        for method in ["state_getChildReadProof", "childstate_getStorageEntries"] {
+            requests.extend([
+                (method, serde_json::json!([absent, keys, unknown])),
+                (method, serde_json::json!(["0x61", keys, hash])),
+                (method, serde_json::json!({"childStorageKey":absent, "keys":keys})),
+                (method, serde_json::json!({"child_storage_key":absent, "keys":keys, "hash":hash})),
+                (method, serde_json::json!({"keys":keys})),
+            ]);
+        }
+    }
+    for (method, params) in requests {
+        let request =
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+        let expected =
+            wait::completed("SDK key list", sdk.raw_json_request(&request, 1)).await.unwrap().0;
+        let served = async |maximum| {
+            let params = params.to_string();
+            served_key(&ours, method, &params, Id::Number(1), maximum, DenyUnsafe::No).await
+        };
+        assert_eq!(served(expected.len()).await, expected, "{method}");
+        if expected.contains("\"result\":") {
+            let refused = served(expected.len() - 1).await;
+            assert!(refused.contains("Exceeded max limit"), "{method}: {refused}");
+        }
+    }
     let check = async |method: &str, named: serde_json::Value, positional: serde_json::Value| {
         for params in [named, positional] {
             let request =
@@ -2004,13 +2046,6 @@ async fn storage_reads_answer_as_the_sdk() {
                 )
                 .await;
             }
-            let keys = [key, "0xff", "0x61"];
-            check(
-                "childstate_getStorageEntries",
-                serde_json::json!({"child_storage_key":child,"keys":keys,"hash":hash}),
-                serde_json::json!([child, keys]),
-            )
-            .await;
         }
     }
 }
@@ -2841,11 +2876,6 @@ async fn archive_body_matches_sdk() {
 
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
-    let mut served = crate::rpc::archive_body_module(crate::rpc::BlockReads {
-        client: Arc::clone(&remote.client),
-    })
-    .unwrap();
-    let _ = served.extensions_mut().insert(DenyUnsafe::No);
     let mut sdk = sc_rpc_spec_v2::archive::Archive::<
         shukuzo_store::Store,
         shukuzo_core::block::Block,
@@ -2858,6 +2888,7 @@ async fn archive_body_matches_sdk() {
     )
     .into_rpc();
     let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
+    let served = crate::rpc::BlockReads::new(Arc::clone(&remote.client)).entries(&sdk);
 
     for hash in [header.hash(), sp_core::H256::repeat_byte(0xAA), genesis.hash()] {
         let request = serde_json::json!({
@@ -2869,11 +2900,16 @@ async fn archive_body_matches_sdk() {
             .await
             .unwrap()
             .0;
-        let actual =
-            wait::completed("served archive_v1_body", served.raw_json_request(&request, 1))
-                .await
-                .unwrap()
-                .0;
+        let params = serde_json::json!([hash]).to_string();
+        let actual = served_key(
+            &served,
+            "archive_v1_body",
+            &params,
+            Id::Number(1),
+            usize::MAX,
+            DenyUnsafe::No,
+        )
+        .await;
         assert_eq!(actual.as_bytes(), expected.as_bytes(), "hash={hash:?}");
     }
 }
@@ -3070,41 +3106,53 @@ pub(crate) async fn point_permits() -> crate::rpc::concurrency::Permits {
 
 #[tokio::test]
 async fn author_pool_methods_return_busy_on_boundary_limit() {
-    let transport = crate::rpc::remote::tests::scripted(|request, _| match request {
-        Request::PoolSnapshot(_) | Request::PoolRemove(_) => {
-            Err(BoundaryError::Remote(WireError::Limit))
-        }
-        other => panic!("unexpected request: {other:?}"),
-    });
-    let reader = crate::rpc::remote::tests::make_reader(&Snapshot::initial(&[1; 32], 0));
-    let pool = Arc::new(RemotePool::new(BoundaryClient::new(transport), reader));
-    let client = crate::rpc::remote::client::RemoteClient::point_client();
-    let serving = Arc::new(tokio::sync::Semaphore::new(1));
-    let runtime = Arc::new(tokio::sync::Semaphore::new(1));
-    let mut module = crate::rpc::blocking_runtime_methods(client, pool, serving, runtime).unwrap();
-    let _ = module.extensions_mut().insert(DenyUnsafe::No);
-
-    for (method, params) in [
-        ("author_pendingExtrinsics", serde_json::json!([])),
-        (
-            "author_removeExtrinsic",
-            serde_json::json!([[{"hash": format!("{:#x}", sp_core::H256::repeat_byte(1))}]]),
-        ),
-        ("system_accountNextIndex", serde_json::json!([AccountId32::new([0; 32])])),
+    for limit in [
+        || BoundaryError::Remote(WireError::Limit),
+        || BoundaryError::Frame(shukuzo_store::frame::FrameError::Limit),
     ] {
-        let request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params,
-        })
-        .to_string();
-        let (answer, _) = module.raw_json_request(&request, 1).await.unwrap();
-        let body: serde_json::Value = serde_json::from_str(&answer).unwrap();
-        assert_eq!(
-            body["error"]["code"],
-            jsonrpsee::types::ErrorCode::ServerIsBusy.code(),
-            "{method}: {body}"
-        );
+        let transport = crate::rpc::remote::tests::scripted(move |request, _| match request {
+            Request::PoolSnapshot(_) | Request::PoolRemove(_) => Err(limit()),
+            other => panic!("unexpected request: {other:?}"),
+        });
+        let reader = crate::rpc::remote::tests::make_reader(&Snapshot::initial(&[1; 32], 0));
+        let pool = Arc::new(RemotePool::new(
+            &crate::rpc::remote::tests::memory(),
+            BoundaryClient::new(transport),
+            reader,
+        ));
+        let client = crate::rpc::remote::client::RemoteClient::point_client();
+        let serving = Arc::new(tokio::sync::Semaphore::new(1));
+        let runtime = Arc::new(tokio::sync::Semaphore::new(1));
+        let pending = crate::rpc::pending_extrinsics(Arc::clone(&pool));
+        let mut module =
+            crate::rpc::blocking_runtime_methods(client, pool, serving, runtime).unwrap();
+        module.merge(crate::rpc::answer::tests::serving([pending])).unwrap();
+        let _ = module.extensions_mut().insert(DenyUnsafe::No);
+        let _ =
+            module.extensions_mut().insert(crate::rpc::answer::tests::response(1 << 20, &Id::Null));
+
+        for (method, params) in [
+            ("author_pendingExtrinsics", serde_json::json!([])),
+            (
+                "author_removeExtrinsic",
+                serde_json::json!([[{"hash": format!("{:#x}", sp_core::H256::repeat_byte(1))}]]),
+            ),
+            ("system_accountNextIndex", serde_json::json!([AccountId32::new([0; 32])])),
+        ] {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            })
+            .to_string();
+            let (answer, _) = module.raw_json_request(&request, 1).await.unwrap();
+            let body: serde_json::Value = serde_json::from_str(&answer).unwrap();
+            assert_eq!(
+                body["error"]["code"],
+                jsonrpsee::types::ErrorCode::ServerIsBusy.code(),
+                "{method}: {body}"
+            );
+        }
     }
 }

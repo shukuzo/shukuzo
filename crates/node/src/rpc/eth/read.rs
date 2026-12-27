@@ -46,12 +46,8 @@ pub(crate) fn module(context: Arc<Simulation>) -> Result<RpcModule<()>, Register
     Ok(module.remove_context())
 }
 
-/// The reads of stored blocks and logs alone, answered on the blocking pool.
-pub(crate) fn stored(
-    simulation: Arc<Simulation>,
-    clock: fn() -> std::time::Instant,
-) -> Result<RpcModule<()>, RegisterMethodError> {
-    let logs = eth::logs::module(simulation.calls.clone(), clock)?;
+/// The reads of stored blocks alone, answered on the blocking pool.
+pub(crate) fn stored(simulation: Arc<Simulation>) -> Result<RpcModule<()>, RegisterMethodError> {
     let mut module = RpcModule::from_arc(simulation);
     let _ = module.register_blocking_method(
         "eth_getBlockTransactionCountByHash",
@@ -107,7 +103,6 @@ pub(crate) fn stored(
         let Some(header) = header else { return Err(RpcError::from(EthError::Internal(message))) };
         Ok::<H160, RpcError>(header.beneficiary)
     })?;
-    module.merge(logs)?;
     Ok(module.remove_context())
 }
 
@@ -274,9 +269,9 @@ async fn pending_nonce(
         .with_state(ext, None, move |state| {
             let (_balance, mut nonce): (U256, U256) =
                 state.execute("EthereumRuntimeRPCApi_account_basic", account.as_bytes())?;
-            let ready = pool.ready_transactions().map_err(eth::runtime::error)?;
+            let inventory = pool.inventory().map_err(rpc::pool_boundary_error)?;
             let mut tag = (account, nonce).encode();
-            for transaction in &ready {
+            for transaction in &inventory.ready {
                 if transaction.provides().first() == Some(&tag) {
                     nonce = nonce.saturating_add(U256::one());
                     tag.clear();

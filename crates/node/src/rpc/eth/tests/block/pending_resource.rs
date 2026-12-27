@@ -215,9 +215,7 @@ fn pending_module(simulation: &Simulation, timestamp: fn() -> u64) -> RpcModule<
         timestamp,
     });
     let mut module = tests::reads(&simulation);
-    module
-        .merge(crate::rpc::eth::read::stored(simulation, crate::rpc::tests::clock).unwrap())
-        .unwrap();
+    module.merge(crate::rpc::eth::read::stored(simulation).unwrap()).unwrap();
     module
 }
 

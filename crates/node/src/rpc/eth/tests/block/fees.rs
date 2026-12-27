@@ -273,7 +273,9 @@ async fn fee_history_rejects_non_canonical_blocks_oversized_preflight_and_bad_ga
 
     // ResponseLimit preflight rejects before reading blocks when `count * percentiles * 5 > max`.
     let mut small = node.module.clone();
-    let _ = small.extensions_mut().insert(crate::rpc::answer::ResponseLimit::new(64, 0));
+    let _ = small
+        .extensions_mut()
+        .insert(crate::rpc::answer::tests::response(64, &jsonrpsee::types::Id::Null));
     let percentiles: Vec<f64> = (0..20).map(f64::from).collect();
     let oversized =
         tests::response(&small, "eth_feeHistory", json!([2, "latest", percentiles])).await;

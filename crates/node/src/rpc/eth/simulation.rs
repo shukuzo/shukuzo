@@ -153,8 +153,11 @@ impl Simulation {
         let connection = Connection::of(ext);
         let slot = connection.slot().await;
         let (ready, key) = if is_pending {
-            let Some(ready) =
-                self.pool.ready_for_block(&hash, None).await.map_err(runtime::error)?
+            let Some(ready) = self
+                .pool
+                .ready_for_block(&hash, None)
+                .await
+                .map_err(crate::rpc::pool_boundary_error)?
             else {
                 return Err(runtime::error(format!(
                     "pending transaction view unavailable at {hash:#x}"
@@ -227,7 +230,7 @@ fn prepare_pending(
         (None, _) | (_, None) => None,
     };
     calls.memo.count_pending();
-    pending::apply(state, &parent_header, &timing, &ready.transactions, shield)?;
+    pending::apply(state, &parent_header, &timing, &ready.ready, shield)?;
     if let Some((slot, mut target)) = publish {
         *target = Some((slot, state.changes().clone()));
     }

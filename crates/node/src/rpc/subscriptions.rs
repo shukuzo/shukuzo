@@ -277,15 +277,9 @@ struct Watched {
     held: Charge,
 }
 
-/// The most one key takes beside its own bytes: its place in the old and the new list, and the
-/// allocator's share of a small allocation.
-const KEY_BYTES: usize = 3 * size_of::<StorageKey>() + 2 * size_of::<usize>();
-
-/// Charges the most that the keys in `params` can take: each opens the list or follows a comma,
-/// and has a byte for two digits.
+/// Charges the most that the keys in `params` can take.
 async fn charge_keys(params: &str, outlet: &Outlet) -> Result<Charge, RpcError> {
-    let keys = 1 + params.bytes().filter(|byte| *byte == b',').count();
-    let bytes = keys * KEY_BYTES + params.len() / 2;
+    let bytes = crate::rpc::keys::listed_bytes(params);
     let charge = outlet.root().charge_async_for(crate::rpc::server::LASTING, bytes).await;
     charge.map_err(|_refused| RpcError::Busy)
 }
