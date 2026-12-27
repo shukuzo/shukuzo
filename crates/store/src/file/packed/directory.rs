@@ -865,6 +865,6 @@ fn directory_region(
         return Err(StoreError::MalformedPage);
     }
     let mut directory = Directory { footer, budget, reads: Reads::default() };
-    let region = directory.get(input, key, &bound)?;
+    let region = directory.get(&input, key, &bound)?;
     Ok((region, directory.reads))
 }

@@ -48,9 +48,9 @@ pub(crate) enum Input<'pin> {
 }
 
 impl Input<'_> {
-    pub(crate) fn file(&self) -> Result<&fs::File, StoreError> {
+    pub(crate) fn file(&self) -> Result<Arc<fs::File>, StoreError> {
         match self {
-            Self::Shared(input) => Ok(input),
+            Self::Shared(input) => Ok(Arc::clone(input)),
             Self::Identity(identity) => identity.input(),
         }
     }

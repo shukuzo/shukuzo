@@ -228,13 +228,10 @@ pub enum StoreError {
     Decode(parity_scale_codec::Error),
     /// The runtime's code does not decompress.
     Decompress(sp_maybe_compressed_blob::Error),
-    /// The process's hard open-file `limit` cannot hold a descriptor for each of the store's kept
-    /// `files` beside the others the node holds.
+    /// The process may open fewer files at once than the node needs beside its history files.
     DescriptorLimit {
-        /// The store's kept files.
-        files: u64,
         /// The hard open-file limit the process runs under.
-        limit: u64,
+        limit: usize,
     },
     /// The chain spec states its checkpoint again among its hard forks.
     DuplicateCheckpoint,
@@ -763,7 +760,7 @@ impl StoreError {
             | Self::TooManySiblingBlocks { number: _ }
             | Self::TooManyUnfinalizedBlocks
             | Self::TrieTooDeep
-            | Self::DescriptorLimit { files: _, limit: _ } => ErrorKind::Exhausted,
+            | Self::DescriptorLimit { limit: _ } => ErrorKind::Exhausted,
             Self::AncestryMismatch
             | Self::BlocksPerFileMismatch { stored: _ }
             | Self::ChainMismatch { genesis: _ }
@@ -1028,14 +1025,12 @@ impl StoreError {
             Self::DatabaseEmpty => output.write_str("database file is empty"),
             Self::Decode(_) => output.write_str("SCALE bytes do not decode"),
             Self::Decompress(_) => output.write_str("runtime code does not decompress"),
-            Self::DescriptorLimit { files, limit } => {
-                let beside = u64::from(crate::store::DESCRIPTORS_BESIDE_FILES);
-                let needed = files.saturating_add(beside);
+            Self::DescriptorLimit { limit } => {
+                let beside = crate::store::DESCRIPTORS_BESIDE_FILES;
                 write!(
                     output,
-                    "the store's {files} history files and {beside} other descriptors need \
-                     {needed} open files, above the hard open-file limit of {limit}; the hard \
-                     limit must be raised to at least {needed}"
+                    "the store needs {beside} descriptors beside its history files, above the hard \
+                     open-file limit of {limit}, which must be raised to at least {beside}"
                 )
             }
             Self::DuplicateCheckpoint => {
@@ -1407,7 +1402,7 @@ impl error::Error for StoreError {
             | Self::Compress(_)
             | Self::CountOverflow
             | Self::DatabaseEmpty
-            | Self::DescriptorLimit { files: _, limit: _ }
+            | Self::DescriptorLimit { limit: _ }
             | Self::DuplicateCheckpoint
             | Self::DuplicateCodeSubstitute { block: _ }
             | Self::DuplicateSpecVersion { version: _ }

@@ -1,5 +1,5 @@
 use core::ops::{Bound, RangeInclusive};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt as _;
@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::{fs, io};
 
+use arc_swap::ArcSwapOption;
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use shukuzo_core::memory::{Budget, Charge};
@@ -258,8 +259,8 @@ pub(crate) struct Shared {
     pub cache: Arc<crate::cache::Cache>,
     /// Leaf: content identities whose bytes or checksums this process admitted.
     pub checked: Arc<Mutex<Checked>>,
-    /// The kept and spilled files whose identity holds an open descriptor.
-    pub open_files: Gauge<U64>,
+    /// Leaf: the kept and spilled files whose identity holds an open descriptor.
+    pub open_files: OpenFiles,
     pub directory: PathBuf,
     /// Before `retired`; identity creation and unlink rechecks may nest that queue guard.
     pub pins: Mutex<Pins>,
@@ -275,16 +276,119 @@ impl Drop for Shared {
     }
 }
 
-/// One physical file identity shared by every logical reference and active cursor, and the one
-/// descriptor all of them read through: opened by the first read, closed with the identity.
+/// The descriptor the readers of one file share, while it is open.
+#[derive(Default)]
+struct Input {
+    file: ArcSwapOption<fs::File>,
+    /// The `OpenFiles::reads` value at this file's last read or open.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "readers date their read while an open looks for the oldest"
+    )]
+    read: AtomicU64,
+}
+
+/// The files open for reading. They leave the process the descriptors it needs beside them: an
+/// open past `most` closes the file unread longest, whose next read opens it again.
+pub(crate) struct OpenFiles {
+    /// How many stay open.
+    most: usize,
+    rows: Mutex<Vec<Arc<Input>>>,
+    /// Monotonic read and open counter that dates each file's last use.
+    #[expect(clippy::disallowed_types, reason = "readers of open files take no lock")]
+    reads: AtomicU64,
+    count: Gauge<U64>,
+}
+
+impl OpenFiles {
+    #[expect(clippy::disallowed_types, reason = "the counter that the `reads` field declares")]
+    pub(crate) const fn new(most: usize, count: Gauge<U64>) -> Self {
+        Self { most, rows: Mutex::new(Vec::new()), reads: AtomicU64::new(0), count }
+    }
+
+    pub(crate) const fn most(&self) -> usize {
+        self.most
+    }
+
+    pub(crate) const fn count(&self) -> &Gauge<U64> {
+        &self.count
+    }
+
+    /// The open file of `input`, dated as read now.
+    fn get(&self, input: &Input) -> Option<Arc<fs::File>> {
+        let file = input.file.load_full()?;
+        // reason: a stale read date only changes which open file closes first.
+        input.read.store(self.reads.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        Some(file)
+    }
+
+    /// Closes the files unread longest until room for one more open remains.
+    fn make_room(&self) {
+        if self.most == 0 {
+            return;
+        }
+        let mut rows = self.rows.lock();
+        if rows.len() >= self.most {
+            self.evict(&mut rows);
+        }
+    }
+
+    /// Keeps `file` as the open file of `input`, unless a concurrent first read kept its own.
+    fn insert(&self, input: &Arc<Input>, file: fs::File) -> Arc<fs::File> {
+        if self.most == 0 {
+            return Arc::new(file);
+        }
+        let mut rows = self.rows.lock();
+        if let Some(kept) = self.get(input) {
+            return kept;
+        }
+        if rows.len() >= self.most {
+            self.evict(&mut rows);
+        }
+        let file = Arc::new(file);
+        input.file.store(Some(Arc::clone(&file)));
+        rows.push(Arc::clone(input));
+        // reason: the counter only orders which open file closes first.
+        input.read.store(self.reads.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        self.count.set(crate::cast::widen_usize_to_u64(rows.len()));
+        file
+    }
+
+    fn remove(&self, input: &Arc<Input>) {
+        if input.file.load().is_some() {
+            let mut rows = self.rows.lock();
+            Self::close(&mut rows, input);
+            self.count.set(crate::cast::widen_usize_to_u64(rows.len()));
+        }
+    }
+
+    fn evict(&self, rows: &mut Vec<Arc<Input>>) {
+        // Bound: each pass closes one file.
+        while rows.len() >= self.most {
+            // reason: a stale read date only changes which open file closes first.
+            let Some(oldest) = rows.iter().min_by_key(|row| row.read.load(Ordering::Relaxed))
+            else {
+                break;
+            };
+            let oldest = Arc::clone(oldest);
+            Self::close(rows, &oldest);
+        }
+        self.count.set(crate::cast::widen_usize_to_u64(rows.len()));
+    }
+
+    fn close(rows: &mut Vec<Arc<Input>>, input: &Arc<Input>) {
+        input.file.store(None);
+        rows.retain(|row| !Arc::ptr_eq(row, input));
+    }
+}
+
+/// One physical file identity shared by every logical reference and active cursor.
+///
+/// Reads share one descriptor that opens on demand and closes with the identity at the latest.
 #[clippy::has_significant_drop]
 pub struct Identity {
     file: File,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the first read opens the descriptor; concurrent reads share that one"
-    )]
-    input: std::sync::OnceLock<fs::File>,
+    input: Arc<Input>,
     owner: Option<(Kind, u32)>,
     #[expect(
         clippy::disallowed_types,
@@ -308,12 +412,13 @@ impl Identity {
         self.retiring.store(true, Ordering::Release);
     }
 
-    /// This identity's descriptor. The first read opens the file and checks its length once; an
-    /// open that fails keeps nothing, so the next read opens again.
-    pub(crate) fn input(&self) -> Result<&fs::File, StoreError> {
-        if let Some(input) = self.input.get() {
+    /// This identity's descriptor. A read that finds the file closed opens it and checks its
+    /// length; an open that fails keeps nothing, so the next read opens again.
+    pub(crate) fn input(&self) -> Result<Arc<fs::File>, StoreError> {
+        if let Some(input) = self.shared.open_files.get(&self.input) {
             return Ok(input);
         }
+        self.shared.open_files.make_room();
         let path = self.shared.directory.join(self.file.name());
         let (input, metadata) = match crate::store::regular(&path, rustix::fs::OFlags::RDONLY) {
             Ok(Some(opened)) => opened,
@@ -329,11 +434,7 @@ impl Identity {
             self.shared.checked.lock().damaged(&self.file.hash());
             return Err(StoreError::FileLengthMismatch { file: self.file });
         }
-        // A concurrent first read that opened too closes its own descriptor once it lost.
-        Ok(self.input.get_or_init(|| {
-            self.shared.open_files.inc();
-            input
-        }))
+        Ok(self.shared.open_files.insert(&self.input, input))
     }
 }
 
@@ -341,9 +442,7 @@ impl Drop for Identity {
     /// Leaves the registry, unless a newer identity of the same file has replaced this one's
     /// entry, then queues its retirement once the catalogue released it.
     fn drop(&mut self) {
-        if self.input.get().is_some() {
-            self.shared.open_files.dec();
-        }
+        self.shared.open_files.remove(&self.input);
         let identity = core::ptr::from_ref::<Self>(self);
         {
             let mut pins = self.shared.pins.lock();
@@ -755,7 +854,7 @@ fn keyed(
             let (read_directory, bytes) = input
                 .file()
                 .and_then(|input| {
-                    Directory::read_declaration(input, file.bytes(), *footer_crc, budget)
+                    Directory::read_declaration(&input, file.bytes(), *footer_crc, budget)
                 })
                 .map_err(|error| crate::file::raw::local_error(&file, Some(&checked), error))?;
             opening = read_directory.reads;
@@ -952,7 +1051,7 @@ pub(crate) fn identity(
     }
     let identity = Arc::new(Identity {
         file: *file,
-        input: std::sync::OnceLock::new(),
+        input: Arc::new(Input::default()),
         owner: Some(owner.clone()),
         retiring: AtomicBool::new(false),
         shared: Arc::clone(&core.shared),
@@ -1059,7 +1158,7 @@ pub(crate) mod tests {
                 matches!(error, StoreError::FileLengthMismatch { file: found } if found == file),
                 "{error:?}"
             );
-            assert!(pin.identity().input.get().is_none());
+            assert!(pin.identity().input.file.load().is_none());
         }
         assert!(store.core().shared.checked.lock().rows().get(&file.hash()).unwrap().damaged);
     }
@@ -1085,7 +1184,8 @@ pub(crate) mod tests {
             Err(StoreError::MissingFile { file: missing }) if missing == file
         ));
         let mut read = vec![0; bytes.len()];
-        std::os::unix::fs::FileExt::read_exact_at(previous.input().unwrap(), &mut read, 0).unwrap();
+        std::os::unix::fs::FileExt::read_exact_at(&*previous.input().unwrap(), &mut read, 0)
+            .unwrap();
         assert_eq!(read, bytes);
     }
 
@@ -1743,56 +1843,62 @@ pub(crate) mod tests {
         assert_eq!(measured().0, 0.0, "the descriptor closes with its identity");
     }
 
-    const HARD_CHILD: &str = "SHUKUZO_TEST_HARD_DESCRIPTOR_CHILD";
-    const HARD_TEST: &str =
-        "pin::tests::open_refuses_more_kept_files_than_the_hard_descriptor_limit_holds";
-    const FILES: u64 = 128;
-
-    /// A store whose kept files the hard open-file limit cannot hold beside the node's other
-    /// descriptors refuses to open, naming the figures; a lower soft limit, which the node raises
-    /// to the hard one at start, refuses nothing.
+    /// Files past the most that stay open close the one unread longest, and every file reads the
+    /// same afterwards.
     #[test]
-    fn open_refuses_more_kept_files_than_the_hard_descriptor_limit_holds() {
-        let hard = u64::from(crate::store::DESCRIPTORS_BESIDE_FILES) + FILES;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the test re-runs itself under lower descriptor limits and the variable tells the child"
-        )]
-        let parent = std::env::var_os(HARD_CHILD).is_none();
-        if parent {
-            let output = std::process::Command::new("/bin/sh")
-                .args(["-c", &format!("ulimit -Sn 1024; ulimit -Hn {hard}; exec \"$0\" \"$@\"")])
-                .arg(std::env::current_exe().unwrap())
-                .args(["--exact", HARD_TEST, "--nocapture"])
-                .env(HARD_CHILD, "bounded")
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            return;
+    fn a_file_closed_for_another_reads_again() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let files = OpenFiles::new(2, crate::metrics::open_files().unwrap());
+        let inputs: Vec<_> = (0_u8..3)
+            .map(|name| {
+                let path = directory.path().join(name.to_string());
+                fs::write(&path, [name]).unwrap();
+                (path, Arc::new(Input::default()))
+            })
+            .collect();
+        let read = |index: usize| {
+            let (path, input) = &inputs[index];
+            let file = files
+                .get(input)
+                .unwrap_or_else(|| files.insert(input, fs::File::open(path).unwrap()));
+            let mut byte = [u8::MAX];
+            std::os::unix::fs::FileExt::read_exact_at(&*file, &mut byte, 0).unwrap();
+            assert_eq!(usize::from(byte[0]), index);
+        };
+        let held = || {
+            let held: Vec<_> =
+                inputs.iter().map(|(_, input)| input.file.load().is_some()).collect();
+            assert_eq!(files.count().get(), 2);
+            held
+        };
+        for index in [0, 1, 1, 0, 2] {
+            read(index);
         }
-        let limits = rustix::process::getrlimit(rustix::process::Resource::Nofile);
-        assert_eq!((limits.current, limits.maximum), (Some(1024), Some(hard)));
-        crate::store::descriptor_limit(usize::try_from(FILES).unwrap()).unwrap();
-        let error =
-            crate::store::descriptor_limit(usize::try_from(FILES + 1).unwrap()).unwrap_err();
+        assert_eq!(held(), [true, false, true]);
+        files.make_room();
+        assert_eq!(files.count().get(), 1);
+        assert!(inputs[0].1.file.load().is_none());
+        read(1);
+        assert_eq!(held(), [false, true, true]);
+        let zero = OpenFiles::new(0, crate::metrics::open_files().unwrap());
+        let unkept = Arc::new(Input::default());
+        zero.make_room();
+        let _opened = zero.insert(&unkept, fs::File::open(&inputs[0].0).unwrap());
+        assert_eq!(zero.count().get(), 0);
+        assert!(unkept.file.load().is_none());
+    }
+
+    /// A store opens once the descriptors the node needs beside its history files fit the limit.
+    #[test]
+    fn a_store_needs_the_descriptors_beside_its_files() {
+        let beside = crate::cast::widen_u32_to_usize(crate::store::DESCRIPTORS_BESIDE_FILES);
+        assert_eq!(crate::store::most_open_files(beside + 2).unwrap(), 2);
+        let error = crate::store::most_open_files(beside - 1).unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
-        assert!(
-            matches!(
-                error,
-                StoreError::DescriptorLimit { files, limit } if files == FILES + 1 && limit == hard
-            ),
-            "{error:?}"
-        );
         assert_eq!(
             error.to_string(),
-            format!(
-                "the store's {} history files and {} other descriptors need {} open files, above \
-                 the hard open-file limit of {hard}; the hard limit must be raised to at least {}",
-                FILES + 1,
-                crate::store::DESCRIPTORS_BESIDE_FILES,
-                hard + 1,
-                hard + 1
-            )
+            "the store needs 4096 descriptors beside its history files, above the hard open-file \
+             limit of 4095, which must be raised to at least 4096"
         );
     }
 }

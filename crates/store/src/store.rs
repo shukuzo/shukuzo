@@ -3050,7 +3050,7 @@ struct FileRows {
     writes: Vec<(Entry, u64)>,
 }
 
-/// The descriptors the node holds beside one for each kept file: the databases, spilled
+/// The descriptors the node holds beside the history files open for reading: the databases, spilled
 /// segments, scratch merges, sockets and the SDK's own.
 pub(crate) const DESCRIPTORS_BESIDE_FILES: u32 = 4096;
 
@@ -3059,17 +3059,13 @@ pub(crate) const DESCRIPTORS_BESIDE_FILES: u32 = 4096;
 pub(crate) const SCRATCH_FAN_IN: usize =
     crate::cast::widen_u32_to_usize(DESCRIPTORS_BESIDE_FILES / 2 - 2);
 
-/// Refuses a store with more kept `files` than the process's hard open-file limit holds beside the
-/// node's other descriptors, rather than failing reads once the files are open. The node raises its
-/// soft limit to the hard one at start, as the SDK's command line does.
-pub(crate) fn descriptor_limit(files: usize) -> Result<(), StoreError> {
-    let files = u64::try_from(files).expect("a file count fits 64 bits");
-    match rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum {
-        Some(limit) if limit < files.saturating_add(u64::from(DESCRIPTORS_BESIDE_FILES)) => {
-            Err(StoreError::DescriptorLimit { files, limit })
-        }
-        Some(_) | None => Ok(()),
-    }
+/// How many history files a process that may open `limit` files at once keeps open for reading.
+/// Refuses one that may open fewer than the node needs beside them, rather than failing once the
+/// node needs them.
+pub(crate) fn most_open_files(limit: usize) -> Result<usize, StoreError> {
+    limit
+        .checked_sub(crate::cast::widen_u32_to_usize(DESCRIPTORS_BESIDE_FILES))
+        .ok_or(StoreError::DescriptorLimit { limit })
 }
 
 /// A piece of the long work the open of an existing store does before the store serves, which
@@ -3865,10 +3861,10 @@ impl Store {
         &self.core.pruning
     }
 
-    /// Number of kept store range files currently pinned open.
+    /// How many descriptors the kept store range files take once each was read.
     #[must_use]
     pub fn open_file_count(&self) -> usize {
-        self.core.shared.pins.lock().len()
+        self.core.shared.pins.lock().len().min(self.core.shared.open_files.most())
     }
 
     /// The chain inputs the store was opened with.
@@ -3931,7 +3927,8 @@ impl Store {
         self.core.published.load().finalized_number(hash)
     }
 
-    /// The identity of the code the unfinalized block `hash` holds, if the tree has its state.
+    /// The identity of the code that runs at the unfinalized block `hash`, if the node has its state
+    /// and has loaded the code it holds.
     pub fn unfinalized_code(&self, hash: &H256) -> Option<H256> {
         let (number, held) = {
             let tree = self.tree.read();
@@ -4264,7 +4261,6 @@ impl Store {
         let CoreHandles { core, progress } = Self::open_core(&read, &chain, parts, checked)?;
         let store = Self::assemble(core, progress, chain, histograms);
         let published = store.catalogued(&read, kept, replays)?;
-        descriptor_limit(store.core.shared.pins.lock().len())?;
         store.recover(published, read, dense)?;
         drop(load);
         Ok(store)
@@ -4300,7 +4296,12 @@ impl Store {
             blocks_per_file: chain.blocks_per_file(),
             cache: Arc::new(crate::cache::Cache::new(cache.native)),
             checked: Arc::new(Mutex::new(checked)),
-            open_files: crate::metrics::open_files()?,
+            open_files: pin::OpenFiles::new(
+                most_open_files(
+                    shukuzo_platform::limits::most_descriptors().map_err(StoreError::Read)?,
+                )?,
+                crate::metrics::open_files()?,
+            ),
             directory,
             pins: Mutex::new(BTreeMap::new()),
             retired: Arc::new(Mutex::new(pin::Retired::default())),
@@ -4615,7 +4616,7 @@ impl Store {
                 metrics.export(registry)?;
             }
             self.core.writes.export(registry)?;
-            crate::metrics::descriptors(registry, &self.core.shared.open_files)?;
+            crate::metrics::descriptors(registry, self.core.shared.open_files.count())?;
             let _ =
                 substrate_prometheus_endpoint::register(self.core.import_waits.clone(), registry)?;
             crate::metrics::occupancy(registry, self)?;

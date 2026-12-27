@@ -50,7 +50,7 @@ Save as `/etc/systemd/system/shukuzo.service`. Adjust the pruning flags for a wi
 | `LimitNOFILE=1048576` | Sets the hard open-file limit the node raises itself to |
 | `OOMPolicy=continue` | Keeps the node running if an external memory limit kills the isolated serving process or a SQL worker. The node respawns serving |
 
-At startup the node raises its open-file limit to the hard limit, logging `Warning Cannot raise the open file limit` on failure. The store refuses to open if the hard limit is below its history files plus 4,096 descriptors, naming the limit needed.
+At startup the node raises its open-file limit to the hard limit, logging `Warning Cannot raise the open file limit` on failure. The store refuses to open if the hard limit is below 4,096. Above that, a history file closes when the limit is reached and opens again at its next read.
 
 ## Start it
 

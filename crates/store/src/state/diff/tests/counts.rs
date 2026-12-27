@@ -141,11 +141,11 @@ fn a_page_holds_one_file_at_a_time() {
     let (store, published, all) = filed(directory.path());
     let keys = tests::persisted(&store, &published, 32..=191);
     let left = Budget::try_new(1 << 30_u32).unwrap().while_active(|| false);
-    assert_eq!(store.core().shared.open_files.get(), 0);
+    assert_eq!(store.core().shared.open_files.count().get(), 0);
     let Err(StoreError::QueryClosed) = page_within(&keys, 1 << 20_u32, left) else {
         panic!("a file opened for a caller that has left")
     };
-    assert_eq!(store.core().shared.open_files.get(), 0);
+    assert_eq!(store.core().shared.open_files.count().get(), 0);
     let only_generation = tests::persisted(&store, &published, 160..=191);
     let Err(StoreError::QueryClosed) = page_within(
         &only_generation,

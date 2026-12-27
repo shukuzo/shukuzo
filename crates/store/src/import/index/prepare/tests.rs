@@ -161,7 +161,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
     let Captured { directory: _directory, store, head, entry, blocks: _, budget } =
         captured(33, 256, 32);
     let view = store.read_view();
-    let descriptors = store.core().shared.open_files.get();
+    let descriptors = store.core().shared.open_files.count().get();
     let (closed, refusal) = view
         .prepare_lookup(
             &head,
@@ -189,7 +189,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
         })
         .collect::<BTreeSet<_>>();
     assert_eq!(closed_hashes.len(), 4);
-    assert_eq!(store.core().shared.open_files.get(), descriptors);
+    assert_eq!(store.core().shared.open_files.count().get(), descriptors);
     drop(closed);
 
     let admit = Charge::default();

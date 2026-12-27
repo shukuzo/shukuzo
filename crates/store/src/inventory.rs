@@ -622,14 +622,14 @@ pub(crate) mod tests {
             let record = written(&store, &kind, file::Range::Changes(2..=3), &rows);
             published.insert(store.core(), &(kind.clone(), 2), &record).unwrap();
             let chain = store.chain().genesis_hash();
-            let opened = store.core().shared.open_files.get();
+            let opened = store.core().shared.open_files.count().get();
             let left = Arc::new(Budget::try_new(1 << 20).unwrap().while_active(|| false));
             let mut constant = entry_constant(&chain, &published, &wanted, 0..=3, Some(&left));
             assert!(
                 matches!(constant.next(), Some(Err(StoreError::QueryClosed))),
                 "a source opened for a caller that has left"
             );
-            assert_eq!(store.core().shared.open_files.get(), opened);
+            assert_eq!(store.core().shared.open_files.count().get(), opened);
             let before = budget.remaining();
             let constant = entry_constant(&chain, &published, &wanted, 0..=3, Some(&budget))
                 .map(Result::unwrap)

@@ -1603,7 +1603,7 @@ fn section<F: FnOnce(Arc<[u8]>) -> Result<Frame, StoreError>>(
         if role == Role::Dictionary {
             charge.hold(shared)?;
         }
-        let bytes = raw::read_shared(file.file()?, at, size)?;
+        let bytes = raw::read_shared(&*file.file()?, at, size)?;
         reads.span_requests += 1;
         reads.requested_bytes += length;
         if raw::checksum(&bytes) != crc {

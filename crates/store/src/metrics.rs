@@ -280,8 +280,8 @@ impl Metrics {
     }
 }
 
-/// The gauge of kept and spilled files whose identity holds an open descriptor, which each
-/// identity raises when its first read opens the file and lowers when it drops.
+/// The gauge of kept and spilled files whose identity holds an open descriptor, which a
+/// read that opens the file raises and its close lowers.
 pub(crate) fn open_files() -> Result<Gauge<U64>, PrometheusError> {
     Gauge::new(
         "shukuzo_open_files",
@@ -593,9 +593,9 @@ mod tests {
             crate::pruning::Pruning { states: None, blocks: None },
         );
 
-        assert_eq!(store.core().shared.open_files.get(), 0);
+        assert_eq!(store.core().shared.open_files.count().get(), 0);
         let status = crate::metrics::Status::capture(&store);
-        assert_eq!(store.core().shared.open_files.get(), 0);
+        assert_eq!(store.core().shared.open_files.count().get(), 0);
 
         assert_eq!(status.info.best_hash, chain.headers[0].hash());
         assert_eq!(status.info.finalized_hash, chain.headers[0].hash());

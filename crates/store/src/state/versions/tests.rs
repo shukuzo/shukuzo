@@ -270,12 +270,12 @@ fn key_changes_merge_overlapping_regions_in_block_order() {
     let mut cold = store.core().facts();
     cold.insert(store.core(), &(kind, 32), &cold_record).unwrap();
     let cold = Arc::new(store.core().opened(cold).unwrap());
-    let opened = store.core().shared.open_files.get();
+    let opened = store.core().shared.open_files.count().get();
     let left = Arc::new(Budget::try_new(total).unwrap().while_active(|| false));
     let Err(StoreError::QueryClosed) = cursor(&cold, &left).next() else {
         panic!("a file opened for a caller that has left")
     };
-    assert_eq!(store.core().shared.open_files.get(), opened);
+    assert_eq!(store.core().shared.open_files.count().get(), opened);
     let budget = Arc::new(Budget::try_new(total).unwrap());
     let mut charged = cursor(&published, &budget);
     let mut held = Vec::new();
