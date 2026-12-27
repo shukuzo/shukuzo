@@ -634,8 +634,17 @@ fn the_head_is_captured_once_for_each_commit() {
         .collect();
     let (_directory, store, headers, mut authority, _) =
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
-    let publications =
-        Publications::new(Arc::clone(&store), ReadGate::new(core::num::NonZeroUsize::MIN));
+    let limits = shukuzo_workers::pool::Limits {
+        query_memory: 1 << 30,
+        query_bytes: crate::flight::QUERY_BYTES,
+        stack_bytes: crate::flight::STACK_BYTES,
+        call_bytes: CALL_BYTES,
+        cpus: core::num::NonZeroUsize::MIN,
+        pre_fork: 1,
+    };
+    let (pool, _supervisor) = shukuzo_workers::pool::channel(&limits, None).unwrap();
+    let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
+    let publications = Publications::new(Arc::clone(&store), pool, reads);
     let mut held = Vec::new();
     for block in 1..3 {
         runtimes::append(

@@ -67,6 +67,7 @@ fn main() -> ExitCode {
         immediate_follow_up_after_end_or_cancel_sees_released_grant().await;
         a_web_answer_carries_its_trailers_in_the_body().await;
         every_client_of_many_is_answered().await;
+        a_statement_renews_the_declarations_of_the_workers().await;
     });
     println!("shukuzo-flight integration tests: ok");
     ExitCode::SUCCESS
@@ -106,9 +107,11 @@ async fn server_over(
     (server, supervisor, loopback)
 }
 
-async fn start_pool(
+async fn start_pool<F: FnMut() + Send + 'static>(
     store: &Arc<Store>,
     query_memory: usize,
+    key: DeclarationKey,
+    mut renewed: F,
 ) -> (
     shukuzo_workers::pool::Pool<DeclarationKey>,
     shukuzo_workers::pool::Started,
@@ -127,12 +130,11 @@ async fn start_pool(
         cpus,
         pre_fork: 2,
     };
-    let key: DeclarationKey = flight::declaration_key(store).unwrap();
     let (pool, supervisor): (_, Supervisor<DeclarationKey>) = channel(&limits, key).unwrap();
     let loader = flight::DeclarationLoader::new(Arc::clone(store), reads.clone(), blocking.clone());
     let (started, running) = supervisor.start(|key| loader.load(key)).await.unwrap();
     let task = tokio::spawn(async move {
-        let _ = running.run(|key| loader.load(key), |_| {}, &mut io::sink()).await;
+        let _ = running.run(|key| loader.load(key), |_| renewed(), &mut io::sink()).await;
     });
     (pool, started, task, reads, blocking)
 }
@@ -148,7 +150,8 @@ async fn server_with_budget(
     shukuzo_workers::pool::Pool<DeclarationKey>,
     shukuzo_workers::pool::Started,
 ) {
-    let (pool, started, task, reads, blocking) = start_pool(&store, query_memory).await;
+    let key = flight::declaration_key(&store).unwrap();
+    let (pool, started, task, reads, blocking) = start_pool(&store, query_memory, key, || {}).await;
     // One test holds five statements at once.
     let (server, loopback) =
         shukuzo_flight::flight::loopback_server(store, pool.clone(), reads, blocking, 5, metrics);
@@ -623,7 +626,9 @@ async fn immediate_follow_up_after_end_or_cancel_sees_released_grant() {
     let _ = supervisor.await;
 
     // Part 2: cancelling an active Flight lease releases the worker and grant before Reply 2.
-    let (pool, started, supervisor_task, reads, blocking) = start_pool(&store, budget).await;
+    let key = flight::declaration_key(&store).unwrap();
+    let (pool, started, supervisor_task, reads, blocking) =
+        start_pool(&store, budget, key, || {}).await;
     let cancel_idle_free = started.pool - 2 * shukuzo_workers::pool::charge(started.image).unwrap();
     let pool_check = pool.clone();
     let admit = shukuzo_flight::flight::admitter(Arc::clone(&store), pool, reads, blocking);
@@ -755,5 +760,20 @@ async fn every_client_of_many_is_answered() {
     task.abort();
     let _ = task.await;
     drop(loopback);
+    let _ = supervisor.await;
+}
+
+async fn a_statement_renews_the_declarations_of_the_workers() {
+    let (_directory, store) = store();
+    let (renewals, mut renewed) = tokio::sync::mpsc::unbounded_channel();
+    let renewal = move || renewals.send(()).unwrap();
+    let (pool, _, supervisor, reads, blocking) = start_pool(&store, 2 << 30, None, renewal).await;
+    let (server, loopback) =
+        shukuzo_flight::flight::loopback_server(store, pool, reads, blocking, 5, None);
+    let ticket = Ticket::new(sql_descriptor("SELECT count(*) FROM blocks").cmd);
+    let mut answer = server.do_get(tonic::Request::new(ticket)).await.unwrap().into_inner();
+    assert_eq!(drain_do_get(&mut answer).await.unwrap(), 1);
+    tokio::time::timeout(Duration::from_secs(15), renewed.recv()).await.unwrap().unwrap();
+    drop((server, loopback));
     let _ = supervisor.await;
 }

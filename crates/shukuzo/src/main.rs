@@ -27,7 +27,7 @@ use arrow_flight::sql::client::FlightSqlServiceClient;
 use futures::{FutureExt as _, TryStreamExt as _};
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
-use sc_client_api::{BlockchainEvents as _, HeaderBackend as _};
+use sc_client_api::HeaderBackend as _;
 use sc_service::Configuration;
 use shukuzo_allocator::Mapping;
 use shukuzo_core::block::Block;
@@ -1378,7 +1378,6 @@ struct FlightWorkers {
     loader: flight::DeclarationLoader,
     reads_runtime: SqlReads,
     reads: tokio::runtime::Handle,
-    finalized: sc_client_api::FinalityNotifications<Block>,
 }
 
 /// What the start's blocking work hands back once the store is open and the client assembled.
@@ -1571,7 +1570,6 @@ async fn prepare_serving_pool(
     query_memory: usize,
     store: &Arc<Store>,
     flight: Option<Vec<std::net::TcpListener>>,
-    finalized: sc_client_api::FinalityNotifications<Block>,
     cpus: core::num::NonZero<usize>,
     gate: ReadGate,
     stop_rx: tokio::sync::watch::Receiver<bool>,
@@ -1599,17 +1597,7 @@ async fn prepare_serving_pool(
     let (started, running) = supervisor.start(|key| loader.load(key)).await?;
     let serving_pool = pool.serving();
     Ok((
-        Some(FlightWorkers {
-            sockets,
-            started,
-            running,
-            pool,
-            gate,
-            loader,
-            reads_runtime,
-            reads,
-            finalized,
-        }),
+        Some(FlightWorkers { sockets, started, running, pool, gate, loader, reads_runtime, reads }),
         serving_pool,
     ))
 }
@@ -1623,25 +1611,10 @@ fn attach_flight_workers(
 ) -> (service::Boundary, Vec<std::net::TcpListener>) {
     let Some(workers) = flight else { return (boundary, Vec::new()) };
     let budget_source = *source;
-    let FlightWorkers {
-        sockets,
-        started: _,
-        running,
-        pool,
-        gate,
-        loader,
-        reads_runtime,
-        reads,
-        finalized,
-    } = workers;
-    let admitter =
-        shukuzo_flight::flight::admitter(Arc::clone(store), pool.clone(), gate, reads.clone());
+    let FlightWorkers { sockets, started: _, running, pool, gate, loader, reads_runtime, reads } =
+        workers;
+    let admitter = shukuzo_flight::flight::admitter(Arc::clone(store), pool, gate, reads);
     let boundary = boundary.with_flight(admitter);
-    task_manager.spawn_handle().spawn(
-        "query-finality",
-        None,
-        observe_finality(finalized, Arc::clone(store), pool, reads),
-    );
     task_manager.spawn_handle().spawn(
         "query-workers",
         None,
@@ -1730,12 +1703,10 @@ async fn serve(
     let (mut serving_config, lanes) =
         serving_configuration(&configured, run, log, &store, startup, query_memory, flight_slots)?;
     let reads = service::read_gate(startup.cpus);
-    let finality = partial.parts.client.finality_notification_stream();
     let (flight, serving_pool) = prepare_serving_pool(
         query_memory,
         &store,
         flight,
-        finality,
         startup.cpus,
         reads.clone(),
         stop_rx.clone(),
@@ -1838,31 +1809,6 @@ impl Drop for SqlReads {
     fn drop(&mut self) {
         if let Some(runtime) = self.0.take() {
             runtime.shutdown_background();
-        }
-    }
-}
-
-async fn observe_finality(
-    mut finalized: sc_client_api::FinalityNotifications<Block>,
-    store: Arc<Store>,
-    pool: Pool<flight::DeclarationKey>,
-    reads: tokio::runtime::Handle,
-) {
-    // Bound: forward each finality notification until the client's stream closes.
-    while futures::StreamExt::next(&mut finalized).await.is_some() {
-        let observed = Arc::clone(&store);
-        match reads.spawn_blocking(move || flight::declaration_key(&observed)).await {
-            Ok(Ok(key)) => pool.finalized(key),
-            Ok(Err(error)) => tracing::warn!(
-                target: "shukuzo::sql",
-                %error,
-                "Failed to read declaration key after finality"
-            ),
-            Err(error) => tracing::warn!(
-                target: "shukuzo::sql",
-                %error,
-                "Declaration key task ended unexpectedly"
-            ),
         }
     }
 }

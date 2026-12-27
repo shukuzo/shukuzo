@@ -26,6 +26,7 @@ use shukuzo_store::frame::{self, FrameError, Frames, Pass, ReplyKind, Wire};
 use shukuzo_store::import::{self, Direction, Occurrence, Requested};
 use shukuzo_store::runtime::{Call, RecordedVersion};
 use shukuzo_store::{BlockTrie, Clock, HeadRuntime, ReadView, StateBlock, Store, StoreError};
+use shukuzo_workers::pool::Pool;
 use shukuzo_workers::socket::{CallSocket, DontWaitSocket};
 use sp_core::H256;
 use sp_runtime::generic::BlockId;
@@ -45,6 +46,8 @@ pub use crate::block::set::BlockSet;
 pub(crate) mod tests;
 
 use scan::{Delivery, Postings, Scan};
+
+use crate::flight::DeclarationKey;
 
 /// One frame, including the length and continuation flags.
 pub const FRAME_BYTES: usize = frame::FRAME_BYTES;
@@ -626,9 +629,10 @@ impl Publication {
 }
 
 /// The publications statements start from. The one at the store's head is kept until the store
-/// commits again.
+/// commits again, and `pool` renews its workers when the declarations there are new.
 pub struct Publications {
     store: Arc<Store>,
+    pool: Pool<DeclarationKey>,
     reads: ReadGate,
     kept: Mutex<Option<(u64, Publication)>>,
 }
@@ -640,9 +644,9 @@ impl core::fmt::Debug for Publications {
 }
 
 impl Publications {
-    /// The publications of `store`, whose statements read through `reads`.
-    pub const fn new(store: Arc<Store>, reads: ReadGate) -> Self {
-        Self { store, reads, kept: Mutex::new(None) }
+    /// The publications of `store`, whose statements run in `pool` and read through `reads`.
+    pub const fn new(store: Arc<Store>, pool: Pool<DeclarationKey>, reads: ReadGate) -> Self {
+        Self { store, pool, reads, kept: Mutex::new(None) }
     }
 
     /// The publication at `requested` if it is the one kept. Reads nothing.
@@ -674,6 +678,7 @@ impl Publications {
                 let mut kept = self.kept.lock();
                 // A capture that a commit overtook comes after the one that saw it.
                 if kept.as_ref().is_none_or(|(newest, _)| commit > *newest) {
+                    self.pool.finalized(Some(open.declaration_key));
                     *kept = Some((commit, publication.clone()));
                 }
             }

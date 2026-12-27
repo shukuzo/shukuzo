@@ -163,7 +163,7 @@ pub fn admitter(
     reads: ReadGate,
     blocking: tokio::runtime::Handle,
 ) -> FlightAdmitter {
-    let publications = Arc::new(Publications::new(store, reads));
+    let publications = Arc::new(Publications::new(store, pool.clone(), reads));
     Arc::new(move |requested, mut cancel_rx| {
         let publications = Arc::clone(&publications);
         let pool = pool.clone();
