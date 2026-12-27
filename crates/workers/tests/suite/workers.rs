@@ -936,11 +936,11 @@ pub(crate) fn check_load_in_place() {
     Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let test = async {
             let (call, _, last) = crate::take(&pool, crate::LARGE_KEY).await;
-            let hold = pool.serving().reserve_initial().await.unwrap();
-            leave(&pool, &hold, 0);
-            pool.finalized(2);
             crate::finish(call).await;
+            assert_idle_pool(&pool, last, &limits).await;
+            let hold = pool.serving().reserve_initial().await.unwrap();
             leave(&pool, &hold, 20 << 20);
+            pool.finalized(2);
             wait_reaped(&[last.pid]).await;
             assert_eq!(hold.down(64 << 20).unwrap(), 64 << 20);
             crate::finish(crate::take(&pool, 2).await.0).await;
