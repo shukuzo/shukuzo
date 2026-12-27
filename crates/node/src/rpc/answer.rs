@@ -12,6 +12,7 @@ use jsonrpsee::{Extensions, RpcModule};
 use parking_lot::Mutex;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_store::StoreError;
+use shukuzo_workers::budget;
 
 use crate::rpc::concurrency::{self, Connection, Permits};
 use crate::rpc::server::input::Receipt;
@@ -269,8 +270,7 @@ pub(crate) const PREFIX: &str = r#"{"jsonrpc":"2.0","id":"#;
 /// A success answer's bytes besides its id and result.
 const ENVELOPE: usize = r#"{"jsonrpc":"2.0","result":,"id":}"#.len();
 
-/// What an answer holds before it grows: its bookkeeping and at least 512 bytes of storage.
-pub(crate) const SMALL_BYTES: usize = 1024;
+pub(crate) const SMALL_BYTES: usize = budget::SMALL_BYTES;
 const _: () = assert!(
     Account::metadata() + Writer::metadata() + NativeId::metadata() <= SMALL_BYTES / 2,
     "the initial answer credit includes 512 serialized bytes"
@@ -1154,13 +1154,26 @@ impl<W: AsRef<[Extensions]>> io::Write for Writer<W> {
     }
 }
 
+/// The first value whose hex digit is a letter.
+const LETTERS: u8 = 10;
+
+/// The hex digit of `half`, by arithmetic instead of a table: the compiler makes vector
+/// instructions of it.
+fn digit(half: u8) -> u8 {
+    let letter = u8::from(half >= LETTERS);
+    b'0' + half + letter * (b'a' - b'0' - LETTERS)
+}
+
 /// Appends `value` to `buffer` as lowercase hex, two digits per byte.
 pub(crate) fn hex(buffer: &mut Vec<u8>, value: &[u8]) {
     let start = buffer.len();
     buffer.resize(start + 2 * value.len(), 0);
     let (_, digits) =
         buffer.split_at_mut_checked(start).expect("start is the length before the resize");
-    hex::encode_to_slice(value, digits).expect("two hex digits per byte");
+    // reason: the resize made two digits of room for each byte.
+    for (pair, byte) in digits.as_chunks_mut().0.iter_mut().zip(value) {
+        *pair = [digit(byte >> 4_u32), digit(byte & 0x0F)];
+    }
 }
 
 pub(crate) fn length<T: serde::Serialize>(value: &T) -> Result<usize, RpcError> {
@@ -1549,7 +1562,7 @@ pub(crate) mod tests {
 
     #[test]
     fn hex_bytes_match_sdk_and_refuse_before_allocation() {
-        for value in [Vec::new(), vec![0, 1, 15, 16, 128, 255], vec![7; 4096]] {
+        for value in [Vec::new(), vec![0, 1, 15, 16, 128, 255], (0..=255).collect()] {
             let id = Id::Number(1);
             let expected = serde_json::to_vec(&jsonrpsee::types::Response::new(
                 ResponsePayload::success(sp_core::Bytes(value.clone())),
