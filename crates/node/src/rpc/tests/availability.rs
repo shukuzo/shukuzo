@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use jsonrpsee::RpcModule;
+use jsonrpsee::types::Id;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_api::state::StateApiServer as _;
@@ -18,7 +19,7 @@ use sp_core::Pair as _;
 use sp_storage::{StateVersion, Storage, well_known_keys};
 
 use crate::cli::pruning;
-use crate::rpc::{QueryStorage, StorageDiff};
+use crate::rpc::{QueryStorage, StorageDiff, answer};
 use crate::service;
 
 async fn events(module: &RpcModule<()>, request: &str) -> Vec<Value> {
@@ -185,16 +186,17 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
     .unwrap();
     crate::rpc::server::outlet::tests::serve(&mut replaced, "archive_v1_storageDiff");
     replaced
-        .merge(
-            crate::rpc::query_storage_module(QueryStorage {
+        .merge(answer::tests::serving(
+            QueryStorage {
                 client: Arc::clone(&remote.client),
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 open: false,
-            })
-            .unwrap(),
-        )
+            }
+            .entries(),
+        ))
         .unwrap();
     let _ = replaced.extensions_mut().insert(DenyUnsafe::No);
+    let _ = replaced.extensions_mut().insert(answer::tests::response(1 << 20, &Id::Number(1)));
     let mut sdk = Archive::<Store, Block, _>::new(
         Arc::clone(&client),
         Arc::clone(&store),

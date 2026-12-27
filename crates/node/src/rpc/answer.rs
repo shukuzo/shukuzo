@@ -1079,6 +1079,11 @@ impl Response {
         self.maximum
     }
 
+    /// Whether the client still waits for the answer.
+    pub(crate) fn is_awaited(&self) -> bool {
+        self.budget.is_awaited()
+    }
+
     pub(crate) fn root(&self) -> &Arc<Budget> {
         self.budget.root()
     }

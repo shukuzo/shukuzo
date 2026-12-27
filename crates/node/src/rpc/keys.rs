@@ -139,7 +139,10 @@ pub(crate) fn listed_bytes(params: &str) -> usize {
 }
 
 /// Charges the most that the keys listed in `params` can take.
-fn charge_listed(params: &Params<'_>, extensions: &Extensions) -> Result<Allocation, RpcError> {
+pub(crate) fn charge_listed(
+    params: &Params<'_>,
+    extensions: &Extensions,
+) -> Result<Allocation, RpcError> {
     Allocation::listed(extensions, listed_bytes(params.as_str().unwrap_or("")))
 }
 

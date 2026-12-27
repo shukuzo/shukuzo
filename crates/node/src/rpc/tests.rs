@@ -537,13 +537,6 @@ async fn state_call_repeated_at_a_block_executes_once() {
     assert_eq!(executions.counted(crate::probe::Site::Executed), 1);
 }
 
-fn query_storage(
-    client: &Arc<crate::rpc::remote::client::RemoteClient>,
-) -> crate::rpc::QueryStorage {
-    let hasher = shukuzo_store::SeedableRandomState::fixed();
-    crate::rpc::QueryStorage { client: Arc::clone(client), hasher, open: false }
-}
-
 /// Finalizes the child of `parent` writing nothing, as GRANDPA finalizes a block within its
 /// justification period, and drains the generation its commit froze.
 fn finalized_child(
@@ -871,8 +864,6 @@ async fn memo_cross_rpc_single_flight() {
         tasks.spawn_handle(),
         Arc::clone(&memo),
         Arc::from("test"),
-        shukuzo_store::SeedableRandomState::fixed(),
-        false,
     )
     .unwrap();
     let hash = store.chain().genesis_hash();
@@ -1457,8 +1448,6 @@ async fn runtime_version_answers_the_declared_version() {
         tasks.spawn_handle(),
         memo(1 << 20),
         Arc::from("test"),
-        shukuzo_store::SeedableRandomState::fixed(),
-        false,
     )
     .unwrap();
     let config = crate::rpc::server::tests::configuration();
@@ -1567,8 +1556,6 @@ async fn replaced_methods_take_their_sdk_aliases() {
         tasks.spawn_handle(),
         Arc::clone(&memo),
         Arc::from("test"),
-        shukuzo_store::SeedableRandomState::fixed(),
-        false,
     )
     .unwrap();
     let mut names: BTreeMap<*const (), Vec<&str>> = BTreeMap::new();
@@ -1587,7 +1574,7 @@ async fn replaced_methods_take_their_sdk_aliases() {
         );
         replaced += usize::from(!on_sdk[0]);
     }
-    assert!(replaced >= 8, "{replaced} SDK handlers replaced");
+    assert!(replaced >= 7, "{replaced} SDK handlers replaced");
     let hash = store.chain().genesis_hash();
     let request = |method: &str| {
         serde_json::json!({"jsonrpc":"2.0", "id":1, "method":method, "params":["Core_version", "0x00", hash]})
@@ -1667,8 +1654,6 @@ async fn state_call_alias_is_admitted_by_the_memo_handler() {
         tasks.spawn_handle(),
         Arc::clone(&memo),
         Arc::from("test"),
-        shukuzo_store::SeedableRandomState::fixed(),
-        false,
     )
     .unwrap();
     let config = crate::rpc::server::tests::configuration();
@@ -1749,8 +1734,6 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
         tasks.spawn_handle(),
         Arc::clone(&memo),
         Arc::from("test"),
-        shukuzo_store::SeedableRandomState::fixed(),
-        false,
     )
     .unwrap();
     let config = crate::rpc::server::tests::configuration();

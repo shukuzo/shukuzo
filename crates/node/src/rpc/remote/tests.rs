@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread;
 
 use futures::{FutureExt as _, StreamExt as _};
-use jsonrpsee::types::ErrorObjectOwned;
+use jsonrpsee::types::{ErrorObjectOwned, Id};
 use parity_scale_codec::{Decode as _, Encode};
 use parking_lot::Mutex;
 use sc_client_api::backend::{Backend as _, StorageProvider as _, TrieCacheContext};
@@ -20,7 +20,7 @@ use sc_rpc_api::DenyUnsafe;
 use sc_transaction_pool_api::{InPoolTransaction as _, TransactionPool as _, TransactionStatus};
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
-use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_core::memory::Budget;
 use shukuzo_store::SeedableRandomState;
 use shukuzo_store::frame::FrameError;
 use shukuzo_test_utils::wait;
@@ -48,14 +48,14 @@ use crate::boundary::wire::{
     WireBlockOrigin, WireError,
 };
 use crate::boundary::{BoundaryClient, BoundaryError, BoundaryTransport, CallLane};
-use crate::rpc::answer::ResponseLimit;
+use crate::rpc::answer::{self, ResponseLimit};
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie, RemoteTrieDb};
 use crate::rpc::remote::client::{ChainTracker, HeadRole, ImportSync, RemoteClient, WatcherPoll};
 use crate::rpc::remote::executor::RemoteCallExecutor;
 use crate::rpc::remote::services::{self, RemotePool, RemoteSystem};
 use crate::rpc::server::call::Shape;
 use crate::rpc::server::metrics::Metrics;
-use crate::rpc::{Changes, QueryStorage, Recorded, RpcError};
+use crate::rpc::{Changes, QueryStorage, RpcError, Stored};
 
 fn read_at<T: Encode>(finalized: Option<u32>, value: T) -> Vec<u8> {
     ReadAt { finalized, value }.encode()
@@ -2164,12 +2164,13 @@ async fn an_open_storage_query_still_refuses_the_walk() {
             .unwrap();
     let client = Arc::new(RemoteClient::new(backend, executor, reader));
     let ask = async |open, deny, key: u8| {
-        let mut module = crate::rpc::query_storage_module(QueryStorage {
+        let storage = QueryStorage {
             client: Arc::clone(&client),
             hasher: SeedableRandomState::fixed(),
             open,
-        })
-        .unwrap();
+        };
+        let mut module = answer::tests::serving(storage.entries());
+        let _ = module.extensions_mut().insert(answer::tests::response(4096, &Id::Number(1)));
         let _ = module.extensions_mut().insert(deny);
         let request = json!({
             "jsonrpc": "2.0", "id": 1, "method": "state_queryStorage",
@@ -2255,7 +2256,7 @@ async fn a_batch_reads_its_entries_together() {
     assert!(answer.as_mut().now_or_never().is_none());
     drop(held);
     let used = calls.answers.limit() - calls.answers.remaining();
-    assert_eq!(used, crate::rpc::answer::SMALL_BYTES);
+    assert_eq!(used, answer::SMALL_BYTES);
     // An answer too long ends the batch, and what it never reached was never a call.
     let answer = answer.await.unwrap().into_bytes();
     let answer: Value = serde_json::from_slice(&answer).unwrap();
@@ -2272,26 +2273,53 @@ async fn a_batch_reads_its_entries_together() {
     assert_eq!(counted("substrate_rpc_calls_finished"), 3.0);
 }
 
-#[test]
-fn storage_query_counts_the_json_it_answers() {
+#[tokio::test]
+async fn storage_query_counts_the_json_it_answers() {
     let changes = [
         (0, StorageKey(vec![0xAB; 3]), Some(bytes::Bytes::from(vec![0xCD; 5]))),
         (0, StorageKey(Vec::new()), None),
         (1, StorageKey(vec![0xAB; 3]), Some(bytes::Bytes::new())),
     ];
-    let record = |maximum, charge| {
-        let mut recorded = Changes::new(ResponseLimit::new(maximum, 0), charge);
+    let record = |maximum, ext: &jsonrpsee::Extensions, owned| {
+        let mut recorded =
+            Changes::new(ResponseLimit::new(maximum, 0), answer::Allocation::held(ext, 0)?);
         for (number, key, value) in &changes {
-            recorded.record(*number, &H256::from_low_u64_be(1), key, value.clone())?;
+            let value =
+                if owned { Stored::Owned(value.clone()) } else { Stored::Held(value.clone()) };
+            recorded.record(*number, &H256::from_low_u64_be(1), key, value)?;
         }
-        recorded.settle()?;
-        Ok::<_, RpcError>(serde_json::to_string(&Recorded(Arc::new(recorded))).unwrap())
+        recorded.settle(ext)?;
+        let charged = recorded.room.bytes();
+        Ok::<_, RpcError>((
+            serde_json::to_string(&recorded.sets.values().collect::<Vec<_>>()).unwrap(),
+            charged,
+        ))
     };
-    let answer = record(usize::MAX, Charge::default()).unwrap();
-    assert_eq!(record(answer.len(), Charge::default()).unwrap(), answer);
-    let refused = record(answer.len() - 1, Charge::default()).unwrap_err();
+    let mut generous = jsonrpsee::Extensions::new();
+    let _ = generous.insert(answer::tests::response(1 << 20, &Id::Null));
+    let (answer, owned_bytes) = record(usize::MAX, &generous, true).unwrap();
+    let (held_answer, held_bytes) = record(usize::MAX, &generous, false).unwrap();
+    assert_eq!(held_answer, answer);
+    assert_eq!(owned_bytes - held_bytes, 5);
+    assert_eq!(record(answer.len(), &generous, true).unwrap().0, answer);
+    let refused = record(answer.len() - 1, &generous, true).unwrap_err();
     assert!(matches!(refused, RpcError::Exceeded { maximum } if maximum == answer.len() - 1));
-    let room = Arc::new(Budget::try_new(answer.len()).unwrap());
-    assert!(matches!(record(usize::MAX, room.charge(0).unwrap()), Err(RpcError::Busy)));
-    assert_eq!(room.remaining(), room.limit());
+
+    let root = Arc::new(Budget::try_new(answer::SMALL_BYTES + 256).unwrap());
+    let connection =
+        crate::rpc::concurrency::Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1);
+    let request = answer::Request::admitted(4096, 0, connection, &root).await.unwrap();
+    let mut tight = jsonrpsee::Extensions::new();
+    let _ = tight.insert(request.response(&Id::Null).unwrap());
+    let mut big = Changes::of(&tight).unwrap();
+    big.record(
+        0,
+        &H256::from_low_u64_be(1),
+        &StorageKey(vec![0xAB; 4]),
+        Stored::Owned(Some(bytes::Bytes::from(vec![0xCD; 1024]))),
+    )
+    .unwrap();
+    assert!(matches!(big.settle(&tight), Err(RpcError::Busy)));
+    drop((big, request, tight));
+    assert_eq!(root.remaining(), root.limit());
 }

@@ -25,7 +25,7 @@ mod subtensor;
 
 use core::num::NonZero;
 use core::ops::ControlFlow;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map};
+use std::collections::{BTreeMap, HashSet, VecDeque, btree_map};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -45,7 +45,7 @@ use sc_transaction_pool_api::{InPoolTransaction as _, TransactionPool as _};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use shukuzo_core::block::{Block, Header};
-use shukuzo_core::memory::{Budget, Charge, MemoryError};
+use shukuzo_core::memory::{Budget, MemoryError};
 use shukuzo_store::finality::{self, record};
 use shukuzo_store::frame::FrameError;
 use shukuzo_workers::shared_page::SharedPageReader;
@@ -61,7 +61,6 @@ use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _};
 use sp_storage::ChildInfo;
 use substrate_frame_rpc_system::{AccountNonceApi as _, SystemApiServer as _};
 use substrate_prometheus_endpoint::Registry;
-use tokio::sync::oneshot;
 
 use crate::boundary::wire::{
     BodyRawRequest, BranchReply, BranchRequest, ServiceCallReply, ServiceCallRequest,
@@ -471,8 +470,6 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
         spawner.clone(),
         Arc::clone(&memo),
         Arc::clone(&chain_spec_id),
-        hasher,
-        query_storage_rpc,
     )?;
     let calls = RuntimeCalls { client: Arc::clone(&client), memo, chain_spec_id };
     let chain_head =
@@ -557,6 +554,9 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
     let mut entries = point::entries(Arc::clone(&client));
     entries.extend(keys::Keys::new(Arc::clone(&client), clock).entries());
     entries.extend(subscriptions::entries(&client));
+    entries.extend(
+        QueryStorage { client: Arc::clone(&client), hasher, open: query_storage_rpc }.entries(),
+    );
     entries.extend([filter_logs, eth::logs::entry(calls.clone(), clock)]);
     entries.push(pending_extrinsics(Arc::clone(&pool)));
     entries.extend(BlockReads::new(Arc::clone(&client)).entries(&module));
@@ -681,12 +681,9 @@ fn replaced(
     executor: SpawnTaskHandle,
     memo: Arc<memo::Memo>,
     chain_spec_id: Arc<str>,
-    hasher: shukuzo_store::SeedableRandomState,
-    query_storage_rpc: bool,
 ) -> Result<RpcModule<()>, sc_service::Error> {
     let calls = RuntimeCalls { client: Arc::clone(client), memo, chain_spec_id };
     let replacements = [
-        query_storage_module(query_storage).map_err(application)?,
         answer::pool_exempt(
             state_metadata_module(calls.clone()).map_err(application)?,
             &["state_getMetadata", "state_call"],
@@ -1504,21 +1501,33 @@ struct ChangeSet {
 /// last change lacks.
 const CHANGE_SET_BYTES: usize = 91;
 
+/// Whether a recorded value's bytes are already charged elsewhere or owned by this query.
+enum Stored {
+    Held(Option<bytes::Bytes>),
+    Owned(Option<bytes::Bytes>),
+}
+
 /// The changes one query answers, by block number, refused by the change whose JSON no longer fits
 /// the response or whose memory the serving budget has no room for.
 struct Changes {
     sets: BTreeMap<u32, ChangeSet>,
     bytes: usize,
     limit: answer::ResponseLimit,
-    charge: Charge,
+    room: Allocation,
     /// What the changes since the last [`Changes::settle`] hold.
     uncharged: usize,
 }
 
 impl Changes {
-    const fn new(limit: answer::ResponseLimit, charge: Charge) -> Self {
+    fn of(extensions: &Extensions) -> Result<Self, RpcError> {
+        let response = answer::Response::of(extensions);
+        let room = Allocation::held(extensions, 0)?;
+        Ok(Self::new(response.limit(), room))
+    }
+
+    const fn new(limit: answer::ResponseLimit, room: Allocation) -> Self {
         // The list's brackets, less the comma that its last set lacks.
-        Self { sets: BTreeMap::new(), bytes: 1, limit, charge, uncharged: 0 }
+        Self { sets: BTreeMap::new(), bytes: 1, limit, room, uncharged: 0 }
     }
 
     /// Notes that `key` holds `value` since the block `number`, whose hash is `block`.
@@ -1527,12 +1536,19 @@ impl Changes {
         number: u32,
         block: &H256,
         key: &StorageKey,
-        value: Option<bytes::Bytes>,
+        value: Stored,
     ) -> Result<(), RpcError> {
+        let (value, owned) = match value {
+            Stored::Held(value) => (value, 0),
+            Stored::Owned(value) => {
+                let len = value.as_ref().map(bytes::Bytes::len).unwrap_or(0);
+                (value, len)
+            }
+        };
         // `["0x..","0x.."],`, or `null` for the value.
         let digits = value.as_ref().map(|held| 2 * held.len()).unwrap_or(0);
         self.bytes += 12 + 2 * key.0.len() + digits;
-        let mut held = size_of::<StorageChange>() + key.0.len() + digits / 2;
+        let mut held = size_of::<StorageChange>() + key.0.len() + owned;
         let set = match self.sets.entry(number) {
             btree_map::Entry::Occupied(set) => set.into_mut(),
             btree_map::Entry::Vacant(place) => {
@@ -1551,46 +1567,26 @@ impl Changes {
     }
 
     /// Charges the changes of a page at once, as the callers share one account.
-    fn settle(&mut self) -> Result<(), RpcError> {
-        self.charge.grow(core::mem::take(&mut self.uncharged)).map_err(|_full| RpcError::Busy)
+    fn settle(&mut self, extensions: &Extensions) -> Result<(), RpcError> {
+        self.room.hold(extensions, core::mem::take(&mut self.uncharged))
     }
 
-    /// Notes the `keys` whose `values` in a block are not what `last` has from the block before.
-    fn record_changes<'keys>(
-        &mut self,
-        number: u32,
-        block: &H256,
-        keys: &'keys [StorageKey],
-        values: Vec<Option<bytes::Bytes>>,
-        last: &mut LastValues<'keys>,
-    ) -> Result<(), RpcError> {
-        // reason: `storage_batch_sync` returns one value per requested key in order.
-        for (key, value) in keys.iter().zip(values) {
-            let previous = last.insert(key, value.clone());
-            if previous.as_ref() != Some(&value) {
-                self.record(number, block, key, value)?;
-            }
-        }
-        self.settle()
+    /// Drops recorded rows and releases their room before falling back to a value walk.
+    fn clear(&mut self) {
+        self.sets.clear();
+        self.bytes = 1;
+        self.uncharged = 0;
+        self.room.shrink(self.room.bytes());
     }
-}
 
-/// The value each key had in the last block that was read.
-type LastValues<'keys> =
-    HashMap<&'keys StorageKey, Option<bytes::Bytes>, shukuzo_store::SeedableRandomState>;
-
-/// Recorded changes and their charge until their JSON is written.
-#[derive(Clone)]
-struct Recorded(Arc<Changes>);
-
-impl Serialize for Recorded {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.sets.values())
+    fn write(self, writer: &mut answer::Writer<&[Extensions]>) -> Result<(), RpcError> {
+        // The brace that ends the response follows the result.
+        writer.make_room(self.bytes.max(2) + 1)?;
+        writer.list(self.sets.into_values(), |writer, set| writer.value(&set))
     }
 }
 
 /// `state_queryStorage` and `state_queryStorageAt` over `RemoteClient`.
-#[derive(Clone)]
 struct QueryStorage {
     client: Arc<RemoteClient>,
     hasher: shukuzo_store::SeedableRandomState,
@@ -1611,133 +1607,118 @@ struct QueryStorageAtParams {
     at: Option<H256>,
 }
 
-/// `StateApi::query_storage` and `StateApi::query_storage_at`, answered asynchronously on the
-/// blocking pool with cancellation propagation.
-fn query_storage_module(context: QueryStorage) -> Result<RpcModule<()>, RegisterMethodError> {
-    let mut module = RpcModule::new(context);
-    let _ = module.register_async_method("state_queryStorage", async |params, storage, ext| {
-        let named = parameters(&params, |sequence| {
-            Ok(QueryStorageParams {
-                keys: sequence.next().map_err(Box::new)?,
-                block: sequence.next().map_err(Box::new)?,
-                hash: sequence.optional_next().map_err(Box::new)?,
-            })
-        })?;
-        let walk = sc_rpc_api::check_if_safe(&ext).map_err(|error| state_error(Error::from(error)));
-        let walk = if storage.open { walk } else { Ok(walk?) };
-        storage.changes(&ext, named.keys, named.block, named.hash, walk).await
-    })?;
-    let _ =
-        module.register_async_method("state_queryStorageAt", async |params, storage, ext| {
-            let named = parameters(&params, |sequence| {
+impl QueryStorage {
+    /// `StateApi::query_storage` and `StateApi::query_storage_at`.
+    fn entries(self) -> Entries {
+        let storage = Arc::new(self);
+        let range = Arc::clone(&storage);
+        let range: Arc<Producer> = Arc::new(move |params, extensions, writer| {
+            let listed_guard = keys::charge_listed(&params, extensions)?;
+            let QueryStorageParams { keys, block, hash } = parameters(&params, |sequence| {
+                Ok(QueryStorageParams {
+                    keys: sequence.next().map_err(Box::new)?,
+                    block: sequence.next().map_err(Box::new)?,
+                    hash: sequence.optional_next().map_err(Box::new)?,
+                })
+            })?;
+            let walk = sc_rpc_api::check_if_safe(extensions)
+                .map_err(|error| state_error(Error::from(error)));
+            let walk = if range.open { walk } else { Ok(walk?) };
+            let changes = range.run(extensions, &block, hash.as_ref(), keys, walk)?;
+            drop(listed_guard);
+            changes.write(writer)
+        });
+        let at: Arc<Producer> = Arc::new(move |params, extensions, writer| {
+            let listed_guard = keys::charge_listed(&params, extensions)?;
+            let QueryStorageAtParams { keys, at } = parameters(&params, |sequence| {
                 Ok(QueryStorageAtParams {
                     keys: sequence.next().map_err(Box::new)?,
                     at: sequence.optional_next().map_err(Box::new)?,
                 })
             })?;
-            let at = match named.at {
+            let at = match at {
                 Some(at) => at,
                 None => storage.client.info().best_hash,
             };
-            storage.changes(&ext, named.keys, at, Some(at), Ok(())).await
-        })?;
-    Ok(module.remove_context())
-}
+            let changes = storage.run(extensions, &at, Some(&at), keys, Ok(()))?;
+            drop(listed_guard);
+            changes.write(writer)
+        });
+        vec![
+            ("state_queryStorage", Entry::Native(range)),
+            ("state_queryStorageAt", Entry::Native(at)),
+        ]
+    }
 
-impl QueryStorage {
-    #[expect(
-        clippy::large_types_passed_by_value,
-        reason = "the blocking worker owns both hashes for its whole run, so a borrow could not move into it"
-    )]
-    async fn changes(
+    /// `state_queryStorage` over the boundary: each key's value at `from` and its changes up to
+    /// `to`, or, where the node's change rows do not cover the range, the SDK's walk over the
+    /// values, which `walk` may refuse.
+    fn run(
         &self,
-        ext: &Extensions,
-        keys: Vec<StorageKey>,
-        from: H256,
-        to: Option<H256>,
+        extensions: &Extensions,
+        from: &H256,
+        to: Option<&H256>,
+        mut keys: Vec<StorageKey>,
         walk: Result<(), RpcError>,
-    ) -> Result<Recorded, RpcError> {
-        let storage = self.clone();
-        let (stopped, alive) = oneshot::channel::<()>();
-        let permits = ext.get::<concurrency::Permits>().cloned();
-        let recorded = match ext.get::<answer::Response>() {
-            Some(response) => {
-                Changes::new(response.limit(), response.root().charge(0).map_err(RpcError::from)?)
-            }
-            None => Changes::new(answer::ResponseLimit::new(usize::MAX, 0), Charge::default()),
-        };
-        let changes = crate::blocking::run(move || {
-            let _permits_guard = permits;
-            query_storage(&storage, &stopped, &from, to.as_ref(), &keys, recorded, walk)
-        })
-        .await;
-        drop(alive);
-        let changes = changes.map_err(|error| state_error(Error::Client(Box::new(error))))??;
-        Ok(Recorded(Arc::new(changes)))
-    }
-}
-
-/// `state_queryStorage` over the boundary: each key's value at `from` and its changes up to `to`,
-/// or, where the node's change rows do not cover the range, the SDK's walk over the values, which
-/// `walk` may refuse.
-fn query_storage(
-    storage: &QueryStorage,
-    stopped: &oneshot::Sender<()>,
-    from: &H256,
-    to: Option<&H256>,
-    keys: &[StorageKey],
-    mut changes: Changes,
-    walk: Result<(), RpcError>,
-) -> Result<Changes, RpcError> {
-    let QueryStorage { client, hasher, open: _ } = storage;
-    let range = block_range(client, from, to)?;
-    if keys.is_empty() {
-        return Ok(changes);
-    }
-    if range.from.number == range.to.number {
-        return query_storage_values(client, *hasher, stopped, &range, keys, changes);
-    }
-    let mut seen = HashSet::with_hasher(*hasher);
-    for key in keys {
-        if stopped.is_closed() {
+    ) -> Result<Changes, RpcError> {
+        let mut changes = Changes::of(extensions)?;
+        let range = block_range(&self.client, from, to)?;
+        if keys.is_empty() {
             return Ok(changes);
         }
-        if !seen.insert(key) {
-            continue;
+        keep_first(&mut keys, self.hasher);
+        if range.from.number == range.to.number {
+            return query_storage_values(&self.client, extensions, &range, &keys, changes);
         }
-        if !query_key_changes(client, stopped, &range, key, &mut changes)? {
-            walk?;
-            let restarted = Changes::new(changes.limit, changes.charge.split(0));
-            drop(changes);
-            return query_storage_values(client, *hasher, stopped, &range, keys, restarted);
+        for key in &keys {
+            if !query_key_changes(&self.client, extensions, &range, key, &mut changes)? {
+                walk?;
+                changes.clear();
+                return query_storage_values(&self.client, extensions, &range, &keys, changes);
+            }
         }
+        Ok(changes)
     }
-    Ok(changes)
+}
+
+/// Leaves each key once, where the list names it first.
+fn keep_first(keys: &mut Vec<StorageKey>, hasher: shukuzo_store::SeedableRandomState) {
+    let mut seen = HashSet::with_capacity_and_hasher(keys.len(), hasher);
+    let first: Vec<bool> = keys.iter().map(|key| seen.insert(key)).collect();
+    drop(seen);
+    let mut first = first.into_iter();
+    keys.retain(|_| first.next().unwrap_or(false));
 }
 
 /// Records the value of `key` at the first block of `range` and its changes in the later ones;
 /// returns `false` when the node's change rows do not cover the range.
 fn query_key_changes(
     client: &RemoteClient,
-    stopped: &oneshot::Sender<()>,
+    extensions: &Extensions,
     range: &Range,
     key: &StorageKey,
     changes: &mut Changes,
 ) -> Result<bool, RpcError> {
+    let response = answer::Response::of(extensions);
+    if !response.is_awaited() {
+        return Err(RpcError::Busy);
+    }
     let boundary = client.backend().boundary();
     let Range { from, to, branch: _ } = range;
     let mut previous =
         client.backend().storage_sync(&from.hash, None, &key.0).map_err(flight_state_error)?;
-    changes.record(from.number, &from.hash, key, previous.clone())?;
+    changes.record(from.number, &from.hash, key, Stored::Held(previous.clone()))?;
     let mut reached = from.number;
     // Bound: each step reads the blocks after `reached` and moves it to the last one it read.
-    while reached < to.number && !stopped.is_closed() {
+    while reached < to.number {
+        if !response.is_awaited() {
+            return Err(RpcError::Busy);
+        }
         let first = reached + 1;
         let last = boundary::step_end(first, to.number);
         let request =
             StorageChangesRequest { child: None, key: key.0.clone(), first, last, to: to.hash };
-        let reply =
-            boundary.call(request).map_err(|error| store_error(error.into_blockchain_error()))?;
+        let reply = boundary.call(request).map_err(|error| boundary_state_error(&error))?;
         let Some(reply) = reply else { return Ok(false) };
         reached = match reply.entries.last() {
             Some(write) if reply.has_more => write.number,
@@ -1748,9 +1729,9 @@ fn query_key_changes(
                 continue;
             }
             previous = value.map(bytes::Bytes::from);
-            changes.record(number, &block, key, previous.clone())?;
+            changes.record(number, &block, key, Stored::Owned(previous.clone()))?;
         }
-        changes.settle()?;
+        changes.settle(extensions)?;
     }
     Ok(true)
 }
@@ -1809,7 +1790,7 @@ fn block_range(client: &RemoteClient, from: &H256, to: Option<&H256>) -> Result<
         .backend()
         .boundary()
         .call(BranchRequest { from: from_meta.number, to })
-        .map_err(|error| store_error(error.into_blockchain_error()))?;
+        .map_err(|error| boundary_state_error(&error))?;
     let range = Range { from: from_meta, to: to_meta, branch };
     // A warp start has yet to fetch the parent of its lowest block.
     if (range.from.number + 1..=range.to.number).contains(&lowest)
@@ -1847,36 +1828,35 @@ fn invalid_block(from: &H256, to: &H256, error: &sp_blockchain::Error) -> RpcErr
 /// The SDK's walk over the values of every block in `range`.
 fn query_storage_values(
     client: &RemoteClient,
-    hasher: shukuzo_store::SeedableRandomState,
-    stopped: &oneshot::Sender<()>,
+    extensions: &Extensions,
     range: &Range,
     keys: &[StorageKey],
     mut changes: Changes,
 ) -> Result<Changes, RpcError> {
-    let mut unique = Vec::with_capacity(keys.len());
-    let mut seen = HashSet::with_hasher(hasher);
-    for key in keys {
-        if seen.insert(key) {
-            unique.push(key.clone());
-        }
-    }
-    let (full, rest) = unique.as_chunks::<{ remote::client::STORAGE_BATCH_CHUNK }>();
-    let trailing = if rest.is_empty() { None } else { Some(rest) };
-    let mut last = HashMap::with_hasher(hasher);
+    let response = answer::Response::of(extensions);
+    let _known_guard =
+        Allocation::held(extensions, keys.len() * size_of::<Option<bytes::Bytes>>())?;
+    let (full, rest) = keys.as_chunks::<{ remote::client::STORAGE_BATCH_CHUNK }>();
+    // The value each key had in the last block that was read.
+    let mut known = vec![None; keys.len()];
     for number in range.from.number..=range.to.number {
         let hash = range.hash(client, number)?.expect("a lineage names each of its blocks");
-        for chunk in full.iter().map(<[_; _]>::as_slice).chain(trailing) {
-            if stopped.is_closed() {
-                return Ok(changes);
-            }
-            let Some(values) = client
+        let mut places = known.iter_mut();
+        for batch in full.iter().map(<[_; _]>::as_slice).chain([rest]) {
+            let values = client
                 .backend()
-                .storage_batch_sync(&hash, None, chunk, &|| stopped.is_closed())
-                .map_err(|error| store_error(error.into_blockchain_error()))?
-            else {
-                return Ok(changes);
-            };
-            changes.record_changes(number, &hash, chunk, values, &mut last)?;
+                .storage_batch_sync(&hash, None, batch, &|| !response.is_awaited())
+                .map_err(|error| boundary_state_error(&error))?
+                .ok_or(RpcError::Busy)?;
+            // reason: a batch answers one value for each key, and each key has its place.
+            let read = batch.iter().zip(values).zip(places.by_ref());
+            for ((key, value), last) in
+                read.filter(|((_, value), last)| number == range.from.number || **last != *value)
+            {
+                changes.record(number, &hash, key, Stored::Held(value.clone()))?;
+                *last = value;
+            }
+            changes.settle(extensions)?;
         }
     }
     Ok(changes)
