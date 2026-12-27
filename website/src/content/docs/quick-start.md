@@ -29,6 +29,14 @@ shukuzo --base-path /srv/shukuzo --state-pruning 100000
 - `--base-path` sets the data directory (store at `/srv/shukuzo/chains/bittensor/store`).
 - `--state-pruning 100000` keeps the last 100,000 [finalized](/docs/glossary#finalized) states (a [pruning window](/docs/glossary#pruning-window)). Without it a new store keeps 256 finalized states and every block's body.
 
+### On a Mac
+
+Leave `--base-path` out to keep the data in `~/Library/Application Support/shukuzo`, or name a directory of yours.
+
+- The node pauses while the Mac sleeps and catches up when it wakes. `caffeinate -i shukuzo` keeps the Mac awake while the node runs.
+- macOS may ask whether the program may find devices on your local network. The node runs with either answer.
+- If macOS refuses to open a binary that a browser downloaded, run `xattr -d com.apple.quarantine shukuzo`.
+
 ## 3. Watch it reach the head
 
 Logs go to standard error ([Logs](/docs/log-events)).

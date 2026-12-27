@@ -6,8 +6,6 @@ lede: Install the prerequisites and build the shukuzo binary on Linux or macOS.
 
 ## Prerequisites
 
-Running a node requires Linux. `query`, `status`, `prove`, `verify` and `check-store` work on Linux and macOS.
-
 - `rustup` for the pinned toolchain
 - `protoc` for Substrate's networking crates
 - a C compiler for bundled native libraries
