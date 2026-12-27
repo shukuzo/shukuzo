@@ -134,6 +134,7 @@ async fn drive(
     let mut pacing = Pacing::new(&mut connection.output);
     // reason: one wait for the stop, registered once for the session, not once per wait.
     let mut stopped = std::pin::pin!(stopped(connection.stop.clone()));
+    let mut refused = std::pin::pin!(subscriptions.refused());
     // Bound: one socket, timer or call event at a time until close, expiry or server stop.
     let end = loop {
         let pending = match prepare(
@@ -158,7 +159,7 @@ async fn drive(
         tokio::select! {
             biased;
             () = &mut stopped => break End::Close(NORMAL),
-            () = core::future::poll_fn(|context| subscriptions.poll_stalled(context)) => break End::Stalled,
+            () = &mut refused => break End::Stalled,
             // reason: the timers come before the socket and the calls, which a busy client keeps
             // ready, so its pings and their deadlines are never starved.
             () = core::future::poll_fn(|context| {
@@ -244,7 +245,6 @@ fn calls(
         Some(call::Subscriptions::new(
             endpoint.max_subscriptions,
             Arc::clone(&connection.shared.ids),
-            endpoint.message_buffer,
             endpoint.max_response,
             Arc::clone(&connection.shared.budget.root),
         )),
@@ -1160,6 +1160,7 @@ mod tests {
     use crate::rpc::server::call::{Calls, Reply, Shape, Subscriptions};
     use crate::rpc::server::connection::{self, Output};
     use crate::rpc::server::metrics::Transport;
+    use crate::rpc::server::outlet;
 
     /// All pings are already in one read. The last arrives behind full output and the
     /// client sends nothing more to wake the writer.
@@ -1287,6 +1288,40 @@ mod tests {
         assert!(!output.is_empty());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_websocket_whose_client_takes_no_texts_ends() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (socket, peer) = listener.accept().await.unwrap();
+        let (mut connection, _stop) =
+            connection::tests::connection(socket, peer, crate::sockets::FIRST_REQUEST);
+        let ended = Arc::new(tokio::sync::Notify::new());
+        let mut module = RpcModule::from_arc(Arc::clone(&ended));
+        let _ = module
+            .register_subscription("sub", "item", "unsub", async |_, pending, ended, ext| {
+                let sink = pending.accept().await.unwrap();
+                let text = "x".repeat(outlet::ROOM_BYTES);
+                let raw = serde_json::value::to_raw_value(&text).unwrap();
+                while crate::rpc::subscriptions::send(&sink, &raw, &outlet::of(&ext)).await {}
+                ended.notify_one();
+            })
+            .unwrap();
+        connection.methods = Arc::new(module.into());
+        let control = crate::rpc::server::websocket::CONTROL_INPUT_BYTES;
+        connection
+            .read
+            .admit(&connection.shared.budget, control, &Default::default())
+            .await
+            .unwrap();
+        client.write_all(&text_frame(br#"{"jsonrpc":"2.0","id":1,"method":"sub"}"#)).await.unwrap();
+        let since = tokio::time::Instant::now();
+        crate::rpc::server::websocket::serve(connection, ConnectionId(0), None).await;
+        let elapsed = since.elapsed();
+        assert!(elapsed >= crate::sockets::KEEPALIVE_TIMEOUT, "{elapsed:?}");
+        assert!(elapsed < crate::sockets::KEEPALIVE, "{elapsed:?}");
+        ended.notified().await;
+    }
+
     #[tokio::test]
     async fn sdk_subscription_reply_keeps_its_charge_through_output() {
         let mut module = RpcModule::new(());
@@ -1305,7 +1340,6 @@ mod tests {
         calls.subscriptions = Some(Subscriptions::new(
             1,
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
-            1,
             4 << 20,
             Arc::clone(&calls.answers),
         ));
@@ -1425,13 +1459,12 @@ mod tests {
         calls.subscriptions = Some(Subscriptions::new(
             32,
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
-            32,
             4096,
             Arc::clone(&calls.answers),
         ));
         let root = Arc::clone(&calls.answers);
+        let subscriptions = calls.subscriptions.as_ref().unwrap();
         let mut original = Vec::new();
-        let mut expected = Vec::new();
         let mut output = Output::default();
         for id in [
             Id::Null,
@@ -1464,7 +1497,22 @@ mod tests {
                                     .as_bytes()
                             );
                         }
-                        expected.push(bytes.clone());
+                        let message = core::future::poll_fn(|context| {
+                            subscriptions.poll_message(context, calls.max_response)
+                        });
+                        let message = wait::completed(
+                            "a charged acknowledgement leaves its channel",
+                            message,
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        assert_eq!(message.as_slice(), bytes.as_ref());
+                        crate::rpc::server::websocket::frame(
+                            &mut output,
+                            crate::rpc::server::websocket::TEXT,
+                            message,
+                        );
                         original.push(reply);
                     }
                     None => {
@@ -1484,26 +1532,7 @@ mod tests {
                 }
             }
         }
-        let subscriptions = calls.subscriptions.as_ref().unwrap();
-        for expected in &expected {
-            let message = wait::completed(
-                "a charged acknowledgement leaves its channel",
-                core::future::poll_fn(|context| {
-                    subscriptions.poll_message(context, calls.max_response)
-                }),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(message.as_slice(), expected.as_ref());
-            crate::rpc::server::websocket::frame(
-                &mut output,
-                crate::rpc::server::websocket::TEXT,
-                message,
-            );
-        }
         drop(output);
-        drop(expected);
         assert!(
             root.remaining() < root.limit(),
             "the SDK's original copies still own their charges"
@@ -2168,7 +2197,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_and_the_notification_gate_bound_subscriptions() {
+    async fn memory_bounds_subscriptions() {
         let mut module = RpcModule::new(());
         let _ = module
             .register_subscription("sub", "item", "unsub", async |_, pending, _, _| {
@@ -2186,7 +2215,6 @@ mod tests {
             calls.subscriptions = Some(Subscriptions::new(
                 u32::MAX,
                 Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
-                4,
                 4096,
                 Arc::clone(&root),
             ));
@@ -2227,21 +2255,5 @@ mod tests {
             }
         })
         .await;
-
-        // NotificationGate charges root and caps multi-message queued bursts.
-        let gate = crate::rpc::server::NotificationGate::new(Arc::clone(&root));
-        let p1 = crate::rpc::server::call::tests::try_admit(
-            &gate,
-            crate::rpc::server::PER_CONN_NOTIFICATION_BYTES,
-        )
-        .unwrap();
-        p1.commit();
-        assert!(crate::rpc::server::call::tests::try_admit(&gate, 1).is_none());
-        assert_eq!(
-            root.remaining(),
-            root.limit() - crate::rpc::server::PER_CONN_NOTIFICATION_BYTES
-        );
-        gate.close();
-        assert_eq!(root.remaining(), root.limit());
     }
 }

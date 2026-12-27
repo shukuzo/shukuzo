@@ -702,7 +702,7 @@ impl RemoteClient {
         block: &H256,
         keys: &[StorageKey],
         limit: ResponseLimit,
-        root: Option<&Arc<Budget>>,
+        root: &Arc<Budget>,
         closed: &dyn Fn() -> bool,
     ) -> Result<StorageSnapshot, StorageSnapshotError> {
         let prefix_len = br#"{"block":"0x"#.len()
@@ -710,10 +710,7 @@ impl RemoteClient {
             + br#"","changes":["#.len()
             + b"]}".len();
         let dedup = deduplicate_storage_keys(keys, prefix_len, limit)?;
-        let mut held = match root {
-            Some(budget) => budget.try_charge(0).map_err(|_error| StorageSnapshotError::Busy)?,
-            None => Charge::default(),
-        };
+        let mut held = root.try_charge(0).map_err(|_error| StorageSnapshotError::Busy)?;
         let table_bytes = dedup
             .unique_keys
             .len()

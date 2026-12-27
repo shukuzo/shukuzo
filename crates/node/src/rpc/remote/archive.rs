@@ -5,144 +5,196 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use jsonrpsee::core::RegisterMethodError;
+use jsonrpsee::types::{ErrorObjectOwned, Params, ParamsSequence, SubscriptionId};
 use jsonrpsee::{Extensions, PendingSubscriptionSink, RpcModule, SubscriptionCloseResponse};
 use sc_client_api::Backend as _;
 use sc_client_api::backend::TrieCacheContext;
-use sc_rpc::utils::Subscription;
 use sc_service::SpawnTaskHandle;
 use serde::{Deserialize, Serialize};
 use sp_core::H256;
 use sp_state_machine::{Backend as _, StorageIterator as _};
 use sp_storage::ChildInfo;
 use sp_trie::MerkleValue;
-use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 
 use crate::rpc::remote::backend::{RemoteStorageIter, RemoteTrie};
+use crate::rpc::remote::chain_head::Operation;
 use crate::rpc::remote::client::RemoteClient;
-use crate::rpc::{self, ArchiveStorageMethodErr, StorageResultType, concurrency};
+use crate::rpc::server::outlet::{self, Outlet, Place, TooLong};
+use crate::rpc::{self, ArchiveStorageMethodErr, Hex, RpcError, StorageResultType, concurrency};
 
-/// The reads of one storage subscription.
+/// The bytes of events that one step of a subscription's reads writes, unless one is longer.
+const STEP_BYTES: usize = 64 << 10;
+
+/// The reads whose events one subscriber gets.
 pub(crate) trait Reads: Send + Sized + 'static {
-    /// One notification.
-    type Event: Send + 'static;
-    /// The notification after the last read.
-    const DONE: Self::Event;
-
-    /// The notification that ends the subscription with `error`.
-    fn failed(error: ArchiveStorageMethodErr) -> Self::Event;
-
-    /// Reads at most [`rpc::KEYS_PER_STEP`] keys into `batch`, which it fills to about
-    /// [`rpc::STORAGE_QUERY_BUF`], and breaks after the last key or once `tx` is closed.
-    fn step(
-        &mut self,
-        tx: &mpsc::Sender<Self::Event>,
-        batch: &mut Vec<Self::Event>,
-    ) -> Result<ControlFlow<()>, Box<sp_blockchain::Error>>;
+    /// Reads at most [`rpc::KEYS_PER_STEP`] keys and writes their events to `page` until one does
+    /// not fit, which the next step reads again. Breaks after the last key or once the subscriber
+    /// is gone.
+    fn step(&mut self, page: &mut Page) -> Result<ControlFlow<()>, Box<sp_blockchain::Error>>;
 }
 
-/// Accepts `pending` and forwards what the worker `run` starts sends, until either ends.
+/// The subscriber that the events of some reads go to.
+pub(crate) struct Reader {
+    method: Box<str>,
+    id: SubscriptionId<'static>,
+    gone: oneshot::Sender<()>,
+}
+
+impl Reader {
+    /// The subscriber `id` to the events named `method`, and what it drops when it is gone.
+    pub(crate) fn new(
+        method: &str,
+        id: SubscriptionId<'static>,
+    ) -> (Arc<Self>, oneshot::Receiver<()>) {
+        let (gone, taken) = oneshot::channel();
+        (Arc::new(Self { method: Box::from(method), id, gone }), taken)
+    }
+
+    /// Whether nobody takes the events any more.
+    pub(crate) fn is_gone(&self) -> bool {
+        self.gone.is_closed()
+    }
+}
+
+/// The events of one step.
+pub(crate) struct Page {
+    reader: Arc<Reader>,
+    place: Place,
+    /// The bytes to reserve for the next step.
+    next: usize,
+}
+
+impl Page {
+    pub(crate) fn reader(&self) -> &Reader {
+        &self.reader
+    }
+
+    /// Writes all of `events`, or none where they do not fit.
+    pub(crate) fn write<Event: Serialize>(&mut self, events: &[Event]) -> bool {
+        match self.place.write(&self.reader.method, &self.reader.id, events) {
+            Ok(()) => true,
+            Err(TooLong(bytes)) => {
+                self.next = bytes.max(STEP_BYTES);
+                false
+            }
+        }
+    }
+}
+
+enum Reading<Cursor> {
+    Open(Box<Cursor>),
+    Ended(Result<(), ArchiveStorageMethodErr>),
+}
+
+/// Charges `params`, parses them with `parse`, accepts `pending`, and sends the events of the reads
+/// that `open` starts and what `end` writes, until the subscriber is gone.
 pub(crate) fn serve<
-    Event: Serialize + Send + Sync + 'static,
-    Work: Future<Output = ()> + Send + 'static,
-    Run: FnOnce(mpsc::Sender<Event>, Option<concurrency::Subscription>) -> Work,
+    Named: for<'params> Deserialize<'params> + Send + 'static,
+    Cursor: Reads,
+    Parse: FnOnce(&mut ParamsSequence<'_>) -> Result<Named, Box<ErrorObjectOwned>> + Send + 'static,
+    Open: FnOnce(Named, &Reader) -> Result<Option<Box<Cursor>>, ArchiveStorageMethodErr> + Send + 'static,
 >(
     executor: &SpawnTaskHandle,
     pending: PendingSubscriptionSink,
     ext: &Extensions,
-    run: Run,
+    params: Params<'static>,
+    parse: Parse,
+    open: Open,
+    end: fn(&mut Page, &Result<(), ArchiveStorageMethodErr>) -> bool,
 ) {
-    let admission =
-        ext.get::<concurrency::Connection>().cloned().map(concurrency::Connection::subscription);
-    let (tx, rx) = mpsc::channel(rpc::STORAGE_QUERY_BUF);
-    let worker = run(tx, admission);
+    let admission = admission(ext);
+    let outlet = outlet::of(ext);
     let served = async move {
-        let Ok(sink) = pending.accept().await.map(Subscription::from) else { return };
-        let ((), ()) = futures::future::join(worker, rpc::storage_diff_forward(sink, rx)).await;
+        let bytes = 2 * params.len_bytes();
+        let Ok(held) = outlet.root().charge_async(bytes).await else {
+            pending.reject(ErrorObjectOwned::from(RpcError::Busy)).await;
+            return;
+        };
+        let named = match rpc::parameters(&params, parse) {
+            Ok(named) => named,
+            Err(error) => {
+                pending.reject(*error).await;
+                return;
+            }
+        };
+        drop(params);
+        let _held_guard = held;
+        let Ok(sink) = pending.accept().await else { return };
+        let (reader, _taken) = Reader::new(sink.method_name(), sink.subscription_id());
+        tokio::select! {
+            () = sink.closed() => (),
+            () = run(&outlet, reader, admission.as_ref(), move |reader| open(named, reader), end) => (),
+        }
     };
     executor.spawn("substrate-rpc-subscription", Some("rpc"), served.boxed());
 }
 
-/// Runs `read` on the blocking pool under the connection's permits, or returns `None` once `tx` is
-/// closed.
-async fn admitted<
-    Event: Send + 'static,
-    T: Send + 'static,
-    F: FnOnce(&mpsc::Sender<Event>) -> T + Send + 'static,
->(
-    tx: &mpsc::Sender<Event>,
+/// The permits that the reads for the caller of `ext` take in turn.
+pub(crate) fn admission(ext: &Extensions) -> Option<concurrency::Subscription> {
+    ext.get::<concurrency::Connection>().cloned().map(concurrency::Connection::subscription)
+}
+
+/// Runs `read` on the blocking pool under the connection's permits.
+pub(crate) async fn admitted<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(
     admission: Option<&concurrency::Subscription>,
     read: F,
 ) -> Option<T> {
     let permits = match admission {
-        Some(admission) => tokio::select! {
-            work = admission.admit() => Some(work),
-            () = tx.closed() => return None,
-        },
+        Some(admission) => Some(admission.admit().await),
         None => None,
     };
-    let sender = tx.clone();
-    let Ok(result) = crate::blocking::run(move || {
+    let result = crate::blocking::run(move || {
         let _permits_guard = permits;
-        if sender.is_closed() {
-            return None;
-        }
-        Some(read(&sender))
-    })
-    .await
-    else {
-        return None;
-    };
-    result
+        read()
+    });
+    // The runtime cancels a read only when it shuts down.
+    result.await.ok()
 }
 
-/// Sends the reads `open` starts to `tx`, releasing blocking capacity before waiting for a slow
-/// subscriber.
+/// Sends `reader` the events of the reads that `open` starts and then what `end` writes, which is
+/// false where it does not fit. It holds no thread while it waits for the subscriber.
 pub(crate) async fn run<
     Cursor: Reads,
-    Open: FnOnce(&mpsc::Sender<Cursor::Event>) -> Result<Option<Box<Cursor>>, ArchiveStorageMethodErr>
-        + Send
-        + 'static,
+    End: Fn(&mut Page, &Result<(), ArchiveStorageMethodErr>) -> bool,
+    Open: FnOnce(&Reader) -> Result<Option<Box<Cursor>>, ArchiveStorageMethodErr> + Send + 'static,
 >(
+    outlet: &Arc<Outlet>,
+    reader: Arc<Reader>,
+    admission: Option<&concurrency::Subscription>,
     open: Open,
-    tx: mpsc::Sender<Cursor::Event>,
-    admission: Option<concurrency::Subscription>,
+    end: End,
 ) {
-    let mut cursor = match admitted(&tx, admission.as_ref(), open).await {
-        Some(Ok(Some(cursor))) => cursor,
-        Some(Err(error)) => {
-            drop(tx.send(Cursor::failed(error)).await);
-            return;
-        }
+    let named = Arc::clone(&reader);
+    let mut reading = match admitted(admission, move || open(&named)).await {
+        Some(Ok(Some(cursor))) => Reading::Open(cursor),
+        Some(Err(error)) => Reading::Ended(Err(error)),
         Some(Ok(None)) | None => return,
     };
-    // Bound: each step advances the scan or sends its terminal event.
+    let mut bytes = STEP_BYTES;
+    // Bound: each step advances the reads or makes room for the event that did not fit.
     loop {
-        let Ok(slot) = tx.reserve().await else { return };
-        let Some((next, batch)) = admitted(&tx, admission.as_ref(), move |tx| {
-            // One key may emit both a value and a hash, followed by a terminal event.
-            let mut batch = Vec::with_capacity(rpc::STORAGE_QUERY_BUF + 2);
-            match cursor.step(tx, &mut batch) {
-                Ok(ControlFlow::Continue(())) => return (Some(cursor), batch),
-                Ok(ControlFlow::Break(())) => batch.push(Cursor::DONE),
-                Err(error) => batch.push(Cursor::failed(ArchiveStorageMethodErr::new(error))),
-            }
-            (None, batch)
-        })
-        .await
-        else {
-            return;
+        // A value takes half the bytes of its digits while it is written.
+        let Some(place) = outlet.reserve(bytes, bytes / 2).await else { return };
+        let mut page = Page { reader: Arc::clone(&reader), place, next: STEP_BYTES };
+        if let Reading::Open(mut cursor) = reading {
+            let step = admitted(admission, move || (cursor.step(&mut page), cursor, page));
+            let Some((stepped, advanced, written)) = step.await else { return };
+            page = written;
+            reading = match stepped {
+                Ok(ControlFlow::Continue(())) => Reading::Open(advanced),
+                Ok(ControlFlow::Break(())) => Reading::Ended(Ok(())),
+                Err(error) => Reading::Ended(Err(ArchiveStorageMethodErr::new(error))),
+            };
+        }
+        let ended = match &reading {
+            Reading::Open(_) => false,
+            Reading::Ended(result) => end(&mut page, result),
         };
-        let mut events = batch.into_iter();
-        if let Some(first) = events.next() {
-            slot.send(first);
+        bytes = page.next;
+        if !page.place.send() || ended {
+            return;
         }
-        for event in events {
-            if tx.send(event).await.is_err() {
-                return;
-            }
-        }
-        let Some(next) = next else { return };
-        cursor = next;
     }
 }
 
@@ -180,37 +232,53 @@ impl StorageQueryType {
 }
 
 #[derive(Deserialize)]
-struct StorageParams {
+pub(crate) struct StorageParams {
     hash: H256,
     items: Vec<StorageQuery<String>>,
     #[serde(alias = "childTrie")]
     child_trie: Option<String>,
 }
 
+impl StorageParams {
+    pub(crate) fn positional(
+        sequence: &mut ParamsSequence<'_>,
+    ) -> Result<Self, Box<ErrorObjectOwned>> {
+        Ok(Self {
+            hash: sequence.next().map_err(Box::new)?,
+            items: sequence.next().map_err(Box::new)?,
+            child_trie: sequence.optional_next().map_err(Box::new)?,
+        })
+    }
+}
+
 /// The SDK's `ArchiveStorageEvent` (`events.rs:110-121`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(tag = "event")]
-enum ArchiveStorageEvent {
-    Storage(StorageResult),
-    StorageError(ArchiveStorageMethodErr),
+enum ArchiveStorageEvent<'read> {
+    Storage(StorageResult<'read>),
+    StorageError(&'read ArchiveStorageMethodErr),
     StorageDone,
 }
 
-const _: () = assert!(
-    size_of::<ArchiveStorageEvent>() <= 128,
-    "ArchiveStorageEvent stays bounded in storage queues"
-);
+impl ArchiveStorageEvent<'_> {
+    fn end(page: &mut Page, result: &Result<(), ArchiveStorageMethodErr>) -> bool {
+        page.write(&[match result {
+            Ok(()) => ArchiveStorageEvent::StorageDone,
+            Err(error) => ArchiveStorageEvent::StorageError(error),
+        }])
+    }
+}
 
 /// The SDK's `StorageResult` (`events.rs:72-85`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct StorageResult {
-    key: String,
+pub(crate) struct StorageResult<'read> {
+    key: Hex<&'read [u8]>,
     #[serde(flatten)]
     result: StorageResultType,
     #[serde(skip_serializing_if = "Option::is_none")]
-    child_trie_key: Option<String>,
+    child_trie_key: Option<Hex<&'read [u8]>>,
 }
 
 /// The SDK's `archive_v1_storage` declaration.
@@ -224,22 +292,16 @@ pub(crate) fn module(
         "archive_v1_storageEvent",
         "archive_v1_stopStorage",
         move |params, pending, _, ext| {
-            let parsed = rpc::parameters(&params, |sequence| {
-                Ok(StorageParams {
-                    hash: sequence.next().map_err(Box::new)?,
-                    items: sequence.next().map_err(Box::new)?,
-                    child_trie: sequence.optional_next().map_err(Box::new)?,
-                })
-            });
             let client = Arc::clone(&client);
-            match parsed {
-                Ok(named) => serve(&executor, pending, ext, |tx, admission| {
-                    run(move |_| StorageCursor::open(&client, named).map(Some), tx, admission)
-                }),
-                // reason: the refusal is sent from a task of its own, as jsonrpsee's subscription
-                // registration sends it, since this registration answers synchronously.
-                Err(error) => drop(tokio::spawn(pending.reject(*error))),
-            }
+            serve(
+                &executor,
+                pending,
+                ext,
+                params.into_owned(),
+                StorageParams::positional,
+                move |named, _| StorageCursor::open(&client, named, None).map(Some),
+                ArchiveStorageEvent::end,
+            );
             SubscriptionCloseResponse::None
         },
     )?;
@@ -252,11 +314,15 @@ struct Descendants {
     query_type: StorageQueryType,
 }
 
-struct StorageCursor {
+pub(crate) struct StorageCursor {
+    /// What it reads for where that is not a subscription of its own.
+    operation: Option<Operation>,
     state: RemoteTrie,
     child: Option<ChildInfo>,
     items: std::vec::IntoIter<StorageQuery<Vec<u8>>>,
     descendants: Option<Descendants>,
+    /// A read whose event had no place.
+    again: Option<StorageQuery<Vec<u8>>>,
 }
 
 const _: () = assert!(
@@ -265,9 +331,10 @@ const _: () = assert!(
 );
 
 impl StorageCursor {
-    fn open(
+    pub(crate) fn open(
         client: &RemoteClient,
         params: StorageParams,
+        operation: Option<Operation>,
     ) -> Result<Box<Self>, ArchiveStorageMethodErr> {
         let mut items = Vec::with_capacity(params.items.len());
         for StorageQuery { key, query_type } in params.items {
@@ -284,7 +351,14 @@ impl StorageCursor {
             .backend()
             .state_at(params.hash, TrieCacheContext::Untrusted)
             .map_err(ArchiveStorageMethodErr::new)?;
-        Ok(Box::new(Self { state, child, items: items.into_iter(), descendants: None }))
+        Ok(Box::new(Self {
+            operation,
+            state,
+            child,
+            items: items.into_iter(),
+            descendants: None,
+            again: None,
+        }))
     }
 
     fn read(
@@ -296,11 +370,10 @@ impl StorageCursor {
         Ok(match query_type {
             StorageQueryType::Value | StorageQueryType::DescendantsValues => {
                 rpc::raw_value(&self.state, key, child)?
-                    .map(|value| StorageResultType::Value(sc_rpc_spec_v2::hex_string(&value)))
+                    .map(|value| StorageResultType::Value(Hex(value)))
             }
             StorageQueryType::Hash | StorageQueryType::DescendantsHashes => {
-                rpc::raw_hash(&self.state, key, child)?
-                    .map(|hash| StorageResultType::Hash(sc_rpc_spec_v2::hex_string(&hash.as_ref())))
+                rpc::raw_hash(&self.state, key, child)?.map(StorageResultType::Hash)
             }
             StorageQueryType::ClosestDescendantMerkleValue => match child {
                 Some(child) => self.state.child_closest_merkle_value(child, key),
@@ -308,74 +381,68 @@ impl StorageCursor {
             }
             .map_err(Box::new)?
             .map(|value| {
-                StorageResultType::ClosestDescendantMerkleValue(match value {
-                    MerkleValue::Node(node) => sc_rpc_spec_v2::hex_string(&node.as_slice()),
-                    MerkleValue::Hash(hash) => sc_rpc_spec_v2::hex_string(&hash.as_ref()),
-                })
+                StorageResultType::ClosestDescendantMerkleValue(Hex(match value {
+                    MerkleValue::Node(node) => node,
+                    MerkleValue::Hash(hash) => Vec::from(hash.0),
+                }))
             }),
         })
     }
 }
 
 impl Reads for StorageCursor {
-    type Event = ArchiveStorageEvent;
-
-    const DONE: Self::Event = ArchiveStorageEvent::StorageDone;
-
-    fn failed(error: ArchiveStorageMethodErr) -> Self::Event {
-        ArchiveStorageEvent::StorageError(error)
-    }
-
-    fn step(
-        &mut self,
-        tx: &mpsc::Sender<Self::Event>,
-        batch: &mut Vec<Self::Event>,
-    ) -> Result<ControlFlow<()>, Box<sp_blockchain::Error>> {
+    fn step(&mut self, page: &mut Page) -> Result<ControlFlow<()>, Box<sp_blockchain::Error>> {
+        if self.operation.as_ref().is_some_and(Operation::is_stopped) {
+            return Ok(ControlFlow::Break(()));
+        }
         for _ in 0..rpc::KEYS_PER_STEP {
-            if tx.is_closed() {
+            if page.reader().is_gone() {
                 return Ok(ControlFlow::Break(()));
             }
-            if batch.len() >= rpc::STORAGE_QUERY_BUF {
-                break;
-            }
-            let (StorageQuery { key, query_type }, value) =
-                if let Some(scan) = &mut self.descendants {
-                    let next = if matches!(scan.query_type, StorageQueryType::DescendantsValues) {
-                        let pair = scan.keys.next_pair(&self.state).transpose();
-                        pair.map_err(Box::new)?.map(|(key, value)| (key, Some(value)))
-                    } else {
-                        let key = scan.keys.next_key(&self.state).transpose();
-                        key.map_err(Box::new)?.map(|key| (key, None))
-                    };
-                    let Some((key, value)) = next else {
-                        self.descendants = None;
-                        continue;
-                    };
-                    (StorageQuery { key, query_type: scan.query_type }, value)
+            let (query, value) = if let Some(query) = self.again.take() {
+                (query, None)
+            } else if let Some(scan) = &mut self.descendants {
+                let next = if matches!(scan.query_type, StorageQueryType::DescendantsValues) {
+                    let pair = scan.keys.next_pair(&self.state).transpose();
+                    pair.map_err(Box::new)?.map(|(key, value)| (key, Some(value)))
                 } else {
-                    let Some(item) = self.items.next() else { return Ok(ControlFlow::Break(())) };
-                    if item.query_type.descends() {
-                        let keys = rpc::open_iter(&self.state, &item.key, self.child.clone())?;
-                        self.descendants = Some(Descendants { keys, query_type: item.query_type });
-                        continue;
-                    }
-                    (item, None)
+                    let key = scan.keys.next_key(&self.state).transpose();
+                    key.map_err(Box::new)?.map(|key| (key, None))
                 };
+                let Some((key, value)) = next else {
+                    self.descendants = None;
+                    continue;
+                };
+                (StorageQuery { key, query_type: scan.query_type }, value)
+            } else {
+                let Some(item) = self.items.next() else { return Ok(ControlFlow::Break(())) };
+                if item.query_type.descends() {
+                    let keys = rpc::open_iter(&self.state, &item.key, self.child.clone())?;
+                    self.descendants = Some(Descendants { keys, query_type: item.query_type });
+                    continue;
+                }
+                (item, None)
+            };
             let result = match value {
-                Some(value) => StorageResultType::Value(sc_rpc_spec_v2::hex_string(&value)),
-                None => match self.read(&key, query_type)? {
+                Some(value) => StorageResultType::Value(Hex(value)),
+                None => match self.read(&query.key, query.query_type)? {
                     Some(result) => result,
                     None => continue,
                 },
             };
-            batch.push(ArchiveStorageEvent::Storage(StorageResult {
-                key: sc_rpc_spec_v2::hex_string(&key),
+            let result = StorageResult {
+                key: Hex(&query.key),
                 result,
-                child_trie_key: self
-                    .child
-                    .as_ref()
-                    .map(|child| sc_rpc_spec_v2::hex_string(&child.storage_key())),
-            }));
+                child_trie_key: self.child.as_ref().map(|child| Hex(child.storage_key())),
+            };
+            let written = match &self.operation {
+                Some(operation) => operation.write(page, result),
+                None => page.write(&[ArchiveStorageEvent::Storage(result)]),
+            };
+            if !written {
+                self.again = Some(query);
+                break;
+            }
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -392,10 +459,12 @@ pub(crate) mod tests {
     use super::*;
     use crate::rpc::tests::{self, RemoteFixture};
 
-    /// A block with forty keys below `0xcc` and one in the child trie `c1`.
+    /// A block with an extrinsic, forty keys below `0xcc`, a long value and one key in the child
+    /// trie `c1`.
     pub(crate) fn commit(store: &Arc<shukuzo_store::Store>, parent: &Header) -> H256 {
-        let changes: Vec<_> =
+        let mut changes: Vec<_> =
             (0..40_u8).map(|index| (vec![0xCC, index], Some(vec![index; 64]))).collect();
+        changes.push((vec![0xCE], Some(vec![7; STEP_BYTES])));
         let below = vec![(vec![0x10], Some(vec![0xAA]))];
         let child = ChildInfo::new_default(b"c1");
         let mut operation = store.begin_operation().unwrap();
@@ -409,10 +478,11 @@ pub(crate) mod tests {
             sp_storage::StateVersion::V1,
         );
         let header = shukuzo_test_support::history::child(parent, root);
+        let extrinsic = sp_runtime::OpaqueExtrinsic::from_bytes(&[8, 1, 2]).unwrap();
         operation.update_db_storage(transaction).unwrap();
         operation.update_storage(changes, vec![(b"c1".to_vec(), below)]).unwrap();
         operation
-            .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
+            .set_block_data(header.clone(), Some(vec![extrinsic]), None, None, NewBlockState::Final)
             .unwrap();
         store.commit_operation(operation).unwrap();
         header.hash()
@@ -438,7 +508,8 @@ pub(crate) mod tests {
         let hash = commit(&store, fork.header());
         let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
         let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-        let served = module(Arc::clone(&remote.client), tasks.spawn_handle()).unwrap();
+        let mut served = module(Arc::clone(&remote.client), tasks.spawn_handle()).unwrap();
+        outlet::tests::serve(&mut served, "archive_v1_storage");
         let genesis = store.chain().genesis_hash();
         let executor = Arc::new(tasks.spawn_handle());
         let mut sdk = sc_rpc_spec_v2::archive::Archive::<
@@ -455,6 +526,7 @@ pub(crate) mod tests {
             query("0xcc01", "value"),
             query("0xcc02", "hash"),
             query("0xcd", "value"),
+            query("0xce", "value"),
             query("0xcc", "descendantsValues"),
             query("0xcc", "closestDescendantMerkleValue"),
             query("0xcc", "descendantsHashes"),
@@ -465,7 +537,7 @@ pub(crate) mod tests {
             query("0x10", "closestDescendantMerkleValue"),
         ];
         for (params, count) in [
-            (json!([hash, main]), 84),
+            (json!([hash, main]), 85),
             (json!({"hash": hash, "items": below, "childTrie": "0x6331"}), 4),
             (json!([H256::repeat_byte(9), main]), 1),
         ] {
@@ -492,7 +564,8 @@ pub(crate) mod tests {
             let remote = RemoteFixture::new(store, client);
             let handle = tokio::runtime::Handle::current();
             let tasks = sc_service::TaskManager::new(handle, None).unwrap();
-            let module = module(Arc::clone(&remote.client), tasks.spawn_handle()).unwrap();
+            let mut module = module(Arc::clone(&remote.client), tasks.spawn_handle()).unwrap();
+            outlet::tests::serve(&mut module, "archive_v1_storage");
             let items = [json!({"key": "0xcc", "type": "descendantsValues"})];
             let mut readers = Vec::new();
             for _ in 0..4 {

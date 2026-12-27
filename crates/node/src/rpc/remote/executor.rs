@@ -8,7 +8,6 @@ use std::fs::File;
 use std::sync::Arc;
 
 use frame_metadata::RuntimeMetadataPrefixed;
-use jsonrpsee::types::ErrorObjectOwned;
 use parity_scale_codec::Decode as _;
 use parking_lot::{Condvar, Mutex};
 use sc_client_api::execution_extensions::ExecutionExtensions;
@@ -37,8 +36,6 @@ use crate::boundary::BoundaryError;
 use crate::boundary::wire::{
     self, RuntimeResponseRequest, StateCodeReply, WireBlockchainError, WireError,
 };
-use crate::rpc::RpcError;
-use crate::rpc::memo::Failure;
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
 use crate::rpc::remote::cache::FlightError;
 use crate::rpc::remote::metadata::{Form, Metadata};
@@ -140,11 +137,6 @@ impl Drop for LoadCleanup<'_> {
             self.load.complete(LoadProgress::Failed(FlightError::Aborted));
         }
     }
-}
-
-tokio::task_local! {
-    /// The memo's answer to the one call that the running task makes.
-    pub(crate) static ANSWER: Result<bytes::Bytes, Failure>;
 }
 
 struct PrelinkedCode;
@@ -520,16 +512,6 @@ impl CallExecutor<Block> for RemoteCallExecutor {
         call_data: &[u8],
         context: CallContext,
     ) -> Result<Vec<u8>, sp_blockchain::Error> {
-        if let Ok(answer) = ANSWER.try_with(Clone::clone) {
-            return answer.map(Vec::from).map_err(|failure| {
-                sp_blockchain::Error::Application(match failure {
-                    Failure::Execution(source) => Box::new(source),
-                    Failure::Busy | Failure::Exceeded { maximum: _ } | Failure::Join(_) => {
-                        Box::new(ErrorObjectOwned::from(RpcError::Call(failure)))
-                    }
-                })
-            });
-        }
         let mut extensions = self.extensions_for(&at_hash).map_err(|error| *error)?;
         if let Some(call) = Call::metadata_of(method, call_data) {
             let code_hash =

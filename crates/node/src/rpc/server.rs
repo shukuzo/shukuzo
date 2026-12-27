@@ -32,16 +32,12 @@ use crate::rpc::remote::client::RemoteClient;
 use crate::rpc::subscriptions::Feed;
 
 pub(crate) mod call;
-pub(crate) use call::{AdmitOutcome, NotificationGate, NotificationPermit};
-
-/// Per-connection queued notification byte cap for multi-message bursts; a single notification
-/// up to `max_response` is still admitted when the connection's queue is empty.
-pub(crate) const PER_CONN_NOTIFICATION_BYTES: usize = 256 << 10;
 mod connection;
 mod envelope;
 mod framing;
 mod input;
 pub(crate) mod metrics;
+pub(crate) mod outlet;
 pub mod prometheus;
 mod websocket;
 

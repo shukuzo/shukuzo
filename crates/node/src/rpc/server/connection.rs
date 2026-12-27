@@ -93,9 +93,16 @@ pub(crate) fn pin_recv(stream: &TcpStream, slot: &mut Option<Charge>) {
 
 /// Owned bytes paired with a direct root `Budget` charge; field order frees bytes before charge.
 pub(crate) struct ChargedChunk {
-    bytes: Vec<u8>,
+    pub bytes: Vec<u8>,
     #[expect(dead_code, reason = "dropping the charge returns queued bytes to the root budget")]
-    charge: Charge,
+    pub charge: Charge,
+}
+
+// plainstyle-allow(banned-trait-impl): `bytes::Bytes::from_owner` takes the chunk as its owner and requires `AsRef<[u8]>`.
+impl AsRef<[u8]> for ChargedChunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 /// One piece of queued output: a WebSocket frame header kept inline, or owned bytes moved in
@@ -104,7 +111,6 @@ pub(crate) enum Chunk {
     Header { bytes: [u8; MAX_HEADER_BYTES], length: u8 },
     Bytes(Vec<u8>),
     Owned(bytes::Bytes),
-    Charged(Box<ChargedChunk>),
 }
 
 impl Chunk {
@@ -113,7 +119,7 @@ impl Chunk {
     }
 
     pub(crate) fn charged(bytes: Vec<u8>, charge: Charge) -> Self {
-        Self::Charged(Box::new(ChargedChunk { bytes, charge }))
+        Self::Owned(bytes::Bytes::from_owner(ChargedChunk { bytes, charge }))
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
@@ -123,7 +129,6 @@ impl Chunk {
                 .expect("a frame header's length is at most its ten bytes"),
             Self::Bytes(bytes) => bytes,
             Self::Owned(bytes) => bytes,
-            Self::Charged(chunk) => &chunk.bytes,
         }
     }
 }
@@ -254,7 +259,7 @@ impl Output {
         let begun = if self.written > 0 || self.continues {
             match self.chunks.front() {
                 Some(Chunk::Header { bytes: _, length: _ }) => 2,
-                Some(Chunk::Bytes(_) | Chunk::Owned(_) | Chunk::Charged(_)) => 1,
+                Some(Chunk::Bytes(_) | Chunk::Owned(_)) => 1,
                 None => 0,
             }
         } else {

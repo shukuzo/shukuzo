@@ -32,11 +32,10 @@ use std::time::Instant;
 use jsonrpsee::core::server::MethodCallback;
 use jsonrpsee::core::{BoxError, RegisterMethodError};
 use jsonrpsee::types::{ErrorCode, ErrorObjectOwned, Params, ParamsSequence};
-use jsonrpsee::{Extensions, PendingSubscriptionSink, RpcModule, SubscriptionCloseResponse};
+use jsonrpsee::{Extensions, RpcModule, SubscriptionCloseResponse};
 use parity_scale_codec::{Decode as _, Encode as _};
 use sc_client_api::backend::TrieCacheContext;
 use sc_client_api::{Backend as _, CallExecutor as _, ExecutorProvider as _, HeaderBackend as _};
-use sc_rpc::utils::Subscription;
 use sc_rpc_api::chain;
 use sc_rpc_api::state::Error;
 use sc_rpc_spec_v2::archive;
@@ -62,14 +61,14 @@ use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _};
 use sp_storage::ChildInfo;
 use substrate_frame_rpc_system::{AccountNonceApi as _, SystemApiServer as _};
 use substrate_prometheus_endpoint::Registry;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::boundary::wire::{
     BodyRawRequest, BranchReply, BranchRequest, ServiceCallReply, ServiceCallRequest,
     StorageChangesRequest, StorageWrite, TransitionKeysRequest, WireError,
 };
 use crate::boundary::{self, BoundaryClient, BoundaryError};
-use crate::rpc::remote::archive::Reads;
+use crate::rpc::remote::archive::{Page, Reader, Reads};
 use crate::rpc::remote::backend::{RemoteStorageIter, RemoteTrie};
 use crate::rpc::remote::client::RemoteClient;
 use crate::rpc::remote::services::{RemotePool, RemoteSystem};
@@ -988,12 +987,15 @@ pub(crate) struct SignedBlock {
     justifications: Option<sp_runtime::Justifications>,
 }
 
+/// The extrinsics of a body, each as hex of its encoding.
+type Extrinsics = Vec<Hex<Vec<u8>>>;
+
 /// `sp_runtime::generic::Block`'s serialization.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct KeptBlock {
     header: Header,
-    extrinsics: Vec<Hex<Vec<u8>>>,
+    extrinsics: Extrinsics,
 }
 
 /// Bytes as `sp_core::Bytes` serializes them, the hex written straight into the answer.
@@ -1026,19 +1028,20 @@ impl BlockReads {
     /// short-circuits on a missing header or body without issuing wasted follow-up IPCs.
     pub(crate) fn read(&self, hash: &H256) -> Result<Option<SignedBlock>, RpcError> {
         let Some(header) = self.client.header(*hash).map_err(read_block)? else { return Ok(None) };
-        let Some(extrinsics) = self.raw_extrinsics(hash)? else { return Ok(None) };
+        let body = self.raw_extrinsics(hash).map_err(|error| read_block(*error))?;
+        let Some(extrinsics) = body else { return Ok(None) };
         let justifications = sc_client_api::BlockBackend::justifications(&*self.client, *hash)
             .map_err(read_block)?;
         Ok(Some(SignedBlock { block: KeptBlock { header, extrinsics }, justifications }))
     }
 
-    fn raw_extrinsics(&self, hash: &H256) -> Result<Option<Vec<Hex<Vec<u8>>>>, RpcError> {
+    fn raw_extrinsics(&self, hash: &H256) -> Result<Option<Extrinsics>, Box<sp_blockchain::Error>> {
         let raw = self
             .client
             .backend()
             .boundary()
             .call(BodyRawRequest { block: *hash })
-            .map_err(|error| read_block(error.into_blockchain_error()))?;
+            .map_err(|error| Box::new(error.into_blockchain_error()))?;
         Ok(raw.map(|extrinsics| extrinsics.into_iter().map(Hex).collect()))
     }
 }
@@ -1070,15 +1073,18 @@ struct ArchiveBodyParams {
     hash: H256,
 }
 
+impl ArchiveBodyParams {
+    fn positional(sequence: &mut ParamsSequence<'_>) -> Result<Self, Box<ErrorObjectOwned>> {
+        Ok(Self { hash: sequence.next().map_err(Box::new)? })
+    }
+}
+
 /// `ArchiveApi::archive_v1_body` (`substrate/client/rpc-spec-v2/src/archive/api.rs:42-43`).
 fn archive_body_module(context: BlockReads) -> Result<RpcModule<()>, RegisterMethodError> {
     let mut module = RpcModule::new(context);
     let _ = module.register_blocking_method("archive_v1_body", |params, bodies, _| {
-        let hash = parameters(&params, |sequence| {
-            Ok(ArchiveBodyParams { hash: sequence.next().map_err(Box::new)? })
-        })?
-        .hash;
-        bodies.raw_extrinsics(&hash)
+        let ArchiveBodyParams { hash } = parameters(&params, ArchiveBodyParams::positional)?;
+        bodies.raw_extrinsics(&hash).map_err(|error| read_block(*error))
     })?;
     Ok(module.remove_context())
 }
@@ -1106,16 +1112,20 @@ struct ArchiveCallParams {
     call_parameters: String,
 }
 
+impl ArchiveCallParams {
+    fn positional(sequence: &mut ParamsSequence<'_>) -> Result<Self, Box<ErrorObjectOwned>> {
+        Ok(Self {
+            hash: sequence.next().map_err(Box::new)?,
+            function: sequence.next().map_err(Box::new)?,
+            call_parameters: sequence.next().map_err(Box::new)?,
+        })
+    }
+}
+
 fn archive_call_module(context: RuntimeCalls) -> Result<RpcModule<()>, RegisterMethodError> {
     let mut module = RpcModule::new(context);
     let _ = module.register_async_method("archive_v1_call", async |params, calls, ext| {
-        let named = parameters(&params, |sequence| {
-            Ok(ArchiveCallParams {
-                hash: sequence.next().map_err(Box::new)?,
-                function: sequence.next().map_err(Box::new)?,
-                call_parameters: sequence.next().map_err(Box::new)?,
-            })
-        })?;
+        let named = parameters(&params, ArchiveCallParams::positional)?;
         calls.archive_call(ext, named).await
     })?;
     Ok(module.remove_context())
@@ -1869,77 +1879,30 @@ fn storage_diff_module(context: StorageDiff) -> Result<RpcModule<()>, RegisterMe
         "archive_v1_storageDiffEvent",
         "archive_v1_storageDiff_stopStorageDiff",
         |params, pending, diff, ext| {
-            let parsed = parameters(&params, |sequence| {
-                Ok(StorageDiffParams {
-                    hash: sequence.next().map_err(Box::new)?,
-                    items: sequence.next().map_err(Box::new)?,
-                    previous_hash: sequence.optional_next().map_err(Box::new)?,
-                })
-            });
-            match parsed {
-                Ok(named) => diff.subscribe(pending, ext, named),
-                // reason: the refusal is sent from a task of its own, as jsonrpsee's subscription
-                // registration sends it, since this registration answers synchronously.
-                Err(error) => drop(tokio::spawn(pending.reject(*error))),
-            }
+            let client = Arc::clone(&diff.client);
+            remote::archive::serve(
+                &diff.executor,
+                pending,
+                ext,
+                params.into_owned(),
+                |sequence| {
+                    Ok(StorageDiffParams {
+                        hash: sequence.next().map_err(Box::new)?,
+                        items: sequence.next().map_err(Box::new)?,
+                        previous_hash: sequence.optional_next().map_err(Box::new)?,
+                    })
+                },
+                move |named, reader| DiffCursor::open(client, named, reader),
+                ArchiveStorageDiffEvent::end,
+            );
             SubscriptionCloseResponse::None
         },
     )?;
     Ok(module.remove_context())
 }
 
-impl StorageDiff {
-    fn subscribe(
-        &self,
-        subscription_sink: PendingSubscriptionSink,
-        ext: &Extensions,
-        named: StorageDiffParams,
-    ) {
-        let client = Arc::clone(&self.client);
-        remote::archive::serve(&self.executor, subscription_sink, ext, |tx, admission| {
-            run_storage_diff(client, named, tx, admission)
-        });
-    }
-}
-
-/// Forwards the events of a storage worker until the subscription or the worker ends; returning
-/// drops `rx`, whose closing stops the worker.
-async fn storage_diff_forward<Event: Serialize>(sink: Subscription, mut rx: mpsc::Receiver<Event>) {
-    // Bound: forward one event at a time until the worker or subscription closes.
-    loop {
-        tokio::select! {
-            () = sink.closed() => return,
-            event = rx.recv() => {
-                let Some(event) = event else { return };
-                if sink.send(&event).await.is_err() {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// The SDK's `STORAGE_QUERY_BUF` (`archive.rs:64`).
-const STORAGE_QUERY_BUF: usize = 16;
-
 /// Keys a storage subscription inspects in one `blocking::run` step before it yields the thread.
 const KEYS_PER_STEP: usize = 256;
-
-type DiffSender = mpsc::Sender<ArchiveStorageDiffEvent>;
-
-async fn run_storage_diff(
-    client: Arc<RemoteClient>,
-    params: StorageDiffParams,
-    tx: DiffSender,
-    admission: Option<concurrency::Subscription>,
-) {
-    remote::archive::run(move |tx| DiffCursor::open(client, params, tx), tx, admission).await;
-}
-
-const _: () = assert!(
-    size_of::<ArchiveStorageDiffEvent>() <= 256,
-    "ArchiveStorageDiffEvent stays bounded in diff queues"
-);
 
 struct MergedScan {
     current: RemoteStorageIter,
@@ -1979,6 +1942,8 @@ struct DiffCursor {
     tries: Vec<Query>,
     scans: VecDeque<(usize, Vec<u8>)>,
     active: Option<(usize, ActiveScan)>,
+    /// A key of the active scan whose events had no place.
+    again: Option<(Vec<u8>, Sides)>,
 }
 
 const _: () = assert!(
@@ -1990,7 +1955,7 @@ impl DiffCursor {
     fn open(
         client: Arc<RemoteClient>,
         params: StorageDiffParams,
-        tx: &DiffSender,
+        reader: &Reader,
     ) -> Result<Option<Box<Self>>, ArchiveStorageMethodErr> {
         let StorageDiffParams { hash, items, previous_hash } = params;
         let previous_hash = match previous_hash {
@@ -2014,7 +1979,7 @@ impl DiffCursor {
             .state_at(previous_hash, TrieCacheContext::Untrusted)
             .map_err(ArchiveStorageMethodErr::new)?;
         let ControlFlow::Continue(common) =
-            common_ancestor(&client, &hash, &previous_hash, &|| tx.is_closed())
+            common_ancestor(&client, &hash, &previous_hash, &|| reader.is_gone())
                 .map_err(ArchiveStorageMethodErr::new)?
         else {
             return Ok(None);
@@ -2025,7 +1990,16 @@ impl DiffCursor {
             let prefixes = query.values.iter().chain(&query.hashes).collect();
             scans.extend(minimal(prefixes).into_iter().map(|prefix| (index, prefix.clone())));
         }
-        Ok(Some(Box::new(Self { client, state, previous, range, tries, scans, active: None })))
+        Ok(Some(Box::new(Self {
+            client,
+            state,
+            previous,
+            range,
+            tries,
+            scans,
+            active: None,
+            again: None,
+        })))
     }
 
     fn open_merged(
@@ -2040,72 +2014,52 @@ impl DiffCursor {
         Ok(ActiveScan::Merged(Box::new(MergedScan { current, earlier, current_key, earlier_key })))
     }
 
-    fn emit_key(
+    /// Writes the events of `key`; breaks once the subscriber is gone, and tells otherwise whether
+    /// they had a place.
+    fn write_key(
         &self,
         query: &Query,
         key: &[u8],
         sides: Sides,
-        tx: &DiffSender,
-        batch: &mut Vec<ArchiveStorageDiffEvent>,
-    ) -> Result<bool, Box<sp_blockchain::Error>> {
+        page: &mut Page,
+    ) -> Result<ControlFlow<(), bool>, Box<sp_blockchain::Error>> {
         let (want_value, want_hash) = (covers(&query.values, key), covers(&query.hashes, key));
-        if !want_value && !want_hash {
-            return Ok(true);
-        }
-        let child = query.child.as_ref();
+        let (reader, child) = (page.reader(), query.child.as_ref());
+        let mut events = Vec::new();
         if want_value {
-            let ControlFlow::Continue(changed) =
-                compare_states(&self.state, &self.previous, tx, sides, |trie| {
-                    raw_value(trie, key, child)
-                })?
-            else {
-                return Ok(false);
+            let compared = compare_states(&self.state, &self.previous, reader, sides, |trie| {
+                raw_value(trie, key, child)
+            })?;
+            let ControlFlow::Continue(changed) = compared else {
+                return Ok(ControlFlow::Break(()));
             };
-            let Some((operation, value)) = changed else { return Ok(true) };
-            let result = StorageResultType::Value(sc_rpc_spec_v2::hex_string(&value));
-            batch.push(query.event(key, operation, result));
-            if want_hash {
-                let hash_result = StorageResultType::Hash(sc_rpc_spec_v2::hex_string(
-                    &BlakeTwo256::hash(&value).as_ref(),
-                ));
-                batch.push(query.event(key, operation, hash_result));
+            if let Some((operation, value)) = changed {
+                let hash = if want_hash { Some(BlakeTwo256::hash(&value)) } else { None };
+                events.push(query.event(key, operation, StorageResultType::Value(Hex(value))));
+                events.extend(
+                    hash.map(|hash| query.event(key, operation, StorageResultType::Hash(hash))),
+                );
             }
-            return Ok(true);
-        }
-        let ControlFlow::Continue(changed) =
-            compare_states(&self.state, &self.previous, tx, sides, |trie| {
+        } else if want_hash {
+            let compared = compare_states(&self.state, &self.previous, reader, sides, |trie| {
                 raw_hash(trie, key, child)
-            })?
-        else {
-            return Ok(false);
-        };
-        let Some((operation, hash)) = changed else { return Ok(true) };
-        let result = StorageResultType::Hash(sc_rpc_spec_v2::hex_string(&hash.as_ref()));
-        batch.push(query.event(key, operation, result));
-        Ok(true)
+            })?;
+            let ControlFlow::Continue(changed) = compared else {
+                return Ok(ControlFlow::Break(()));
+            };
+            if let Some((operation, hash)) = changed {
+                events.push(query.event(key, operation, StorageResultType::Hash(hash)));
+            }
+        }
+        Ok(ControlFlow::Continue(page.write(&events)))
     }
 }
 
 impl Reads for DiffCursor {
-    type Event = ArchiveStorageDiffEvent;
-
-    const DONE: Self::Event = ArchiveStorageDiffEvent::StorageDiffDone;
-
-    fn failed(error: ArchiveStorageMethodErr) -> Self::Event {
-        ArchiveStorageDiffEvent::StorageDiffError(error)
-    }
-
-    fn step(
-        &mut self,
-        tx: &DiffSender,
-        batch: &mut Vec<ArchiveStorageDiffEvent>,
-    ) -> Result<ControlFlow<()>, Box<sp_blockchain::Error>> {
+    fn step(&mut self, page: &mut Page) -> Result<ControlFlow<()>, Box<sp_blockchain::Error>> {
         for _ in 0..KEYS_PER_STEP {
-            if tx.is_closed() {
+            if page.reader().is_gone() {
                 return Ok(ControlFlow::Break(()));
-            }
-            if batch.len() >= STORAGE_QUERY_BUF {
-                break;
             }
             if self.active.is_none() {
                 let Some((index, prefix)) = self.scans.pop_front() else {
@@ -2126,8 +2080,11 @@ impl Reads for DiffCursor {
             }
             let (index, scan) = self.active.as_mut().expect("a scan was opened");
             let query = self.tries.get(*index).expect("scan belongs to a query");
-            let next = match scan {
-                ActiveScan::Candidates(scan) if scan.buffered.is_empty() && !scan.exhausted => {
+            let next = match (self.again.take(), scan) {
+                (Some(again), _) => Some(again),
+                (None, ActiveScan::Candidates(scan))
+                    if scan.buffered.is_empty() && !scan.exhausted =>
+                {
                     let common = self.range.common.expect("candidate scans have a common ancestor");
                     if let Some(prefix) =
                         refill_candidates(&self.client, &self.range, common, scan)?
@@ -2138,17 +2095,24 @@ impl Reads for DiffCursor {
                     }
                     continue;
                 }
-                ActiveScan::Candidates(scan) => {
+                (None, ActiveScan::Candidates(scan)) => {
                     scan.buffered.pop_front().map(|key| (key, Sides::Both))
                 }
-                ActiveScan::Merged(scan) => next_merged_key(&self.state, &self.previous, scan)?,
+                (None, ActiveScan::Merged(scan)) => {
+                    next_merged_key(&self.state, &self.previous, scan)?
+                }
             };
             let Some((key, sides)) = next else {
                 self.active = None;
                 continue;
             };
-            if !self.emit_key(query, &key, sides, tx, batch)? {
-                return Ok(ControlFlow::Break(()));
+            match self.write_key(query, &key, sides, page)? {
+                ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
+                ControlFlow::Continue(true) => {}
+                ControlFlow::Continue(false) => {
+                    self.again = Some((key, sides));
+                    break;
+                }
             }
         }
         Ok(ControlFlow::Continue(()))
@@ -2240,7 +2204,7 @@ fn compare_states<
 >(
     state: &RemoteTrie,
     previous: &RemoteTrie,
-    tx: &mpsc::Sender<ArchiveStorageDiffEvent>,
+    reader: &Reader,
     sides: Sides,
     read: F,
 ) -> Result<DiffCompare<Value>, Box<sp_blockchain::Error>> {
@@ -2249,7 +2213,7 @@ fn compare_states<
         Sides::Earlier => (None, read(previous)?),
         Sides::Both => {
             let current = read(state)?;
-            if tx.is_closed() {
+            if reader.is_gone() {
                 return Ok(ControlFlow::Break(()));
             }
             (current, read(previous)?)
@@ -2360,17 +2324,17 @@ struct Query {
 const _: () = assert!(size_of::<Query>() <= 128, "Query stays compact inside DiffCursor::tries");
 
 impl Query {
-    fn event(
-        &self,
-        key: &[u8],
+    fn event<'read>(
+        &'read self,
+        key: &'read [u8],
         operation_type: ArchiveStorageDiffOperationType,
         result: StorageResultType,
-    ) -> ArchiveStorageDiffEvent {
+    ) -> ArchiveStorageDiffEvent<'read> {
         ArchiveStorageDiffEvent::StorageDiff(ArchiveStorageDiffResult {
-            key: sc_rpc_spec_v2::hex_string(&key),
+            key: Hex(key),
             result,
             operation_type,
-            child_trie_key: self.child_string.clone(),
+            child_trie_key: self.child_string.as_deref(),
         })
     }
 }
@@ -2509,14 +2473,23 @@ enum ArchiveStorageDiffType {
     clippy::enum_variant_names,
     reason = "the SDK's variant names, which its serde attributes turn into the wire's event names"
 )]
-enum ArchiveStorageDiffEvent {
-    StorageDiff(ArchiveStorageDiffResult),
+enum ArchiveStorageDiffEvent<'read> {
+    StorageDiff(ArchiveStorageDiffResult<'read>),
     StorageDiffError(ArchiveStorageMethodErr),
     StorageDiffDone,
 }
 
+impl ArchiveStorageDiffEvent<'_> {
+    fn end(page: &mut Page, result: &Result<(), ArchiveStorageMethodErr>) -> bool {
+        page.write(&[match result {
+            Ok(()) => ArchiveStorageDiffEvent::StorageDiffDone,
+            Err(error) => ArchiveStorageDiffEvent::StorageDiffError(error.clone()),
+        }])
+    }
+}
+
 /// The SDK's `ArchiveStorageMethodErr` (`events.rs:159-165`).
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ArchiveStorageMethodErr {
     error: String,
@@ -2531,23 +2504,23 @@ impl ArchiveStorageMethodErr {
 /// The SDK's `ArchiveStorageDiffResult` (`events.rs:212-228`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ArchiveStorageDiffResult {
-    key: String,
+struct ArchiveStorageDiffResult<'read> {
+    key: Hex<&'read [u8]>,
     #[serde(flatten)]
     result: StorageResultType,
     #[serde(rename = "type")]
     operation_type: ArchiveStorageDiffOperationType,
     #[serde(skip_serializing_if = "Option::is_none")]
-    child_trie_key: Option<String>,
+    child_trie_key: Option<&'read str>,
 }
 
 /// The SDK's `StorageResultType` (`events.rs:87-97`).
-#[derive(PartialEq, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 enum StorageResultType {
-    Value(String),
-    Hash(String),
-    ClosestDescendantMerkleValue(String),
+    Value(Hex<Vec<u8>>),
+    Hash(H256),
+    ClosestDescendantMerkleValue(Hex<Vec<u8>>),
 }
 
 /// The SDK's `ArchiveStorageDiffOperationType` (`events.rs:200-210`).

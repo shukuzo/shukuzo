@@ -2,7 +2,6 @@ mod availability;
 
 use core::num::NonZero;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use core::task::Poll;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,7 +13,6 @@ use jsonrpsee::types::{ErrorObjectOwned, Id, Params};
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_client_api::{ProofProvider, StorageProvider as _};
-use sc_rpc::utils::Subscription;
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_api::chain::ChainApiServer as _;
 use sc_rpc_api::child_state::ChildStateApiServer as _;
@@ -27,13 +25,12 @@ use sp_blockchain::HeaderBackend as _;
 use sp_core::crypto::AccountId32;
 use sp_runtime::traits::Hash as _;
 use sp_state_machine::Backend as _;
-use tokio::sync::{mpsc, oneshot};
 
 use crate::boundary::wire::{Request, WireError};
 use crate::boundary::{BoundaryClient, BoundaryError};
+use crate::rpc::ArchiveCallParams;
 use crate::rpc::memo::tests::{memo, rendered};
 use crate::rpc::remote::services::RemotePool;
-use crate::rpc::{ArchiveCallParams, ArchiveStorageDiffEvent, StorageDiffParams};
 
 impl crate::rpc::RemoteRpc {
     pub(crate) fn from_parts(module: RpcModule<()>, entries: crate::rpc::server::Entries) -> Self {
@@ -41,7 +38,6 @@ impl crate::rpc::RemoteRpc {
     }
 }
 
-const ANSWER: Duration = Duration::from_secs(3);
 const MAX_RESPONSE_BYTES: usize = 1 << 20;
 const POOL_PERMITS: usize = 2;
 const POOL: u32 = 4;
@@ -53,69 +49,6 @@ fn serving_width_follows_available_cpus() {
     let widths = [1, 2, 4, 5, 16, 32]
         .map(|cpus| crate::rpc::serving_width(NonZero::new(cpus).unwrap()).get());
     assert_eq!(widths, [2, 2, 4, 5, 16, 32]);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn closing_outer_receiver_releases_the_same_blocked_send() {
-    let (accepted, mut sinks) = mpsc::channel(1);
-    let mut module = RpcModule::new(());
-    let _ = module
-        .register_subscription("sub", "event", "unsub", move |_, pending, _, _| {
-            let accepted = accepted.clone();
-            async move {
-                accepted.send(Subscription::from(pending.accept().await?)).await.unwrap();
-                Ok::<(), jsonrpsee::core::StringError>(())
-            }
-        })
-        .unwrap();
-    let (_, events) = wait::completed(
-        "the subscription request returns",
-        module.raw_json_request(r#"{"jsonrpc":"2.0","method":"sub","id":1}"#, 1),
-    )
-    .await
-    .unwrap();
-    let sink = wait::completed("the subscription sink is accepted", sinks.recv()).await.unwrap();
-    let (tx, rx) = mpsc::channel(crate::rpc::STORAGE_QUERY_BUF);
-    let mut forward = tokio::spawn(crate::rpc::storage_diff_forward(sink, rx));
-    let (blocked, pending) = oneshot::channel();
-    let mut worker = tokio::task::spawn_blocking(move || {
-        futures::executor::block_on(async move {
-            for _ in 0..crate::rpc::STORAGE_QUERY_BUF + 2 {
-                if tx.send(ArchiveStorageDiffEvent::StorageDiffDone).await.is_err() {
-                    return false;
-                }
-            }
-            let mut send = std::pin::pin!(tx.send(ArchiveStorageDiffEvent::StorageDiffDone));
-            let was_pending =
-                core::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx).is_pending())).await;
-            if !was_pending {
-                return false;
-            }
-            blocked.send(()).unwrap();
-            send.await.is_err()
-        })
-    });
-    let witnessed = tokio::time::timeout(ANSWER, pending).await;
-    let outer_full = events.len() == 1;
-    drop(events);
-    let joined = tokio::time::timeout(ANSWER, async {
-        futures::future::join(&mut worker, &mut forward).await
-    })
-    .await;
-    if joined.is_err() {
-        forward.abort();
-        if !forward.is_finished() {
-            drop(tokio::time::timeout(ANSWER, &mut forward).await.unwrap());
-        }
-        if !worker.is_finished() {
-            drop(tokio::time::timeout(ANSWER, &mut worker).await.unwrap());
-        }
-    }
-    assert!(matches!(witnessed, Ok(Ok(()))), "the nineteenth send never became pending");
-    assert!(outer_full, "the real outer consumer was not full");
-    let (worker, forward) = joined.expect("the owned forwarder and producer must both finish");
-    assert!(worker.unwrap(), "the same pending send must fail after outer close");
-    forward.unwrap();
 }
 
 fn runtime_client()
@@ -1129,34 +1062,25 @@ async fn storage_diff_resumes_and_sends_every_sdk_event() {
     let control = connection.clone();
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
-    let diff = Arc::new(crate::rpc::StorageDiff {
+    let mut module = crate::rpc::storage_diff_module(crate::rpc::StorageDiff {
         client: Arc::clone(&remote.client),
         executor: tasks.spawn_handle(),
+    })
+    .unwrap();
+    crate::rpc::server::outlet::tests::serve(&mut module, "archive_v1_storageDiff");
+    let _ = module.extensions_mut().insert(connection.clone());
+    let held_call = connection.acquire().await;
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "archive_v1_storageDiff",
+        "params": [hash, [], previous]
     });
-    let mut module = RpcModule::new(());
-    let _ = module
-        .register_subscription("sub", "event", "unsub", move |_, pending, _, ext| {
-            let diff = Arc::clone(&diff);
-            let connection = connection.clone();
-            async move {
-                let mut ext = ext;
-                let _ = ext.insert(connection.acquire().await);
-                let _ = ext.insert(connection);
-                diff.subscribe(
-                    pending,
-                    &ext,
-                    StorageDiffParams { hash, items: Vec::new(), previous_hash: Some(previous) },
-                );
-                Ok::<(), jsonrpsee::core::StringError>(())
-            }
-        })
-        .unwrap();
     let (_, mut events) = wait::completed(
         "the subscription request returns",
-        module.raw_json_request(r#"{"jsonrpc":"2.0","method":"sub","id":1}"#, 1),
+        module.raw_json_request(&request.to_string(), 1),
     )
     .await
     .unwrap();
+    drop(held_call);
     tokio::time::timeout(Duration::from_secs(3), async {
         while events.len() != 1 {
             tokio::task::yield_now().await;
@@ -1233,114 +1157,38 @@ async fn storage_diff_resumes_and_sends_every_sdk_event() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn storage_diff_closed_receiver_cancels_its_slot_wait() {
+async fn storage_diff_ends_with_its_subscriber_while_it_waits_for_a_slot() {
     let (_directory, store, client) = runtime_client();
     let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let hash = store.chain().genesis_hash();
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
     let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
     let call = connection.acquire().await;
-    let (tx, rx) = mpsc::channel(1);
-    let serving = connection.clone().subscription();
-    let remote_client = Arc::clone(&remote.client);
-    let mut worker = tokio::spawn(crate::rpc::run_storage_diff(
-        remote_client,
-        StorageDiffParams { hash, previous_hash: Some(hash), items: Vec::new() },
-        tx,
-        Some(serving),
-    ));
-    drop(rx);
-    let finished = tokio::time::timeout(Duration::from_secs(3), &mut worker).await;
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let mut module = crate::rpc::storage_diff_module(crate::rpc::StorageDiff {
+        client: Arc::clone(&remote.client),
+        executor: tasks.spawn_handle(),
+    })
+    .unwrap();
+    crate::rpc::server::outlet::tests::serve(&mut module, "archive_v1_storageDiff");
+    let _ = module.extensions_mut().insert(connection.clone());
+    let idle = Arc::strong_count(&remote.client);
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "archive_v1_storageDiff",
+        "params": [hash, [], hash]
+    });
+    let events = module.raw_json_request(&request.to_string(), 1).await.unwrap().1;
+    assert!(Arc::strong_count(&remote.client) > idle);
+    drop(events);
+    wait::completed("the reads end", async {
+        while Arc::strong_count(&remote.client) > idle {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     drop(call);
-    if finished.is_err() {
-        tokio::time::timeout(Duration::from_secs(3), worker).await.unwrap().unwrap();
-    }
-    finished
-        .expect(
-            "a closed receiver must cancel reacquisition even while another call holds the slot",
-        )
-        .unwrap();
     assert_eq!(connection.calls().available_permits(), 1);
     assert_eq!(pool.available_permits(), 1);
-}
-
-#[test]
-fn slow_storage_diff_subscribers_above_blocking_pool_size_never_deadlock_blocking_run() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let (_directory, store, client, fork) = runtime_client_at_fork();
-        shukuzo_store::testing::commit_empty(&store, &fork).unwrap();
-        let parent = fork.header().clone();
-        let mut updates = Vec::new();
-        for index in 0..40_u8 {
-            updates.push((vec![0xCC, index], Some(vec![index; 8])));
-        }
-        let (root, _) = client.state_at(parent.hash()).unwrap().storage_root(
-            updates.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-            sp_storage::StateVersion::V1,
-        );
-        let child = shukuzo_test_support::history::child(&parent, root);
-        let mut operation = store.begin_operation().unwrap();
-        store.begin_state_operation(&mut operation, child.parent_hash).unwrap();
-        operation.update_storage(updates, Vec::new()).unwrap();
-        operation
-            .set_block_data(child.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-            .unwrap();
-        store.commit_operation(operation).unwrap();
-
-        let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
-        let mut receivers = Vec::new();
-        let mut tasks = Vec::new();
-        for _ in 0..6_usize {
-            let (tx, mut rx) = mpsc::channel(2);
-            let worker = tokio::spawn(crate::rpc::run_storage_diff(
-                Arc::clone(&remote.client),
-                StorageDiffParams {
-                    hash: child.hash(),
-                    previous_hash: Some(parent.hash()),
-                    items: Vec::new(),
-                },
-                tx,
-                None,
-            ));
-            let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-                .await
-                .expect("slow subscriber receives initial diff event")
-                .expect("diff emits events");
-            receivers.push(rx);
-            tasks.push(worker);
-        }
-        let answer =
-            tokio::time::timeout(Duration::from_secs(2), crate::blocking::run(|| 42_usize))
-                .await
-                .expect(
-                    "blocking::run must never deadlock under slow archive_storageDiff subscribers",
-                )
-                .unwrap();
-        assert_eq!(answer, 42);
-
-        for mut rx in receivers {
-            let mut count = 1_usize;
-            // Bound: 40 added keys plus terminal done event.
-            while let Some(event) =
-                tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap()
-            {
-                if matches!(event, ArchiveStorageDiffEvent::StorageDiffDone) {
-                    break;
-                }
-                count += 1;
-            }
-            assert_eq!(count, 40);
-        }
-        for task in tasks {
-            tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
-        }
-    });
 }
 
 /// The archive envelope writes the memo's answer to the same call as `state_call` writes it.
@@ -2747,7 +2595,7 @@ async fn storage_diff_matches_sdk_for_overlapping_items() {
                 (vec![0x7A, 0x01, 0xAA], Some(vec![1, 9])),
                 (vec![0x7A, 0x01, 0xBB], Some(vec![7, 7])),
                 (vec![0x7A, 0x02, 0x03, 0xBB], Some(vec![2, 2])),
-                (vec![0x7A, 0x02, 0x03, 0xCC], Some(vec![8, 8])),
+                (vec![0x7A, 0x02, 0x03, 0xCC], Some(vec![8; 100 << 10])),
                 (vec![0x7A, 0x02, 0x04], None),
                 (vec![0x7A, 0x05], Some(vec![4, 4])),
                 (vec![0x80, 0x01], Some(vec![5, 9])),
@@ -2769,6 +2617,7 @@ async fn storage_diff_matches_sdk_for_overlapping_items() {
             executor: tasks.spawn_handle(),
         })
         .unwrap();
+        crate::rpc::server::outlet::tests::serve(&mut served, "archive_v1_storageDiff");
         let _ = served.extensions_mut().insert(DenyUnsafe::No);
         let mut sdk = sc_rpc_spec_v2::archive::Archive::<
             shukuzo_store::Store,

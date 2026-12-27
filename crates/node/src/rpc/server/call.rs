@@ -7,7 +7,6 @@ use core::cell::{Cell, RefCell, RefMut};
 use core::hash::BuildHasherDefault;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use core::time::Duration;
 use std::collections::{HashMap, VecDeque};
 use std::hash::DefaultHasher;
 use std::sync::Arc;
@@ -22,9 +21,9 @@ use jsonrpsee::core::server::{
 use jsonrpsee::core::traits::IdProvider;
 use jsonrpsee::types::error::{self, ErrorCode};
 use jsonrpsee::types::{ErrorObject, ErrorObjectOwned, Id, Params, SubscriptionId};
-use parking_lot::Mutex;
 use sc_service::config::RpcBatchRequestConfig;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
+use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::rpc::answer::{Answer, PoolExempt, Producer, Request, Response, Serialization, Writer};
@@ -34,6 +33,7 @@ use crate::rpc::server::connection::Chunk;
 use crate::rpc::server::envelope::{self, CallKind, Envelope};
 use crate::rpc::server::input::Receipt;
 use crate::rpc::server::metrics::{self, Limit, Limiter, Metrics, Outcome};
+use crate::rpc::server::outlet::{Outlet, Text};
 use crate::rpc::server::{CachedPoint, Entry};
 use crate::rpc::subscriptions::{Feed, Notifications};
 use crate::rpc::{RpcError, concurrency};
@@ -46,354 +46,15 @@ const MIN_MAP_CAPACITY: usize = 16;
 /// What the task of a subscription holds.
 pub(crate) const SUBSCRIPTION_BYTES: usize = 8 << 10;
 
-/// What the task of a subscription holds.
+/// What the task of a subscription holds beside what it reads from its parameters.
 pub(crate) const SUBSCRIPTION_BYTES: usize = 8 << 10;
 
-/// Fixed JSON punctuation of a `jsonrpsee` `SubscriptionResponse` envelope:
-/// `{"jsonrpc":"2.0","method":"","params":{"subscription":,"result":}}`.
-const NOTIFICATION_ENVELOPE_BYTES: usize =
-    br#"{"jsonrpc":"2.0","method":"","params":{"subscription":,"result":}}"#.len();
+/// The messages that wait in a connection's channel for the SDK's subscriptions: the next one of a
+/// subscription waits in its task.
+const SDK_MESSAGES: usize = 1;
 
 /// Maximum retained slack in a notification's `Vec<u8>` buffer before `poll_message` shrinks it.
 const NOTIFICATION_SLACK_BYTES: usize = 64;
-
-/// Whether a subscription method pre-admits every notification through `NotificationGate`.
-#[derive(Clone, Copy)]
-enum Delivery {
-    Gated,
-    Ungated,
-}
-
-fn subscription_delivery(name: &str) -> Delivery {
-    if matches!(name, "state_subscribeStorage" | "eth_subscribe") {
-        Delivery::Gated
-    } else {
-        Delivery::Ungated
-    }
-}
-
-/// Exact UTF-8 wire length of `SubscriptionMessage::new(method, sub_id, &raw)`.
-pub(crate) fn notification_wire_len(
-    method: &str,
-    sub_id: &SubscriptionId<'_>,
-    result_len: usize,
-) -> usize {
-    let id_len = match sub_id {
-        SubscriptionId::Num(number) => usize::try_from(number.checked_ilog10().unwrap_or(0) + 1)
-            .expect("u64 decimal digit count fits usize"),
-        SubscriptionId::Str(text) => match crate::rpc::answer::length(text) {
-            Ok(len) => len,
-            Err(_) => text.len().saturating_add(2),
-        },
-    };
-    NOTIFICATION_ENVELOPE_BYTES
-        .saturating_add(method.len())
-        .saturating_add(id_len)
-        .saturating_add(result_len)
-}
-
-/// Initial `Vec` capacity allocated by `serde_json::to_string`.
-const SERDE_INITIAL_CAPACITY: usize = 128;
-
-/// Upper bound on heap + metadata bytes charged for one queued notification of `wire_len` bytes.
-///
-/// `serde_json::to_string` starts at `SERDE_INITIAL_CAPACITY` bytes and doubles on growth, so a
-/// queued `String` can retain up to `2 * wire_len` bytes of mapped capacity until `poll_message`
-/// dequeues and trims it.
-pub(crate) const fn notification_charge_bytes(wire_len: usize) -> usize {
-    let doubled = wire_len.saturating_mul(2);
-    let capacity = if doubled < SERDE_INITIAL_CAPACITY { SERDE_INITIAL_CAPACITY } else { doubled };
-    capacity.saturating_add(Chunk::charged_metadata())
-}
-
-struct NotificationLedger {
-    charge: Charge,
-    gated: usize,
-    closed: bool,
-    stalled: bool,
-    stalled_waker: Option<Waker>,
-}
-
-impl NotificationLedger {
-    fn exceeds_per_conn(&self, bytes: usize) -> bool {
-        let current = self.charge.bytes();
-        current > 0
-            && current.saturating_add(bytes) > crate::rpc::server::PER_CONN_NOTIFICATION_BYTES
-    }
-
-    fn reset(&mut self) {
-        self.closed = true;
-        self.gated = 0;
-        let queued = self.charge.bytes();
-        if queued > 0 {
-            self.charge.shrink(queued);
-        }
-    }
-}
-
-/// Outcome of waiting for per-connection and root notification budget room.
-pub(crate) enum AdmitOutcome<'gate> {
-    Admitted(NotificationPermit<'gate>),
-    Closed,
-    TimedOut,
-}
-
-enum Step<'gate> {
-    Admitted(NotificationPermit<'gate>),
-    Closed,
-    WaitLedger,
-    WaitRoot { own: usize },
-}
-
-/// Byte budget gate for one WebSocket connection's outbound subscription notifications, backed by
-/// the serving process's root `Budget`.
-pub(crate) struct NotificationGate {
-    root: Arc<Budget>,
-    ledger: Mutex<NotificationLedger>,
-    drained: Notify,
-}
-
-/// Reserved notification bytes held until the notification enters `MethodSink`.
-#[clippy::has_significant_drop]
-pub(crate) struct NotificationPermit<'gate> {
-    gate: &'gate NotificationGate,
-    bytes: usize,
-}
-
-impl NotificationGate {
-    pub(crate) fn new(root: Arc<Budget>) -> Self {
-        let charge = root.try_charge(0).expect("a zero-byte charge never fails");
-        Self {
-            root,
-            ledger: Mutex::new(NotificationLedger {
-                charge,
-                gated: 0,
-                closed: false,
-                stalled: false,
-                stalled_waker: None,
-            }),
-            drained: Notify::new(),
-        }
-    }
-
-    pub(crate) const fn root(&self) -> &Arc<Budget> {
-        &self.root
-    }
-
-    pub(crate) fn poll_stalled(&self, context: &Context<'_>) -> Poll<()> {
-        let mut ledger = self.ledger.lock();
-        if ledger.stalled {
-            return Poll::Ready(());
-        }
-        let replace =
-            ledger.stalled_waker.as_ref().is_none_or(|waiting| !waiting.will_wake(context.waker()));
-        if replace {
-            ledger.stalled_waker = Some(context.waker().clone());
-        }
-        Poll::Pending
-    }
-
-    /// Admits `bytes` for one queued notification on this connection, waiting up to `timeout` for
-    /// either the connection's ledger to drain or `root` to have room.
-    pub(crate) async fn admit(&self, bytes: usize, timeout: Duration) -> AdmitOutcome<'_> {
-        if let Step::Admitted(permit) = self.try_step(bytes) {
-            return AdmitOutcome::Admitted(permit);
-        }
-        let deadline = tokio::time::Instant::now() + timeout;
-        // Bound: exits once admitted, closed, or `deadline` elapses.
-        loop {
-            let notified = self.drained.notified();
-            tokio::pin!(notified);
-            let _ = notified.as_mut().enable();
-            match self.try_step(bytes) {
-                Step::Admitted(permit) => return AdmitOutcome::Admitted(permit),
-                Step::Closed => return AdmitOutcome::Closed,
-                Step::WaitLedger => {
-                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                        return AdmitOutcome::TimedOut;
-                    }
-                }
-                Step::WaitRoot { own } => {
-                    if let Some(outcome) =
-                        self.wait_root_charge(own, bytes, deadline, notified).await
-                    {
-                        return outcome;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Transfers `actual` bytes of charge from the queued notification account into an outbound
-    /// `Output` chunk, releasing any excess back to `root` and clearing residual credit when the
-    /// last gated notification drains.
-    pub(crate) fn take_or_wait(&self, actual: usize, expected: usize) -> Taken {
-        let mut ledger = self.ledger.lock();
-        let current = ledger.charge.bytes();
-        let from_queue = current.min(actual);
-        let taken = ledger.charge.split(from_queue);
-        ledger.gated = ledger.gated.saturating_sub(1);
-        let excess = if ledger.gated == 0 {
-            ledger.charge.bytes()
-        } else {
-            expected.saturating_sub(actual).min(ledger.charge.bytes())
-        };
-        if excess > 0 {
-            ledger.charge.shrink(excess);
-        }
-        drop(ledger);
-        if from_queue > 0 || excess > 0 {
-            self.drained.notify_waiters();
-        }
-        let shortfall = actual - from_queue;
-        if shortfall == 0 {
-            return Taken::Ready(taken);
-        }
-        take_from_root(&self.root, current, shortfall, Some(taken))
-    }
-
-    /// Closes the gate and returns all queued notification credit immediately to `root`.
-    pub(crate) fn close(&self) {
-        self.ledger.lock().reset();
-        self.drained.notify_waiters();
-    }
-
-    /// Closes the gate and signals the owning WebSocket connection to close as stalled.
-    pub(crate) fn fail_connection(&self) {
-        let waker = {
-            let mut ledger = self.ledger.lock();
-            ledger.reset();
-            ledger.stalled = true;
-            ledger.stalled_waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-        self.drained.notify_waiters();
-    }
-
-    fn try_step(&self, bytes: usize) -> Step<'_> {
-        let mut ledger = self.ledger.lock();
-        if ledger.closed {
-            return Step::Closed;
-        }
-        if ledger.exceeds_per_conn(bytes) {
-            return Step::WaitLedger;
-        }
-        let current = ledger.charge.bytes();
-        if ledger.charge.try_grow(bytes).is_ok() {
-            ledger.gated += 1;
-            return Step::Admitted(NotificationPermit { gate: self, bytes });
-        }
-        Step::WaitRoot { own: current }
-    }
-
-    async fn wait_root_charge(
-        &self,
-        own: usize,
-        bytes: usize,
-        deadline: tokio::time::Instant,
-        notified: Pin<&mut tokio::sync::futures::Notified<'_>>,
-    ) -> Option<AdmitOutcome<'_>> {
-        let waited = tokio::select! {
-            biased;
-            () = notified => return None,
-            waited = tokio::time::timeout_at(deadline, self.root.charge_wait_for(own, bytes)) => {
-                waited
-            }
-        };
-        let Ok(Ok(added)) = waited else { return Some(AdmitOutcome::TimedOut) };
-        let mut ledger = self.ledger.lock();
-        if ledger.closed {
-            return Some(AdmitOutcome::Closed);
-        }
-        if ledger.exceeds_per_conn(bytes) {
-            drop((ledger, added));
-            return None;
-        }
-        ledger.charge.absorb(added);
-        ledger.gated += 1;
-        Some(AdmitOutcome::Admitted(NotificationPermit { gate: self, bytes }))
-    }
-
-    fn trim(&self, bytes: usize) {
-        let mut ledger = self.ledger.lock();
-        let drop_bytes = ledger.charge.bytes().min(bytes);
-        if drop_bytes > 0 {
-            ledger.charge.shrink(drop_bytes);
-        }
-        drop(ledger);
-        if drop_bytes > 0 {
-            self.drained.notify_waiters();
-        }
-    }
-
-    fn release(&self, bytes: usize) {
-        let mut ledger = self.ledger.lock();
-        ledger.gated = ledger.gated.saturating_sub(1);
-        let drop_bytes = if ledger.gated == 0 {
-            ledger.charge.bytes()
-        } else {
-            ledger.charge.bytes().min(bytes)
-        };
-        if drop_bytes > 0 {
-            ledger.charge.shrink(drop_bytes);
-        }
-        drop(ledger);
-        if drop_bytes > 0 {
-            self.drained.notify_waiters();
-        }
-    }
-}
-
-impl NotificationPermit<'_> {
-    pub(crate) fn trim(&mut self, bytes: usize) {
-        let drop_bytes = self.bytes.min(bytes);
-        if drop_bytes > 0 {
-            self.bytes -= drop_bytes;
-            self.gate.trim(drop_bytes);
-        }
-    }
-
-    pub(crate) fn commit(mut self) {
-        self.bytes = 0;
-    }
-}
-
-impl Drop for NotificationPermit<'_> {
-    fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.gate.release(self.bytes);
-        }
-    }
-}
-
-fn take_from_root(root: &Arc<Budget>, own: usize, bytes: usize, taken: Option<Charge>) -> Taken {
-    match root.try_charge_for(own, bytes) {
-        Ok(added) => Taken::Ready(match taken {
-            Some(mut base) => {
-                base.absorb(added);
-                base
-            }
-            None => added,
-        }),
-        Err(_) => {
-            let taken = match taken {
-                Some(base) => base,
-                None => root.try_charge(0).expect("a zero-byte charge never fails"),
-            };
-            let root = Arc::clone(root);
-            let wait = Box::pin(async move {
-                let added = root.charge_wait_for(own, bytes);
-                match tokio::time::timeout(crate::sockets::KEEPALIVE_TIMEOUT, added).await {
-                    Ok(added) => added,
-                    Err(_) => Err(MemoryError::Exhausted),
-                }
-            });
-            Taken::Wait { taken, wait }
-        }
-    }
-}
 
 /// A request body, parsed point read, or finished inline answer awaiting async admission.
 pub(crate) enum Shape {
@@ -506,17 +167,10 @@ pub(crate) struct Subscriptions {
     )]
     held: RefCell<Vec<Charge>>,
     ids: Arc<dyn IdProvider>,
-    /// `--rpc-message-buffer-capacity-per-connection`.
-    capacity: usize,
     max_response: usize,
     root: Arc<Budget>,
-    /// Allocated lazily on the first subscription so idle WebSocket connections neither allocate a
-    /// gate nor touch the root budget.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the connection's one task initializes the gate through `&self`, never across an await"
-    )]
-    notifications: RefCell<Option<Arc<NotificationGate>>>,
+    /// Told where a text can never have its memory.
+    refused: Arc<Notify>,
     /// What the connection drains, made by its first subscription: a channel's first block is
     /// most of an idle connection's bytes.
     #[expect(
@@ -530,48 +184,58 @@ pub(crate) struct Subscriptions {
         reason = "the connection's one task takes and sets the waker through `&self`"
     )]
     waiting: Cell<Option<Waker>>,
-    /// The connection's task while it waits for the lazy gate to be created so it can watch stalls.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the connection's one task takes and sets the stall waker through `&self`"
-    )]
-    stalled_waiting: Cell<Option<Waker>>,
 }
 
 type ChargeFuture = Pin<Box<dyn Future<Output = Result<Charge, MemoryError>>>>;
 
 struct PendingChunk {
     raw: Vec<u8>,
-    taken: Charge,
     wait: ChargeFuture,
 }
 
-pub(crate) enum Taken {
-    Ready(Charge),
-    Wait { taken: Charge, wait: ChargeFuture },
-}
-
+/// What the subscriptions of the SDK send, and what the others do.
 struct Pipe {
     sink: MethodSink,
     receiver: mpsc::Receiver<String>,
+    outlet: Arc<Outlet>,
+    texts: mpsc::UnboundedReceiver<Text>,
+    // reason: a text follows the reply that its subscription sent through the sink before it.
+    text: Option<Text>,
 }
 
 impl Pipe {
-    fn new(capacity: usize, max_response: usize) -> Self {
-        let (sender, receiver) = mpsc::channel(capacity);
-        let max_size = u32::try_from(max_response).unwrap_or(u32::MAX);
-        Self { sink: MethodSink::new_with_limit(sender, max_size), receiver }
+    fn new(subscriptions: &Subscriptions) -> Self {
+        let (sender, receiver) = mpsc::channel(SDK_MESSAGES);
+        let max_size = u32::try_from(subscriptions.max_response).unwrap_or(u32::MAX);
+        let sink = MethodSink::new_with_limit(sender, max_size);
+        let refused = Arc::clone(&subscriptions.refused);
+        let (outlet, texts) = Outlet::new(Arc::clone(&subscriptions.root), refused);
+        Self { sink, receiver, outlet, texts, text: None }
+    }
+
+    fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<Message> {
+        if self.text.is_none()
+            && let Poll::Ready(text) = self.texts.poll_recv(context)
+        {
+            self.text = text;
+        }
+        if let Poll::Ready(Some(text)) = self.receiver.poll_recv(context) {
+            return Poll::Ready(Message::Text(text));
+        }
+        match self.text.take() {
+            Some(text) => Poll::Ready(Message::Charged(text.bytes)),
+            None => Poll::Pending,
+        }
     }
 }
 
 /// What a subscription of the connection sends.
 enum Message {
-    Text {
-        text: String,
-        delivery: Delivery,
-    },
+    Text(String),
     /// The reply that carries the id of a followed feed's subscription.
     Reply(bytes::Bytes),
+    /// A text of the outlet.
+    Charged(bytes::Bytes),
 }
 
 /// A subscription to a [`Feed`]: its reply, then the feed's notifications under its id.
@@ -619,10 +283,10 @@ impl Stream for Follow {
             self.waiting = Some(cx.waker().clone());
             return Poll::Pending;
         };
-        Poll::Ready(result.map(|result| Message::Text {
-            text: [self.opening.as_str(), result.get(), "}}"].concat(),
-            delivery: Delivery::Ungated,
-        }))
+        Poll::Ready(
+            result
+                .map(|result| Message::Text([self.opening.as_str(), result.get(), "}}"].concat())),
+        )
     }
 }
 
@@ -630,9 +294,7 @@ impl Stream for Follow {
 #[derive(Default)]
 struct Channel {
     follows: SelectAll<Follow>,
-    gated: Option<Pipe>,
-    ungated: Option<Pipe>,
-    prefer_gated: bool,
+    pipe: Option<Pipe>,
     // reason: a dequeued SDK clone must drop before the reservation that covers it.
     pending: Option<Message>,
     pending_chunk: Option<PendingChunk>,
@@ -649,7 +311,6 @@ impl Subscriptions {
     pub(crate) fn new(
         max_per_conn: u32,
         ids: Arc<dyn IdProvider>,
-        capacity: usize,
         max_response: usize,
         root: Arc<Budget>,
     ) -> Self {
@@ -659,13 +320,11 @@ impl Subscriptions {
             max_per_conn,
             held: RefCell::new(Vec::new()),
             ids,
-            capacity,
             max_response,
             root,
-            notifications: RefCell::new(None),
+            refused: Arc::default(),
             channel: RefCell::new(None),
             waiting: Cell::new(None),
-            stalled_waiting: Cell::new(None),
         }
     }
 
@@ -682,19 +341,12 @@ impl Subscriptions {
         held.truncate(max.saturating_sub(self.local.available_permits() + followed));
     }
 
-    pub(crate) fn poll_stalled(&self, context: &Context<'_>) -> Poll<()> {
-        if let Some(gate) = self.notifications.borrow().as_ref() {
-            return gate.poll_stalled(context);
-        }
-        let waiting = match self.stalled_waiting.take() {
-            Some(waiting) if waiting.will_wake(context.waker()) => waiting,
-            _ => context.waker().clone(),
-        };
-        self.stalled_waiting.set(Some(waiting));
-        Poll::Pending
+    /// Completes where a text can never have its memory.
+    pub(crate) fn refused(&self) -> Notified<'_> {
+        self.refused.notified()
     }
 
-    /// The next SDK message; an oversized or unbudgeted one is rejected before delivery.
+    /// The next message; an oversized or unbudgeted one is rejected before delivery.
     pub(crate) fn poll_message(
         &self,
         context: &mut Context<'_>,
@@ -714,9 +366,14 @@ impl Subscriptions {
                 Poll::Pending => return self.pending(context),
             },
         };
-        let (message, delivery) = match message {
-            Message::Reply(reply) => return Poll::Ready(Some(Ok(Chunk::from(reply)))),
-            Message::Text { text, delivery } => (text, delivery),
+        let message = match message {
+            Message::Text(text) => text,
+            Message::Charged(bytes) if bytes.len() > maximum => {
+                return Poll::Ready(Some(Err(MessageError::TooLarge)));
+            }
+            Message::Reply(bytes) | Message::Charged(bytes) => {
+                return Poll::Ready(Some(Ok(Chunk::from(bytes))));
+            }
         };
         if message.len() > maximum {
             return Poll::Ready(Some(Err(MessageError::TooLarge)));
@@ -724,7 +381,7 @@ impl Subscriptions {
         if message.starts_with(crate::rpc::answer::PREFIX) {
             let ReadyReply::Ready(reserved) = channel.take_ready_reply(message.as_bytes()) else {
                 // reason: the SDK enqueues its clone before completing the callback's response.
-                channel.pending = Some(Message::Text { text: message, delivery });
+                channel.pending = Some(Message::Text(message));
                 return self.pending(context);
             };
             drop(owner);
@@ -734,25 +391,23 @@ impl Subscriptions {
             return Poll::Ready(Some(encoded));
         }
         drop(owner);
-        let wire_len = message.len();
         let mut raw = message.into_bytes();
         if raw.capacity() > raw.len().saturating_add(NOTIFICATION_SLACK_BYTES) {
             raw.shrink_to_fit();
         }
         let actual = raw.capacity().saturating_add(Chunk::charged_metadata());
-        let outcome = match delivery {
-            Delivery::Gated => {
-                let expected = notification_charge_bytes(wire_len);
-                self.gate().take_or_wait(actual, expected)
-            }
-            Delivery::Ungated => take_from_root(&self.root, 0, actual, None),
-        };
-        match outcome {
-            Taken::Ready(charge) => Poll::Ready(Some(Ok(Chunk::charged(raw, charge)))),
-            Taken::Wait { taken, wait } => {
-                self.poll_pending_chunk(PendingChunk { raw, taken, wait }, context)
-            }
+        if let Ok(charge) = self.root.try_charge(actual) {
+            return Poll::Ready(Some(Ok(Chunk::charged(raw, charge))));
         }
+        let root = Arc::clone(&self.root);
+        let wait = Box::pin(async move {
+            let charge = root.charge_wait(actual);
+            match tokio::time::timeout(crate::sockets::KEEPALIVE_TIMEOUT, charge).await {
+                Ok(charge) => charge,
+                Err(_) => Err(MemoryError::Exhausted),
+            }
+        });
+        self.poll_pending_chunk(PendingChunk { raw, wait }, context)
     }
 
     /// Keeps the connection's task for what a call of the connection adds to the channel.
@@ -812,19 +467,15 @@ impl Subscriptions {
             .is_some()
     }
 
-    /// Lazily initializes and returns this connection's notification gate on first subscription.
-    fn gate(&self) -> Arc<NotificationGate> {
-        let mut slot = self.notifications.borrow_mut();
-        if let Some(gate) = slot.as_ref() {
-            return Arc::clone(gate);
+    /// What the connection's subscriptions send through; the first wakes the connection to drain it.
+    fn pipe(&self) -> RefMut<'_, Pipe> {
+        let channel = self.channel();
+        if channel.pipe.is_none()
+            && let Some(waiting) = self.waiting.take()
+        {
+            waiting.wake();
         }
-        let gate = Arc::new(NotificationGate::new(Arc::clone(&self.root)));
-        *slot = Some(Arc::clone(&gate));
-        drop(slot);
-        if let Some(waker) = self.stalled_waiting.take() {
-            waker.wake();
-        }
-        gate
+        RefMut::map(channel, |channel| channel.pipe.get_or_insert_with(|| Pipe::new(self)))
     }
 
     fn poll_pending_chunk(
@@ -833,10 +484,7 @@ impl Subscriptions {
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Chunk, MessageError>>> {
         match pending.wait.as_mut().poll(context) {
-            Poll::Ready(Ok(added)) => {
-                pending.taken.absorb(added);
-                Poll::Ready(Some(Ok(Chunk::charged(pending.raw, pending.taken))))
-            }
+            Poll::Ready(Ok(charge)) => Poll::Ready(Some(Ok(Chunk::charged(pending.raw, charge)))),
             Poll::Ready(Err(_)) => Poll::Ready(Some(Err(MessageError::BudgetExhausted))),
             Poll::Pending => {
                 if let Some(channel) = self.channel.borrow_mut().as_mut() {
@@ -847,23 +495,10 @@ impl Subscriptions {
         }
     }
 
-    /// The connection's sink for a gated or ungated subscription; the first wakes the connection
-    /// to drain it.
-    fn sink(&self, reservation: Serialization, delivery: Delivery) -> MethodSink {
-        let mut channel = self.channel();
-        let _ = channel.in_flight.insert(reservation.key(), reservation);
-        let slot = match delivery {
-            Delivery::Gated => &mut channel.gated,
-            Delivery::Ungated => &mut channel.ungated,
-        };
-        let created = slot.is_none();
-        let sink =
-            slot.get_or_insert_with(|| Pipe::new(self.capacity, self.max_response)).sink.clone();
-        drop(channel);
-        if created && let Some(waiting) = self.waiting.take() {
-            waiting.wake();
-        }
-        sink
+    /// The connection's sink for a subscription whose reply `reservation` covers.
+    fn sink(&self, reservation: Serialization) -> MethodSink {
+        let _ = self.channel().in_flight.insert(reservation.key(), reservation);
+        self.pipe().sink.clone()
     }
 
     async fn completed(
@@ -921,23 +556,10 @@ impl Channel {
         if let Poll::Ready(Some(message)) = self.follows.poll_next_unpin(context) {
             return Poll::Ready(message);
         }
-        let order = if self.prefer_gated {
-            [Delivery::Gated, Delivery::Ungated]
-        } else {
-            [Delivery::Ungated, Delivery::Gated]
-        };
-        for delivery in order {
-            let slot = match delivery {
-                Delivery::Gated => &mut self.gated,
-                Delivery::Ungated => &mut self.ungated,
-            };
-            let Some(pipe) = slot.as_mut() else { continue };
-            if let Poll::Ready(Some(message)) = pipe.receiver.poll_recv(context) {
-                self.prefer_gated = matches!(delivery, Delivery::Ungated);
-                return Poll::Ready(Message::Text { text: message, delivery });
-            }
+        match &mut self.pipe {
+            Some(pipe) => pipe.poll_next(context),
+            None => Poll::Pending,
         }
-        Poll::Pending
     }
 
     fn take_ready_reply(&mut self, key: &[u8]) -> ReadyReply {
@@ -950,15 +572,6 @@ impl Channel {
             }
         }
         ReadyReply::Ready(reserved)
-    }
-}
-
-impl Drop for Subscriptions {
-    fn drop(&mut self) {
-        if let Some(gate) = self.notifications.get_mut().take() {
-            gate.close();
-        }
-        *self.channel.get_mut() = None;
     }
 }
 
@@ -1684,11 +1297,11 @@ impl Calls {
     ) -> Result<Reply, RpcError> {
         let (callback, admission) = match method {
             Method::Sdk {
-                name,
+                name: _,
                 callback: MethodCallback::Subscription(subscribe),
                 admission: _,
             } => {
-                return self.subscribed(request, id, params, name, subscribe, input).await;
+                return self.subscribed(request, id, params, subscribe, input).await;
             }
             Method::Sdk { name: _, callback, admission } => (callback, admission),
             Method::CachedPoint { name: _, point } => {
@@ -1847,7 +1460,6 @@ impl Calls {
         request: &Request,
         id: InputId<'_>,
         params: Params<'_>,
-        name: &'static str,
         subscribe: &SubscriptionMethod<'static>,
         input: Option<&Arc<Receipt>>,
     ) -> Result<Reply, RpcError> {
@@ -1859,9 +1471,7 @@ impl Calls {
             Ok(permit) => permit,
             Err(error) => return refuse(request, &id.value, *error).await,
         };
-        let delivery = subscription_delivery(name);
-        let prepared =
-            self.prepare_subscription(request, subscriptions, &id.value, delivery, input).await;
+        let prepared = self.prepare_subscription(request, subscriptions, &id.value, input).await;
         let (reservation, extensions) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -1876,7 +1486,7 @@ impl Calls {
         subscriptions.held.borrow_mut().push(held);
         let permits = self.connection.acquire().await;
         let InputId { value, decoded } = id;
-        let sink = subscriptions.sink(reservation.clone(), delivery);
+        let sink = subscriptions.sink(reservation.clone());
         let future = {
             let _node_guard = self.node.enter();
             let state = SubscriptionState {
@@ -1903,7 +1513,6 @@ impl Calls {
         request: &Request,
         subscriptions: &Subscriptions,
         id: &Id<'_>,
-        delivery: Delivery,
         input: Option<&Arc<Receipt>>,
     ) -> Result<(Serialization, Extensions), RpcError> {
         let borrowed = crate::rpc::answer::borrowed_id(id);
@@ -1912,9 +1521,7 @@ impl Calls {
         let reservation = response.subscription_reply(&borrowed, entry).await?;
         let mut extensions = self.extensions.borrow().clone();
         let _ = extensions.insert(response);
-        if matches!(delivery, Delivery::Gated) {
-            let _ = extensions.insert(subscriptions.gate());
-        }
+        let _ = extensions.insert(Arc::clone(&subscriptions.pipe().outlet));
         if let Some(input) = input {
             let _ = extensions.insert(Arc::clone(input));
         }
@@ -2079,7 +1686,9 @@ impl<F: Future + Unpin> Future for Entered<'_, F> {
 #[cfg(test)]
 pub(crate) mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::time::Duration;
 
+    use parking_lot::Mutex;
     use shukuzo_test_utils::allocations;
     use tokio::io::AsyncReadExt as _;
     use tokio::sync::watch;
@@ -2087,20 +1696,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::rpc::answer::Rendering;
     use crate::rpc::server::connection::Output;
-
-    pub(crate) const fn notification_chunk_metadata() -> usize {
-        Chunk::charged_metadata()
-    }
-
-    pub(crate) fn try_admit(
-        gate: &NotificationGate,
-        bytes: usize,
-    ) -> Option<NotificationPermit<'_>> {
-        match gate.try_step(bytes) {
-            Step::Admitted(permit) => Some(permit),
-            Step::Closed | Step::WaitLedger | Step::WaitRoot { own: _ } => None,
-        }
-    }
+    use crate::rpc::server::outlet;
 
     pub(crate) fn point_entry<
         F: Fn(Params<'_>, &mut Vec<u8>) -> Result<(), RpcError> + Send + Sync + 'static,
@@ -2794,7 +2390,6 @@ pub(crate) mod tests {
         calls.subscriptions = Some(Subscriptions::new(
             1,
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
-            2,
             SMALL_MAXIMUM,
             Arc::clone(&root),
         ));
@@ -2919,7 +2514,6 @@ pub(crate) mod tests {
         let subscriptions = Subscriptions::new(
             2,
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
-            2,
             SMALL_MAXIMUM,
             Arc::clone(&calls.answers),
         );
@@ -2937,7 +2531,7 @@ pub(crate) mod tests {
                 .subscription_reply(&Id::Number(7), size_of::<(bytes::Bytes, Serialization)>())
                 .await
                 .unwrap();
-            sinks.push(subscriptions.sink(reservation.clone(), Delivery::Ungated));
+            sinks.push(subscriptions.sink(reservation.clone()));
             reservations.push(reservation);
             requests.push(request);
         }
@@ -2955,11 +2549,11 @@ pub(crate) mod tests {
         // reason: acceptance enqueues before the callback returns, and callbacks may finish
         // in a different order from both request arrival and the shared channel.
         sinks[1].send(expected[0].clone()).await.unwrap();
-        sinks[0].send(expected[1].clone()).await.unwrap();
         let wakes = Arc::new(AtomicUsize::new(0));
         let waker = Arc::new(Wake(Arc::clone(&wakes))).into();
         let mut context = Context::from_waker(&waker);
         assert!(subscriptions.poll_message(&mut context, SMALL_MAXIMUM).is_pending());
+        sinks[0].send(expected[1].clone()).await.unwrap();
         let large = subscriptions
             .completed(&requests[0], &reservations[0], large, SMALL_MAXIMUM)
             .await
@@ -2995,7 +2589,6 @@ pub(crate) mod tests {
         let subscriptions = Subscriptions::new(
             1,
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
-            1,
             SMALL_MAXIMUM,
             Arc::clone(&calls.answers),
         );
@@ -3008,7 +2601,7 @@ pub(crate) mod tests {
             .subscription_reply(&Id::Number(7), size_of::<(bytes::Bytes, Serialization)>())
             .await
             .unwrap();
-        let _sink = subscriptions.sink(reservation.clone(), Delivery::Ungated);
+        let _sink = subscriptions.sink(reservation.clone());
         let oversized = MethodResponse::subscription_response(
             Id::Number(7),
             ResponsePayload::<()>::error(ErrorObjectOwned::owned(
@@ -3033,7 +2626,7 @@ pub(crate) mod tests {
         let calls = calls(jsonrpsee::RpcModule::new(()), Vec::new(), SMALL_MAXIMUM);
         let ids = Arc::new(sc_rpc_server::RandomStringIdProvider::new(16));
         let root = &Arc::new(Budget::try_new(1 << 20).unwrap());
-        let subscriptions = Subscriptions::new(1, ids, 2, SMALL_MAXIMUM, Arc::clone(root));
+        let subscriptions = Subscriptions::new(1, ids, SMALL_MAXIMUM, Arc::clone(root));
         for room in [true, false] {
             let request =
                 Request::admitted(SMALL_MAXIMUM, 0, calls.connection.clone(), root).await.unwrap();
@@ -3041,7 +2634,7 @@ pub(crate) mod tests {
             let entry = size_of::<(bytes::Bytes, Serialization)>();
             let response = request.response(&id).unwrap();
             let reservation = response.subscription_reply(&id, entry).await.unwrap();
-            let sink = subscriptions.sink(reservation.clone(), Delivery::Ungated);
+            let sink = subscriptions.sink(reservation.clone());
             let error = ErrorObjectOwned::owned(1, "x".repeat(500), None::<()>);
             let payload = ResponsePayload::<()>::error(error);
             let answer = MethodResponse::subscription_response(id, payload, usize::MAX);
@@ -3799,41 +3392,20 @@ pub(crate) mod tests {
         assert!(!limiter.admits(), "exactly two rate credits were charged across miss + hit");
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn ungated_notification_does_not_steal_gated_credit() {
-        let (tx_u, rx_u) = tokio::sync::oneshot::channel();
-        let (tx_g, rx_g) = tokio::sync::oneshot::channel();
-        let (tx_u, tx_g) = (Arc::new(Mutex::new(Some(tx_u))), Arc::new(Mutex::new(Some(tx_g))));
+    #[tokio::test]
+    async fn an_error_follows_the_reply_and_the_texts_of_its_subscription() {
         let mut module = jsonrpsee::RpcModule::new(());
         let _ = module
-            .register_subscription(
-                "author_submitAndWatchExtrinsic",
-                "author_extrinsicUpdate",
-                "author_unwatchExtrinsic",
-                move |_, pending, _, ext| {
-                    let tx_u = Arc::clone(&tx_u);
-                    async move {
-                        assert!(ext.get::<Arc<NotificationGate>>().is_none());
-                        let sink = pending.accept().await.unwrap();
-                        tx_u.lock().take().unwrap().send(sink).ok().unwrap();
-                    }
-                },
-            )
-            .unwrap();
-        let _ = module
-            .register_subscription(
-                "eth_subscribe",
-                "eth_subscription",
-                "eth_unsubscribe",
-                move |_, pending, _, ext| {
-                    let tx_g = Arc::clone(&tx_g);
-                    async move {
-                        let gate = ext.get::<Arc<NotificationGate>>().cloned().unwrap();
-                        let sink = pending.accept().await.unwrap();
-                        tx_g.lock().take().unwrap().send((sink, gate)).ok().unwrap();
-                    }
-                },
-            )
+            .register_subscription("sub", "item", "unsub", async |_, pending, _, ext| {
+                let sink = pending.accept().await.unwrap();
+                let raw = serde_json::value::to_raw_value(&"x".repeat(8192)).unwrap();
+                let outlet = outlet::of(&ext);
+                assert!(crate::rpc::subscriptions::send(&sink, &raw, &outlet).await);
+                outlet.drained().await;
+                jsonrpsee::SubscriptionCloseResponse::NotifErr(
+                    jsonrpsee::SubscriptionMessage::from("late"),
+                )
+            })
             .unwrap();
         let root = Arc::new(Budget::try_new(4 << 20).unwrap());
         let mut calls = calls(module, Vec::new(), LARGE_MAXIMUM);
@@ -3841,78 +3413,25 @@ pub(crate) mod tests {
         calls.subscriptions = Some(Subscriptions::new(
             4,
             Arc::new(jsonrpsee::server::RandomIntegerIdProvider),
-            8,
             LARGE_MAXIMUM,
             Arc::clone(&root),
         ));
-        let reply_u = calls
-            .answer(
-                Shape::Single,
-                br#"{"jsonrpc":"2.0","id":1,"method":"author_submitAndWatchExtrinsic","params":[]}"#,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let reply_g = calls
-            .answer(
-                Shape::Single,
-                br#"{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":[]}"#,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let (sink_u, (sink_g, gate)) = (rx_u.await.unwrap(), rx_g.await.unwrap());
-        let subs = calls.subscriptions.as_ref().unwrap();
-        let poll_next =
-            || match subs.poll_message(&mut Context::from_waker(Waker::noop()), LARGE_MAXIMUM) {
-                Poll::Ready(Some(Ok(chunk))) => chunk,
-                other => panic!("expected ready chunk, got {:?}", other.is_ready()),
-            };
-        drop((poll_next(), poll_next(), reply_u, reply_g));
-
-        // Queue both so the ungated message dequeues ahead of the large gated notification.
-        let raw = serde_json::value::to_raw_value(&"x".repeat(8192)).unwrap();
-        let expected = notification_charge_bytes(notification_wire_len(
-            sink_g.method_name(),
-            &sink_g.subscription_id(),
-            raw.get().len(),
-        ));
-        let permit = try_admit(&gate, expected).unwrap();
-        sink_g
-            .send(
-                jsonrpsee::core::server::SubscriptionMessage::new(
-                    sink_g.method_name(),
-                    sink_g.subscription_id(),
-                    &raw,
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        permit.commit();
-        sink_u
-            .send(
-                jsonrpsee::core::server::SubscriptionMessage::new(
-                    sink_u.method_name(),
-                    sink_u.subscription_id(),
-                    &"ready",
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let first = poll_next();
-        assert!(core::str::from_utf8(first.as_slice()).unwrap().contains("author_extrinsicUpdate"));
-        assert_eq!(gate.ledger.lock().gated, 1);
-        assert_eq!(gate.ledger.lock().charge.bytes(), expected);
-        let second = poll_next();
-        assert!(core::str::from_utf8(second.as_slice()).unwrap().contains("eth_subscription"));
-        assert_eq!(gate.ledger.lock().gated, 0);
-        assert_eq!(gate.ledger.lock().charge.bytes(), 0);
-        drop((first, second, sink_u, sink_g, gate, calls));
+        let body = br#"{"jsonrpc":"2.0","id":1,"method":"sub","params":[]}"#;
+        assert!(calls.answer(Shape::Single, body, None, None).await.unwrap().is_success());
+        let subscriptions = calls.subscriptions.as_ref().unwrap();
+        for part in [r#""id":1"#, r#""result":"xx"#, r#""error":""#] {
+            let sent =
+                core::future::poll_fn(|context| subscriptions.poll_message(context, LARGE_MAXIMUM));
+            let message = shukuzo_test_utils::wait::completed("the next message", sent)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(core::str::from_utf8(message.as_slice()).unwrap().contains(part), "{part}");
+            let (held, bytes) = (root.remaining(), message.as_slice().len());
+            drop(message);
+            assert!(root.remaining() >= held + bytes, "{part} was charged");
+        }
+        drop(calls);
         assert_eq!(root.remaining(), root.limit());
     }
 
@@ -4011,186 +3530,6 @@ pub(crate) mod tests {
         assert_eq!(metric_values("substrate_rpc_calls_started", None), [2.0]);
         assert_eq!(metric_values("substrate_rpc_calls_finished", Some("false")), [1.0]);
         assert_eq!(metric_values("substrate_rpc_calls_finished", Some("true")), [1.0]);
-        assert_eq!(root.remaining(), root.limit());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn eth_subscribe_error_close_keeps_sibling_gated_credit_intact() {
-        let (fail_tx, fail_rx) = tokio::sync::oneshot::channel::<()>();
-        let (live_tx, live_rx) = tokio::sync::oneshot::channel();
-        let fail_rx = Arc::new(Mutex::new(Some(fail_rx)));
-        let live_tx = Arc::new(Mutex::new(Some(live_tx)));
-        let mut module = jsonrpsee::RpcModule::new(());
-        let _ = module
-            .register_subscription(
-                "eth_subscribe",
-                "eth_subscription",
-                "eth_unsubscribe",
-                move |params, pending, _, ext| {
-                    let kind: String = params.one().unwrap();
-                    let fail_rx = Arc::clone(&fail_rx);
-                    let live_tx = Arc::clone(&live_tx);
-                    async move {
-                        let sink = pending.accept().await.unwrap();
-                        if kind == "fail" {
-                            let rx = fail_rx.lock().take().unwrap();
-                            let _ = rx.await;
-                            return crate::rpc::eth::subscriptions::close_with_error(
-                                &sink,
-                                &ext,
-                                RpcError::Busy,
-                                Duration::from_secs(1),
-                            )
-                            .await;
-                        }
-                        let gate = ext.get::<Arc<NotificationGate>>().cloned().unwrap();
-                        live_tx.lock().take().unwrap().send((sink, gate)).ok().unwrap();
-                        jsonrpsee::SubscriptionCloseResponse::None
-                    }
-                },
-            )
-            .unwrap();
-        let root = Arc::new(Budget::try_new(4 << 20).unwrap());
-        let mut calls = calls(module, Vec::new(), LARGE_MAXIMUM);
-        calls.answers = Arc::clone(&root);
-        calls.subscriptions = Some(Subscriptions::new(
-            4,
-            Arc::new(jsonrpsee::server::RandomIntegerIdProvider),
-            8,
-            LARGE_MAXIMUM,
-            Arc::clone(&root),
-        ));
-        let reply_fail = calls
-            .answer(
-                Shape::Single,
-                br#"{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["fail"]}"#,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let reply_live = calls
-            .answer(
-                Shape::Single,
-                br#"{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["live"]}"#,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let (sink_live, gate) = live_rx.await.unwrap();
-        let subs = calls.subscriptions.as_ref().unwrap();
-        let poll_next =
-            || match subs.poll_message(&mut Context::from_waker(Waker::noop()), LARGE_MAXIMUM) {
-                Poll::Ready(Some(Ok(chunk))) => chunk,
-                other => panic!("expected ready chunk, got {:?}", other.is_ready()),
-            };
-        drop((poll_next(), poll_next(), reply_fail, reply_live));
-
-        // 1. Trigger failing eth_subscribe -> admits and enqueues NotifErr onto the gated pipe.
-        fail_tx.send(()).unwrap();
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-
-        // 2. Sibling live eth_subscribe queues a large gated notification behind it.
-        let payload = serde_json::value::RawValue::from_string(format!(
-            r#"{{"pad":"{}"}}"#,
-            "a".repeat(32 << 10)
-        ))
-        .unwrap();
-        let wire_len = notification_wire_len(
-            sink_live.method_name(),
-            &sink_live.subscription_id(),
-            payload.get().len(),
-        );
-        let expected_live = notification_charge_bytes(wire_len);
-        let permit = try_admit(&gate, expected_live).unwrap();
-        let message = jsonrpsee::SubscriptionMessage::new(
-            sink_live.method_name(),
-            sink_live.subscription_id(),
-            &payload,
-        )
-        .unwrap();
-        sink_live.send(message).await.unwrap();
-        permit.commit();
-
-        // 3. Draining the error notification must keep the sibling's exact charge intact.
-        let err_chunk = poll_next();
-        assert!(core::str::from_utf8(err_chunk.as_slice()).unwrap().contains("\"error\""));
-        assert_eq!(gate.ledger.lock().charge.bytes(), expected_live);
-        assert_eq!(gate.ledger.lock().gated, 1);
-        drop(err_chunk);
-
-        // 4. Draining the live notification returns the ledger and root to zero.
-        let live_chunk = poll_next();
-        assert!(core::str::from_utf8(live_chunk.as_slice()).unwrap().contains("eth_subscription"));
-        assert_eq!(gate.ledger.lock().charge.bytes(), 0);
-        assert_eq!(gate.ledger.lock().gated, 0);
-        drop((live_chunk, sink_live, gate, calls));
-        assert_eq!(root.remaining(), root.limit());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn eth_subscribe_error_close_timeout_fails_connection() {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let tx = Arc::new(Mutex::new(Some(tx)));
-        let mut module = jsonrpsee::RpcModule::new(());
-        let _ = module
-            .register_subscription(
-                "eth_subscribe",
-                "eth_subscription",
-                "eth_unsubscribe",
-                move |_, pending, _, ext| {
-                    let tx = Arc::clone(&tx);
-                    async move {
-                        let sink = pending.accept().await.unwrap();
-                        tx.lock().take().unwrap().send((sink, ext)).ok().unwrap();
-                        jsonrpsee::SubscriptionCloseResponse::None
-                    }
-                },
-            )
-            .unwrap();
-        let root = Arc::new(Budget::try_new(4 << 20).unwrap());
-        let mut calls = calls(module, Vec::new(), LARGE_MAXIMUM);
-        calls.answers = Arc::clone(&root);
-        calls.subscriptions = Some(Subscriptions::new(
-            4,
-            Arc::new(jsonrpsee::server::RandomIntegerIdProvider),
-            8,
-            LARGE_MAXIMUM,
-            Arc::clone(&root),
-        ));
-        let reply = calls
-            .answer(
-                Shape::Single,
-                br#"{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":[]}"#,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let (sink, ext) = rx.await.unwrap();
-        let gate = ext.get::<Arc<NotificationGate>>().cloned().unwrap();
-        let subs = calls.subscriptions.as_ref().unwrap();
-        let mut cx = Context::from_waker(Waker::noop());
-        let _ = subs.poll_message(&mut cx, LARGE_MAXIMUM);
-        drop(reply);
-
-        // Fill the per-connection ledger so error-close admission times out.
-        let full = try_admit(&gate, crate::rpc::server::PER_CONN_NOTIFICATION_BYTES).unwrap();
-        full.commit();
-        assert!(subs.poll_stalled(&cx).is_pending());
-
-        let close = crate::rpc::eth::subscriptions::close_with_error(
-            &sink,
-            &ext,
-            RpcError::Busy,
-            Duration::from_millis(20),
-        )
-        .await;
-        assert!(matches!(close, jsonrpsee::SubscriptionCloseResponse::None));
-        assert!(subs.poll_stalled(&cx).is_ready());
-        drop((sink, ext, gate, calls));
         assert_eq!(root.remaining(), root.limit());
     }
 

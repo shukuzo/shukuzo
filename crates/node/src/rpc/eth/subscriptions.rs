@@ -1,5 +1,5 @@
 use core::hash::{BuildHasherDefault, Hash};
-use core::time::Duration;
+use core::ops::ControlFlow;
 use std::collections::HashMap;
 use std::collections::hash_map::{DefaultHasher, Entry};
 use std::sync::Arc;
@@ -27,9 +27,8 @@ use crate::rpc::eth::receipt::{self, BlockMeta, LogInclusion};
 use crate::rpc::eth::{EthError, block, submit};
 use crate::rpc::remote::services::{ReadyEvent, RemotePool, RemoteSystem};
 use crate::rpc::server::input::Receipt;
-use crate::rpc::server::{NotificationGate, call};
-use crate::rpc::subscriptions::{self, SendOutcome};
-use crate::rpc::{RpcError, RuntimeCalls};
+use crate::rpc::server::outlet;
+use crate::rpc::{RpcError, RuntimeCalls, subscriptions};
 
 const HEAD_CACHE_BYTES: usize = 2 << 20;
 const LOG_META_CACHE_BYTES: usize = 2 << 20;
@@ -558,39 +557,24 @@ async fn handle_subscribe(
     let _ = ext.insert(Arc::new(subscription));
     let filter = filter.map(Arc::new);
     let result = tokio::select! {
+        biased;
         () = sink.closed() => return SubscriptionCloseResponse::None,
-        result = context.serve(feed, filter.as_ref(), &ext, &sink) => result,
+        result = async {
+            let result = context.serve(feed, filter.as_ref(), &ext, &sink).await;
+            if result.is_err() {
+                // reason: the SDK sends an error, after what the subscription has sent.
+                outlet::of(&ext).drained().await;
+            }
+            result
+        } => result,
     };
     match result {
         Ok(()) => SubscriptionCloseResponse::None,
-        Err(error) => close_with_error(&sink, &ext, error, logs::TIMEOUT).await,
+        Err(error) => {
+            let text = String::from(ErrorObjectOwned::from(error).message());
+            SubscriptionCloseResponse::NotifErr(SubscriptionMessage::from(text))
+        }
     }
-}
-
-pub(crate) async fn close_with_error(
-    sink: &SubscriptionSink,
-    ext: &Extensions,
-    error: RpcError,
-    timeout: Duration,
-) -> SubscriptionCloseResponse {
-    let text = String::from(ErrorObjectOwned::from(error).message());
-    let gate = ext.get::<Arc<NotificationGate>>().map(Arc::as_ref);
-    let Ok(encoded_len) = crate::rpc::answer::length(&text) else {
-        return SubscriptionCloseResponse::None;
-    };
-    // `"error"` is one byte shorter than `"result"` in the wire envelope.
-    let wire_len =
-        call::notification_wire_len(sink.method_name(), &sink.subscription_id(), encoded_len)
-            .saturating_sub(1);
-    let bytes = call::notification_charge_bytes(wire_len);
-    let Ok(permit) = subscriptions::admit_or_close(sink, gate, bytes, timeout).await else {
-        return SubscriptionCloseResponse::None;
-    };
-    let message = SubscriptionMessage::from(text);
-    if let Some(permit) = permit {
-        permit.commit();
-    }
-    SubscriptionCloseResponse::NotifErr(message)
 }
 
 impl Subscriptions {
@@ -629,21 +613,25 @@ impl Subscriptions {
                 loop {
                     let event = updates.recv().await.map_err(|error| gap(&error))?;
                     let hashes = self.shared_pending(subscription, &event).await?;
-                    for hash in hashes.iter() {
-                        send_raw(sink, hash, ext).await?;
+                    if !send_all(sink, &hashes, ext).await {
+                        return Ok(());
                     }
                 }
             }
             Feed::Sync(mut updates) => {
                 let initial = *updates.borrow_and_update();
-                self.send_sync(ext, sink, SyncStatus::from(initial)).await?;
+                if !self.send_sync(ext, sink, SyncStatus::from(initial)).await? {
+                    return Ok(());
+                }
                 // Bound: One sync transition per pass until closure or cancellation.
                 loop {
                     updates.changed().await.map_err(|_closed| {
                         RpcError::from(EthError::Internal("subscription event stream closed"))
                     })?;
                     let major = *updates.borrow_and_update();
-                    self.send_sync(ext, sink, SyncStatus::from(major)).await?;
+                    if !self.send_sync(ext, sink, SyncStatus::from(major)).await? {
+                        return Ok(());
+                    }
                 }
             }
             Feed::Blocks { mut previous, mut updates } => {
@@ -652,7 +640,10 @@ impl Subscriptions {
                 loop {
                     let (number, hash) = updates.recv().await.map_err(|error| gap(&error))?;
                     let next = Head { number, hash };
-                    delivered = self.blocks(&previous, &next, delivered, filter, ext, sink).await?;
+                    match self.blocks(&previous, &next, delivered, filter, ext, sink).await? {
+                        ControlFlow::Continue(next_floor) => delivered = next_floor,
+                        ControlFlow::Break(()) => return Ok(()),
+                    }
                     previous = next;
                 }
             }
@@ -667,7 +658,7 @@ impl Subscriptions {
         filter: Option<&Arc<Filter>>,
         ext: &Extensions,
         sink: &SubscriptionSink,
-    ) -> Result<Option<u32>, RpcError> {
+    ) -> Result<ControlFlow<(), Option<u32>>, RpcError> {
         let subscription =
             ext.get::<Arc<Subscription>>().expect("acceptance installs the subscription admission");
         let rows = match filter {
@@ -693,9 +684,11 @@ impl Subscriptions {
                 if !response.fits(raw.get().len()) {
                     return Err(RpcError::Exceeded { maximum: response.maximum() });
                 }
-                send_raw(sink, &raw, ext).await?;
+                if !send_raw(sink, &raw, ext).await {
+                    return Ok(ControlFlow::Break(()));
+                }
             }
-            return Ok(next_floor);
+            return Ok(ControlFlow::Continue(next_floor));
         };
         let (first, last) = self.log_bounds(ext, log_filter).await?;
         for (presence, heads) in
@@ -726,10 +719,10 @@ impl Subscriptions {
             }
         }
         rows.check(ext)?;
-        for row in &rows.rows {
-            send_raw(sink, row, ext).await?;
+        if !send_all(sink, &rows.rows, ext).await {
+            return Ok(ControlFlow::Break(()));
         }
-        Ok(next_floor)
+        Ok(ControlFlow::Continue(next_floor))
     }
 
     async fn shared_route(
@@ -892,9 +885,9 @@ impl Subscriptions {
         ext: &Extensions,
         sink: &SubscriptionSink,
         status: SyncStatus,
-    ) -> Result<(), RpcError> {
+    ) -> Result<bool, RpcError> {
         match status {
-            SyncStatus::Synced => send_raw(sink, &self.shared.synced_json, ext).await,
+            SyncStatus::Synced => Ok(send_raw(sink, &self.shared.synced_json, ext).await),
             SyncStatus::Syncing => {
                 let subscription = ext
                     .get::<Arc<Subscription>>()
@@ -902,7 +895,7 @@ impl Subscriptions {
 
                 let best = self.calls.client.info().best_hash;
                 let progress = self.shared_sync_progress(subscription, &best).await?;
-                send_raw(sink, &progress, ext).await
+                Ok(send_raw(sink, &progress, ext).await)
             }
         }
     }
@@ -990,21 +983,23 @@ fn gap(error: &broadcast::error::RecvError) -> RpcError {
     RpcError::from(EthError::Internal(message))
 }
 
-async fn send_raw(
+/// Sends `raw` to `sink`; false where the subscriber is gone.
+async fn send_raw(sink: &SubscriptionSink, raw: &RawValue, ext: &Extensions) -> bool {
+    subscriptions::send(sink, raw, &outlet::of(ext)).await
+}
+
+/// Sends each item in `items` to `sink`; false once the subscriber is gone.
+async fn send_all<Raw: AsRef<RawValue>>(
     sink: &SubscriptionSink,
-    raw: &RawValue,
+    items: &[Raw],
     ext: &Extensions,
-) -> Result<(), RpcError> {
-    let gate = ext.get::<Arc<NotificationGate>>().map(Arc::as_ref);
-    match subscriptions::send_gated(sink, raw, gate, logs::TIMEOUT).await {
-        SendOutcome::Sent => Ok(()),
-        SendOutcome::Closed => {
-            Err(RpcError::from(EthError::Internal("Ethereum subscription closed")))
+) -> bool {
+    for raw in items {
+        if !send_raw(sink, raw.as_ref(), ext).await {
+            return false;
         }
-        SendOutcome::TimedOut => Err(RpcError::from(EthError::Internal(
-            "Ethereum subscription notification budget exhausted",
-        ))),
     }
+    true
 }
 
 #[cfg(test)]

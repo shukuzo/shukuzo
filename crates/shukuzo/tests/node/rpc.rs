@@ -862,6 +862,18 @@ async fn status_metrics_preserve_sdk_descriptors_and_global_registrations() {
 /// state pruning leaves it out. Both payment queries and the Subtensor queries
 /// are served. Unsafe methods follow sc-cli's
 /// `--rpc-methods`, the replaced `state_queryStorage` refusing as the SDK's refuses unless
+async fn probe_method(node: &Node, method: &str, subscription: bool) -> Value {
+    if subscription {
+        return node.call(method, json!([])).await;
+    }
+    let query = json!({"jsonrpc":"2.0","id":1,"method":method,"params":[]}).to_string();
+    let (answer, _) = node
+        .wait("an in-memory method answers", node.rpc.handlers().rpc_query(&query))
+        .await
+        .unwrap();
+    serde_json::from_str(&answer).unwrap()
+}
+
 /// `--enable-query-storage-rpc` opens it, and the
 /// replaced `state_queryStorageAt` answering as the SDK's safe method answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -944,18 +956,15 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
             let (listed, _) = node.rpc.handlers().rpc_query(&request.to_string()).await.unwrap();
             let listed: Value = serde_json::from_str(&listed).unwrap();
             assert_eq!(listed["result"]["methods"].as_array().unwrap().len(), served.len());
+            let handles = node.rpc.handlers().handle();
             for method in &served {
                 assert!(listed["result"]["methods"].as_array().unwrap().contains(&json!(method)));
-                let query = json!({"jsonrpc":"2.0","id":1,"method":method,"params":[]}).to_string();
-                let (answer, _) = node
-                    .wait("an in-memory method answers", node.rpc.handlers().rpc_query(&query))
-                    .await
-                    .unwrap();
-                assert_ne!(
-                    serde_json::from_str::<Value>(&answer).unwrap()["error"]["code"],
-                    -32601,
-                    "{method}"
+                let subscription = matches!(
+                    handles.method(method),
+                    Some(jsonrpsee::core::server::MethodCallback::Subscription(_))
                 );
+                let answer = probe_method(&node, method, subscription).await;
+                assert_ne!(answer["error"]["code"], -32601, "{method}");
             }
         }
         assert!(served.contains("payment_queryInfo"));
@@ -1471,9 +1480,19 @@ async fn closed_connections_stop_state_queries() {
     node.shutdown().await;
 }
 
-/// The events of the storage diff subscription `request` makes on `module`, through its done or
+enum DiffClient<'target> {
+    Sdk(&'target RpcModule<()>),
+    Ws(&'target jsonrpsee::core::client::Client),
+}
+
+enum DiffStream {
+    Sdk(tokio::sync::mpsc::Receiver<String>),
+    Ws(jsonrpsee::core::client::Subscription<Value>),
+}
+
+/// The events of the storage diff subscription `params` makes on `client`, through its done or
 /// error event, each notification's result alone, as its subscription id is the server's choice.
-async fn diff_events(node: &Node, module: &RpcModule<()>, request: &str) -> Vec<Value> {
+async fn diff_events(node: &Node, client: DiffClient<'_>, params: &Value) -> Vec<Value> {
     let last = core::cell::RefCell::new(Value::Null);
     let result = wait::value(
         "the storage diff subscription's done or error event",
@@ -1481,20 +1500,51 @@ async fn diff_events(node: &Node, module: &RpcModule<()>, request: &str) -> Vec<
         || format!("last event: {}", last.borrow()),
         node.ended.clone(),
         tokio::time::timeout(wait::ANSWER, async {
-            let (response, mut notifications) =
-                module.raw_json_request(request, 1024).await.unwrap();
-            // reason: an in-memory subscription's id is a number, a served one's a string.
-            let id = &serde_json::from_str::<Value>(&response).unwrap()["result"];
-            assert!(id.is_u64() || id.is_string(), "{response}");
+            let mut stream = match client {
+                DiffClient::Sdk(module) => {
+                    let request = json!(
+                        {"jsonrpc":"2.0","id":1,"method":"archive_v1_storageDiff","params":params}
+                    )
+                    .to_string();
+                    let (response, notifications) =
+                        module.raw_json_request(&request, 1024).await.unwrap();
+                    let id = &serde_json::from_str::<Value>(&response).unwrap()["result"];
+                    assert!(id.is_u64() || id.is_string(), "{response}");
+                    DiffStream::Sdk(notifications)
+                }
+                DiffClient::Ws(ws) => {
+                    let mut args = jsonrpsee::core::params::ArrayParams::new();
+                    for item in params.as_array().unwrap() {
+                        args.insert(item).unwrap();
+                    }
+                    DiffStream::Ws(
+                        ws.subscribe(
+                            "archive_v1_storageDiff",
+                            args,
+                            "archive_v1_storageDiff_stopStorageDiff",
+                        )
+                        .await
+                        .unwrap(),
+                    )
+                }
+            };
             let mut events = Vec::new();
+            // Bound: reads until the subscription emits its done or error event.
             loop {
-                let notification = notifications
-                    .recv()
-                    .await
-                    .expect("storage diff subscription ended before its done or error event");
-                let event =
-                    serde_json::from_str::<Value>(&notification).unwrap()["params"]["result"]
-                        .clone();
+                let event = match &mut stream {
+                    DiffStream::Sdk(notifications) => {
+                        let notification = notifications.recv().await.expect(
+                            "storage diff subscription ended before its done or error event",
+                        );
+                        serde_json::from_str::<Value>(&notification).unwrap()["params"]["result"]
+                            .clone()
+                    }
+                    DiffStream::Ws(notifications) => notifications
+                        .next()
+                        .await
+                        .expect("storage diff subscription ended before its done or error event")
+                        .unwrap(),
+                };
                 let done =
                     matches!(event["event"].as_str(), Some("storageDiffDone" | "storageDiffError"));
                 let _ = last.replace(event.clone());
@@ -1528,6 +1578,7 @@ async fn storage_diff_answers_as_the_sdk() {
     let flags = ["--sync=full", "--state-pruning=archive-canonical"];
     let node = start(directory.path(), &genesis_document(), &flags, None);
     let sdk = node.sdk(&flags, DenyUnsafe::No);
+    let ws = websocket(&node).await;
     let child = ChildInfo::new_default(b"c");
     let mut state = genesis_state();
     let genesis = generated::genesis();
@@ -1548,9 +1599,9 @@ async fn storage_diff_answers_as_the_sdk() {
     let b2 = node.import(&b1, &mut state, second, NewBlockState::Best);
     let b3 =
         node.import(&b2, &mut state, writes(None, &[(b"k1", Some(b"b"))]), NewBlockState::Best);
-    let noop = json!({"jsonrpc":"2.0","id":1,"method":"archive_v1_storageDiff","params":[b3.hash(),[],b2.hash()]}).to_string();
-    let expected = diff_events(&node, &sdk, &noop).await;
-    assert_eq!(diff_events(&node, &node.rpc.handlers().handle(), &noop).await, expected);
+    let noop = json!([b3.hash(), [], b2.hash()]);
+    let expected = diff_events(&node, DiffClient::Sdk(&sdk), &noop).await;
+    assert_eq!(diff_events(&node, DiffClient::Ws(&ws), &noop).await, expected);
     let fork = node.import(
         &b1,
         &mut at_b1.clone(),
@@ -1646,16 +1697,18 @@ async fn storage_diff_answers_as_the_sdk() {
             node.client.finalize_block(b5.hash(), None, true).unwrap();
         }
         for params in cases(fork_pruned) {
-            let request = json!({"jsonrpc": "2.0", "id": 1, "method": "archive_v1_storageDiff", "params": params})
-                .to_string();
-            let served = diff_events(&node, &node.rpc.handlers().handle(), &request).await;
-            assert_eq!(served, diff_events(&node, &sdk, &request).await, "{params}");
+            let served = diff_events(&node, DiffClient::Ws(&ws), &params).await;
+            assert_eq!(
+                served,
+                diff_events(&node, DiffClient::Sdk(&sdk), &params).await,
+                "{params}"
+            );
             if params == json!([b2.hash(), [], null]) {
                 assert_eq!(served.len(), 5, "{served:?}");
             }
         }
     }
-    drop(sdk);
+    drop((ws, sdk));
     node.shutdown().await;
 }
 

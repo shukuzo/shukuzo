@@ -746,7 +746,7 @@ async fn pending_transaction_subscribers_share_one_filter_execution() {
     ];
     let best = read::import(&node, runtime::checking(&exports(6, 2, &[]), &calls)).hash();
     node.maintain_best(best).await;
-    let module = crate::rpc::eth::subscriptions::module(
+    let mut module = crate::rpc::eth::subscriptions::module(
         node.calls(),
         Arc::clone(&simulation.pool),
         Arc::clone(&node.remote.system),
@@ -757,6 +757,7 @@ async fn pending_transaction_subscribers_share_one_filter_execution() {
         crate::rpc::tests::clock,
     )
     .unwrap();
+    crate::rpc::server::outlet::tests::serve(&mut module, "eth_subscribe");
     let mut subscribers = Vec::new();
     for _ in 0..128 {
         subscribers

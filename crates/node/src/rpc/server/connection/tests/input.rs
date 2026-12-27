@@ -220,7 +220,6 @@ async fn subscription_id_credit(escaping: Escaping) {
         Some(Subscriptions::new(
             1,
             Arc::clone(&connection.shared.ids),
-            1,
             connection.endpoint.max_response,
             Arc::clone(&connection.shared.budget.root),
         )),

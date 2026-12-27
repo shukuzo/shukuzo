@@ -183,6 +183,7 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         executor: executor.clone(),
     })
     .unwrap();
+    crate::rpc::server::outlet::tests::serve(&mut replaced, "archive_v1_storageDiff");
     replaced
         .merge(
             crate::rpc::query_storage_module(QueryStorage {

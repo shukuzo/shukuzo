@@ -371,7 +371,7 @@ fn subscriptions_with(
     clock: fn() -> std::time::Instant,
 ) -> sc_service::TaskManager {
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-    let subscriptions = crate::rpc::eth::subscriptions::module(
+    let mut subscriptions = crate::rpc::eth::subscriptions::module(
         node.calls(),
         Arc::clone(&node.remote.pool),
         Arc::clone(&node.remote.system),
@@ -382,6 +382,7 @@ fn subscriptions_with(
         clock,
     )
     .unwrap();
+    crate::rpc::server::outlet::tests::serve(&mut subscriptions, "eth_subscribe");
     node.module.merge(subscriptions).unwrap();
     tasks
 }
@@ -1183,6 +1184,7 @@ fn eth_harness() -> EthHarness {
         crate::rpc::tests::clock,
     )
     .unwrap();
+    crate::rpc::server::outlet::tests::serve(&mut rpc, "eth_subscribe");
     let _ = rpc.extensions_mut().insert(ResponseLimit::new(10 << 20, 0));
     EthHarness { client, system, serving, rpc, state, counters, genesis, writer }
 }
