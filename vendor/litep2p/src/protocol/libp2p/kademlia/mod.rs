@@ -49,7 +49,7 @@ use tokio::sync::{
 };
 
 use std::{
-    collections::{hash_map::Entry, HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -140,6 +140,9 @@ pub(crate) struct Kademlia {
     /// TX channel for sending events to `KademliaHandle`.
     event_tx: Sender<KademliaEvent>,
 
+    /// Events on their way to `event_tx`.
+    events: VecDeque<KademliaEvent>,
+
     /// RX channel for receiving commands from `KademliaHandle`.
     cmd_rx: Receiver<KademliaCommand>,
 
@@ -220,6 +223,7 @@ impl Kademlia {
             next_query_id: config.next_query_id,
             store,
             event_tx: config.event_tx,
+            events: VecDeque::new(),
             local_key,
             pending_dials: HashMap::new(),
             executor: QueryExecutor::new(),
@@ -414,18 +418,15 @@ impl Kademlia {
     ///
     /// Inform user about the potential routing table, allowing them to update it manually if
     /// the mode was set to manual.
-    async fn update_routing_table(&mut self, peers: &[KademliaPeer]) {
+    fn update_routing_table(&mut self, peers: &[KademliaPeer]) {
         let peers: Vec<_> =
             peers.iter().filter(|peer| peer.peer != self.service.local_peer_id()).collect();
 
         // inform user about the routing table update, regardless of what the routing table update
         // mode is
-        let _ = self
-            .event_tx
-            .send(KademliaEvent::RoutingTableUpdate {
-                peers: peers.iter().map(|peer| peer.peer).collect::<Vec<PeerId>>(),
-            })
-            .await;
+        self.events.push_back(KademliaEvent::RoutingTableUpdate {
+            peers: peers.iter().map(|peer| peer.peer).collect::<Vec<PeerId>>(),
+        });
 
         for info in peers {
             let addresses = info.addresses();
@@ -444,7 +445,7 @@ impl Kademlia {
     }
 
     /// Handle received message.
-    async fn on_message_received(
+    fn on_message_received(
         &mut self,
         peer: PeerId,
         query_id: Option<QueryId>,
@@ -474,7 +475,7 @@ impl Kademlia {
 
                         let message = KademliaMessage::FindNode { target, peers };
                         if let Some(peers) = self.engine.response_peers(query_id, &message) {
-                            self.update_routing_table(peers).await;
+                            self.update_routing_table(peers);
                         }
                         self.engine.register_response(query_id, peer, message);
                     }
@@ -526,7 +527,7 @@ impl Kademlia {
 
                         let message = KademliaMessage::GetRecord { key, record, peers };
                         if let Some(peers) = self.engine.response_peers(query_id, &message) {
-                            self.update_routing_table(peers).await;
+                            self.update_routing_table(peers);
                         }
                         self.engine.register_response(query_id, peer, message);
                     }
@@ -623,7 +624,7 @@ impl Kademlia {
                             providers,
                         };
                         if let Some(peers) = self.engine.response_peers(query_id, &message) {
-                            self.update_routing_table(peers).await;
+                            self.update_routing_table(peers);
                         }
                         self.engine.register_response(query_id, peer, message);
                     }
@@ -808,7 +809,7 @@ impl Kademlia {
     }
 
     /// Handle next query action.
-    async fn on_query_action(&mut self, action: QueryAction) -> Result<(), (QueryId, PeerId)> {
+    fn on_query_action(&mut self, action: QueryAction) -> Result<(), (QueryId, PeerId)> {
         match action {
             QueryAction::SendMessage { query, peer, .. } => {
                 if self
@@ -833,17 +834,11 @@ impl Kademlia {
                     "`FIND_NODE` succeeded",
                 );
 
-                let _ = self
-                    .event_tx
-                    .send(KademliaEvent::FindNodeSuccess {
-                        target,
-                        query_id: query,
-                        peers: peers
-                            .into_iter()
-                            .map(|info| (info.peer, info.addresses()))
-                            .collect(),
-                    })
-                    .await;
+                self.events.push_back(KademliaEvent::FindNodeSuccess {
+                    target,
+                    query_id: query,
+                    peers: peers.into_iter().map(|info| (info.peer, info.addresses())).collect(),
+                });
                 Ok(())
             }
             QueryAction::PutRecordToFoundNodes { record, peers } => {
@@ -917,7 +912,7 @@ impl Kademlia {
                 Ok(())
             }
             QueryAction::GetRecordQueryDone { query_id } => {
-                let _ = self.event_tx.send(KademliaEvent::GetRecordSuccess { query_id }).await;
+                self.events.push_back(KademliaEvent::GetRecordSuccess { query_id });
                 Ok(())
             }
             QueryAction::GetProvidersQueryDone {
@@ -932,27 +927,21 @@ impl Kademlia {
                     self.service.add_known_address(&provider.peer, addresses.into_iter());
                 }
 
-                let _ = self
-                    .event_tx
-                    .send(KademliaEvent::GetProvidersSuccess {
-                        query_id,
-                        provided_key,
-                        providers,
-                    })
-                    .await;
+                self.events.push_back(KademliaEvent::GetProvidersSuccess {
+                    query_id,
+                    provided_key,
+                    providers,
+                });
                 Ok(())
             }
             QueryAction::QueryFailed { query } => {
                 tracing::debug!(target: LOG_TARGET, ?query, "query failed");
 
-                let _ = self.event_tx.send(KademliaEvent::QueryFailed { query_id: query }).await;
+                self.events.push_back(KademliaEvent::QueryFailed { query_id: query });
                 Ok(())
             }
             QueryAction::GetRecordPartialResult { query_id, record } => {
-                let _ = self
-                    .event_tx
-                    .send(KademliaEvent::GetRecordPartialResult { query_id, record })
-                    .await;
+                self.events.push_back(KademliaEvent::GetRecordPartialResult { query_id, record });
                 Ok(())
             }
             QueryAction::QuerySucceeded { .. } => Ok(()),
@@ -963,16 +952,24 @@ impl Kademlia {
     pub async fn run(mut self) -> crate::Result<()> {
         tracing::debug!(target: LOG_TARGET, "starting kademlia event loop");
 
+        let event_tx = self.event_tx.clone();
         loop {
             // poll `QueryEngine` for next actions.
-            while let Some(action) = self.engine.next_action() {
-                if let Err((query, peer)) = self.on_query_action(action).await {
+            while self.events.is_empty() {
+                let Some(action) = self.engine.next_action() else { break };
+                if let Err((query, peer)) = self.on_query_action(action) {
                     self.disconnect_peer(peer, Some(query)).await;
                 }
             }
 
+            // Nothing that makes a new event is done while one waits for its reader, except for the
+            // reader's own commands, which it may be waiting to send.
             tokio::select! {
-                event = self.service.next() => match event {
+                permit = event_tx.reserve(), if !self.events.is_empty() => match permit {
+                    Ok(permit) => permit.send(self.events.pop_front().expect("not empty; qed")),
+                    Err(_) => return Err(Error::EssentialTaskClosed),
+                },
+                event = self.service.next(), if self.events.is_empty() => match event {
                     Some(TransportEvent::ConnectionEstablished { peer, endpoint }) => {
                         if let Err(error) = self.on_connection_established(peer, endpoint) {
                             tracing::debug!(
@@ -1011,7 +1008,7 @@ impl Kademlia {
                         self.on_dial_failure(peer, addresses),
                     None => return Err(Error::EssentialTaskClosed),
                 },
-                context = self.executor.next() => {
+                context = self.executor.next(), if self.events.is_empty() => {
                     let QueryContext { peer, query_id, result } = context.unwrap();
 
                     match result {
@@ -1036,7 +1033,7 @@ impl Kademlia {
                                 query_id,
                                 message,
                                 substream
-                            ).await {
+                            ) {
                                 tracing::debug!(target: LOG_TARGET,
                                     ?peer,
                                     ?error,
@@ -1170,31 +1167,19 @@ impl Kademlia {
 
                             match (self.store.get(&key), quorum) {
                                 (Some(record), Quorum::One) => {
-                                    let _ = self
-                                        .event_tx
-                                        .send(KademliaEvent::GetRecordPartialResult { query_id, record: PeerRecord {
-                                            peer: self.service.local_peer_id(),
-                                            record: record.clone(),
-                                        } })
-                                        .await;
-
-                                    let _ = self
-                                        .event_tx
-                                        .send(KademliaEvent::GetRecordSuccess {
-                                            query_id,
-                                        })
-                                        .await;
+                                    self.events.push_back(KademliaEvent::GetRecordPartialResult { query_id, record: PeerRecord {
+                                        peer: self.service.local_peer_id(),
+                                        record: record.clone(),
+                                    } });
+                                    self.events.push_back(KademliaEvent::GetRecordSuccess { query_id });
                                 }
                                 (record, _) => {
                                     let local_record = record.is_some();
                                     if let Some(record) = record {
-                                        let _ = self
-                                            .event_tx
-                                            .send(KademliaEvent::GetRecordPartialResult { query_id, record: PeerRecord {
-                                                peer: self.service.local_peer_id(),
-                                                record: record.clone(),
-                                            } })
-                                            .await;
+                                        self.events.push_back(KademliaEvent::GetRecordPartialResult { query_id, record: PeerRecord {
+                                            peer: self.service.local_peer_id(),
+                                            record: record.clone(),
+                                        } });
                                     }
 
                                     self.engine.start_get_record(
@@ -1346,7 +1331,7 @@ mod tests {
 
     #[tokio::test]
     async fn addresses_of_providers_count_as_reported() {
-        let (mut kademlia, mut context, _manager) = make_kademlia();
+        let (mut kademlia, _context, _manager) = make_kademlia();
         let peer = PeerId::random();
         let address = Multiaddr::from_str("/ip4/10.0.0.1/tcp/30333").unwrap();
         let provider = ContentProvider {
@@ -1359,15 +1344,46 @@ mod tests {
             provided_key: RecordKey::from(vec![1]),
             providers: vec![provider],
         };
-        kademlia.on_query_action(action).await.unwrap();
+        kademlia.on_query_action(action).unwrap();
 
         let Some(KademliaEvent::GetProvidersSuccess { providers, .. }) =
-            context.event_rx.recv().await
+            kademlia.events.pop_front()
         else {
             panic!("invalid event");
         };
         assert!(providers[0].addresses.is_empty());
         assert!(kademlia.service.dial(&peer).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn commands_are_taken_before_events_are_read() {
+        let (kademlia, mut context, _manager) = make_kademlia();
+        let record = Record::new(vec![1], vec![2]);
+        let key = record.key.clone();
+        let queries = 2 * context.event_rx.max_capacity();
+        tokio::spawn(kademlia.run());
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            context.cmd_tx.send(KademliaCommand::StoreRecord { record }).await.unwrap();
+            for query_id in (0..queries).map(QueryId) {
+                let (key, quorum) = (key.clone(), Quorum::One);
+                let command = KademliaCommand::GetRecord { key, quorum, query_id };
+                context.cmd_tx.send(command).await.unwrap();
+            }
+        })
+        .await
+        .expect("commands do not wait for the events");
+
+        for query in (0..queries).map(QueryId) {
+            assert!(std::matches!(
+                context.event_rx.recv().await,
+                Some(KademliaEvent::GetRecordPartialResult { query_id, .. }) if query_id == query
+            ));
+            assert!(std::matches!(
+                context.event_rx.recv().await,
+                Some(KademliaEvent::GetRecordSuccess { query_id }) if query_id == query
+            ));
+        }
     }
 
     #[tokio::test]
@@ -1387,7 +1403,7 @@ mod tests {
             );
         }
         while let Some(action) = kademlia.engine.next_action() {
-            kademlia.on_query_action(action).await.unwrap();
+            kademlia.on_query_action(action).unwrap();
         }
         assert_eq!(kademlia.pending_dials[&peer].len(), 2);
 
@@ -1529,7 +1545,7 @@ mod tests {
                     ConnectionType::NotConnected,
                 )],
             };
-            kademlia.on_query_action(action).await.unwrap();
+            kademlia.on_query_action(action).unwrap();
             assert_eq!(
                 kademlia.pending_dials.contains_key(&peer),
                 provided && reachable
@@ -1583,12 +1599,12 @@ mod tests {
                 query_id: QueryId(1),
                 record,
             };
-            assert!(kademlia.on_query_action(action).await.is_ok());
+            assert!(kademlia.on_query_action(action).is_ok());
         }
 
         let query_id = QueryId(1);
         let action = QueryAction::GetRecordQueryDone { query_id };
-        assert!(kademlia.on_query_action(action).await.is_ok());
+        assert!(kademlia.on_query_action(action).is_ok());
 
         // Check the local storage should not get updated.
         assert!(kademlia.store.get(&key).is_none());
@@ -1631,14 +1647,13 @@ mod tests {
                 query_id: QueryId(1),
                 record,
             };
-            assert!(kademlia.on_query_action(action).await.is_ok());
+            assert!(kademlia.on_query_action(action).is_ok());
         }
 
         kademlia
             .on_query_action(QueryAction::GetRecordQueryDone {
                 query_id: QueryId(1),
             })
-            .await
             .unwrap();
 
         // Check the local storage should not get updated.
@@ -1728,7 +1743,7 @@ mod tests {
     async fn stored_entries_are_not_reported() {
         use crate::mock::substream::MockSubstream;
 
-        let (mut kademlia, mut context, _manager) = make_kademlia();
+        let (mut kademlia, _context, _manager) = make_kademlia();
         let peer = PeerId::random();
         let key = RecordKey::from(vec![1, 2, 3]);
         let record = Record::new(key.clone(), vec![4]);
@@ -1745,13 +1760,12 @@ mod tests {
                 Substream::new_mock(peer, SubstreamId::from(0usize), Box::new(MockSubstream::new()));
             kademlia
                 .on_message_received(peer, None, BytesMut::from(message.as_ref()), substream)
-                .await
                 .unwrap();
         }
 
         assert_eq!(kademlia.store.get(&key), Some(&record));
         assert_eq!(kademlia.store.get_providers(&key), vec![provider]);
-        assert!(context.event_rx.try_recv().is_err());
+        assert!(kademlia.events.is_empty());
     }
 
     #[tokio::test]
@@ -1772,7 +1786,6 @@ mod tests {
         let put = KademliaMessage::put_value(Record::new(key.clone(), vec![1]));
         kademlia
             .on_message_received(peer, Some(q1), BytesMut::from(put.as_ref()), mock_substream())
-            .await
             .unwrap();
         assert!(matches!(
             kademlia.engine.next_action(),
@@ -1798,7 +1811,6 @@ mod tests {
                 BytesMut::from(add_provider.as_ref()),
                 mock_substream(),
             )
-            .await
             .unwrap();
         assert!(matches!(
             kademlia.engine.next_action(),
@@ -1812,7 +1824,6 @@ mod tests {
         assert!(matches!(kademlia.engine.next_action(), Some(QueryAction::SendMessage { .. })));
         assert!(kademlia
             .on_message_received(peer, Some(q3), BytesMut::from(&[0xffu8, 0xff][..]), mock_substream())
-            .await
             .is_err());
         assert!(matches!(
             kademlia.engine.next_action(),
@@ -1836,7 +1847,6 @@ mod tests {
                 BytesMut::from(find_node.as_slice()),
                 mock_substream(),
             )
-            .await
             .unwrap();
         assert!(matches!(
             kademlia.engine.next_action(),
