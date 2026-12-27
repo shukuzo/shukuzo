@@ -201,13 +201,6 @@ pub(crate) async fn receive(
     };
     Receiving::Started { from, to: top.number }.emit();
     let directory = directory(data);
-    let mut files = files::Files::open(
-        Arc::clone(&network.service),
-        &network.history,
-        Arc::clone(store.chain()),
-        directory.join(RECEIVED),
-    )
-    .await?;
     let mut hashes = hashes::Hashes::open(&directory)?;
     match hashes.top() {
         None => hashes.descend(&mut peers, top, from, None).await?,
@@ -226,6 +219,13 @@ pub(crate) async fn receive(
         }
         store.recovery_history(hashes.take_forced());
     }
+    let mut files = files::Files::open(
+        Arc::clone(&network.service),
+        &network.history,
+        Arc::clone(store.chain()),
+        directory.join(RECEIVED),
+    )
+    .await?;
     if complete.is_none() {
         bootstrap(store, peers, &hashes, from, network, &mut files).await?;
     }
