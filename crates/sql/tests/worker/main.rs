@@ -1053,6 +1053,8 @@ async fn clean_worker_reuse_and_retirement() {
     for sql in [
         "SELECT count(*) FROM information_schema.tables",
         "SELECT \"System.Number\"()",
+        "SELECT a.block FROM blocks a JOIN blocks b USING (block) \
+         WHERE a.block IN (0, 1, 2, 3) ORDER BY a.block DESC LIMIT 1",
         "SELECT 1 AS n",
     ] {
         let (batches, cost) = run_sql(&running.server, sql).await.unwrap();

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array as _, ArrayRef, AsArray as _, Int32Array, OffsetSizeTrait, RecordBatch, StringArray,
-    StringBuilder,
+    StringBuilder, UInt8Array,
 };
 use arrow::compute::kernels::comparison;
 use arrow::datatypes::{DataType, Field, Schema};
@@ -26,8 +26,10 @@ use bytes::Bytes;
 use datafusion::catalog::information_schema::InformationSchemaProvider;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
 use datafusion::common::metadata::{FieldMetadata, ScalarAndMetadata};
-use datafusion::common::{Constraint, DataFusionError, ScalarValue};
+use datafusion::common::{Constraint, DataFusionError, ScalarValue, hash_utils};
 use datafusion::execution::SessionState;
+use datafusion::physical_expr::expressions;
+use datafusion::physical_expr::simplifier::PhysicalExprSimplifier;
 use flatbuffers::VerifierOptions;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use prost::Message as _;
@@ -145,10 +147,14 @@ fn load_with(socket: UnixStream, mut executor: Worker) -> Result<Loaded, WorkerE
     })
 }
 
+/// Makes what `DataFusion` keeps once it is made: the statics of a hash join, the thread's buffer for
+/// the hashes of a batch and the row on which constants are evaluated. A worker that holds more
+/// than its image after a statement serves no other.
 fn warmup(state: &SessionState) -> Result<(), WorkerError> {
     let rt = runtime().map_err(|error| DataFusionError::External(Box::new(error)))?;
     rt.block_on(async {
-        let logical = state.create_logical_plan("SELECT 1 AS n").await?;
+        let sql = "SELECT a.n FROM (VALUES (1)) a(n) JOIN (VALUES (1)) b(n) ON a.n = b.n";
+        let logical = state.create_logical_plan(sql).await?;
         let physical = state.create_physical_plan(&logical).await?;
         let stream = datafusion::physical_plan::execute_stream(physical, state.task_ctx())?;
         let schema = stream.schema();
@@ -160,6 +166,9 @@ fn warmup(state: &SessionState) -> Result<(), WorkerError> {
         }
         Ok::<(), DataFusionError>(())
     })?;
+    let batch: ArrayRef = Arc::new(UInt8Array::from(vec![0; state.config().batch_size()]));
+    hash_utils::with_hashes([&batch], &hash_utils::RandomState::default(), |_| Ok(()))?;
+    let _ = PhysicalExprSimplifier::new(&Schema::empty()).simplify(expressions::lit(true))?;
     Ok(())
 }
 
