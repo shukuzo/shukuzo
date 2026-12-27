@@ -1638,8 +1638,8 @@ impl core::fmt::Debug for Database {
 mod test {
     use crate::backends::FileBackend;
     use crate::{
-        CommitError, Database, DatabaseError, Durability, ReadableTable, StorageBackend,
-        StorageError, TableDefinition, TransactionError,
+        CommitError, Database, DatabaseError, Durability, ReadableDatabase, ReadableTable,
+        ReadableTableMetadata, StorageBackend, StorageError, TableDefinition, TransactionError,
     };
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -2065,5 +2065,39 @@ mod test {
                 if err.kind() == ErrorKind::InvalidData => {}
             err => panic!("Unexpected error for empty file: {err}"),
         }
+    }
+
+    // Rows appended to a leaf whose last value is a large one share its page, and need leaves of
+    // their own once the large value is gone.
+    #[test]
+    fn retain_splits_the_branch_over_unpacked_rows() {
+        let tmpfile = crate::create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+        let table_definition: TableDefinition<u64, &[u8]> = TableDefinition::new("x");
+        let row = [1; 1000];
+
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(table_definition).unwrap();
+            for key in (0..5).chain([7]) {
+                table.insert(key, row.as_slice()).unwrap();
+            }
+            table.insert(6, vec![0; 1024 * 1024].as_slice()).unwrap();
+            table.remove(7).unwrap();
+            for key in 7..1000 {
+                table.insert(key, row.as_slice()).unwrap();
+            }
+            assert!(table.stats().unwrap().leaf_pages() < 10);
+            table.retain(|key, _| key > 2 && key != 6).unwrap();
+            assert!(table.stats().unwrap().branch_pages() > 1);
+        }
+        txn.commit().unwrap();
+        assert!(db.check_integrity().unwrap());
+
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_table(table_definition).unwrap();
+        let kept = table.iter().unwrap().map(|row| row.unwrap().0.value());
+        assert!(kept.eq((3..5).chain(7..1000)));
+        assert!((7..1000).all(|key| table.get(key).unwrap().is_some()));
     }
 }
