@@ -46,15 +46,17 @@ use futures::{
     Stream, StreamExt, TryFutureExt,
 };
 use multiaddr::{Multiaddr, Protocol};
+use rustls::{ClientConfig, RootCertStore};
 use std::net::SocketAddr;
 use tokio::net::TcpStream;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use url::Url;
 
 use std::{
     collections::HashMap,
     pin::Pin,
+    sync::{Arc, LazyLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -69,6 +71,14 @@ pub mod config;
 
 /// Logging target for the file.
 const LOG_TARGET: &str = "litep2p::websocket";
+
+/// TLS with the root certificates of the system.
+static TLS: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+
+    Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth())
+});
 
 /// Pending inbound connection.
 struct PendingInboundConnection {
@@ -230,13 +240,14 @@ impl WebSocketTransport {
 
         let (socket_address, _) = WebSocketAddress::multiaddr_to_socket_address(&address)?;
 
+        let connector = (url.scheme() == "wss").then(|| Connector::Rustls(TLS.clone()));
         let connect = async {
             let stream = socket_address.connect(source, dial_addresses, nodelay).await?;
             let (stream, _) = tokio_tungstenite::client_async_tls_with_config(
                 url,
                 stream,
                 Some(stream::config()),
-                None,
+                connector,
             )
             .await
             .map_err(NegotiationError::WebSocket)?;
