@@ -21,7 +21,9 @@ use crate::rpc::remote::backend::{RemoteStorageIter, RemoteTrie};
 use crate::rpc::remote::chain_head::Operation;
 use crate::rpc::remote::client::RemoteClient;
 use crate::rpc::server::outlet::{self, Outlet, Place, TooLong};
-use crate::rpc::{self, ArchiveStorageMethodErr, Hex, RpcError, StorageResultType, concurrency};
+use crate::rpc::{
+    self, ArchiveStorageMethodErr, Hex, RpcError, StorageResultType, concurrency, server,
+};
 
 /// The bytes of events that one step of a subscription's reads writes, unless one is longer.
 const STEP_BYTES: usize = 64 << 10;
@@ -107,7 +109,7 @@ pub(crate) fn serve<
     let outlet = outlet::of(ext);
     let served = async move {
         let bytes = 2 * params.len_bytes();
-        let Ok(held) = outlet.root().charge_async(bytes).await else {
+        let Ok(held) = outlet.root().charge_async_for(server::LASTING, bytes).await else {
             pending.reject(ErrorObjectOwned::from(RpcError::Busy)).await;
             return;
         };

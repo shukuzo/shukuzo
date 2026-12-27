@@ -33,7 +33,7 @@ use crate::rpc::server::call;
 use crate::rpc::server::outlet::{self, Outlet};
 use crate::rpc::{
     self, ArchiveBodyParams, ArchiveCallParams, ArchiveStorageMethodErr, BlockReads, Hex, RpcError,
-    RuntimeCalls, answer, concurrency, memo,
+    RuntimeCalls, answer, concurrency, memo, server,
 };
 
 /// Follow subscriptions the process serves at once.
@@ -147,9 +147,12 @@ fn register_follows(
                 let outlet = outlet::of(&extensions);
                 let events = FOLLOW_EVENTS * size_of::<FollowEvent<H256>>();
                 let held = match places.try_acquire_owned() {
-                    Ok(place) => {
-                        outlet.root().charge_async(events).await.ok().map(|charge| (place, charge))
-                    }
+                    Ok(place) => outlet
+                        .root()
+                        .charge_async_for(server::LASTING, events)
+                        .await
+                        .ok()
+                        .map(|charge| (place, charge)),
                     Err(_) => None,
                 };
                 let Some((place, charge)) = held else {
@@ -453,7 +456,7 @@ impl Operations {
         };
         let extensions = core::mem::take(answer.extensions_mut());
         let bytes = call::SUBSCRIPTION_BYTES + 2 * length;
-        let Ok(charge) = follow.outlet.root().charge_async(bytes).await else {
+        let Ok(charge) = follow.outlet.root().charge_async_for(server::LASTING, bytes).await else {
             let limited = ResponsePayload::success(event::MethodResponse::LimitReached);
             let limited = MethodResponse::response(id, limited, maximum);
             return Err(Box::new(limited.with_extensions(extensions)));

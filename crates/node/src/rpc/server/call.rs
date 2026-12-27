@@ -450,7 +450,8 @@ impl Subscriptions {
         ]
         .concat();
         let bytes = size_of::<Follow>() + size_of_val(&*notifications) + opening.capacity();
-        let held = self.root.charge_async(bytes).await.map_err(|_refused| RpcError::Busy)?;
+        let held = self.root.charge_async_for(crate::rpc::server::LASTING, bytes).await;
+        let held = held.map_err(|_refused| RpcError::Busy)?;
         let live = Some(Live { notifications, permit, held });
         Ok(Follow { feed, id, reply: None, opening, live, waiting: None })
     }
@@ -1479,7 +1480,9 @@ impl Calls {
                 return refuse(request, &id.value, ErrorObjectOwned::from(error)).await;
             }
         };
-        let Ok(held) = subscriptions.root.charge_async(SUBSCRIPTION_BYTES).await else {
+        let charge =
+            subscriptions.root.charge_async_for(crate::rpc::server::LASTING, SUBSCRIPTION_BYTES);
+        let Ok(held) = charge.await else {
             drop((permit, reservation, extensions));
             return refuse(request, &id.value, ErrorObjectOwned::from(RpcError::Busy)).await;
         };
@@ -3390,6 +3393,39 @@ pub(crate) mod tests {
         assert!(hit.is_success());
         drop(hit);
         assert!(!limiter.admits(), "exactly two rate credits were charged across miss + hit");
+    }
+
+    #[tokio::test]
+    async fn a_subscription_leaves_the_small_reserve_to_requests() {
+        let mut module = jsonrpsee::RpcModule::new(());
+        let _ = module
+            .register_subscription("sub", "item", "unsub", async |_, pending, _, _| {
+                pending.accept().await.unwrap().closed().await;
+            })
+            .unwrap();
+        let reserve = shukuzo_workers::budget::SMALL_RESERVE_BYTES;
+        let root = crate::rpc::server::root_budget(2 * reserve).unwrap();
+        let _large = root.charge(reserve).unwrap();
+        let mut calls = calls(module, Vec::new(), SMALL_MAXIMUM);
+        calls.answers = Arc::clone(&root);
+        let subscriptions = Subscriptions::new(
+            2,
+            Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
+            SMALL_MAXIMUM,
+            Arc::clone(&root),
+        );
+        let permit = subscriptions.admit().unwrap();
+        let feed = futures::stream::pending().boxed();
+        let followed = subscriptions.follow(Feed::RuntimeVersion, feed, permit).await;
+        assert!(matches!(followed, Err(RpcError::Busy)));
+        calls.subscriptions = Some(subscriptions);
+        let body = br#"{"jsonrpc":"2.0","id":1,"method":"sub"}"#;
+        let bytes = calls.answer(Shape::Single, body, None, None).await.unwrap().into_bytes();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        drop(bytes);
+        let busy = ErrorObjectOwned::from(RpcError::Busy);
+        assert_eq!(answer["error"], serde_json::to_value(busy).unwrap());
+        assert_eq!(root.remaining(), reserve);
     }
 
     #[tokio::test]

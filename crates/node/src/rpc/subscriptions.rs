@@ -286,7 +286,8 @@ const KEY_BYTES: usize = 3 * size_of::<StorageKey>() + 2 * size_of::<usize>();
 async fn charge_keys(params: &str, outlet: &Outlet) -> Result<Charge, RpcError> {
     let keys = 1 + params.bytes().filter(|byte| *byte == b',').count();
     let bytes = keys * KEY_BYTES + params.len() / 2;
-    outlet.root().charge_async(bytes).await.map_err(|_refused| RpcError::Busy)
+    let charge = outlet.root().charge_async_for(crate::rpc::server::LASTING, bytes).await;
+    charge.map_err(|_refused| RpcError::Busy)
 }
 
 /// Accepts `pending` once there is a place for its first notification, whose result takes `result`

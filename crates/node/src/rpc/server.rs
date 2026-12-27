@@ -53,6 +53,9 @@ const RESPONSE_CEILING_BYTES: usize = 1 << 30;
 /// Threshold for small requests and answers that may draw from `SMALL_RESERVE_BYTES` (covers
 /// fresh HTTP header credit, small completions, `system_health`, and `/health`).
 pub const SMALL_CREDIT_BYTES: usize = 64 << 10;
+/// What an owner whose bytes last as long as a connection counts as holding already, so that none
+/// of them come from `SMALL_RESERVE_BYTES`.
+pub(crate) const LASTING: usize = SMALL_CREDIT_BYTES;
 
 /// Small-request reserve parameters applied to the serving process's root `Budget`.
 #[must_use]
