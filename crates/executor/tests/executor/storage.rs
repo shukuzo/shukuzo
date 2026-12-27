@@ -6,7 +6,7 @@ use sp_core::storage::{StateVersion, Storage};
 use sp_core::traits::{CallContext, CodeExecutor, WrappedRuntimeCode};
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{
-    Backend as _, BasicExternalities, Ext, OverlayedChanges, TrieBackendBuilder,
+    Backend as _, BasicExternalities, Ext, OverlayedChanges, StateMachine, TrieBackendBuilder,
 };
 
 use crate::wasm::code;
@@ -206,4 +206,38 @@ fn check_host_panic<E: CodeExecutor<Error = Error>>(executor: &E) -> String {
 fn storage_reads_panicking_in_externalities_answer_as_the_sdk() {
     let sdk = check_host_panic(&crate::sdk());
     assert_eq!(check_host_panic(&crate::ours()), sdk);
+}
+
+#[test]
+fn benchmark_storage_functions_end_the_call_and_keep_its_changes() {
+    for name in ["wipe_db", "commit_db"] {
+        let wasm = crate::wasm::runtime(&[
+            r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))"#,
+            &format!(r#"(import "env" "ext_benchmarking_{name}_version_1" (func $end))"#),
+            crate::wasm::MEMORY,
+            crate::wasm::HEAP_BASE,
+            r#"(data (i32.const 0) "abcdef")
+            (func (export "run") (param i32 i32) (result i64)
+                (call $set (i64.const 0x600000000) (i64.const 0x600000000))
+                (call $end)
+                (i64.const 0))"#,
+        ]);
+        let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
+        let state = sp_state_machine::new_in_mem::<BlakeTwo256>();
+        let mut overlay = OverlayedChanges::default();
+        let error = StateMachine::new(
+            &state,
+            &mut overlay,
+            &crate::ours(),
+            "run",
+            &[],
+            &mut sp_externalities::Extensions::default(),
+            &code(&fetcher, Some(0)),
+            CallContext::Onchain,
+        )
+        .execute()
+        .expect_err("no benchmark runs");
+        assert!(error.to_string().contains(&format!("`{name}` is available only in a benchmark")));
+        assert_eq!(overlay.storage(b"abcdef"), Some(Some(b"abcdef".as_slice())));
+    }
 }
