@@ -600,6 +600,9 @@ fn main() {
         workers::check_ask_after_refused();
         workers::check_asks_across_generations();
         workers::check_load_gives_way();
+        workers::check_reload_error_releases_memory();
+        workers::check_load_in_place();
+        workers::check_close();
         workers::check_dead_asker();
     }
     let (pool, supervisor) = pool::channel(&BUDGET, 1).unwrap();

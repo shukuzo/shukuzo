@@ -221,22 +221,20 @@ impl Reservation {
         })
     }
 
-    async fn wait_up(&self, needed: usize) -> usize {
-        if charge(needed).is_none_or(|cost| cost > self.memory.budget) {
-            return 0;
+    /// Grows a loading zygote's part to `needed`, or returns `0` if the pool refuses it.
+    async fn grow(&self, asks: &mpsc::Sender<LoadAsk>, needed: usize) -> io::Result<usize> {
+        let cost = charge(needed).ok_or(ErrorKind::InvalidData)?;
+        let bytes = cost.checked_sub(self.held()).ok_or(ErrorKind::InvalidData)?;
+        if cost > self.memory.budget {
+            return Ok(0);
         }
-        // Bound: wait until releases free enough pool for the declaration and no serving ask waits.
-        loop {
-            let notified = self.memory.freed.notified();
-            tokio::pin!(notified);
-            let _ = notified.as_mut().enable();
-            if self.memory.serving_waiters() == 0
-                && let Ok(granted) = self.try_up(0, 0, needed, needed)
-            {
-                return granted;
+        Ok(match LoadAsk::granted(asks, bytes).await {
+            Some(guard) => {
+                self.absorb(guard);
+                needed
             }
-            notified.await;
-        }
+            None => 0,
+        })
     }
 
     fn down(&self, extra_held: usize, base: usize, target: usize) -> io::Result<usize> {
@@ -402,12 +400,6 @@ impl ServingPool {
     #[must_use]
     pub fn query_bytes(&self) -> usize {
         self.memory.query
-    }
-
-    /// Stack limit passed to the serving child (`RLIMIT_STACK`).
-    #[must_use]
-    pub fn stack_bytes(&self) -> usize {
-        self.memory.stack
     }
 
     /// Reserves the serving child's initial floor, preempting active SQL workers if needed.
@@ -593,6 +585,7 @@ pub struct Supervisor<K> {
     memory: Arc<Memory>,
     binary: Option<PathBuf>,
     preempt: mpsc::Receiver<PreemptRequest>,
+    load_asks: (mpsc::Sender<LoadAsk>, mpsc::Receiver<LoadAsk>),
     stop: Option<watch::Receiver<bool>>,
 }
 
@@ -628,6 +621,21 @@ struct PreemptRequest {
     needed: usize,
     deficit: usize,
     reply: oneshot::Sender<PreemptOutcome>,
+}
+
+/// Bytes the next generation asks for, which it gets once nobody else waits for any.
+struct LoadAsk {
+    bytes: usize,
+    grant: oneshot::Sender<Reservation>,
+}
+
+impl LoadAsk {
+    /// Waits for `bytes`, or returns `None` if they are refused.
+    async fn granted(asks: &mpsc::Sender<Self>, bytes: usize) -> Option<Reservation> {
+        let (grant, granted) = oneshot::channel();
+        asks.send(Self { bytes, grant }).await.ok()?;
+        granted.await.ok()
+    }
 }
 
 struct Memory {
@@ -756,23 +764,8 @@ impl Memory {
         }
     }
 
-    async fn reserve(self: &Arc<Self>, bytes: usize) -> Reservation {
-        // Bound: loops until sufficient pool bytes return and no serving ask waits.
-        loop {
-            let notified = self.freed.notified();
-            tokio::pin!(notified);
-            let _ = notified.as_mut().enable();
-            if self.serving_waiters() == 0
-                && let Reserve::Taken(guard) = self.try_reserve(bytes)
-            {
-                return guard;
-            }
-            notified.await;
-        }
-    }
-
-    /// Reserves what a zygote starts with.
-    async fn reserve_zygote(self: &Arc<Self>) -> io::Result<Reservation> {
+    /// What a zygote starts with.
+    fn zygote_cost(&self) -> io::Result<usize> {
         let Some((slot_floor, _)) = slot_and_minimum(self.query, self.stack, self.call, 0) else {
             return Err(Error::other("slot budget overflow"));
         };
@@ -783,10 +776,10 @@ impl Memory {
                 self.budget
             )));
         }
-        let Some(initial) = charge(self.query) else {
+        let Some(cost) = charge(self.query) else {
             return Err(Error::other("zygote memory charge overflow"));
         };
-        Ok(self.reserve(initial).await)
+        Ok(cost)
     }
 
     fn release(&self, bytes: usize) {
@@ -846,6 +839,7 @@ pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Superviso
         memory: Arc::clone(&memory),
         binary: None,
         preempt: preempt_rx,
+        load_asks: mpsc::channel(1),
         stop: None,
     };
     Ok((Pool { requests, key, memory }, supervisor))
@@ -942,7 +936,7 @@ struct Parent {
     warm_cost: usize,
     admit_cost: usize,
     warm_cap: usize,
-    hold: Reservation,
+    hold: Arc<Reservation>,
 }
 
 const _: () = assert!(size_of::<Parent>() <= 512, "a generation moves when it retires");
@@ -1087,6 +1081,7 @@ async fn closed_sender(pending: &mut Option<oneshot::Sender<Call>>) {
 async fn handle_zygote_message(
     pipe: &mut net::UnixStream,
     hold: &Reservation,
+    asks: &mpsc::Sender<LoadAsk>,
     message: &[u8; shukuzo_allocator::MESSAGE_BYTES],
 ) -> io::Result<usize> {
     let shukuzo_allocator::GrantMessage { op, first, second: _ } =
@@ -1095,7 +1090,7 @@ async fn handle_zygote_message(
         shukuzo_allocator::OP_UP => {
             let mut probe = [0_u8; 1];
             tokio::select! {
-                granted = hold.wait_up(first) => Ok(granted),
+                granted = hold.grow(asks, first) => granted,
                 read = pipe.read(&mut probe) => {
                     let count = read?;
                     if count == 0 {
@@ -1115,6 +1110,7 @@ async fn handshake(
     pipe: &mut net::UnixStream,
     grants: &mut net::UnixStream,
     hold: &Reservation,
+    asks: &mpsc::Sender<LoadAsk>,
 ) -> io::Result<usize> {
     let mut ready = [0_u8; size_of::<u64>()];
     let mut ready_len = 0;
@@ -1146,7 +1142,7 @@ async fn handshake(
                 grant_len += count;
                 if grant_len == shukuzo_allocator::MESSAGE_BYTES {
                     grant_len = 0;
-                    let answer = handle_zygote_message(pipe, hold, &grant_buf).await?;
+                    let answer = handle_zygote_message(pipe, hold, asks, &grant_buf).await?;
                     write_reply(grants, answer).await?;
                 }
             }
@@ -1158,6 +1154,7 @@ async fn handshake(
 async fn reconcile_image(
     image: usize,
     hold: &Reservation,
+    asks: &mpsc::Sender<LoadAsk>,
     pre_fork: usize,
     max_workers: usize,
 ) -> io::Result<(usize, usize, usize)> {
@@ -1177,12 +1174,10 @@ async fn reconcile_image(
     let Some(image_cost) = charge(image) else {
         return Err(Error::other("image charge overflow"));
     };
-    let held = hold.held();
-    if image_cost <= held {
-        hold.release(held - image_cost);
-    } else {
-        hold.absorb(memory.reserve(image_cost - held).await);
+    if image_cost > hold.held() && hold.grow(asks, image).await? == 0 {
+        return Err(Error::other("its image does not fit the query memory"));
     }
+    hold.release(hold.held() - image_cost);
     let admit_cost = slot_cost.checked_sub(image_cost).ok_or(ErrorKind::InvalidData)?;
     let extra = memory.budget.saturating_sub(minimum) / image_cost.max(1);
     let warm_cap = extra.saturating_add(1).min(pre_fork).min(max_workers);
@@ -1235,16 +1230,21 @@ fn spawn_zygote(
 }
 
 impl Parent {
-    /// Starts a zygote in the memory of `hold`, which returns once the process has exited if the
-    /// start fails or `stop` ends it.
+    /// Starts a zygote in the memory of `hold`, returning `None` when `stop` ends it. Returns only
+    /// once the process has exited if it fails or stops.
     async fn start(
         max_workers: usize,
         pre_fork: usize,
         declaration: UnixStream,
-        hold: Reservation,
+        hold: Arc<Reservation>,
+        asks: &mpsc::Sender<LoadAsk>,
         binary: Option<&Path>,
-        stop: oneshot::Receiver<()>,
-    ) -> io::Result<Self> {
+        mut stop: oneshot::Receiver<()>,
+    ) -> io::Result<Option<Self>> {
+        if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            hold.release(hold.held());
+            return Ok(None);
+        }
         let (socket, inherited) = UnixStream::pair()?;
         socket.set_nonblocking(true)?;
         let mut pipe = net::UnixStream::from_std(socket)?;
@@ -1255,30 +1255,37 @@ impl Parent {
         let count = u32::try_from(max_workers).map_err(Error::other)?;
         let loaded = async {
             pass(&pipe, count, &[declaration.as_fd(), grants_zygote.as_fd()]).await?;
-            let image = handshake(&mut pipe, &mut grants_node, &hold).await?;
+            let image = handshake(&mut pipe, &mut grants_node, &hold, asks).await?;
             drop((declaration, grants_zygote, grants_node));
-            Ok::<_, Error>((image, reconcile_image(image, &hold, pre_fork, max_workers).await?))
+            let costs = reconcile_image(image, &hold, asks, pre_fork, max_workers).await?;
+            Ok::<_, Error>((image, costs))
         };
         let outcome = tokio::select! {
             biased;
-            loaded = loaded => loaded,
             _ = stop => {
                 zygote.child.start_kill()?;
-                Err(Error::other("its memory was needed"))
+                Ok(None)
             }
+            started = loaded => started.map(Some),
         };
         let (image, (warm_cost, admit_cost, warm_cap)) = match outcome {
-            Ok(started) => started,
+            Ok(Some(started)) => started,
+            Ok(None) => {
+                drop(pipe);
+                let _ = zygote.child.wait().await?;
+                hold.release(hold.held());
+                return Ok(None);
+            }
             Err(error) => {
                 drop(pipe);
                 let status = zygote.child.wait().await?;
-                drop(hold);
+                hold.release(hold.held());
                 return Err(Error::other(format!(
                     "query zygote failed at startup ({status}): {error}"
                 )));
             }
         };
-        Ok(Self {
+        Ok(Some(Self {
             zygote,
             pipe,
             report_slot: [0; size_of::<u32>()],
@@ -1288,7 +1295,7 @@ impl Parent {
             admit_cost,
             warm_cap,
             hold,
-        })
+        }))
     }
 
     /// Ends the zygote, and waits for the `workers` it left behind.
@@ -1336,10 +1343,14 @@ struct Ended {
 enum Load {
     /// Holds no memory: it waits for some, or to be tried again.
     Waiting,
-    /// Runs until the sender is dropped.
-    Running(#[expect(dead_code, reason = "ends the start when dropped")] oneshot::Sender<()>),
+    /// Loads in the memory of `hold`.
+    Running {
+        hold: Arc<Reservation>,
+        #[expect(dead_code, reason = "ends the start when dropped")]
+        stop: oneshot::Sender<()>,
+    },
     /// Its memory returns once the process has exited.
-    Ending,
+    Ending(Arc<Reservation>),
 }
 
 /// Every generation of workers. The asks of all their statements meet one query memory.
@@ -1349,6 +1360,8 @@ struct Generations<'output, W> {
     /// Each lives as long as the statements it has.
     retiring: Vec<Parent>,
     load: Option<Load>,
+    /// What the start still asks for.
+    load_ask: Option<LoadAsk>,
     /// The workers of all, each in the slot its zygote reports on.
     workers: Vec<Option<Worker>>,
     cursor: usize,
@@ -1447,7 +1460,7 @@ impl<W: Write> Generations<'_, W> {
     }
 
     /// Waits for every generation to end with its statements.
-    async fn finish(mut self) -> io::Result<()> {
+    async fn finish(mut self, mut preempt: mpsc::Receiver<PreemptRequest>) -> io::Result<()> {
         self.replace(None).await;
         let memory = Arc::clone(&self.memory);
         // Bound: each exit removes one worker or zygote and none is started here.
@@ -1461,6 +1474,7 @@ impl<W: Write> Generations<'_, W> {
             }
             self.answer_asks().await;
             tokio::select! {
+                Some(request) = preempt.recv() => self.preempt(request).await,
                 change = self.change() => self.settle(change, Reuse::Forbidden).await?,
                 () = &mut notified => {}
             }
@@ -1475,19 +1489,13 @@ impl<W: Write> Generations<'_, W> {
     fn is_draining(&self) -> bool {
         self.workers.iter().flatten().any(|worker| !worker.grants_open)
             || !self.ending.is_empty()
-            || matches!(self.load, Some(Load::Ending))
+            || matches!(self.load, Some(Load::Ending(_)))
     }
 
-    /// Ends the start of the next generation, which is tried again. False when none runs.
-    fn stop_load(&mut self) -> bool {
-        let running = matches!(self.load, Some(Load::Running(_)));
-        if running {
-            self.load = Some(Load::Ending);
-        }
-        running
-    }
-
-    async fn reclaim_warm(&mut self, skip: Option<usize>, deficit: usize) -> bool {
+    /// Takes `deficit` bytes from those that go last: the start of the next generation, which is
+    /// tried again, then the workers without a statement. False if it takes nothing, as when they
+    /// have less, which only the serving process has use for.
+    async fn reclaim(&mut self, skip: Option<usize>, deficit: usize) -> bool {
         let mut stopping: usize = 0;
         let mut killable: usize = 0;
         for (index, entry) in self.workers.iter().enumerate() {
@@ -1498,15 +1506,28 @@ impl<W: Write> Generations<'_, W> {
                 killable = killable.saturating_add(worker.warm_hold.held());
             }
         }
+        match &self.load {
+            Some(Load::Ending(hold)) => stopping = stopping.saturating_add(hold.held()),
+            Some(Load::Running { hold, stop: _ }) => {
+                killable = killable.saturating_add(hold.held());
+            }
+            Some(Load::Waiting) | None => {}
+        }
         let available = stopping.saturating_add(killable);
-        // Serving can reclaim a partial deficit before preempting an active worker.
         if available == 0 || (available < deficit && self.memory.serving_waiters() == 0) {
             return false;
         }
         let mut remaining = deficit.saturating_sub(stopping);
+        if remaining > 0
+            && let Some(Load::Running { hold, stop: _ }) = &self.load
+        {
+            let hold = Arc::clone(hold);
+            remaining = remaining.saturating_sub(hold.held());
+            self.load = Some(Load::Ending(hold));
+        }
         for index in 0..self.workers.len() {
             if remaining == 0 {
-                break;
+                return true;
             }
             if skip == Some(index) {
                 continue;
@@ -1520,6 +1541,31 @@ impl<W: Write> Generations<'_, W> {
             self.kill(index).await;
         }
         true
+    }
+
+    /// Grants the next generation what it asks for. When nothing runs that could return the bytes,
+    /// the last generation ends if it has them.
+    fn answer_load(&mut self) {
+        let ask = self.load_ask.take().filter(|ask| !ask.grant.is_closed());
+        let Some(ask) = ask else { return };
+        let free = match self.memory.try_reserve(ask.bytes) {
+            Reserve::Taken(guard) => {
+                // reason: a start that ended has no use for the bytes.
+                drop(ask.grant.send(guard));
+                return;
+            }
+            Reserve::Refused(free) => free,
+        };
+        let runs = self.memory.active_requests() > 0 || self.workers.iter().any(Option::is_some);
+        let ends = !self.retiring.is_empty() || !self.ending.is_empty();
+        let last = self.serving.as_ref();
+        let suffices = last.is_some_and(|parent| ask.bytes <= free + parent.hold.held());
+        if !runs && !ends && suffices {
+            self.memory.publish_zygote(0);
+            self.retiring.extend(self.serving.take());
+            self.end_retired();
+        }
+        self.load_ask = Some(ask);
     }
 
     async fn fork(&mut self, permit: OwnedSemaphorePermit) {
@@ -1669,14 +1715,11 @@ impl<W: Write> Generations<'_, W> {
     }
 
     async fn preempt_youngest(&mut self, needed: usize, deficit: usize) -> PreemptOutcome {
-        if self.reclaim_warm(None, deficit).await {
+        if self.reclaim(None, deficit).await {
             return PreemptOutcome::Preempted;
         }
         if self.is_draining() {
             return PreemptOutcome::Draining;
-        }
-        if self.stop_load() {
-            return PreemptOutcome::Preempted;
         }
         let mut youngest: Option<(usize, u64)> = None;
         for (index, entry) in self.workers.iter().enumerate() {
@@ -1709,8 +1752,7 @@ impl<W: Write> Generations<'_, W> {
     }
 
     /// Answers the asks that fit. Another waits for the statements that ran when it was made, and
-    /// once each of them has ended or waits as well, the youngest that waits is refused, unless the
-    /// next generation can still give way.
+    /// once each of them has ended or waits as well, the youngest that waits is refused.
     async fn answer_asks(&mut self) {
         for index in 0..self.workers.len() {
             if self.memory.serving_waiters() > 0 {
@@ -1718,9 +1760,7 @@ impl<W: Write> Generations<'_, W> {
             }
             self.answer(index, Wait::Allowed).await;
         }
-        if let Some(index) = self.stuck()
-            && !self.stop_load()
-        {
+        if let Some(index) = self.stuck() {
             self.answer(index, Wait::Forbidden).await;
         }
     }
@@ -1766,7 +1806,7 @@ impl<W: Write> Generations<'_, W> {
             && worker.refusal.is_none()
             && let Some(deficit) = self.deficit(index, ask.needed)
         {
-            let _ = self.reclaim_warm(None, deficit).await;
+            let _ = self.reclaim(None, deficit).await;
             return;
         }
         let Some(Some(asker)) = self.workers.get_mut(index) else { return };
@@ -1778,7 +1818,7 @@ impl<W: Write> Generations<'_, W> {
                 0
             }
         };
-        if write_reply(&asker.grants, answer).await.is_err() {
+        if write_reply(&mut asker.grants, answer).await.is_err() {
             self.kill(index).await;
         }
     }
@@ -1813,7 +1853,7 @@ impl<W: Write> Generations<'_, W> {
         if !kept {
             self.kill(index).await;
         } else if let Some(request) = worker.request.take() {
-            // Its charge returns through `reclaim_warm` when another call needs it.
+            // Its charge returns through `reclaim` when another call needs it.
             request.release_worker();
         }
         let ending = Ending { status: ExitStatus::from_raw(0), refusal, preempted: false };
@@ -1834,7 +1874,7 @@ impl<W: Write> Generations<'_, W> {
             Action::Settle { index, op: shukuzo_allocator::OP_DOWN, first, second: _ } => {
                 let Some(Some(worker)) = self.workers.get_mut(index) else { return };
                 if let Some(answer) = handle_worker_down(&self.memory, worker, first) {
-                    if write_reply(&worker.grants, answer).await.is_err() {
+                    if write_reply(&mut worker.grants, answer).await.is_err() {
                         self.kill(index).await;
                     }
                     return;
@@ -1915,11 +1955,40 @@ impl<K> Supervisor<K> {
         mut load: F,
     ) -> io::Result<(Started, Running<K>)> {
         let declaration = load(&self.key.borrow_and_update())?;
-        let hold = self.memory.reserve_zygote().await?;
+        let Reserve::Taken(hold) = self.memory.try_reserve(self.memory.zygote_cost()?) else {
+            return Err(Error::other("the query memory is taken"));
+        };
         let (_running, stop) = oneshot::channel();
-        let binary = self.binary.as_deref();
-        let parent =
-            Parent::start(self.max_workers, self.pre_fork, declaration, hold, binary, stop).await?;
+        let parent = {
+            let (asks, asked) = &mut self.load_asks;
+            let start = Parent::start(
+                self.max_workers,
+                self.pre_fork,
+                declaration,
+                Arc::new(hold),
+                asks,
+                self.binary.as_deref(),
+                stop,
+            );
+            tokio::pin!(start);
+            // Bound: each ask grows the first zygote, beside which nothing waits yet.
+            loop {
+                tokio::select! {
+                    parent = &mut start => {
+                        let parent = parent?;
+                        let Some(parent) = parent else {
+                            return Err(Error::other("the first zygote stopped"));
+                        };
+                        break parent;
+                    }
+                    Some(ask) = asked.recv() => match self.memory.try_reserve(ask.bytes) {
+                        // reason: a start that ended has no use for the bytes.
+                        Reserve::Taken(guard) => drop(ask.grant.send(guard)),
+                        Reserve::Refused(_) => drop(ask),
+                    },
+                }
+            }
+        };
         let started = Started::new(&self.memory, &parent, self.max_workers);
         Ok((started, Running { supervisor: self, parent }))
     }
@@ -1932,8 +2001,10 @@ impl<K> Supervisor<K> {
         let Some(parent) = &generations.serving else { return false };
         let warm = count_warm(&generations.workers);
         let live = count_live(&generations.workers);
-        if self.pending.is_some() && warm == 0 {
-            return self.memory.free() >= parent.warm_cost + parent.admit_cost;
+        if let Some(cost) = self.pending_cost(generations)
+            && warm == 0
+        {
+            return self.memory.free() >= cost;
         }
         let forks_ahead = generations.forks_ahead && generations.load.is_none();
         if !forks_ahead || live >= parent.warm_cap || generations.has_ask() {
@@ -1946,6 +2017,13 @@ impl<K> Supervisor<K> {
             parent.warm_cost.saturating_mul(2)
         };
         self.memory.free() >= min_free
+    }
+
+    /// What the pool still has to give before the statement that waits for a worker runs.
+    fn pending_cost<W>(&self, generations: &Generations<'_, W>) -> Option<usize> {
+        let (Some(_), Some(parent)) = (&self.pending, &generations.serving) else { return None };
+        let fork = if count_warm(&generations.workers) == 0 { parent.warm_cost } else { 0 };
+        Some(fork + parent.admit_cost)
     }
 
     async fn try_admit_pending<W: Write>(
@@ -1961,6 +2039,11 @@ impl<K> Supervisor<K> {
             .iter()
             .position(|worker| worker.as_ref().is_some_and(Worker::is_waiting))
         else {
+            if count_warm(&generations.workers) == 0 {
+                let cost = parent.warm_cost + parent.admit_cost;
+                let deficit = cost.saturating_sub(generations.memory.free());
+                let _ = generations.reclaim(None, deficit).await;
+            }
             return Ok(false);
         };
         match generations.memory.try_reserve(parent.admit_cost) {
@@ -1971,7 +2054,7 @@ impl<K> Supervisor<K> {
             }
             Reserve::Refused(free) => {
                 let deficit = parent.admit_cost.saturating_sub(free);
-                let _ = generations.reclaim_warm(Some(index), deficit).await;
+                let _ = generations.reclaim(Some(index), deficit).await;
                 Ok(false)
             }
         }
@@ -2013,6 +2096,11 @@ impl<K> Supervisor<K> {
             if self.pending.is_none() && generations.load.is_some() {
                 generations.stop_warm().await;
             }
+            // A statement that waits for more than is free takes this back once it is enough.
+            let short = self.pending_cost(generations).is_none_or(|cost| cost > self.memory.free());
+            if open && short && !generations.has_ask() {
+                generations.answer_load();
+            }
             let reuse =
                 if open && !generations.has_ask() { Reuse::Allowed } else { Reuse::Forbidden };
             let can_fork = open && self.can_fork(generations);
@@ -2020,6 +2108,7 @@ impl<K> Supervisor<K> {
                 biased;
                 () = wait_stopped(&mut self.stop) => return Ok(None),
                 result = &mut event => return Ok(Some(result)),
+                Some(ask) = self.load_asks.1.recv() => generations.load_ask = Some(ask),
                 Some(request) = self.preempt.recv() => generations.preempt(request).await,
                 change = generations.change() => generations.settle(change, reuse).await?,
                 permit = Arc::clone(&self.permits).acquire_owned(), if can_fork => {
@@ -2047,38 +2136,53 @@ impl<K> Supervisor<K> {
         generations: &mut Generations<'_, W>,
     ) -> io::Result<Option<Parent>> {
         let binary = self.binary.clone();
-        let memory = Arc::clone(&self.memory);
+        let cost = self.memory.zygote_cost()?;
+        let asks = self.load_asks.0.clone();
         let mut backoff = MIN_BACKOFF;
         // Bound: retries zygote reloads with capped backoff until one starts or stop is signaled.
         loop {
             generations.load = Some(Load::Waiting);
-            let Some(hold) = self.serve(memory.reserve_zygote(), None, generations).await? else {
+            let ask = LoadAsk::granted(&asks, cost);
+            let Some(Some(hold)) = self.serve(ask, None, generations).await? else {
                 return Ok(None);
             };
-            let loaded = hold.and_then(|hold| Ok((hold, load(&key.borrow_and_update())?)));
-            let started = match loaded {
-                Ok((hold, declaration)) => {
+            if self.is_stopped() {
+                return Ok(None);
+            }
+            let declared = load(&key.borrow_and_update());
+            let started = match declared {
+                Ok(declaration) => {
+                    let hold = Arc::new(hold);
                     let (running, stop) = oneshot::channel();
-                    generations.load = Some(Load::Running(running));
+                    generations.load =
+                        Some(Load::Running { hold: Arc::clone(&hold), stop: running });
                     let start = Parent::start(
                         self.max_workers,
                         self.pre_fork,
                         declaration,
                         hold,
+                        &asks,
                         binary.as_deref(),
                         stop,
                     );
-                    let Some(started) = self.serve(start, None, generations).await? else {
+                    tokio::pin!(start);
+                    let Some(started) = self.serve(start.as_mut(), None, generations).await? else {
+                        generations.load = None;
+                        // reason: only its end matters, which the stop makes it wait for.
+                        drop(start.await);
                         return Ok(None);
                     };
                     started
                 }
-                Err(error) => Err(error),
-            };
-            match started {
-                Ok(next) => return Ok(Some(next)),
                 Err(error) => {
-                    generations.load = Some(Load::Waiting);
+                    drop(hold);
+                    Err(error)
+                }
+            };
+            let pause = match started {
+                Ok(Some(next)) => return Ok(Some(next)),
+                Ok(None) => MIN_BACKOFF,
+                Err(error) => {
                     // reason: a closed log stream must not abort zygote supervision.
                     writeln!(
                         generations.output,
@@ -2086,12 +2190,14 @@ impl<K> Supervisor<K> {
                         backoff.as_millis()
                     )
                     .unwrap_or(());
-                    let pause = tokio::time::sleep(backoff);
-                    if self.serve(pause, None, generations).await?.is_none() {
-                        return Ok(None);
-                    }
+                    let pause = backoff;
                     backoff = next_backoff(backoff);
+                    pause
                 }
+            };
+            generations.load = Some(Load::Waiting);
+            if self.serve(tokio::time::sleep(pause), None, generations).await?.is_none() {
+                return Ok(None);
             }
         }
     }
@@ -2116,6 +2222,7 @@ impl<K> Running<K> {
             serving: None,
             retiring: Vec::new(),
             load: None,
+            load_ask: None,
             workers: core::iter::repeat_with(|| None).take(supervisor.max_workers).collect(),
             cursor: 0,
             forks_ahead: true,
@@ -2135,7 +2242,8 @@ impl<K> Running<K> {
             on_started(&Started::new(&supervisor.memory, &next, supervisor.max_workers));
             generations.replace(Some(next)).await;
         }
-        generations.finish().await
+        drop((supervisor.requests, supervisor.pending));
+        generations.finish(supervisor.preempt).await
     }
 }
 
@@ -2159,10 +2267,7 @@ mod tests {
 
     use tokio::sync::{mpsc, oneshot};
 
-    use crate::pool::{
-        Limits, Memory, PreemptOutcome, RequestTracker, Reservation, ServingReservation,
-        ServingWaiter, charge,
-    };
+    use crate::pool::{Limits, Memory, PreemptOutcome, RequestTracker, ServingReservation, charge};
 
     fn test_limits(query_memory: usize) -> Limits {
         Limits {
@@ -2230,30 +2335,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reserve_and_wait_up_yield_to_serving_waiters() {
-        let memory = Memory::try_new(&test_limits(128 << 20), None).unwrap();
-        let waiter = ServingWaiter::enter(Arc::clone(&memory));
-
-        let reserve_mem = Arc::clone(&memory);
-        let reserve_task = tokio::spawn(async move { reserve_mem.reserve(16 << 20).await });
-
-        let wait_up_res = Reservation::new(Arc::clone(&memory), 0);
-        let wait_up_task = tokio::spawn(async move { wait_up_res.wait_up(16 << 20).await });
-
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert!(!reserve_task.is_finished(), "Memory::reserve must yield while serving waits");
-        assert!(!wait_up_task.is_finished(), "Reservation::wait_up must yield while serving waits");
-
-        drop(waiter);
-        let guard =
-            tokio::time::timeout(Duration::from_secs(2), reserve_task).await.unwrap().unwrap();
-        let granted =
-            tokio::time::timeout(Duration::from_secs(2), wait_up_task).await.unwrap().unwrap();
-        assert_eq!(guard.held(), 16 << 20);
-        assert_eq!(granted, 16 << 20);
-    }
-
-    #[tokio::test]
     async fn up_refuses_above_non_zygote_budget_before_preempting_and_times_out() {
         let (preempt_tx, mut preempt_rx) = mpsc::channel(4);
         let (memory, hold) = setup_serving(100 << 20, Some(preempt_tx));
@@ -2315,5 +2396,69 @@ mod tests {
         let small = crate::pool::ServingPool::try_standalone(&test_limits(8 << 20)).unwrap();
         let Err(error) = small.reserve_initial().await else { panic!("no memory to reserve") };
         assert!(format!("{error}").contains("required to start serving"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn reclaim_stops_a_loading_generation_before_a_spare_worker() {
+        let memory = Memory::try_new(&test_limits(256 << 20), None).unwrap();
+        let (calls, _calls_peer) = shukuzo_platform::socket::pair().unwrap();
+        let calls = Arc::new(crate::socket::DontWaitSocket::try_new(calls).unwrap());
+        let (grants, _grants_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        grants.set_nonblocking(true).unwrap();
+        let grants = tokio::net::UnixStream::from_std(grants).unwrap();
+        let permits = Arc::new(tokio::sync::Semaphore::new(2));
+        let permit = Arc::new(permits.try_acquire_owned().unwrap());
+        let crate::pool::Reserve::Taken(warm_hold) = memory.try_reserve(32 << 20) else {
+            panic!("warm fit");
+        };
+        let worker = crate::pool::Worker {
+            zygote: rustix::process::getpid(),
+            calls,
+            grants,
+            request: None,
+            passed: None,
+            warm_hold,
+            permit,
+            state: crate::pool::Phase::Warm,
+            refusal: None,
+            ask: None,
+            grant_buf: [0; shukuzo_allocator::MESSAGE_BYTES],
+            grant_len: 0,
+            grants_open: true,
+        };
+        let crate::pool::Reserve::Taken(load_hold) = memory.try_reserve(64 << 20) else {
+            panic!("load fit");
+        };
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let mut output = Vec::new();
+        let mut generations = crate::pool::Generations {
+            serving: None,
+            retiring: Vec::new(),
+            load: Some(crate::pool::Load::Running { hold: Arc::new(load_hold), stop: stop_tx }),
+            load_ask: None,
+            workers: vec![Some(worker)],
+            cursor: 0,
+            forks_ahead: true,
+            ending: tokio::task::JoinSet::new(),
+            abnormal: crate::pool::Abnormal::default(),
+            output: &mut output,
+            memory: Arc::clone(&memory),
+        };
+
+        assert!(generations.reclaim(None, 40 << 20).await);
+        assert!(matches!(generations.load, Some(crate::pool::Load::Ending(_))));
+        assert_eq!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert!(generations.workers.first().unwrap().as_ref().unwrap().is_warm());
+
+        // An ending load covers a second ask of the same size without killing the spare worker.
+        assert!(generations.reclaim(None, 40 << 20).await);
+        assert!(generations.workers.first().unwrap().as_ref().unwrap().is_warm());
+
+        // An ask larger than the ending load takes the spare worker too.
+        assert!(generations.reclaim(None, 80 << 20).await);
+        assert!(matches!(
+            generations.workers.first().unwrap().as_ref().unwrap().state,
+            crate::pool::Phase::Stopping
+        ));
     }
 }

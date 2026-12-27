@@ -360,8 +360,8 @@ pub(crate) fn walk_exact_need(mut socket: UnixStream) {
 
 pub(crate) fn hold_pool(mut socket: UnixStream) {
     // Hold 848 MiB (exact 768 + 80 MiB jemalloc classes) of the 1 GiB pool without touching
-    // physical RAM so a key change passes Parent::start's 64 MiB reserve and waits inside
-    // handshake/wait_up on the 80 MiB catalogue until this statement ends.
+    // physical RAM so a key change starts a zygote, which waits for the 80 MiB catalogue until this
+    // statement ends.
     let major: Vec<u8> = Vec::with_capacity(768 << 20);
     let minor: Vec<u8> = Vec::with_capacity(80 << 20);
     let _ = hint::black_box((&major, &minor));
@@ -833,12 +833,11 @@ pub(crate) fn check_asks_across_generations() {
     });
 }
 
-/// The next generation loads again when the serving process or a statement lacks its memory.
-pub(crate) fn check_load_gives_way() {
-    let limits = Limits { pre_fork: 1, ..crate::BUDGET };
-    let (pool, supervisor) = pool::channel(&limits, 1_u8).unwrap();
-    let (loads, mut loading) = tokio::sync::mpsc::unbounded_channel();
-    let load = |key: &u8| {
+/// Declarations that arrive when the test sends them, but for the first key.
+fn declared_by(
+    loads: tokio::sync::mpsc::UnboundedSender<UnixStream>,
+) -> impl FnMut(&u8) -> std::io::Result<UnixStream> {
+    move |key| {
         let (mut writer, reader) = UnixStream::pair()?;
         if *key == 1 {
             writer.write_all(&[1])?;
@@ -846,10 +845,19 @@ pub(crate) fn check_load_gives_way() {
             loads.send(writer).unwrap();
         }
         Ok(reader)
-    };
+    }
+}
+
+/// The next generation loads again when anybody else lacks its memory: the serving process, a call
+/// that grows, whatever runs beside it, or one that waits for a worker.
+pub(crate) fn check_load_gives_way() {
+    let limits = Limits { pre_fork: 1, ..crate::BUDGET };
+    let (pool, supervisor) = pool::channel(&limits, 1_u8).unwrap();
+    let (loads, mut loading) = tokio::sync::mpsc::unbounded_channel::<UnixStream>();
     let mut output = Vec::new();
     Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let test = async {
+            let (older, _, _) = crate::take(&pool, 1).await;
             let (call, _, _) = crate::take(&pool, 1).await;
             let hold = pool.serving().reserve_initial().await.unwrap();
             pool.finalized(2);
@@ -863,15 +871,118 @@ pub(crate) fn check_load_gives_way() {
             call.request.socket().write_all(b"c").unwrap();
             assert_eq!(reply(&call).await, Some(b'c'));
             crate::finish(call).await;
-            let mut third = loading.recv().await.unwrap();
-            third.write_all(&[2]).unwrap();
+            let third = loading.recv().await.unwrap();
+            leave(&pool, &hold, 80 << 20);
+            crate::finish(crate::take(&pool, 1).await.0).await;
+            let mut fourth = loading.recv().await.unwrap();
+            fourth.write_all(&[2]).unwrap();
+            assert_eq!(hold.down(64 << 20).unwrap(), 64 << 20);
             crate::renew(&pool, 2).await;
-            drop((first, second, hold, pool));
+            crate::finish(older).await;
+            drop((first, second, third, hold, pool));
         };
-        let both =
-            async { tokio::join!(crate::run_supervisor(supervisor, load, &mut output), test) };
+        let supervised = crate::run_supervisor(supervisor, declared_by(loads), &mut output);
+        let both = async { tokio::join!(supervised, test) };
         let (outcome, ()) = tokio::time::timeout(Duration::from_secs(15), both).await.unwrap();
         assert_eq!(outcome.unwrap().len(), 2);
+    });
+    let report = String::from_utf8(output).unwrap();
+    assert!(!report.contains("query zygote reload failed"), "{report}");
+}
+
+/// A loader failure returns the memory reserved for the next generation before the retry pause.
+pub(crate) fn check_reload_error_releases_memory() {
+    let limits = Limits { pre_fork: 0, ..crate::BUDGET };
+    let (pool, supervisor) = pool::channel(&limits, 1_u8).unwrap();
+    let (failed, mut saw_failure) = tokio::sync::mpsc::unbounded_channel();
+    let mut once = true;
+    let load = move |key: &u8| {
+        if *key == 2 && once {
+            once = false;
+            failed.send(()).unwrap();
+            return Err(std::io::Error::other("simulated declaration error"));
+        }
+        crate::declaration(key)
+    };
+    let mut output = Vec::new();
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let test = async {
+            let (call, _, first) = crate::take(&pool, 1).await;
+            crate::finish(call).await;
+            assert_idle_pool(&pool, first, &limits).await;
+            let hold = pool.serving().reserve_initial().await.unwrap();
+            leave(&pool, &hold, 80 << 20);
+            pool.finalized(2);
+            saw_failure.recv().await.unwrap();
+            // During the retry pause, the loader's reserved memory must already be back in the pool.
+            let more = hold.granted_bytes() + (64 << 20);
+            assert_eq!(hold.up(more, more).await, more);
+            assert_eq!(hold.down(64 << 20).unwrap(), 64 << 20);
+            crate::renew(&pool, 2).await;
+            drop((hold, pool));
+        };
+        let supervised = crate::run_supervisor(supervisor, load, &mut output);
+        let both = async { tokio::join!(supervised, test) };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(15), both).await.unwrap();
+        assert_eq!(outcome.unwrap().len(), 2);
+    });
+}
+
+/// The next generation loads in the memory of the last one where they do not fit beside each other.
+pub(crate) fn check_load_in_place() {
+    let limits = Limits { pre_fork: 0, ..crate::BUDGET };
+    let (pool, supervisor) = pool::channel(&limits, crate::LARGE_KEY).unwrap();
+    let mut output = Vec::new();
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let test = async {
+            let (call, _, last) = crate::take(&pool, crate::LARGE_KEY).await;
+            let hold = pool.serving().reserve_initial().await.unwrap();
+            leave(&pool, &hold, 0);
+            pool.finalized(2);
+            crate::finish(call).await;
+            leave(&pool, &hold, 20 << 20);
+            wait_reaped(&[last.pid]).await;
+            assert_eq!(hold.down(64 << 20).unwrap(), 64 << 20);
+            crate::finish(crate::take(&pool, 2).await.0).await;
+            drop((hold, pool));
+        };
+        let supervised = crate::run_supervisor(supervisor, crate::declaration, &mut output);
+        let both = async { tokio::join!(supervised, test) };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(15), both).await.unwrap();
+        assert_eq!(outcome.unwrap().len(), 2);
+    });
+}
+
+/// A pool that closes answers the serving process until its last call has ended, and leaves no
+/// process behind.
+pub(crate) fn check_close() {
+    let limits = Limits { pre_fork: 1, ..crate::BUDGET };
+    let (pool, supervisor) = pool::channel(&limits, 1_u8).unwrap();
+    let (loads, mut loading) = tokio::sync::mpsc::unbounded_channel::<UnixStream>();
+    let others = testing::children(process::getpid());
+    let mut output = Vec::new();
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let test = async {
+            let (call, _, _) = crate::take(&pool, 1).await;
+            let hold = pool.serving().reserve_initial().await.unwrap();
+            pool.finalized(2);
+            let declaration = loading.recv().await.unwrap();
+            leave(&pool, &hold, 10 << 20);
+            drop(pool);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let more = hold.granted_bytes() + (100 << 20);
+            assert_eq!(hold.up(more, more).await, more);
+            assert!(call.status.await.unwrap().preempted);
+            drop((hold, declaration));
+        };
+        let supervised = async {
+            let ended = crate::run_supervisor(supervisor, declared_by(loads), &mut output).await;
+            assert_eq!(testing::children(process::getpid()), others);
+            ended
+        };
+        let both = async { tokio::join!(supervised, test) };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), both).await.unwrap();
+        assert_eq!(outcome.unwrap().len(), 1);
     });
 }
 
@@ -1200,7 +1311,7 @@ async fn check_large_catalogue_under_held_pool(pool: &Pool<u8>) {
     assert_eq!(reply(&holder).await, Some(b'H'));
     let next = crate::renew(pool, crate::LARGE_KEY);
     tokio::pin!(next);
-    // While the holder occupies the pool, the new zygote must spawn and wait in handshake/wait_up.
+    // While the holder occupies the pool, the new zygote must spawn and wait for its catalogue.
     let self_pid = process::getpid();
     tokio::time::timeout(Duration::from_secs(15), async {
         // Bound: enclosed in an outer timeout; loops until the replacement zygote appears.
