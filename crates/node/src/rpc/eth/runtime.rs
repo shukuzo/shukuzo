@@ -10,6 +10,7 @@ use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, Ext, OverlayedChanges};
 
+use crate::rpc::answer::Response;
 use crate::rpc::remote::backend::RemoteTrie;
 use crate::rpc::remote::executor::ResolvedCode;
 use crate::rpc::{RpcError, RuntimeCalls};
@@ -26,12 +27,17 @@ pub(crate) struct Execution<'calls> {
     state: RemoteTrie,
     resolved: ResolvedCode,
     changes: OverlayedChanges<BlakeTwo256>,
+    response: Option<Response>,
     // Keep the charge through the drop of the overlay that owns the allocation.
     override_input: Charge,
 }
 
 impl<'calls> Execution<'calls> {
-    pub(crate) fn try_new(calls: &'calls RuntimeCalls, block: &H256) -> Result<Self, RpcError> {
+    pub(crate) fn try_new(
+        calls: &'calls RuntimeCalls,
+        block: &H256,
+        response: Option<Response>,
+    ) -> Result<Self, RpcError> {
         let resolved =
             calls.client.executor().resolve_code(block).map_err(|source| error(*source))?;
         let state = calls.client.backend().trie(block, &resolved.code.root);
@@ -41,8 +47,17 @@ impl<'calls> Execution<'calls> {
             state,
             resolved,
             changes: OverlayedChanges::default(),
+            response,
             override_input: Charge::default(),
         })
+    }
+
+    pub(crate) fn is_awaited(&self) -> bool {
+        self.response.as_ref().is_none_or(Response::is_awaited)
+    }
+
+    pub(crate) fn check_awaited(&self) -> Result<(), RpcError> {
+        if self.is_awaited() { Ok(()) } else { Err(RpcError::Busy) }
     }
 
     pub(crate) const fn block(&self) -> H256 {
@@ -79,8 +94,10 @@ impl<'calls> Execution<'calls> {
     }
 
     /// Borrows the parent for iteration while writing to the overlay.
-    pub(crate) fn override_state(&mut self) -> (&RemoteTrie, &mut OverlayedChanges<BlakeTwo256>) {
-        (&self.state, &mut self.changes)
+    pub(crate) fn override_state(
+        &mut self,
+    ) -> (&RemoteTrie, &mut OverlayedChanges<BlakeTwo256>, Option<&Response>) {
+        (&self.state, &mut self.changes, self.response.as_ref())
     }
 
     pub(crate) fn execute<T: DecodeAll>(
@@ -100,6 +117,7 @@ impl<'calls> Execution<'calls> {
         method: &str,
         input: &[u8],
     ) -> Result<Option<T>, RpcError> {
+        self.check_awaited()?;
         if !self.resolved.linked.exports(method) {
             return Ok(None);
         }

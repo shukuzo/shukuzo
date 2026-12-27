@@ -191,12 +191,17 @@ impl Simulation {
             connection.ready().await;
         };
         let calls = self.calls.clone();
+        let response = ext.get::<crate::rpc::answer::Response>().cloned();
         crate::blocking::run(move || {
             let _permits_guard = (slot, runtime, weight);
-            let mut state = Execution::try_new(&calls, &hash)?;
+            if response.as_ref().is_some_and(|response| !response.is_awaited()) {
+                return Err(RpcError::Busy);
+            }
+            let mut state = Execution::try_new(&calls, &hash, response)?;
             if let Some((ready, timestamp, shield)) = ready {
                 prepare_pending(&mut state, &calls, prefix, &ready, timestamp, shield)?;
             }
+            state.check_awaited()?;
             action(&mut state)
         })
         .await

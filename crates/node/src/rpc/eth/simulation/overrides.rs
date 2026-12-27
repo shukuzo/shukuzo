@@ -10,9 +10,11 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_store::frame::FrameError;
 use sp_core::{H160, H256, U256};
-use sp_state_machine::{Backend as _, IterArgs};
+use sp_state_machine::Backend as _;
 
+use crate::boundary::BoundaryError;
 use crate::rpc::RpcError;
 use crate::rpc::eth::EthError;
 use crate::rpc::eth::runtime::{self, Execution};
@@ -21,6 +23,10 @@ use crate::rpc::eth::wire::Bytes;
 const PREFIX_BYTES: usize = 48 + H160::len_bytes();
 const SLOT_BYTES: usize = 16 + H256::len_bytes();
 const STORAGE_KEY_BYTES: usize = PREFIX_BYTES + SLOT_BYTES;
+/// Encoded size of one valid EVM storage key in a `StatePageReply` (`Compact(116) + 116 + None`).
+const WIRE_KEY_BYTES: usize = 2 + STORAGE_KEY_BYTES + 1;
+/// Worst-case heap bytes per buffered `StatePageReply` entry, including vector growth.
+const PAGE_ENTRY_BYTES: usize = 3 * size_of::<(Vec<u8>, Option<Vec<u8>>)>() + STORAGE_KEY_BYTES;
 const NODE_SLOTS: usize = 12;
 const MINIMUM_NODE_ENTRIES: usize = 5;
 
@@ -108,7 +114,9 @@ impl Accounts {
             .map_err(EthError::OverrideMemory)?;
         let mut result = Ok(());
         for (address, _, entry) in entries.0 {
-            result = apply_account(state, &mut charge, &address, entry);
+            result = state
+                .check_awaited()
+                .and_then(|()| apply_account(state, &mut charge, &address, entry));
             if result.is_err() {
                 break;
             }
@@ -169,7 +177,7 @@ fn stored(
     charge: &mut Charge,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>, RpcError> {
-    let (base, changes) = state.override_state();
+    let (base, changes, _) = state.override_state();
     if let Some(value) = changes.storage(key) {
         let Some(value) = value else { return Ok(None) };
         charge.grow(value.len()).map_err(EthError::OverrideMemory)?;
@@ -207,6 +215,7 @@ fn apply_account(
     for (slot, _, value) in
         entry.state.into_iter().chain(entry.state_diff).flat_map(|slots| slots.0)
     {
+        state.check_awaited()?;
         let mut key = Vec::with_capacity(STORAGE_KEY_BYTES);
         key.extend_from_slice(&prefix);
         append_key(&mut key, slot.as_bytes());
@@ -228,23 +237,56 @@ fn clear_storage(
         return Err(RpcError::from(EthError::Internal("invalid EVM account storage key")));
     }
     let _ = state.changes().clear_prefix(prefix);
-    let mut range = IterArgs::default();
-    range.prefix = Some(prefix);
-    let (base, changes) = state.override_state();
-    let mut keys = base.keys(range).map_err(runtime::error)?;
+    let (base, changes, response) = state.override_state();
     let tombstone = overlay_row_bytes(changes.changes()) + STORAGE_KEY_BYTES;
-    // Bound: Scan one key at a time until the prefix or budget runs out.
+    let per_key = WIRE_KEY_BYTES + PAGE_ENTRY_BYTES;
+    let mut cursor: Option<Vec<u8>> = None;
+    let mut cleared: usize = 0;
+    // Bound: each page advances `cursor` strictly past its last key until `has_more` is false.
     loop {
-        // A cursor step needs one credit in advance. Return it when there is no next slot.
-        charge.grow(tombstone).map_err(EthError::OverrideMemory)?;
-        let Some(key) = keys.next().transpose().map_err(runtime::error)? else {
-            charge.shrink(tombstone);
-            return Ok(());
-        };
-        if key.len() != STORAGE_KEY_BYTES || key.capacity() > STORAGE_KEY_BYTES {
-            return Err(RpcError::from(EthError::Internal("invalid EVM account storage key")));
+        if response.is_some_and(|response| !response.is_awaited()) {
+            return Err(RpcError::Busy);
         }
-        changes.set_storage(key, None);
+        let count = (cleared / 2).clamp(1, crate::boundary::PAGE);
+        let page_charge = count.saturating_mul(per_key);
+        charge.grow(page_charge).map_err(EthError::OverrideMemory)?;
+        let max_bytes = u32::try_from(count.saturating_mul(WIRE_KEY_BYTES)).unwrap_or(u32::MAX);
+        let mut page_guard = charge.split(page_charge);
+        let page = base
+            .key_page(prefix, cursor.as_deref(), max_bytes)
+            .map_err(|error| runtime::error(error.into_blockchain_error()))?;
+        let next_cursor = if page.has_more {
+            let Some((last_key, _)) = page.entries.last() else {
+                return Err(runtime::error(
+                    BoundaryError::Frame(FrameError::Malformed).into_blockchain_error(),
+                ));
+            };
+            Some(last_key.clone())
+        } else {
+            None
+        };
+        let vec_bytes =
+            page.entries.capacity().saturating_mul(size_of::<(Vec<u8>, Option<Vec<u8>>)>());
+        let keys_bytes: usize = page.entries.iter().map(|(key, _)| key.capacity()).sum();
+        page_guard
+            .resize(vec_bytes.saturating_add(keys_bytes))
+            .map_err(EthError::OverrideMemory)?;
+        for (key, _) in page.entries {
+            if response.is_some_and(|response| !response.is_awaited()) {
+                return Err(RpcError::Busy);
+            }
+            let key_bytes = key.capacity();
+            if key.len() != STORAGE_KEY_BYTES || key_bytes > STORAGE_KEY_BYTES {
+                return Err(RpcError::from(EthError::Internal("invalid EVM account storage key")));
+            }
+            charge.absorb(page_guard.split(key_bytes));
+            charge.grow(tombstone.saturating_sub(key_bytes)).map_err(EthError::OverrideMemory)?;
+            changes.set_storage(key, None);
+            cleared += 1;
+        }
+        drop(page_guard);
+        let Some(next) = next_cursor else { return Ok(()) };
+        cursor = Some(next);
     }
 }
 

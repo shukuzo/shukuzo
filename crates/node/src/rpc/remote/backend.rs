@@ -37,7 +37,7 @@ use crate::boundary::wire::{
     AuxGetRequest, BlockHashRequest, BlockNumberRequest, BodyRawRequest, HaveStateRequest,
     HeaderRequest, JustificationsRequest, ReadAt, StateAvailability, StateCodeReply,
     StateCodeRequest, StateGetBatchRequest, StateGetRequest, StateHashRequest, StateNodeRequest,
-    StatePageRequest, TreeLinksRequest, WireBlockchainError, WireError,
+    StatePageReply, StatePageRequest, TreeLinksRequest, WireBlockchainError, WireError,
 };
 use crate::boundary::{self, BoundaryClient, BoundaryError};
 use crate::rpc::concurrency::Permits;
@@ -360,6 +360,24 @@ pub struct RemoteTrie {
 }
 
 impl RemoteTrie {
+    /// Reads one lexicographic page of keys under `prefix`, bounded to `max_bytes` wire bytes.
+    pub(crate) fn key_page(
+        &self,
+        prefix: &[u8],
+        start: Option<&[u8]>,
+        max_bytes: u32,
+    ) -> Result<StatePageReply, BoundaryError> {
+        self.source.client.call(StatePageRequest {
+            block: self.block,
+            child: None,
+            prefix: Vec::from(prefix),
+            start: start.map(Vec::from),
+            start_exclusive: start.is_some(),
+            values: false,
+            max_bytes,
+        })
+    }
+
     /// Takes the first boundary error observed during state or trie lookups, if any.
     pub(crate) fn take_blockchain_error(&self) -> Option<sp_blockchain::Error> {
         self.trie.backend_storage().take_blockchain_error()

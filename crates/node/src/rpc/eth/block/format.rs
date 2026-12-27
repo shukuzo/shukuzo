@@ -109,11 +109,15 @@ pub(crate) async fn speculative(
     .await;
     let calls = simulation.calls.clone();
     let pool = Arc::clone(&simulation.pool);
+    let response = extensions.get::<crate::rpc::answer::Response>().cloned();
     crate::blocking::run(move || {
         let _permits_guard = permits;
+        if response.as_ref().is_some_and(|response| !response.is_awaited()) {
+            return Err(RpcError::Busy);
+        }
         let best = calls.client.info().best_hash;
         let inventory = pool.inventory().map_err(crate::rpc::pool_boundary_error)?;
-        pending_at(&calls, &best, &inventory, detail)
+        pending_at(&calls, &best, &inventory, detail, response)
     })
     .await
     .map_err(RpcError::Task)?
@@ -126,8 +130,9 @@ fn pending_at(
     best: &H256,
     inventory: &PoolInventory,
     detail: Transactions,
+    response: Option<crate::rpc::answer::Response>,
 ) -> Result<Option<Box<RawValue>>, RpcError> {
-    let mut state = Execution::try_new(calls, best)?;
+    let mut state = Execution::try_new(calls, best, response)?;
     let Ok(count) = u32::try_from(inventory.ready.len() + inventory.future.len()) else {
         return Err(RpcError::from(EthError::Internal(
             "Pending Ethereum block has too many extrinsics",
