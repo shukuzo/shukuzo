@@ -481,7 +481,13 @@ fn read_cgroup_limit(path: &Path) -> Result<Option<usize>, BudgetError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(BudgetError::Io(error)),
     };
-    let trimmed = text.trim_ascii();
+    let trimmed = if path.ends_with("memory.stat") {
+        let mut limits =
+            text.lines().filter_map(|line| line.strip_prefix("hierarchical_memory_limit "));
+        limits.next().unwrap_or("")
+    } else {
+        text.trim_ascii()
+    };
     if trimmed.is_empty() || trimmed == "max" {
         return Ok(None);
     }
@@ -502,10 +508,11 @@ fn apply_cgroup_limits(
         let relative = parse_cgroup_path(&cgroup_text, str::is_empty);
         (cgroup_root.to_path_buf(), relative, &["memory.max", "memory.high"][..])
     } else {
-        // Version 1, which RHEL 8 mounts, has a hierarchy of its own for memory.
+        // Version 1, which RHEL 8 mounts, has a hierarchy of its own for memory. A container sees
+        // the limits above its own cgroup only in the statistics.
         let relative =
             parse_cgroup_path(&cgroup_text, |names| names.split(',').any(|name| name == "memory"));
-        (cgroup_root.join("memory"), relative, &["memory.limit_in_bytes"][..])
+        (cgroup_root.join("memory"), relative, &["memory.limit_in_bytes", "memory.stat"][..])
     };
     let Some(relative) = relative else { return Ok(()) };
     let mut current = root.clone();
@@ -603,6 +610,11 @@ mod tests {
         fs::write(memory.join("memory.limit_in_bytes"), format!("{}\n", 4_u64 << 30)).unwrap();
         let file = "memory.limit_in_bytes";
         assert_eq!(read(), (4 << 30, Source::Cgroup { file, limit: 4 << 30 }));
+
+        let stat = format!("cache 1\nhierarchical_memory_limit {}\nswap 0\n", 2_u64 << 30);
+        fs::write(memory.join("memory.stat"), stat).unwrap();
+        let file = "memory.stat";
+        assert_eq!(read(), (2 << 30, Source::Cgroup { file, limit: 2 << 30 }));
     }
 
     const GIB: usize = 1 << 30;
