@@ -103,10 +103,6 @@ fn serve(state: &Declaration, mut socket: UnixStream) -> io::Result<()> {
     let Declaration { worker, directory, name } = state;
     let mut ext = BasicExternalities::new_empty();
     match command {
-        [b'l'] => {
-            let Err(error) = worker.link(directory.open(&name)?) else { panic!("linked") };
-            writeln!(socket, "{error}")?;
-        }
         [b'i'] => {
             let error = worker.call(worker.head().unwrap().1, &mut ext, "run", &[]).unwrap_err();
             writeln!(socket, "{error}")?;
@@ -190,7 +186,6 @@ async fn run(pool: &Pool<()>, command: u8) -> pool::Ending {
             let mut error = String::new();
             let _ = request.socket().read_to_string(&mut error).unwrap();
             let expected = match command {
-                b'l' => "cannot create module: Cannot allocate memory",
                 b'i' => "failed to instantiate",
                 b'g' => "Allocator ran out of space",
                 _ => unreachable!(),
@@ -210,7 +205,7 @@ async fn run(pool: &Pool<()>, command: u8) -> pool::Ending {
 async fn exercise(pool: Pool<()>, commands: &[u8]) {
     for &command in commands {
         let ending = run(&pool, command).await;
-        assert_eq!(ending.refusal.is_none(), matches!(command, b'l' | b's' | b'k'));
+        assert_eq!(ending.refusal.is_none(), matches!(command, b's' | b'k'));
     }
 }
 
@@ -266,9 +261,8 @@ pub(crate) fn check_limits() {
     let (other, bytes) = prepare(WASM);
     assert!(bytes >= u64::try_from(INITIAL).unwrap());
     let path = std::fs::read_dir(cache.path()).unwrap().next().unwrap().unwrap().path();
-    // Linux counts a file that is mapped privately against the budget until it is read-only.
-    let refused: &[u8] = if shukuzo_platform::memory::COUNTS_ADDRESS_SPACE { b"i" } else { b"li" };
-    check(&path, &head, &other, (INITIAL, 48 << 20), refused);
+    // The form's file is as large as the budget, which it takes nothing from.
+    check(&path, &head, &other, (INITIAL, 48 << 20), b"ki");
     check(&path, &head, &other, (BUDGET, 48 << 20), b"sg");
     check(&path, &head, &small, (BUDGET, 24 << 20), b"k");
 }

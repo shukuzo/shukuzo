@@ -404,6 +404,12 @@ impl ServingPool {
         self.memory.query
     }
 
+    /// Stack limit passed to the serving child (`RLIMIT_STACK`).
+    #[must_use]
+    pub fn stack_bytes(&self) -> usize {
+        self.memory.stack
+    }
+
     /// Reserves the serving child's initial floor, preempting active SQL workers if needed.
     pub async fn reserve_initial(&self) -> io::Result<ServingReservation> {
         if self.memory.budget == 0 {
@@ -1203,14 +1209,12 @@ fn handle_worker_down(memory: &Memory, worker: &Worker, target: usize) -> Option
 pub(crate) fn child_command(
     executable: &Path,
     query: usize,
-    budget: usize,
     role_env: &str,
     inherited: UnixStream,
 ) -> Command {
     let mut command = Command::new(executable);
     let _ = command
         .env(zygote::QUERY, format!("{query}"))
-        .env(zygote::BUDGET, format!("{budget}"))
         .env(shukuzo_platform::memory::JEMALLOC_OPTIONS, shukuzo_platform::memory::BOUNDED_JEMALLOC)
         .env(role_env, "0");
     let _ = command.kill_on_drop(true).stdin(Stdio::from(OwnedFd::from(inherited)));
@@ -1223,9 +1227,8 @@ fn spawn_zygote(
     inherited: UnixStream,
 ) -> io::Result<Leader> {
     let image = binary.unwrap_or(&memory.image);
-    let child = child_command(image, memory.query, memory.budget, zygote::SOCKET, inherited)
-        .process_group(0)
-        .spawn()?;
+    let child =
+        child_command(image, memory.query, zygote::SOCKET, inherited).process_group(0).spawn()?;
     let id = child.id().ok_or(ErrorKind::UnexpectedEof)?;
     let group = Pid::from_raw(id.cast_signed()).ok_or(ErrorKind::InvalidData)?;
     Ok(Leader { child, group })

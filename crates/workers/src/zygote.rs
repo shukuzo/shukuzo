@@ -26,7 +26,6 @@ pub const SOCKET: &str = "SHUKUZO_ZYGOTE_FD";
 pub const EXIT_STACK: i32 = 76;
 
 pub(crate) const QUERY: &str = "SHUKUZO_QUERY_BYTES";
-pub(crate) const BUDGET: &str = "SHUKUZO_QUERY_BUDGET";
 
 /// The worker failed to install its inherited process policy.
 const EXIT_SETUP: i32 = 71;
@@ -234,7 +233,7 @@ pub(crate) fn enter_child(name: &core::ffi::CStr) -> io::Result<UnixStream> {
 pub(crate) fn install_isolation(grants: UnixStream) -> io::Result<()> {
     let query = read_env_usize(QUERY)?;
     shukuzo_platform::process::die_first()?;
-    shukuzo_allocator::install(grants, query, read_env_usize(BUDGET)?)?;
+    shukuzo_allocator::install(grants, query)?;
     map_probe(query)
 }
 

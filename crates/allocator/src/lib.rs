@@ -317,6 +317,7 @@ impl Begin for HookedArena {
 }
 
 struct Ledger {
+    /// The limit the process was started with, above which its own can never rise.
     hard_bytes: Option<u64>,
     floor_bytes: usize,
     frozen_image: usize,
@@ -755,8 +756,8 @@ fn hook_extents(hooks: *mut extent_hooks_t) -> i32 {
 }
 
 /// Wrap the threads' arena and bound the process to `floor` bytes, before loading a declaration or
-/// spawning serving threads. No grant raises the bound above `budget`.
-pub fn install(grants: UnixStream, floor: usize, budget: usize) -> io::Result<()> {
+/// spawning serving threads.
+pub fn install(grants: UnixStream, floor: usize) -> io::Result<()> {
     let mut default: *mut extent_hooks_t = ptr::null_mut();
     let mut len = size_of::<*mut extent_hooks_t>();
     let status = ctl(
@@ -787,10 +788,7 @@ pub fn install(grants: UnixStream, floor: usize, budget: usize) -> io::Result<()
     }
     let mut lock = ledger();
     lock.apart = shukuzo_platform::memory::open_count()?;
-    // What stands apart comes and goes, so a hard limit would not bound the memory.
-    if !shukuzo_platform::memory::COUNTS_ADDRESS_SPACE {
-        lock.hard_bytes = Some(u64::try_from(budget).map_err(Error::other)?);
-    }
+    lock.hard_bytes = process::getrlimit(Resource::Data).maximum;
     lock.floor_bytes = floor;
     lock.apply_limit(floor)?;
     let current = lock.count()?;

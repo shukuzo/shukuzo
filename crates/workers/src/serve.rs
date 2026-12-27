@@ -655,14 +655,8 @@ async fn spawn_generation(
     grants_node.set_nonblocking(true)?;
     let grants = tokio::net::UnixStream::from_std(grants_node)?;
 
-    let mut child = pool::child_command(
-        pool.image(),
-        pool.query_bytes(),
-        pool.budget_bytes(),
-        SOCKET,
-        bootstrap_child,
-    )
-    .spawn()?;
+    let mut child =
+        pool::child_command(pool.image(), pool.query_bytes(), SOCKET, bootstrap_child).spawn()?;
     let Some(pid) = child.id() else {
         stop_child(&mut child).await;
         return Err(Error::from(ErrorKind::UnexpectedEof));

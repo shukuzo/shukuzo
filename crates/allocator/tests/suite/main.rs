@@ -9,7 +9,7 @@ use shukuzo_platform::memory;
 #[test]
 fn refused_grants_never_start_the_mapping() {
     let (socket, mut peer) = UnixStream::pair().unwrap();
-    shukuzo_allocator::install(socket, 1 << 30, BUDGET_BYTES).unwrap();
+    shukuzo_allocator::install(socket, 1 << 30).unwrap();
     peer.write_all(&0_u64.to_le_bytes()).unwrap();
     let result: Option<rustix::io::Result<()>> =
         shukuzo_allocator::try_granted(&Mapping::Memory(1 << 30), || {
@@ -24,7 +24,6 @@ fn refused_grants_never_start_the_mapping() {
     assert!(minimum > 1 << 30 && target >= minimum);
 }
 
-const BUDGET_BYTES: usize = 1 << 30;
 const POOL_BYTES: usize = 512 << 20;
 const RESERVING_CHILD: &str = "SHUKUZO_TEST_RESERVING";
 
@@ -101,7 +100,7 @@ fn reserved_bytes_are_granted_before_they_are_mapped() {
     let _ = ready.wait();
     assert!(shukuzo_allocator::reserve_free(POOL_BYTES), "no grant bounds the process yet");
     shukuzo_allocator::record(0);
-    shukuzo_allocator::install(socket, 32 << 20, BUDGET_BYTES).unwrap();
+    shukuzo_allocator::install(socket, 32 << 20).unwrap();
     assert!(shukuzo_allocator::settle());
     let fixed = shukuzo_allocator::data_bytes().unwrap();
     shukuzo_allocator::account(fixed);
@@ -182,7 +181,7 @@ fn covered_calls_and_record_do_not_block_on_withheld_op_up() {
         return;
     }
     let (socket, mut peer) = UnixStream::pair().unwrap();
-    shukuzo_allocator::install(socket, 32 << 20, BUDGET_BYTES).unwrap();
+    shukuzo_allocator::install(socket, 32 << 20).unwrap();
     let fixed = shukuzo_allocator::data_bytes().unwrap();
     shukuzo_allocator::account(fixed);
     assert!(shukuzo_allocator::reserve(4 << 20));
@@ -231,7 +230,7 @@ fn refused_grant_does_not_block_reset_to_frozen() {
     }
     let (bootstrap, _bootstrap_peer) = UnixStream::pair().unwrap();
     let (grants, mut peer) = UnixStream::pair().unwrap();
-    shukuzo_allocator::install(bootstrap, 32 << 20, BUDGET_BYTES).unwrap();
+    shukuzo_allocator::install(bootstrap, 32 << 20).unwrap();
     let image = shukuzo_allocator::freeze().unwrap();
     shukuzo_allocator::arm(grants).unwrap();
 
@@ -286,7 +285,7 @@ fn freed_memory_is_kept_within_the_floor() {
     let (bootstrap, _bootstrap_peer) = UnixStream::pair().unwrap();
     // The closed peer ends the process at its first request.
     let (grants, _) = UnixStream::pair().unwrap();
-    shukuzo_allocator::install(bootstrap, 32 << 20, BUDGET_BYTES).unwrap();
+    shukuzo_allocator::install(bootstrap, 32 << 20).unwrap();
     let image = shukuzo_allocator::freeze().unwrap();
     shukuzo_allocator::arm(grants).unwrap();
     for _ in 0..2 {
