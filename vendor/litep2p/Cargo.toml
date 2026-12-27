@@ -162,7 +162,7 @@ version = "2.5.4"
 version = "2.0.1"
 
 [dependencies.yamux]
-version = "0.13.5"
+version = "0.14.1"
 
 [dependencies.zeroize]
 version = "1.8.1"
