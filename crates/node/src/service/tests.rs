@@ -368,6 +368,31 @@ pub(crate) fn justify(
     justification::justification(header, core::slice::from_ref(&authority(set_id)), 1, set_id)
 }
 
+/// `header`'s justification by set `set_id`, whose authority votes for a child of `header` too, as
+/// block `number`.
+pub(crate) fn justify_with_child(
+    header: &shukuzo_core::block::Header,
+    set_id: u64,
+    number: u32,
+) -> sp_consensus_grandpa::GrandpaJustification<shukuzo_core::block::Header> {
+    let child = history::child(header, header.state_root);
+    let mut proof = justify(header, set_id);
+    let mut vote = proof.commit.precommits[0].clone();
+    vote.precommit.target_hash = child.hash();
+    vote.precommit.target_number = number;
+    let payload = sp_consensus_grandpa::localized_payload(
+        proof.round,
+        set_id,
+        &sp_consensus_grandpa::Message::<shukuzo_core::block::Header>::Precommit(
+            vote.precommit.clone(),
+        ),
+    );
+    vote.signature = authority(set_id).sign(&payload).into();
+    proof.commit.precommits.push(vote);
+    proof.votes_ancestries.push(child);
+    proof
+}
+
 /// The store at `directory` over the generated chain finalized from genesis, and that chain's
 /// genesis storage.
 pub(crate) fn open(

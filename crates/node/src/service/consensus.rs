@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sc_client_api::HeaderBackend as _;
 use sc_consensus::{
     BlockCheckParams, BlockImport, BlockImportParams, ImportResult, JustificationImport, Verifier,
 };
 use sc_service::TaskManager;
 use shukuzo_core::block::Block;
-use shukuzo_store::{End, Store, StoreError};
+use shukuzo_store::{End, Store, StoreError, finality};
 use sp_core::H256;
 use sp_core::traits::SpawnEssentialNamed;
 
@@ -104,10 +105,24 @@ impl Consensus {
 
     async fn import(
         &self,
-        block: BlockImportParams<Block>,
+        mut block: BlockImportParams<Block>,
     ) -> Result<ImportResult, sp_consensus::Error> {
         let with_state = block.with_state();
-        let imported = self.engines().import_block(block).await;
+        // reason: GRANDPA reads the justification of no other block it imports.
+        let malformed = !with_state
+            && block.header.number > self.store.info().finalized_number
+            && block
+                .justifications
+                .as_ref()
+                .and_then(|proofs| proofs.get(sp_consensus_grandpa::GRANDPA_ENGINE_ID))
+                .is_some_and(|proof| finality::well_formed(proof).is_err());
+        if malformed {
+            block.justifications = None;
+        }
+        let mut imported = self.engines().import_block(block).await;
+        if let Ok(ImportResult::Imported(aux)) = &mut imported {
+            aux.bad_justification |= malformed && aux.needs_justification;
+        }
         if let Ok(ImportResult::Imported(aux)) = &imported
             && (with_state || aux.is_new_best)
         {
@@ -205,6 +220,10 @@ impl JustificationImport<Block> for Consensus {
         // reason: a held fork waits for the justification that releases it.
         let _ = held(&self.store)
             .map_err(|failure| sp_consensus::Error::ClientImport(format!("{failure}")))?;
+        if justification.0 == sp_consensus_grandpa::GRANDPA_ENGINE_ID {
+            let _ = finality::well_formed(&justification.1)
+                .map_err(|failure| sp_consensus::Error::ClientImport(format!("{failure}")))?;
+        }
         let imported = JustificationImport::import_justification(
             &mut self.grandpa,
             hash,

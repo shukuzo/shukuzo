@@ -384,6 +384,45 @@ fn finality_rejects_invalid_paths_and_transitions() {
     assert_eq!(state.set_id(), u64::MAX);
 }
 
+/// Everyone votes at most as often as an equivocation takes, for blocks the ancestry gives their
+/// numbers, and only the authorities' votes count.
+#[test]
+fn a_justification_counts_votes_at_their_blocks() {
+    let keys = [1, 2].map(|seed| sp_consensus_grandpa::AuthorityPair::from_seed(&[seed; 32]));
+    let [first, second] = &keys;
+    let other = sp_consensus_grandpa::AuthorityPair::from_seed(&[3; 32]);
+    let voters = crate::finality::voters(&authorities(&keys)).unwrap();
+    let target = next(&root(), vec![]);
+    let child = next(&target, vec![]);
+    let voting = |header: &Header, number, key| {
+        let mut vote = signed(header, key, 1);
+        vote.precommit.target_number = number;
+        let bytes = (Message::Precommit(vote.precommit.clone()), 1_u64, 1_u64).encode();
+        vote.signature = key.sign(&bytes).into();
+        vote
+    };
+    let (at, above) = (voting(&target, 1, first), voting(&child, 2, second));
+    for (precommits, accepted) in [
+        (vec![at.clone(), above.clone()], true),
+        (vec![at.clone(), above.clone(), voting(&target, 1, second)], true),
+        (vec![at.clone(), voting(&child, 3, second)], false),
+        (vec![voting(&target, u32::MAX, first), voting(&child, u32::MAX, second)], false),
+        (vec![at.clone(), above.clone(), at.clone(), at.clone()], false),
+        (vec![at.clone(), above.clone(), voting(&child, 2, &other)], true),
+        ([vec![at.clone(), above.clone()], vec![voting(&child, 2, &other); 3]].concat(), false),
+        (vec![at, above, voting(&child, 3, &other)], false),
+    ] {
+        let mut proof = proof(&target, &[], 1);
+        proof.justification.commit.precommits = precommits;
+        proof.justification.votes_ancestries = vec![child.clone()];
+        for encoded in [Encode::encode(&proof), proof.encode_with_legacy()] {
+            let block = (target.hash(), target.number);
+            let verified = crate::finality::finalizes(&encoded, &block, 1, &voters);
+            assert_eq!(verified.is_ok(), accepted, "{verified:?}");
+        }
+    }
+}
+
 #[test]
 fn finality_uses_sdk_verification() {
     let keys = [sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32])];
