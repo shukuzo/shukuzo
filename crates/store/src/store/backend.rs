@@ -1215,7 +1215,8 @@ impl Store {
             published,
             Some(crate::store::Hold::Read(lease)),
             number,
-        )?;
+        )?
+        .charged(charge.budget());
         let layers = crate::state::kept::Layers { block: number, branch: &branch };
         let child_key = child.map(sp_storage::ChildInfo::storage_key);
         for &index in &collected.missed {

@@ -4,7 +4,9 @@
 
 use core::ops::{Bound, RangeInclusive};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{self, Entry, Key, StorageBytes};
 use sp_storage::well_known_keys;
 
@@ -97,31 +99,38 @@ enum Read {
 /// The source `pin`'s fact for one `key` through `last`, read from that key's versions only:
 /// the value at the source's first block `first` where `coverage` is complete, normalized from
 /// its neighbours' keys in the first block when comparing values, and its changes after
-/// it.
+/// it. The charge holds the changes, and while they are read their reader.
 fn entry_fact(
     pin: &crate::pin::Pin<'_>,
     first: u32,
     last: u32,
     coverage: Coverage,
     key: &[u8],
-) -> Result<Fact, StoreError> {
+    budget: Option<&Arc<Budget>>,
+) -> Result<(Fact, Charge), StoreError> {
+    if budget.is_some_and(|budget| !budget.active()) {
+        return Err(StoreError::QueryClosed);
+    }
     let main = matches!(pin.kind(), Kind::Chain(Chain::Merkle));
     let domain = file::domain(pin.kind(), pin.declared_range());
     let (region, opening) = pin.region()?;
     let workspace = pin.region_bytes(&region)?;
+    let mut held = crate::import::charge(budget, workspace)?;
     let mut changes = if domain.first <= last {
         let pages = pin.opened(&region, opening, workspace)?;
         let mut rows = file::raw::paged::rows::KeyRows::new(pages, domain.first..=last, None);
         rows.seek_versions(Vec::from(key), crate::generation::Direction::Forward);
-        read_versions(&mut rows)?
+        read_versions(&mut rows, &mut held)?
     } else {
         Vec::new()
     };
     if coverage == Coverage::Partial {
-        return Ok(Fact { first: None, changes });
+        held.shrink(workspace);
+        return Ok((Fact { first: None, changes }, held));
     }
     if changes.first().is_none_or(|(block, _)| *block != first) {
-        return Ok(Fact { first: Some(None), changes });
+        held.shrink(workspace);
+        return Ok((Fact { first: Some(None), changes }, held));
     }
     #[expect(
         clippy::disallowed_methods,
@@ -134,18 +143,22 @@ fn entry_fact(
     if main && matches!(Entry::of(key), Key::Prefix(_) | Key::ChildRoots) {
         value = normalized_first(pin, workspace, first, key, &value)?;
     }
-    Ok(Fact { first: Some(Some(StorageBytes { hashed, bytes: value })), changes })
+    held.shrink(workspace);
+    Ok((Fact { first: Some(Some(StorageBytes { hashed, bytes: value })), changes }, held))
 }
 
 fn read_versions(
     rows: &mut file::raw::paged::rows::KeyRows<'_>,
+    held: &mut Charge,
 ) -> Result<Transitions, StoreError> {
     let mut changes = Vec::new();
     // Bound: each pass consumes at least one row from `rows` until EOF or error.
     while let Some(required) = rows.required()? {
+        let _row_guard =
+            crate::import::charge(held.budget(), required.saturating_sub(rows.key_scan_bytes()?))?;
         for row in rows.read(required)?.into_iter().flatten() {
-            let value = file::storage(row.payload())?;
-            changes.push((row.block, value.map(StorageBytes::into_owned)));
+            held.grow(size_of::<(u32, Content)>() + row.payload().len())?;
+            changes.push((row.block, row.into_stored()?));
         }
     }
     Ok(changes)
@@ -215,8 +228,9 @@ pub(crate) fn entry_constant(
     published: &Published,
     entry: &Entry,
     blocks: RangeInclusive<u32>,
+    budget: Option<&Arc<Budget>>,
 ) -> impl Iterator<Item = Result<RangeInclusive<u32>, StoreError>> {
-    entry_ranges(chain, &published.catalogue, entry, blocks, Read::Constant)
+    entry_ranges(chain, &published.catalogue, entry, blocks, Read::Constant, budget)
 }
 
 /// Gaps between authenticated states whose selected entry has the same value at both
@@ -227,8 +241,9 @@ pub(crate) fn regained(
     catalogue: &crate::store::Catalogue,
     entry: &Entry,
     blocks: RangeInclusive<u32>,
+    budget: Option<&Arc<Budget>>,
 ) -> impl Iterator<Item = Result<RangeInclusive<u32>, StoreError>> {
-    entry_ranges(chain, catalogue, entry, blocks, Read::Regained)
+    entry_ranges(chain, catalogue, entry, blocks, Read::Regained, budget)
 }
 
 /// One entry's ranges of `read`, exact for every block of `blocks`. The sources read start at
@@ -243,6 +258,7 @@ fn entry_ranges(
     entry: &Entry,
     blocks: RangeInclusive<u32>,
     read: Read,
+    budget: Option<&Arc<Budget>>,
 ) -> impl Iterator<Item = Result<RangeInclusive<u32>, StoreError>> {
     let end = *blocks.end();
     let from = blocks.start().saturating_sub(1);
@@ -274,6 +290,7 @@ fn entry_ranges(
         heads,
         known: BTreeMap::new(),
         ranges: BTreeMap::new(),
+        budget: budget.cloned(),
     };
     let mut done = false;
     core::iter::from_fn(move || {
@@ -324,8 +341,17 @@ struct Constants<H: Iterator> {
     key: Vec<u8>,
     read: Read,
     heads: [Option<core::iter::Peekable<H>>; 2],
-    known: BTreeMap<u32, (u32, Content)>,
+    known: BTreeMap<u32, Known>,
     ranges: BTreeMap<u32, u32>,
+    budget: Option<Arc<Budget>>,
+}
+
+/// A value the entry has from one block `through` another.
+struct Known {
+    through: u32,
+    value: Content,
+    #[expect(dead_code, reason = "accounts for the value while it is kept")]
+    charge: Charge,
 }
 
 impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kept))>> Constants<H> {
@@ -376,15 +402,16 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
         let earlier = if self.read == Read::Regained {
             self.known
                 .values()
-                .max_by_key(|(through, _)| *through)
-                .filter(|(through, _)| through.saturating_add(1) < first)
-                .cloned()
+                .max_by_key(|known| known.through)
+                .filter(|known| known.through.saturating_add(1) < first)
+                .map(|known| (known.through, known.value.clone()))
         } else {
             None
         };
-        self.known.retain(|_, (through, _)| *through >= first.saturating_sub(1));
+        self.known.retain(|_, known| known.through >= first.saturating_sub(1));
         let pin = record.held(&self.chain, kind);
-        let fact = entry_fact(&pin, first, last, coverage, &self.key)?;
+        let (fact, _held_guard) =
+            entry_fact(&pin, first, last, coverage, &self.key, self.budget.as_ref())?;
         #[expect(
             clippy::disallowed_methods,
             reason = "the range has no lower bound, so its bounds cannot be inverted"
@@ -395,8 +422,8 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
                 .known
                 .range(..=first)
                 .rev()
-                .find(|(_, (through, _))| *through >= first)
-                .map(|(_, (_, value))| value.clone()),
+                .find(|(_, known)| known.through >= first)
+                .map(|(_, known)| known.value.clone()),
         };
         if let (Some((before, previous)), Some(current)) = (earlier, &current)
             && &previous == current
@@ -412,8 +439,8 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
                 reason = "the range has no lower bound, so its bounds cannot be inverted"
             )]
             let prior =
-                self.known.range(..first).rev().find(|(_, (through, _))| *through >= first - 1);
-            if prior.is_some_and(|(_, (_, prior))| prior == current) {
+                self.known.range(..first).rev().find(|(_, known)| known.through >= first - 1);
+            if prior.is_some_and(|(_, prior)| &prior.value == current) {
                 constant_range(&mut self.ranges, first, first);
             }
         }
@@ -440,7 +467,7 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
             if let Some(previous) = &current
                 && start < at
             {
-                known_interval(&mut self.known, start, at - 1, previous)?;
+                self.known_interval(start, at - 1, previous)?;
                 self.emit_unchanged(start, at - 1);
             }
             if self.read == Read::Constant
@@ -453,7 +480,7 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
             start = at;
         }
         if let Some(value) = &current {
-            known_interval(&mut self.known, start, last, value)?;
+            self.known_interval(start, last, value)?;
             self.emit_unchanged(start, last);
         }
         Ok(())
@@ -464,28 +491,26 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
             constant_range(&mut self.ranges, first + 1, last);
         }
     }
+
+    fn known_interval(&mut self, first: u32, last: u32, value: &Content) -> Result<(), StoreError> {
+        if let Some(known) = self.known.get_mut(&first) {
+            if known.value != *value {
+                return Err(StoreError::RecordMismatch);
+            }
+            known.through = known.through.max(last);
+            return Ok(());
+        }
+        let bytes =
+            size_of::<(u32, Known)>() + value.iter().map(|value| value.bytes.len()).sum::<usize>();
+        let charge = crate::import::charge(self.budget.as_ref(), bytes)?;
+        let _ = self.known.insert(first, Known { through: last, value: value.clone(), charge });
+        Ok(())
+    }
 }
 
 fn constant_range(ranges: &mut BTreeMap<u32, u32>, first: u32, last: u32) {
     let through = ranges.entry(first).or_insert(last);
     *through = (*through).max(last);
-}
-
-fn known_interval(
-    known: &mut BTreeMap<u32, (u32, Content)>,
-    first: u32,
-    last: u32,
-    value: &Content,
-) -> Result<(), StoreError> {
-    if let Some((through, prior)) = known.get_mut(&first) {
-        if prior != value {
-            return Err(StoreError::RecordMismatch);
-        }
-        *through = (*through).max(last);
-        return Ok(());
-    }
-    let _ = known.insert(first, (last, value.clone()));
-    Ok(())
 }
 
 #[cfg(test)]
@@ -504,7 +529,7 @@ pub(crate) mod tests {
         let kind = Kind::Chain(Chain::Merkle);
         let pin = record.held(chain, &kind);
         let first = file::domain(&kind, &record.record().range).first;
-        let fact = entry_fact(&pin, first, block, Coverage::Complete, key).unwrap();
+        let (fact, _) = entry_fact(&pin, first, block, Coverage::Complete, key, None).unwrap();
         match fact.changes.last() {
             Some((_, value)) => value.is_some(),
             None => matches!(fact.first, Some(Some(_))),
@@ -597,8 +622,16 @@ pub(crate) mod tests {
             let record = written(&store, &kind, file::Range::Changes(2..=3), &rows);
             published.insert(store.core(), &(kind.clone(), 2), &record).unwrap();
             let chain = store.chain().genesis_hash();
+            let opened = store.core().shared.open_files.get();
+            let left = Arc::new(Budget::try_new(1 << 20).unwrap().while_active(|| false));
+            let mut constant = entry_constant(&chain, &published, &wanted, 0..=3, Some(&left));
+            assert!(
+                matches!(constant.next(), Some(Err(StoreError::QueryClosed))),
+                "a source opened for a caller that has left"
+            );
+            assert_eq!(store.core().shared.open_files.get(), opened);
             let before = budget.remaining();
-            let constant = entry_constant(&chain, &published, &wanted, 0..=3)
+            let constant = entry_constant(&chain, &published, &wanted, 0..=3, Some(&budget))
                 .map(Result::unwrap)
                 .collect::<Vec<_>>();
             assert_eq!(
@@ -614,6 +647,15 @@ pub(crate) mod tests {
             assert_eq!(before, budget.remaining());
             drop(constant);
             assert_eq!(budget.remaining(), before);
+            let held = published.catalogue.get(&(kind, 2)).unwrap();
+            let pin = held.held(&chain, &Kind::Chain(Chain::Merkle));
+            let workspace = pin.region_bytes(&pin.region().unwrap().0).unwrap();
+            let tight = Arc::new(Budget::try_new(workspace).unwrap());
+            let mut constant = entry_constant(&chain, &published, &wanted, 0..=3, Some(&tight));
+            assert!(
+                matches!(constant.next(), Some(Err(StoreError::InsufficientMemory))),
+                "a version read beyond its budget"
+            );
         }
         for seeded in [false, true] {
             let mut published = store.core().facts();
@@ -638,9 +680,10 @@ pub(crate) mod tests {
                 );
                 published.insert(store.core(), &(kind.clone(), from), &record).unwrap();
             }
-            let constant = entry_constant(&store.chain().genesis_hash(), &published, &child, 0..=3)
-                .map(Result::unwrap)
-                .collect::<Vec<_>>();
+            let constant =
+                entry_constant(&store.chain().genesis_hash(), &published, &child, 0..=3, None)
+                    .map(Result::unwrap)
+                    .collect::<Vec<_>>();
             assert_eq!(
                 constant.iter().any(|range| range.contains(&2)),
                 seeded,
@@ -668,11 +711,11 @@ pub(crate) mod tests {
             published.insert(store.core(), &(kind.clone(), first), &record).unwrap();
         }
         let chain = store.chain().genesis_hash();
-        let historical = entry_constant(&chain, &published, &wanted, 0..=12)
+        let historical = entry_constant(&chain, &published, &wanted, 0..=12, None)
             .map(Result::unwrap)
             .collect::<Vec<_>>();
         assert_eq!(historical, vec![9..=12]);
-        let last = entry_constant(&chain, &published, &wanted, 2033..=2040)
+        let last = entry_constant(&chain, &published, &wanted, 2033..=2040, None)
             .map(Result::unwrap)
             .collect::<Vec<_>>();
         assert!(last.iter().any(|range| range.contains(&2040)));
@@ -683,9 +726,13 @@ pub(crate) mod tests {
             let ((emitted, live), peak) = crate::tests::allocated(|| {
                 let mut live = 0;
                 let mut emitted = 0;
-                for range in
-                    entry_constant(&chain, &published, &wanted, 0..=files * BLOCKS_PER_FILE - 1)
-                {
+                for range in entry_constant(
+                    &chain,
+                    &published,
+                    &wanted,
+                    0..=files * BLOCKS_PER_FILE - 1,
+                    None,
+                ) {
                     let range = range.unwrap();
                     assert!(range.start() <= range.end());
                     live = live.max(crate::tests::live());
@@ -757,7 +804,7 @@ pub(crate) mod tests {
         let chain = store.chain().genesis_hash();
         let end = 50;
         let walk = |entry: &Entry, blocks: RangeInclusive<u32>, read: Read| {
-            entry_ranges(&chain, &published.catalogue, entry, blocks, read)
+            entry_ranges(&chain, &published.catalogue, entry, blocks, read, None)
                 .map(Result::unwrap)
                 .collect::<Vec<_>>()
         };

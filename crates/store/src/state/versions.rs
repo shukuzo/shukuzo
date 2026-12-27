@@ -1,6 +1,8 @@
 use core::fmt;
 use core::ops::RangeInclusive;
+use std::sync::Arc;
 
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
 use shukuzo_kernel::blocks;
 
@@ -39,6 +41,7 @@ fn covered(
     entry: &Entry,
     persisted: RangeInclusive<u32>,
     chain: &sp_core::H256,
+    budget: Option<&Arc<Budget>>,
 ) -> Result<bool, StoreError> {
     let persisted_end = *persisted.end();
     if persisted.is_empty() {
@@ -71,7 +74,13 @@ fn covered(
             range
         } else {
             let remaining = constants.get_or_insert_with(|| {
-                crate::inventory::entry_constant(chain, published, entry, block..=persisted_end)
+                crate::inventory::entry_constant(
+                    chain,
+                    published,
+                    entry,
+                    block..=persisted_end,
+                    budget,
+                )
             });
             let Some(range) = remaining.next().transpose()? else { return Ok(false) };
             range
@@ -105,7 +114,7 @@ pub(crate) fn read<'read>(
     hold.check(&published.published, *blocks.start())?;
     let persisted = *blocks.start()..=persisted_end;
     let genesis = flat.chain.genesis_hash();
-    if !covered(&published.published, &entry, persisted, &genesis)? {
+    if !covered(&published.published, &entry, persisted, &genesis, flat.publication.budget())? {
         return Ok(None);
     }
     let branch = flat.branch();
@@ -159,11 +168,10 @@ impl fmt::Debug for Versions<'_> {
 impl Versions<'_> {
     fn step(&mut self, floor: u32) -> Result<Option<StorageVersion>, StoreError> {
         let flat = self.state.flat();
-        let published = flat.publication.committed();
         let persisted_end = self.base.min(*self.blocks.end());
         if self.cursor.is_none() && floor <= persisted_end {
             self.cursor = Some(VersionCursor::try_new(
-                published,
+                &flat.publication,
                 &flat.chain.genesis_hash(),
                 flat.chain.blocks_per_file(),
                 &self.entry,
@@ -224,8 +232,10 @@ struct VersionCursor {
     blocks_per_file: u32,
     blocks: RangeInclusive<u32>,
     interval: u64,
-    rows: Vec<file::raw::paged::rows::KeyRows<'static>>,
+    /// The open files, each with the charge its reader holds.
+    rows: Vec<(file::raw::paged::rows::KeyRows<'static>, Charge)>,
     pending: std::collections::VecDeque<Pending>,
+    budget: Option<Arc<Budget>>,
 }
 
 /// A file of the interval that holds the key, with the first block it can serve.
@@ -242,7 +252,7 @@ struct StorageVersion {
 
 impl VersionCursor {
     fn try_new(
-        published: &crate::store::Committed,
+        publication: &crate::state::kept::Publication,
         chain: &sp_core::H256,
         blocks_per_file: u32,
         entry: &Entry,
@@ -251,11 +261,9 @@ impl VersionCursor {
     ) -> Result<Self, StoreError> {
         let first = *blocks.start() / blocks_per_file;
         let point = crate::import::history::point::EntryKey { entry, key };
-        let flat = crate::import::history::point::flat(
-            published,
-            &point,
-            &mut shukuzo_core::memory::Charge::default(),
-        )?;
+        let published = publication.committed();
+        let mut admit = crate::import::charge(publication.budget(), 0)?;
+        let flat = crate::import::history::point::flat(published, &point, &mut admit)?;
         Ok(Self {
             catalogue: published.published.catalogue.clone(),
             indexes: published.published.indexes.clone(),
@@ -268,6 +276,7 @@ impl VersionCursor {
             interval: u64::from(first),
             rows: Vec::new(),
             pending: std::collections::VecDeque::new(),
+            budget: publication.budget().cloned(),
         })
     }
 
@@ -366,7 +375,7 @@ impl VersionCursor {
             let mut next = None;
             let mut index = 0;
             // Bound: advances past a live row or swap-removes a spent row until none remain.
-            while let Some(row) = self.rows.get_mut(index) {
+            while let Some((row, _)) = self.rows.get_mut(index) {
                 match row.version()? {
                     Some(number) => {
                         next = Some(match next {
@@ -394,18 +403,16 @@ impl VersionCursor {
                 let Pending { held, first: _ } =
                     self.pending.pop_front().expect("a selected segment is still pending");
                 let Ok(()) = self.rows.try_reserve(1) else { return Err(StoreError::OutOfMemory) };
-                let mut rows = file::raw::paged::rows::KeyRows::new(
-                    held.into_sized()?,
-                    self.blocks.clone(),
-                    None,
-                );
+                let (pages, charge) = held.charged(self.budget.as_ref())?;
+                let mut rows =
+                    file::raw::paged::rows::KeyRows::new(pages, self.blocks.clone(), None);
                 rows.seek_versions(self.key.clone(), crate::generation::Direction::Forward);
                 if let Some(number) = rows.version()? {
                     next = Some(match next {
                         Some(prior) => number.min(prior),
                         None => number,
                     });
-                    self.rows.push(rows);
+                    self.rows.push((rows, charge));
                 }
             }
             if next.is_some() {
@@ -418,19 +425,21 @@ impl VersionCursor {
     }
 
     fn read(&mut self, number: u32, value: &mut Answer) -> Result<(), StoreError> {
-        for rows in &mut self.rows {
+        for (rows, _) in &mut self.rows {
             if rows.version()? != Some(number) {
                 continue;
             }
             // reason: version selected the cursor's next row, and required sizes that same row.
             let required = rows.required()?.expect("a selected version has a row size");
+            let _row_guard = crate::import::charge(
+                self.budget.as_ref(),
+                required.saturating_sub(rows.key_scan_bytes()?),
+            )?;
             // reason: no cursor advance intervenes between required and this read.
             let page = rows.read(required)?.expect("a selected version has a row");
             for row in page {
                 if value.is_none() {
-                    *value = Some(file::storage(row.payload())?.map(
-                        |shukuzo_core::merkle::StorageBytes { hashed: _, bytes }| Vec::from(bytes),
-                    ));
+                    *value = Some(row.into_stored()?.map(|stored| stored.bytes));
                 }
             }
         }

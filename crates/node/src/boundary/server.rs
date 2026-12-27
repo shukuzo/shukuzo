@@ -1114,10 +1114,10 @@ fn dispatch(
         Request::StateNode(op) => reply.gated(op, handle_state_node),
         Request::StateProof(op) => reply.gated(op, handle_state_proof),
         Request::StateSize(op) => reply.gated(op, handle_state_size),
-        Request::EthLogs(op) => reply.gated(op, handle_eth_logs),
+        Request::EthLogs(op) => reply.file_gated(op, handle_eth_logs),
         Request::HaveState(op) => reply.gated(op, |op, store, _| handle_have_state(op, store)),
         Request::BlockChanges(op) => reply.file_gated(op, handle_block_changes),
-        Request::StorageChanges(op) => reply.gated(op, handle_storage_changes),
+        Request::StorageChanges(op) => reply.file_gated(op, handle_storage_changes),
         Request::TransitionKeys(op) => reply.file_gated(op, handle_transition_keys),
         Request::Header(op) => reply.gated(op, |op, store, _| {
             let header = store.header(op.block).map_err(map_blockchain_wire_error)?;

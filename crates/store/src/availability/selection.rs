@@ -359,7 +359,10 @@ fn infer_windows(
     if availability::unkept_in(&held, blocks).is_none() {
         return Ok(held);
     }
-    for range in crate::inventory::entry_constant(chain, facts, entry, span.clone()) {
+    let budget = working.budget().cloned();
+    for range in
+        crate::inventory::entry_constant(chain, facts, entry, span.clone(), budget.as_ref())
+    {
         append(&mut transitions, range?, working)?;
     }
     transitions.sort_unstable_by_key(|range| *range.start());
@@ -367,7 +370,8 @@ fn infer_windows(
     if availability::unkept_in(&held, blocks).is_none() {
         return Ok(held);
     }
-    for next in crate::inventory::regained(chain, &facts.catalogue, entry, span.clone()) {
+    let catalogue = &facts.catalogue;
+    for next in crate::inventory::regained(chain, catalogue, entry, span.clone(), budget.as_ref()) {
         let gap = next?;
         if contains(&held, *gap.start()) && untouched(facts, entry, &gap) {
             let at = *gap.end();

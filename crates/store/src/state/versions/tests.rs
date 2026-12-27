@@ -1,13 +1,17 @@
+use std::sync::Arc;
+
 use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
 use shukuzo_core::block::Header;
+use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, StorageCollection};
 use sp_storage::{ChildInfo, StateVersion};
 
 use crate::file::{Kind, Range, Storage};
+use crate::state::kept::Publication;
 use crate::store::backend::tests::Signed;
-use crate::{BlockTrie, Store};
+use crate::{BlockTrie, Store, StoreError};
 
 fn key(tag: u8) -> Vec<u8> {
     [[0x42; 32].as_slice(), &[tag]].concat()
@@ -197,9 +201,9 @@ fn key_changes_open_disjoint_segments_only_when_reached() {
         },
     );
     let entry = Entry::Main(Entry::of(&key).into_owned());
-    let published = store.core().published.load_full();
+    let publication = Publication::new(store.core(), store.core().published.load_full());
     let mut cursor = crate::state::versions::VersionCursor::try_new(
-        &published,
+        &publication,
         &store.chain().genesis_hash(),
         first,
         &entry,
@@ -242,23 +246,57 @@ fn key_changes_merge_overlapping_regions_in_block_order() {
         let _ = crate::import::tests::points::record(&store, &kind, Range::Changes(blocks), &rows);
     }
     let published = store.core().published.load_full();
-    let mut cursor = crate::state::versions::VersionCursor::try_new(
-        &published,
-        &store.chain().genesis_hash(),
-        chain.blocks_per_file,
-        &entry,
-        &key,
-        32..=63,
-    )
-    .unwrap();
+    let genesis = store.chain().genesis_hash();
+    let total = 1 << 20;
+    let cursor = |published: &Arc<crate::store::Committed>, budget: &Arc<Budget>| {
+        let publication =
+            Publication::new(store.core(), Arc::clone(published)).charged(Some(budget));
+        crate::state::versions::VersionCursor::try_new(
+            &publication,
+            &genesis,
+            chain.blocks_per_file,
+            &entry,
+            &key,
+            32..=63,
+        )
+        .unwrap()
+    };
+    let cold_record = crate::inventory::tests::written(
+        &store,
+        &kind,
+        Range::Changes(32..=63),
+        &[(&key, 32, Some(&[99]))],
+    );
+    let mut cold = store.core().facts();
+    cold.insert(store.core(), &(kind, 32), &cold_record).unwrap();
+    let cold = Arc::new(store.core().opened(cold).unwrap());
+    let opened = store.core().shared.open_files.get();
+    let left = Arc::new(Budget::try_new(total).unwrap().while_active(|| false));
+    let Err(StoreError::QueryClosed) = cursor(&cold, &left).next() else {
+        panic!("a file opened for a caller that has left")
+    };
+    assert_eq!(store.core().shared.open_files.get(), opened);
+    let budget = Arc::new(Budget::try_new(total).unwrap());
+    let mut charged = cursor(&published, &budget);
+    let mut held = Vec::new();
     for block in [32, 40, 45, 60] {
-        assert_eq!(cursor.next().unwrap(), Some(block));
+        assert_eq!(charged.next().unwrap(), Some(block));
+        held.push(total - budget.remaining());
         let mut actual = None;
-        cursor.read(block, &mut actual).unwrap();
+        charged.read(block, &mut actual).unwrap();
         assert_eq!(actual, Some(Some(vec![block as u8])));
     }
-    assert_eq!(cursor.next().unwrap(), None);
-    assert!(cursor.rows.is_empty());
+    assert!(held[0] > 0 && held[1] > held[0], "each open file is charged: {held:?}");
+    assert_eq!(charged.next().unwrap(), None);
+    assert!(charged.rows.is_empty());
+    assert_eq!(budget.remaining(), total);
+    let tight_budget = Arc::new(Budget::try_new(held[0]).unwrap());
+    let mut tight = cursor(&published, &tight_budget);
+    assert_eq!(tight.next().unwrap(), Some(32));
+    let mut actual = None;
+    let Err(StoreError::InsufficientMemory) = tight.read(32, &mut actual) else {
+        panic!("a row read beyond its budget")
+    };
 }
 
 #[test]
@@ -274,6 +312,7 @@ fn late_versions_take_only_their_span() {
             Vec::new()
         });
     let published = store.core().published.load_full();
+    let publication = Publication::new(store.core(), Arc::clone(&published));
     let late = last - 2..=last;
     assert_eq!(
         crate::state::versions::drained(&published.published, &late)
@@ -293,7 +332,12 @@ fn late_versions_take_only_their_span() {
     assert!(matches!(found, Some(crate::state::flat::Kept::Head(_))));
     let genesis = store.chain().genesis_hash();
     let mut cursor = crate::state::versions::VersionCursor::try_new(
-        &published, &genesis, first, &entry, &key, late,
+        &publication,
+        &genesis,
+        first,
+        &entry,
+        &key,
+        late,
     )
     .unwrap();
     assert_eq!(cursor.next().unwrap(), None);
