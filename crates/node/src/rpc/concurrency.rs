@@ -136,6 +136,11 @@ impl Connection {
         }
     }
 
+    /// Whether the connection is a session, whose client can be written to at any time.
+    pub(crate) const fn is_session(&self) -> bool {
+        self.paused.is_some()
+    }
+
     pub(crate) fn with_pause(mut self, paused: Option<watch::Receiver<bool>>) -> Self {
         self.paused = paused;
         self

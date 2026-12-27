@@ -107,7 +107,7 @@ sp-consensus-aura = { workspace = true, features = ["std"] }
 sp-consensus-babe = { workspace = true, features = ["std"] }
 frame-system-rpc-runtime-api = { workspace = true, features = ["std"] }
 sp-version = { workspace = true, features = ["std"] }
-parity-scale-codec = { workspace = true }
+parity-scale-codec = { workspace = true, features = ["bytes"] }
 ethereum = { workspace = true, features = ["with-scale", "with-serde"] }
 sp-io = { workspace = true, features = ["std"] }
 frame-metadata = { workspace = true, features = ["current", "decode"] }

@@ -157,7 +157,7 @@ fn lane_routing_and_source_invariants() {
             .call(PoolSubmitRequest {
                 at: hash,
                 source: WireTransactionSource::External,
-                extrinsic: vec![1],
+                extrinsic: vec![1].into(),
                 watch: true,
             })
             .unwrap(),

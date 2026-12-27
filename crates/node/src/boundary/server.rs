@@ -2664,7 +2664,7 @@ mod tests {
                 .call(PoolSubmitRequest {
                     at: base,
                     source: WireTransactionSource::External,
-                    extrinsic: development::extrinsic(9).encode(),
+                    extrinsic: development::extrinsic(9).encode().into(),
                     watch: false,
                 })
                 .unwrap();
@@ -2684,7 +2684,7 @@ mod tests {
                 .call(PoolSubmitRequest {
                     at: base,
                     source: WireTransactionSource::External,
-                    extrinsic: development::extrinsic(1).encode(),
+                    extrinsic: development::extrinsic(1).encode().into(),
                     watch: true,
                 })
                 .unwrap();
@@ -2790,7 +2790,7 @@ mod tests {
                 .call(PoolSubmitRequest {
                     at: base,
                     source: WireTransactionSource::External,
-                    extrinsic: xt1,
+                    extrinsic: xt1.into(),
                     watch: true,
                 })
                 .unwrap();
@@ -2822,7 +2822,7 @@ mod tests {
                 .call(PoolSubmitRequest {
                     at: base,
                     source: WireTransactionSource::External,
-                    extrinsic: xt_late,
+                    extrinsic: xt_late.into(),
                     watch: true,
                 })
                 .unwrap();
@@ -2845,7 +2845,7 @@ mod tests {
                 .call(PoolSubmitRequest {
                     at: base,
                     source: WireTransactionSource::External,
-                    extrinsic: xt2,
+                    extrinsic: xt2.into(),
                     watch: true,
                 })
                 .unwrap();
@@ -3953,7 +3953,7 @@ mod tests {
             .call(PoolSubmitRequest {
                 at: genesis,
                 source: WireTransactionSource::External,
-                extrinsic: development::extrinsic(1).encode(),
+                extrinsic: development::extrinsic(1).encode().into(),
                 watch: true,
             })
             .unwrap();
@@ -3987,7 +3987,7 @@ mod tests {
             .call(PoolSubmitRequest {
                 at: genesis,
                 source: WireTransactionSource::External,
-                extrinsic: development::extrinsic(2).encode(),
+                extrinsic: development::extrinsic(2).encode().into(),
                 watch: false,
             })
             .unwrap();

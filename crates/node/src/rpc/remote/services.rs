@@ -243,6 +243,33 @@ impl RemotePool {
         self.watcher_notify.notified().await;
     }
 
+    /// Submits the SCALE-encoded `extrinsic` and returns its statuses.
+    pub(crate) async fn watch(
+        &self,
+        at: &H256,
+        source: WireTransactionSource,
+        extrinsic: bytes::Bytes,
+    ) -> Result<mpsc::Receiver<TransactionStatus<H256, H256>>, RemotePoolError> {
+        let request = PoolSubmitRequest { at: *at, source, extrinsic, watch: true };
+        let client = self.client.clone();
+        let cache = Arc::clone(&self.cache);
+        let watcher_notify = Arc::clone(&self.watcher_notify);
+        tokio::task::spawn_blocking(move || {
+            let submitted = client.call(request).map_err(RemotePoolError::from_boundary)?;
+            let (tx, rx) = mpsc::channel(QUEUED_STATUSES);
+            cache
+                .lock()
+                .watchers
+                .entry(submitted.hash)
+                .or_insert(Vec::new())
+                .push(Watcher { next_index: submitted.start_index, sink: Some(tx) });
+            watcher_notify.notify_one();
+            Ok::<_, RemotePoolError>(rx)
+        })
+        .await
+        .map_err(|_join| RemotePoolError::Boundary(BoundaryError::Frame(FrameError::Closed)))?
+    }
+
     /// Removes invalid or cancelled transactions via `PoolRemove`, propagating boundary errors.
     pub(crate) fn remove_invalid(
         &self,
@@ -653,7 +680,7 @@ impl TransactionPool for RemotePool {
                 let request = PoolSubmitRequest {
                     at,
                     source: wire_source,
-                    extrinsic: xt.encode(),
+                    extrinsic: bytes::Bytes::from(xt.encode()),
                     watch: false,
                 };
                 results.push(
@@ -677,8 +704,12 @@ impl TransactionPool for RemotePool {
     ) -> Result<Self::Hash, Self::Error> {
         let wire_source = WireTransactionSource::try_from(source)
             .map_err(|error| RemotePoolError::Pool(error.into_sdk_error()))?;
-        let request =
-            PoolSubmitRequest { at, source: wire_source, extrinsic: xt.encode(), watch: false };
+        let request = PoolSubmitRequest {
+            at,
+            source: wire_source,
+            extrinsic: bytes::Bytes::from(xt.encode()),
+            watch: false,
+        };
         self.client
             .call_blocking(request)
             .await
@@ -694,26 +725,7 @@ impl TransactionPool for RemotePool {
     ) -> Result<Pin<Box<TransactionStatusStreamFor<Self>>>, Self::Error> {
         let wire_source = WireTransactionSource::try_from(source)
             .map_err(|error| RemotePoolError::Pool(error.into_sdk_error()))?;
-        let request =
-            PoolSubmitRequest { at, source: wire_source, extrinsic: xt.encode(), watch: true };
-        let client = self.client.clone();
-        let cache = Arc::clone(&self.cache);
-        let watcher_notify = Arc::clone(&self.watcher_notify);
-        let rx = tokio::task::spawn_blocking(move || {
-            let submitted = client.call(request).map_err(RemotePoolError::from_boundary)?;
-            let (tx, rx) = mpsc::channel(QUEUED_STATUSES);
-            cache
-                .lock()
-                .watchers
-                .entry(submitted.hash)
-                .or_insert(Vec::new())
-                .push(Watcher { next_index: submitted.start_index, sink: Some(tx) });
-            watcher_notify.notify_one();
-            Ok::<_, RemotePoolError>(rx)
-        })
-        .await
-        .map_err(|_join| RemotePoolError::Boundary(BoundaryError::Frame(FrameError::Closed)))??;
-        Ok(Box::pin(rx))
+        Ok(Box::pin(self.watch(&at, wire_source, bytes::Bytes::from(xt.encode())).await?))
     }
 
     async fn ready_at(

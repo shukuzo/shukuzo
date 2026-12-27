@@ -355,7 +355,8 @@ pub struct RemoteRpcParams<'registry, 'methods> {
     pub system: Arc<RemoteSystem>,
     /// Node-owned service method names received at bootstrap and forwarded over `ServiceCall`.
     pub service_methods: &'methods [&'static str],
-    /// Concurrency semaphore bounding forwarded service calls on the control lane.
+    /// Concurrency semaphore bounding forwarded service calls and broadcast transactions on the
+    /// control lane.
     pub control_permits: Arc<tokio::sync::Semaphore>,
     /// Task spawner for RPC subscriptions and background filter expiration.
     pub spawner: SpawnTaskHandle,
@@ -477,9 +478,13 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
     let chain_head =
         remote::chain_head::module(calls.clone(), spawner.clone()).map_err(application)?;
     replace(&mut module, chain_head).map_err(application)?;
-    let broadcast =
-        remote::broadcast::module(Arc::clone(&client), Arc::clone(&pool), spawner.clone())
-            .map_err(application)?;
+    let broadcast = remote::broadcast::module(
+        Arc::clone(&client),
+        Arc::clone(&pool),
+        Arc::clone(&control_permits),
+        spawner.clone(),
+    )
+    .map_err(application)?;
     replace(&mut module, broadcast).map_err(application)?;
 
     let mut health = RpcModule::new(Arc::clone(&system));

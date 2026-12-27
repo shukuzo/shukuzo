@@ -737,8 +737,8 @@ pub struct PoolSubmitRequest {
     pub at: H256,
     /// Origin classification of the transaction.
     pub source: WireTransactionSource,
-    /// SCALE-encoded opaque extrinsic bytes.
-    pub extrinsic: Vec<u8>,
+    /// SCALE-encoded opaque extrinsic bytes, shared with a caller that submits them again.
+    pub extrinsic: bytes::Bytes,
     /// When `true`, creates a per-transaction status record in the node bounded by pool count and stock's 512-block horizon.
     pub watch: bool,
 }
