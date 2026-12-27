@@ -39,7 +39,7 @@ use crate::pool::forks::{
 };
 use crate::pool::validation::{At, Completed, Queue, Valid, Validation};
 use crate::pool::{
-    self, Command, Incoming, Limits, PoolError, ReadyCommand, ReadyWaitError, Report, Shared,
+    self, AuthorCommand, Command, Incoming, Limits, PoolError, ReadyWaitError, Report, Shared,
     Snapshot, Transaction, WatchMode,
 };
 use crate::service::Client;
@@ -1332,7 +1332,7 @@ type ReadyReply = oneshot::Sender<Result<Arc<forks::Ready>, ReadyWaitError>>;
 pub(crate) struct Worker {
     chain: Chain,
     commands: tokio::sync::mpsc::Receiver<Command>,
-    authors: tokio::sync::mpsc::Receiver<ReadyCommand>,
+    authors: tokio::sync::mpsc::Receiver<AuthorCommand>,
     maintenance: tokio::sync::mpsc::Receiver<Maintenance>,
     bytes: Arc<Budget>,
     forks: Option<Forks>,
@@ -1349,7 +1349,7 @@ impl Worker {
     pub(crate) fn try_new(
         chain: Chain,
         commands: tokio::sync::mpsc::Receiver<Command>,
-        authors: tokio::sync::mpsc::Receiver<ReadyCommand>,
+        authors: tokio::sync::mpsc::Receiver<AuthorCommand>,
         maintenance: tokio::sync::mpsc::Receiver<Maintenance>,
         shared: Arc<Shared>,
         metrics: Option<Metrics>,
@@ -1428,12 +1428,17 @@ impl Worker {
                     self.begin_maintenance(event)?;
                 }
                 Some(command) = self.authors.recv() => match command {
-                    ReadyCommand::Ready { at, reply } => self.ready(&at, reply)?,
-                    ReadyCommand::Light { at, reply } => self.light(&at, reply)?,
+                    AuthorCommand::Ready { at, reply } => self.ready(&at, reply)?,
+                    AuthorCommand::Light { at, reply } => self.light(&at, reply)?,
+                    AuthorCommand::Report { report, reply } => {
+                        let removed = self.report(report)?;
+                        // reason: a dropped receiver means nobody waits for the answer.
+                        reply.send(removed).unwrap_or(());
+                    }
                 },
                 command = self.commands.recv() => {
                     let Some(command) = command else { return Ok(()) };
-                    self.handle(command).await?;
+                    self.handle(command).await;
                 }
                 completed = validated => {
                     self.revalidated(completed);
@@ -1593,7 +1598,7 @@ impl Worker {
         self.rest(&announced, None);
     }
 
-    async fn handle(&mut self, command: Command) -> Result<(), WorkerError> {
+    async fn handle(&mut self, command: Command) {
         match command {
             Command::Submit { at, source, transaction, watch, reply } => {
                 let answered = match transaction.transfer(&self.bytes) {
@@ -1619,13 +1624,7 @@ impl Worker {
                 // reason: a dropped receiver means the caller no longer waits for the answer.
                 reply.send(result).unwrap_or(());
             }
-            Command::Report { report, reply } => {
-                let removed = self.report(report)?;
-                // reason: a dropped receiver means the caller no longer waits for the answer.
-                reply.send(removed).unwrap_or(());
-            }
         }
-        Ok(())
     }
 
     async fn submit(

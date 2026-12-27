@@ -32,7 +32,7 @@ use substrate_prometheus_endpoint::Registry;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::boundary::wire::TxStatusOutcome;
+use crate::boundary::wire::{PoolRemoveRequest, TxStatusOutcome};
 use crate::pool::WatchMode;
 use crate::pool::forks::Status;
 use crate::pool::tests::sdk;
@@ -1686,13 +1686,19 @@ async fn an_author_does_not_wait_behind_queued_submissions() {
     .await;
     let mut asked = Box::pin(own.light(&next));
     assert!(asked.as_mut().now_or_never().is_none());
+    let report =
+        PoolRemoveRequest { at: None, momentary: Vec::new(), invalid: Vec::from([hash(37)]) };
+    let mut reported = Box::pin(own.remove_invalid(report));
+    assert!(reported.as_mut().now_or_never().is_none());
     resume_first.send(()).unwrap();
     let light = within(asked).await.unwrap();
     assert_eq!(light.transactions().map(|tx| *tx.hash()).collect::<Vec<_>>(), hashes(&[37, 38]));
+    let removed = within(reported).await.unwrap();
+    assert_eq!(removed.iter().map(|tx| *tx.hash()).collect::<Vec<_>>(), [hash(37)]);
     resume_second.send(()).unwrap();
     assert_eq!(within(running).await.unwrap().unwrap(), hash(38));
     assert_eq!(within(waiting).await.unwrap().unwrap(), hash(39));
-    drop((light, queue, own));
+    drop((light, removed, queue, own));
     within(worker_task).await.unwrap().unwrap();
     node.shutdown().await;
 }
@@ -1956,7 +1962,7 @@ async fn seventeenth_ready_waiter_is_refused_by_name() {
     let mut receivers = Vec::new();
     for _ in 0..crate::pool::worker::WAITING {
         let (reply, receiver) = tokio::sync::oneshot::channel();
-        within(own.authors.send(crate::pool::ReadyCommand::Ready { at: future_block, reply }))
+        within(own.authors.send(crate::pool::AuthorCommand::Ready { at: future_block, reply }))
             .await
             .unwrap();
         receivers.push(receiver);

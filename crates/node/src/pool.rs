@@ -284,16 +284,16 @@ pub(crate) enum Command {
     },
     /// A local transaction, whose submitter's thread waits for the answer.
     Local { at: H256, transaction: Incoming, reply: oneshot::Sender<Result<H256, SdkError>> },
-    /// An invalidity report takes effect before the caller receives the removed transactions.
-    Report { report: Report, reply: oneshot::Sender<Vec<Arc<Valid>>> },
 }
 
 /// What a block's author asks of the pool's task, ahead of every waiting [`Command`].
-pub(crate) enum ReadyCommand {
+pub(crate) enum AuthorCommand {
     /// The ready transactions at a block, once the pool has a fork there.
     Ready { at: H256, reply: oneshot::Sender<Result<Arc<Ready>, ReadyWaitError>> },
     /// The ready transactions at a block from what the pool holds now.
     Light { at: H256, reply: oneshot::Sender<Arc<Ready>> },
+    /// An invalidity report takes effect before the caller receives the removed transactions.
+    Report { report: Report, reply: oneshot::Sender<Vec<Arc<Valid>>> },
 }
 
 /// The best fork's transactions as the pool's task last published them.
@@ -546,7 +546,7 @@ impl Limits {
 pub struct TransactionPool {
     hasher: SeedableRandomState,
     commands: mpsc::Sender<Command>,
-    authors: mpsc::Sender<ReadyCommand>,
+    authors: mpsc::Sender<AuthorCommand>,
     maintenance: mpsc::Sender<Maintenance>,
     shared: Arc<Shared>,
     /// What the pool holds and what a block or this node brings to it.
@@ -684,7 +684,7 @@ impl TransactionPool {
         }
         let report = Report::from(request);
         let (reply, answer) = oneshot::channel();
-        if self.commands.send(Command::Report { report, reply }).await.is_err() {
+        if self.authors.send(AuthorCommand::Report { report, reply }).await.is_err() {
             return Err(PoolStopped);
         }
         answer.await.map_err(|_closed| PoolStopped)
@@ -708,7 +708,7 @@ impl TransactionPool {
             return Ok(ready);
         }
         let (reply, ready) = oneshot::channel();
-        let Ok(()) = self.authors.send(ReadyCommand::Ready { at: *at, reply }).await else {
+        let Ok(()) = self.authors.send(AuthorCommand::Ready { at: *at, reply }).await else {
             return Err(ReadyWaitError::Stopped);
         };
         let Ok(answer) = ready.await else { return Err(ReadyWaitError::Stopped) };
@@ -729,13 +729,16 @@ impl TransactionPool {
         Ok(incoming)
     }
 
-    fn synchronous<T, F: FnOnce(oneshot::Sender<T>) -> Command>(&self, command: F) -> Option<T> {
+    fn synchronous<T, C, F: FnOnce(oneshot::Sender<T>) -> C>(
+        commands: &mpsc::Sender<C>,
+        command: F,
+    ) -> Option<T> {
         let (reply, answer) = oneshot::channel();
         let command = command(reply);
         // reason: a node runtime worker hands its other tasks, including the pool, to another
         // worker while the SDK's synchronous call waits.
         tokio::task::block_in_place(|| {
-            self.commands.blocking_send(command).ok()?;
+            commands.blocking_send(command).ok()?;
             answer.blocking_recv().ok()
         })
     }
@@ -743,7 +746,7 @@ impl TransactionPool {
     /// The ready transactions at block `at` from what the pool holds now.
     async fn light(&self, at: &H256) -> Option<Arc<Ready>> {
         let (reply, ready) = oneshot::channel();
-        self.authors.send(ReadyCommand::Light { at: *at, reply }).await.ok()?;
+        self.authors.send(AuthorCommand::Light { at: *at, reply }).await.ok()?;
         ready.await.ok()
     }
 }
@@ -817,7 +820,8 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
             return Vec::new();
         }
         let report = Report::from(request);
-        self.synchronous(|reply| Command::Report { report, reply }).unwrap_or(Vec::new())
+        Self::synchronous(&self.authors, |reply| AuthorCommand::Report { report, reply })
+            .unwrap_or(Vec::new())
     }
 
     fn futures(&self) -> Vec<Valid> {
@@ -889,7 +893,7 @@ impl LocalTransactionPool for TransactionPool {
     /// a transaction no fork admits.
     fn submit_local(&self, at: H256, xt: OpaqueExtrinsic) -> Result<H256, SdkError> {
         let transaction = self.unknown(Incoming::try_new(xt, &self.bytes)?)?;
-        match self.synchronous(|reply| Command::Local { at, transaction, reply }) {
+        match Self::synchronous(&self.commands, |reply| Command::Local { at, transaction, reply }) {
             Some(result) => result,
             None => Err(stopped()),
         }
