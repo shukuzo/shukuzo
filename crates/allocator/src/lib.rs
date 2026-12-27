@@ -703,8 +703,8 @@ pub fn base_mapped_bytes() -> Option<usize> {
     let pactive = read_ctl_usize(c"stats.arenas.4096.pactive")?;
     let pdirty = read_ctl_usize(c"stats.arenas.4096.pdirty")?;
     let pmuzzy = read_ctl_usize(c"stats.arenas.4096.pmuzzy")?;
-    let extents =
-        pactive.checked_add(pdirty)?.checked_add(pmuzzy)?.checked_mul(param::page_size())?;
+    let page = read_ctl_usize(c"arenas.page")?;
+    let extents = pactive.checked_add(pdirty)?.checked_add(pmuzzy)?.checked_mul(page)?;
     mapped.checked_sub(extents)
 }
 
