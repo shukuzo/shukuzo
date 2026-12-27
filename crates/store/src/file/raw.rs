@@ -461,7 +461,8 @@ pub struct KeyRow {
 /// A present version's key and value.
 pub type Present<V> = Option<(Vec<u8>, V)>;
 
-/// What every projection of a stored version tells about it: its key and its size.
+/// What every projection of a stored version tells about it: its key, its size and whether it is a
+/// deletion.
 pub trait RowFacts {
     /// The logical key.
     fn key(&self) -> &[u8];
@@ -469,6 +470,8 @@ pub trait RowFacts {
     fn bytes(&self) -> usize;
     /// The bytes the row has reserved.
     fn capacity(&self) -> usize;
+    /// Whether the version holds a value rather than a deletion.
+    fn present(&self) -> Result<bool, StoreError>;
 }
 
 /// The native value and key projections share decoding and the point winner fold.
@@ -526,6 +529,9 @@ impl RowFacts for Row {
     // plainstyle-allow(recursion-limit): this calls the inherent method of the same name, not itself.
     fn capacity(&self) -> usize {
         self.capacity()
+    }
+    fn present(&self) -> Result<bool, StoreError> {
+        Ok(crate::file::storage(self.payload())?.is_some())
     }
 }
 
@@ -597,6 +603,9 @@ impl RowFacts for KeyRow {
     }
     fn capacity(&self) -> usize {
         self.key.capacity()
+    }
+    fn present(&self) -> Result<bool, StoreError> {
+        Ok(self.present)
     }
 }
 

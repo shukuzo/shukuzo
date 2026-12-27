@@ -7,7 +7,9 @@ use crate::StoreError;
 use crate::import::history::point::Input;
 
 /// The sources that have a head, least first: the lesser key, then the newer version, then the
-/// later source, which is the one the catalogue lists over the earlier.
+/// later source, which is the one the catalogue lists over the earlier. The first stands above one
+/// child, the root of a binary heap of the others, so a source that steps and stays first is
+/// compared with one other.
 pub(crate) struct Heap(Vec<usize>);
 
 impl Heap {
@@ -30,7 +32,7 @@ impl Heap {
         let mut at = heap.len() - 1;
         // Bound: each swap climbs one level until the heap is ordered or the root is reached.
         while at > 0 {
-            let parent = (at - 1) / 2;
+            let parent = at / 2;
             let [below, above] = heap
                 .get_disjoint_mut([at, parent])
                 .expect("a heap position and its parent are two positions in the heap");
@@ -103,10 +105,10 @@ fn sunk(heap: &mut [usize], sources: &[Input<'_>], key: &[u8], block: u32) {
     let mut at = 0;
     // Bound: each swap descends to the lesser child, stopping at heap order or a leaf.
     loop {
-        let (left, right) = (2 * at + 1, 2 * at + 2);
+        let (left, right) = ((2 * at).max(1), 2 * at + 1);
         let Some(&left_source) = heap.get(left) else { return };
         let (least, least_source) = match heap.get(right) {
-            Some(&right_source) if before(sources, right_source, left_source) => {
+            Some(&right_source) if left < right && before(sources, right_source, left_source) => {
                 (right, right_source)
             }
             Some(_) | None => (left, left_source),

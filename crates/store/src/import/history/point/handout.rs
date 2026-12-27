@@ -1,15 +1,13 @@
 //! What a batch gathers of the rows its merge selects, out of the module's scope so a row's own
 //! methods stay unambiguous.
 
-use std::sync::Arc;
-
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 
 use crate::StoreError;
 use crate::file::raw::{RowFacts, StorageRow};
 use crate::import::history::point::page::Filling;
-use crate::import::history::point::{self, EntryKey, FlatPosition, Handed, Input, Lent, Source};
+use crate::import::history::point::{self, EntryKey, Handed, Input, Lent, Source};
 use crate::state::flat::Kept;
 use crate::state::held::Branch;
 use crate::store::Committed;
@@ -82,9 +80,8 @@ impl<R: StorageRow> Handout for Vec<Handed<R>> {
     ) -> Result<usize, StoreError> {
         let row = match &mut input.source {
             Source::Flat(flat) => {
-                let (row, _, _) = flat.take_head(admission.reserve())?;
-                let row = FlatPosition { row, view: Arc::clone(&flat.view) };
-                Handed::Flat { row, bytes: length }
+                flat.head = None;
+                Handed::Flat { row: flat.position(length, admission.reserve())?, bytes: length }
             }
             Source::Held(held) => {
                 Handed::Held { place: held.take_place(length, admission.reserve())?, bytes: length }
@@ -121,13 +118,12 @@ impl Handout for Filling {
     ) -> Result<usize, StoreError> {
         match &mut input.source {
             Source::Flat(flat) => {
-                let (row, written, _) = flat.take_head(admission.reserve())?;
-                let (key, head) = (point::flat_key(&row), point::flat_value(&row));
+                let (written, _) = flat.head.take().expect("a merge source holds a row");
                 if !self.columns.values {
-                    return self.push(key, written, Some(&[]));
+                    return self.push(flat.key(), written, Some(&[]));
                 }
-                let value = crate::state::flat::held(&head, || flat.out(key, admission.reserve()))?;
-                self.push(key, written, Some(value.get().bytes), admission)
+                let (key, value) = flat.read(admission.reserve())?;
+                self.push(key, written, Some(value))
             }
             Source::Held(held) => {
                 let (key, place) = held.served().expect("a merge source holds a row");

@@ -319,10 +319,12 @@ impl Descriptor {
                 )),
             )?,
         };
-        add(
-            add(prepared_bytes(self.dictionary.0), raw::shared_bytes(self.sections[INDEX].0)?)?,
-            arrays,
-        )
+        add(add(prepared_bytes(self.dictionary.0), self.index_workspace()?)?, arrays)
+    }
+
+    /// The `PageIndex`, shared with the store cache.
+    pub(crate) fn index_workspace(&self) -> Result<u64, StoreError> {
+        raw::shared_bytes(self.sections[INDEX].0)
     }
 
     /// The most a reader takes to open and to decode the pages it keeps, which a merge admits
@@ -1677,17 +1679,17 @@ impl<'file> Pages<'file> {
     }
 
     /// Has `region`, a region of `identity`'s file, keep its key bounds, read from its `PageIndex`
-    /// alone within `budget`, and returns the reads that took.
+    /// alone, and returns the reads that took.
     pub(crate) fn learn_bounds(
         file: &crate::file::Input<'_>,
         identity: &crate::File,
         region: &crate::pin::CheckedRegion,
-        budget: usize,
         cache: Arc<Cache>,
         checked: Arc<parking_lot::Mutex<crate::pin::Checked>>,
     ) -> Result<Reads, StoreError> {
         let cached = Cached { file: *identity, cache, checked };
         let (base, descriptor) = (region.region().base(), region.region().descriptor()?);
+        let budget = region.region().index_bytes()?;
         let (mut charge, mut reads) = (Workspace::bounded(budget), Reads::default());
         let reading = Reading { charge: &mut charge, reads: &mut reads };
         match Self::read_index(file, base, descriptor, reading, Some(&cached), Some(region)) {

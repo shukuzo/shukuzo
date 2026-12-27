@@ -11,8 +11,8 @@ use crate::tree_store::BtreeCursorMut;
 use crate::tree_store::encode_bounds;
 use crate::tree_store::{
     AccessGuardMutInPlace, Btree, BtreeCursorRange, BtreeExtractIf, BtreeHeader, BtreeMut,
-    MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, PageAllocator, PageHint, PageNumber, PageResolver,
-    PageTracker, RawBtree,
+    EntryGuard, MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, PageAllocator, PageHint, PageNumber,
+    PageResolver, PageTracker, RawBtree,
 };
 use crate::types::{Key, MutInPlaceValue, Value};
 use crate::{AccessGuard, AccessGuardMut, StorageError, WriteTransaction};
@@ -1133,31 +1133,45 @@ impl<K: Key + 'static, V: Value + 'static> Range<'_, K, V> {
     }
 }
 
+impl<'a, K: Key + 'static, V: Value + 'static> Range<'a, K, V> {
+    /// Moves to the next entry of the range, which [`Self::key`] and [`Self::value`] then read in
+    /// place, without a guard. Returns `false` once the range is over
+    pub fn advance(&mut self) -> Result<bool> {
+        self.inner.advance()
+    }
+
+    /// The key of the entry this range last moved to
+    pub fn key(&self) -> Option<K::SelfType<'_>> {
+        self.inner.key_bytes().map(K::from_bytes)
+    }
+
+    /// The value of the entry this range last moved to
+    pub fn value(&self) -> Option<V::SelfType<'_>> {
+        self.inner.value_bytes().map(V::from_bytes)
+    }
+
+    /// Guards over the entry this range last moved to, which outlive its next move
+    #[allow(clippy::type_complexity)]
+    pub fn guards(&self) -> Option<(AccessGuard<'a, K>, AccessGuard<'a, V>)> {
+        self.inner.guard().map(EntryGuard::into_guards)
+    }
+}
+
 impl<'a, K: Key + 'static, V: Value + 'static> Iterator for Range<'a, K, V> {
     type Item = Result<(AccessGuard<'a, K>, AccessGuard<'a, V>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|x| {
-            x.map(|entry| {
-                let (page, key_range, value_range) = entry.into_raw();
-                let key = AccessGuard::with_page(page.clone(), key_range);
-                let value = AccessGuard::with_page(page, value_range);
-                (key, value)
-            })
-        })
+        self.inner
+            .next()
+            .map(|entry| entry.map(EntryGuard::into_guards))
     }
 }
 
 impl<K: Key + 'static, V: Value + 'static> DoubleEndedIterator for Range<'_, K, V> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|x| {
-            x.map(|entry| {
-                let (page, key_range, value_range) = entry.into_raw();
-                let key = AccessGuard::with_page(page.clone(), key_range);
-                let value = AccessGuard::with_page(page, value_range);
-                (key, value)
-            })
-        })
+        self.inner
+            .next_back()
+            .map(|entry| entry.map(EntryGuard::into_guards))
     }
 }
 

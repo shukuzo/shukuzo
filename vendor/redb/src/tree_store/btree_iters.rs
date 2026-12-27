@@ -1,9 +1,9 @@
-use crate::Result;
 use crate::tree_store::btree_base::BranchAccessor;
 use crate::tree_store::btree_base::{BRANCH, LEAF};
 use crate::tree_store::page_store::{Page, PageHint, PageImpl};
 use crate::tree_store::{PageNumber, PageResolver};
 use crate::types::{Key, Value};
+use crate::{AccessGuard, Result};
 use Bound::{Excluded, Included, Unbounded};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -31,10 +31,6 @@ impl<K: Key, V: Value> EntryGuard<K, V> {
         }
     }
 
-    pub(super) fn key_bytes(&self) -> &[u8] {
-        &self.page.memory()[self.key_range.clone()]
-    }
-
     pub(crate) fn key_data(&self) -> Vec<u8> {
         self.page.memory()[self.key_range.clone()].to_vec()
     }
@@ -49,6 +45,12 @@ impl<K: Key, V: Value> EntryGuard<K, V> {
 
     pub(crate) fn into_raw(self) -> (PageImpl, Range<usize>, Range<usize>) {
         (self.page, self.key_range, self.value_range)
+    }
+
+    pub(crate) fn into_guards<'a>(self) -> (AccessGuard<'a, K>, AccessGuard<'a, V>) {
+        let key = AccessGuard::with_page(self.page.clone(), self.key_range);
+        let value = AccessGuard::with_page(self.page, self.value_range);
+        (key, value)
     }
 }
 

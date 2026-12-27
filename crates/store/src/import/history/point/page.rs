@@ -41,6 +41,11 @@ impl Strings {
         self.bytes.len()
     }
 
+    /// How many bytes they reserve.
+    pub const fn capacity(&self) -> usize {
+        self.ends.capacity() * size_of::<u32>() + self.bytes.capacity()
+    }
+
     /// Adds `string` after the others; `charge` holds what they reserve.
     pub fn push(&mut self, string: &[u8], charge: &mut Charge) -> Result<(), StoreError> {
         charge.extend(&mut self.bytes, string)?;
@@ -68,13 +73,6 @@ pub struct Page {
 }
 
 impl Page {
-    /// The bytes the page has reserved.
-    pub(crate) fn capacity(&self) -> usize {
-        let after = self.after.as_ref().map(Vec::capacity).unwrap_or(0);
-        let blocks = self.blocks.capacity() * size_of::<u32>();
-        self.keys.capacity() + blocks + self.values.capacity() + after
-    }
-
     /// Adds `row` with every column; a deletion adds nothing.
     pub fn push(&mut self, row: &Row, charge: &mut Charge) -> Result<(), StoreError> {
         let version = row.version()?;
@@ -111,28 +109,18 @@ impl Filling {
         after.clear();
         self.charge.extend(after, key)?;
         let Some(value) = value else { return Ok(0) };
-        let reported = self.columns.blocks == Provenance::Reported;
         let mut bytes = 0;
         if self.columns.keys {
             bytes += size_of::<u32>() + key.len();
             self.page.keys.push(key, &mut self.charge)?;
         }
-        if reported {
+        if self.columns.blocks == Provenance::Reported {
             bytes += size_of::<u32>();
             self.charge.extend(&mut self.page.blocks, &[block])?;
         }
         if self.columns.values {
             bytes += size_of::<u32>() + value.len();
-        }
-        admission.hold(3 * bytes)?;
-        if self.columns.keys {
-            self.page.keys.push(key)?;
-        }
-        if reported {
-            self.page.blocks.push(block);
-        }
-        if self.columns.values {
-            self.page.values.push(value)?;
+            self.page.values.push(value, &mut self.charge)?;
         }
         self.page.rows += 1;
         Ok(bytes)

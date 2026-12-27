@@ -4,7 +4,6 @@ use crate::tree_store::btree_base::{
     BRANCH, BranchAccessor, LEAF, LeafAccessor, MAX_BTREE_DEPTH, OwnedEntryBuffer,
     leaf_below_merge_threshold, leaf_fits_one_page, retained_after_removals,
 };
-use crate::tree_store::btree_iters::EntryGuard;
 use crate::tree_store::btree_mutator::MutateHelper;
 use crate::tree_store::page_store::{Page, PageHint, PageImpl};
 use crate::tree_store::{BtreeHeader, PageAllocator, PageNumber, PageResolver, PageTracker};
@@ -228,13 +227,6 @@ where
     Ok(false)
 }
 
-fn entry<K: Key + 'static, V: Value + 'static>(leaf: &Leaf, position: usize) -> EntryGuard<K, V> {
-    let (key, value) = LeafAccessor::new(leaf.page.memory(), K::fixed_width(), V::fixed_width())
-        .entry_ranges(position)
-        .expect("cursor entry must exist");
-    EntryGuard::new(leaf.page.clone(), key, value)
-}
-
 fn entry_ref<K: Key + 'static, V: Value + 'static>(
     leaf: &Leaf,
     position: usize,
@@ -450,6 +442,10 @@ impl<K: Key + 'static, V: Value + 'static> EntryRef<'_, K, V> {
         &self.page.memory()[self.key_range.clone()]
     }
 
+    pub(super) fn into_ranges(self) -> (Range<usize>, Range<usize>) {
+        (self.key_range, self.value_range)
+    }
+
     // Guards over the entry that outlive this borrow of the cursor. They stay
     // valid as long as the tree is not mutated, which the compiler enforces
     // once the caller ties them to a borrow of the cursor's owner.
@@ -553,7 +549,7 @@ impl<K: Key + 'static, V: Value + 'static> Cursor<K, V> {
         Ok(())
     }
 
-    pub(super) fn next(&mut self) -> Result<Option<EntryGuard<K, V>>> {
+    pub(super) fn next(&mut self) -> Result<Option<EntryRef<'_, K, V>>> {
         if !self.ensure_has_entry(Direction::Next)? {
             return Ok(None);
         }
@@ -561,48 +557,49 @@ impl<K: Key + 'static, V: Value + 'static> Cursor<K, V> {
         let leaf = self.leaf.as_mut().expect("cursor must be positioned");
         let position = leaf.position;
         leaf.position += 1;
-        Ok(Some(entry(leaf, position)))
+        Ok(Some(entry_ref(leaf, position)))
     }
 
-    pub(super) fn prev(&mut self) -> Result<Option<EntryGuard<K, V>>> {
+    pub(super) fn prev(&mut self) -> Result<Option<EntryRef<'_, K, V>>> {
         if !self.ensure_has_entry(Direction::Previous)? {
             return Ok(None);
         }
 
         let leaf = self.leaf.as_mut().expect("cursor must be positioned");
         leaf.position -= 1;
-        Ok(Some(entry(leaf, leaf.position)))
+        Ok(Some(entry_ref(leaf, leaf.position)))
+    }
+
+    // The page of the leaf the gap is in, which holds the entry last returned.
+    pub(super) fn page(&self) -> &PageImpl {
+        &self.leaf.as_ref().expect("cursor must be positioned").page
     }
 
     // The entry after the gap, without moving the gap. The position may still
     // settle onto an adjacent leaf sharing the gap.
     #[cfg(feature = "experimental_cursor")]
-    pub(super) fn peek_next(&mut self) -> Result<Option<EntryGuard<K, V>>> {
+    pub(super) fn peek_next(&mut self) -> Result<Option<EntryRef<'_, K, V>>> {
         if !self.ensure_has_entry(Direction::Next)? {
             return Ok(None);
         }
 
         let leaf = self.leaf.as_ref().expect("cursor must be positioned");
-        Ok(Some(entry(leaf, leaf.position)))
+        Ok(Some(entry_ref(leaf, leaf.position)))
     }
 
     // The entry before the gap, without moving the gap.
     #[cfg(feature = "experimental_cursor")]
-    pub(super) fn peek_prev(&mut self) -> Result<Option<EntryGuard<K, V>>> {
+    pub(super) fn peek_prev(&mut self) -> Result<Option<EntryRef<'_, K, V>>> {
         if !self.ensure_has_entry(Direction::Previous)? {
             return Ok(None);
         }
 
         let leaf = self.leaf.as_ref().expect("cursor must be positioned");
-        Ok(Some(entry(leaf, leaf.position - 1)))
+        Ok(Some(entry_ref(leaf, leaf.position - 1)))
     }
 
     fn page_number(&self) -> PageNumber {
-        self.leaf
-            .as_ref()
-            .expect("cursor must be positioned")
-            .page
-            .get_page_number()
+        self.page().get_page_number()
     }
 
     fn position(&self) -> usize {
@@ -1707,7 +1704,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursor<K, V> {
         let Some(cursor) = &mut self.inner else {
             return Ok(None);
         };
-        Ok(cursor.peek_next()?.map(entry_guards))
+        Ok(cursor.peek_next()?.map(|entry| entry.to_guards()))
     }
 
     /// The entry before the gap, without moving the gap.
@@ -1718,7 +1715,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursor<K, V> {
         let Some(cursor) = &mut self.inner else {
             return Ok(None);
         };
-        Ok(cursor.peek_prev()?.map(entry_guards))
+        Ok(cursor.peek_prev()?.map(|entry| entry.to_guards()))
     }
 
     /// Moves the gap past the entry after it, returning that entry.
@@ -1729,7 +1726,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursor<K, V> {
         let Some(cursor) = &mut self.inner else {
             return Ok(None);
         };
-        Ok(cursor.next()?.map(entry_guards))
+        Ok(cursor.next()?.map(|entry| entry.to_guards()))
     }
 
     /// Moves the gap before the entry preceding it, returning that entry.
@@ -1740,19 +1737,8 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursor<K, V> {
         let Some(cursor) = &mut self.inner else {
             return Ok(None);
         };
-        Ok(cursor.prev()?.map(entry_guards))
+        Ok(cursor.prev()?.map(|entry| entry.to_guards()))
     }
-}
-
-#[cfg(feature = "experimental_cursor")]
-fn entry_guards<K: Key + 'static, V: Value + 'static>(
-    entry: EntryGuard<K, V>,
-) -> (AccessGuard<'static, K>, AccessGuard<'static, V>) {
-    let (page, key_range, value_range) = entry.into_raw();
-    (
-        AccessGuard::with_page(page.clone(), key_range),
-        AccessGuard::with_page(page, value_range),
-    )
 }
 
 // The tree-level cursor behind the public `CursorMut`: one gap cursor that

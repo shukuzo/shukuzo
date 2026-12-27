@@ -482,8 +482,8 @@ impl<'publication> Pin<'publication> {
         Ok(workspace_bytes(self.kind(), &self.binding.range, region)?.1)
     }
 
-    /// Has `region`, this pin's region its hold found, keep its key bounds, within its
-    /// [`Pin::held_bytes`], and adds the reads that took to `opening`.
+    /// Has `region`, this pin's region its hold found, keep its key bounds, and adds the reads that
+    /// took to `opening`.
     pub(crate) fn learn_bounds(
         &self,
         region: &CheckedRegion,
@@ -494,7 +494,6 @@ impl<'publication> Pin<'publication> {
             &crate::file::Input::Identity(Cow::Borrowed(identity)),
             &identity.file,
             region,
-            self.held_bytes(region)?,
             Arc::clone(&identity.shared.cache),
             Arc::clone(&identity.shared.checked),
         )?;
