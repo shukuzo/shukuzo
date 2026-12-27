@@ -509,10 +509,8 @@ impl Kademlia {
                 );
 
                 if let IncomingRecordValidationMode::Automatic = self.validation_mode {
-                    self.store.put(record.clone());
+                    self.store.put(record);
                 }
-
-                let _ = self.event_tx.send(KademliaEvent::IncomingRecord { record }).await;
             }
             KademliaMessage::GetRecord { key, record, peers } => {
                 match (query_id, key) {
@@ -574,27 +572,14 @@ impl Kademlia {
 
                 match (providers.len(), providers.pop()) {
                     (1, Some(provider)) => {
-                        let addresses = provider.addresses();
-
                         if provider.peer == peer {
                             self.store.put_provider(
-                                key.clone(),
+                                key,
                                 ContentProvider {
                                     peer,
-                                    addresses: addresses.clone(),
+                                    addresses: provider.addresses(),
                                 },
                             );
-
-                            let _ = self
-                                .event_tx
-                                .send(KademliaEvent::IncomingProvider {
-                                    provided_key: key,
-                                    provider: ContentProvider {
-                                        peer: provider.peer,
-                                        addresses,
-                                    },
-                                })
-                                .await;
                         } else {
                             tracing::trace!(
                                 target: LOG_TARGET,
@@ -1737,6 +1722,36 @@ mod tests {
             }
             _ => panic!("Peer not found in routing table"),
         };
+    }
+
+    #[tokio::test]
+    async fn stored_entries_are_not_reported() {
+        use crate::mock::substream::MockSubstream;
+
+        let (mut kademlia, mut context, _manager) = make_kademlia();
+        let peer = PeerId::random();
+        let key = RecordKey::from(vec![1, 2, 3]);
+        let record = Record::new(key.clone(), vec![4]);
+        let provider = ContentProvider {
+            peer,
+            addresses: vec![],
+        };
+
+        for message in [
+            KademliaMessage::put_value(record.clone()),
+            KademliaMessage::add_provider(key.clone(), provider.clone()),
+        ] {
+            let substream =
+                Substream::new_mock(peer, SubstreamId::from(0usize), Box::new(MockSubstream::new()));
+            kademlia
+                .on_message_received(peer, None, BytesMut::from(message.as_ref()), substream)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(kademlia.store.get(&key), Some(&record));
+        assert_eq!(kademlia.store.get_providers(&key), vec![provider]);
+        assert!(context.event_rx.try_recv().is_err());
     }
 
     #[tokio::test]

@@ -68,8 +68,7 @@ pub enum RoutingTableUpdateMode {
 /// Incoming record validation mode.
 #[derive(Debug, Copy, Clone)]
 pub enum IncomingRecordValidationMode {
-    /// Don't insert incoming records automatically to the local DHT store
-    /// and let the user do that by calling [`KademliaHandle::store_record()`].
+    /// Leave incoming records out of the local DHT store.
     Manual,
 
     /// Automatically accept all incoming records.
@@ -239,17 +238,14 @@ pub enum KademliaEvent {
         query_id: QueryId,
     },
 
-    /// Incoming `PUT_VALUE` request received.
-    ///
-    /// In case of using [`IncomingRecordValidationMode::Manual`] and successful validation
-    /// the record must be manually inserted into the local DHT store with
-    /// [`KademliaHandle::store_record()`].
+    /// Incoming `PUT_VALUE` request received. Never sent: the SDK's network backend matches on it,
+    /// and nothing behind it reads the record.
     IncomingRecord {
         /// Record.
         record: Record,
     },
 
-    /// Incoming `ADD_PROVIDER` request received.
+    /// Incoming `ADD_PROVIDER` request received. Never sent, as [`KademliaEvent::IncomingRecord`].
     IncomingProvider {
         /// Provided key.
         provided_key: RecordKey,
@@ -380,8 +376,7 @@ impl KademliaHandle {
         query_id
     }
 
-    /// Store the record in the local store. Used in combination with
-    /// [`IncomingRecordValidationMode::Manual`].
+    /// Store the record in the local store.
     pub async fn store_record(&mut self, record: Record) {
         let _ = self.cmd_tx.send(KademliaCommand::StoreRecord { record }).await;
     }
