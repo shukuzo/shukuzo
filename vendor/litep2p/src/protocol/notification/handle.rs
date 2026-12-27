@@ -22,13 +22,12 @@ use crate::{
     error::Error,
     protocol::notification::types::{
         Direction, InnerNotificationEvent, NotificationCommand, NotificationError,
-        NotificationEvent, ValidationResult,
+        NotificationEvent, ReceivedNotification, ValidationResult,
     },
     types::protocol::ProtocolName,
     PeerId,
 };
 
-use bytes::BytesMut;
 use futures::Stream;
 use parking_lot::RwLock;
 use tokio::sync::{
@@ -174,7 +173,7 @@ pub struct NotificationHandle {
     event_rx: Receiver<InnerNotificationEvent>,
 
     /// RX channel for receiving notifications from connection handlers.
-    notif_rx: Receiver<(PeerId, BytesMut)>,
+    notif_rx: Receiver<ReceivedNotification>,
 
     /// TX channel for sending commands to the notification protocol.
     command_tx: Sender<NotificationCommand>,
@@ -196,7 +195,7 @@ impl NotificationHandle {
     /// Create new [`NotificationHandle`].
     pub(crate) fn new(
         event_rx: Receiver<InnerNotificationEvent>,
-        notif_rx: Receiver<(PeerId, BytesMut)>,
+        notif_rx: Receiver<ReceivedNotification>,
         command_tx: Sender<NotificationCommand>,
         handshake: Arc<RwLock<Vec<u8>>>,
     ) -> Self {
@@ -510,7 +509,7 @@ impl Stream for NotificationHandle {
 
             match futures::ready!(self.notif_rx.poll_recv(cx)) {
                 None => return Poll::Ready(None),
-                Some((peer, notification)) =>
+                Some((peer, notification, _room)) =>
                     if self.peers.contains_key(&peer) {
                         return Poll::Ready(Some(NotificationEvent::NotificationReceived {
                             peer,

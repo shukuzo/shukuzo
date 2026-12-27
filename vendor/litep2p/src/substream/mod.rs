@@ -37,7 +37,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use futures::{future::BoxFuture, FutureExt, Sink, Stream};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::{Semaphore, SemaphorePermit},
+    sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit},
     time::{Instant, Interval},
 };
 use unsigned_varint::{decode, encode};
@@ -48,6 +48,7 @@ use std::{
     hash::Hash,
     io::ErrorKind,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -209,9 +210,15 @@ const TURN: Duration = Duration::from_secs(15);
 /// Room for the unfinished messages of all inbound substreams, in bytes.
 static ROOM: Semaphore = Semaphore::const_new(yamux::CONNECTION_WINDOW);
 
-/// Room of one message, given back when it is complete.
+/// Room of one message, either shared globally or held for a notification protocol.
+enum Permit {
+    Shared(SemaphorePermit<'static>),
+    Owned(OwnedSemaphorePermit, Arc<Semaphore>),
+}
+
+/// Room of one message, given back when it is complete (or transferred with a notification).
 struct Room {
-    _bytes: SemaphorePermit<'static>,
+    permit: Permit,
     turn: Interval,
 }
 
@@ -219,8 +226,27 @@ impl Room {
     async fn take(size: usize) -> Self {
         let bytes = size.min(yamux::CONNECTION_WINDOW) as u32;
         Self {
-            _bytes: ROOM.acquire_many(bytes).await.expect("semaphore is never closed"),
+            permit: Permit::Shared(ROOM.acquire_many(bytes).await.expect("semaphore is never closed")),
             turn: tokio::time::interval_at(Instant::now() + TURN, TURN),
+        }
+    }
+
+    async fn take_owned(room: Arc<Semaphore>, size: usize) -> Self {
+        let bytes = size.try_into().expect("a notification is below 4 GiB; qed");
+        let permit = Arc::clone(&room)
+            .acquire_many_owned(bytes)
+            .await
+            .expect("the semaphore is never closed; qed");
+        Self {
+            permit: Permit::Owned(permit, room),
+            turn: tokio::time::interval_at(Instant::now() + TURN, TURN),
+        }
+    }
+
+    fn available_permits(&self) -> usize {
+        match &self.permit {
+            Permit::Shared(_) => ROOM.available_permits(),
+            Permit::Owned(_, room) => room.available_permits(),
         }
     }
 }
@@ -259,21 +285,35 @@ impl Message {
         self.buffer = buffer;
     }
 
-    /// Wait until more of the message may be read.
-    fn poll_room(&mut self, direction: Direction, cx: &mut Context<'_>) -> Poll<()> {
+    /// Wait until more of the message may be read, or until notification room is granted.
+    fn poll_room(
+        &mut self,
+        direction: Direction,
+        notif_room: Option<&Arc<Semaphore>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<()> {
         loop {
             match &mut self.share {
                 Share::Boundary if self.filled < self.buffer.len() => return Poll::Ready(()),
-                Share::Boundary if self.filled < BACKPRESSURE_BOUNDARY =>
+                Share::Boundary
+                    if self.filled < BACKPRESSURE_BOUNDARY && self.filled < self.size =>
                     self.grow((2 * self.filled).min(BACKPRESSURE_BOUNDARY)),
-                Share::Boundary => match direction {
-                    Direction::Inbound =>
-                        self.share = Share::Requested(Room::take(self.size).boxed()),
-                    Direction::Outbound(_) => self.grow(self.size),
+                Share::Boundary => match notif_room {
+                    Some(room) =>
+                        self.share =
+                            Share::Requested(Room::take_owned(Arc::clone(room), self.size).boxed()),
+                    None if self.filled == self.size => return Poll::Ready(()),
+                    None => match direction {
+                        Direction::Inbound =>
+                            self.share = Share::Requested(Room::take(self.size).boxed()),
+                        Direction::Outbound(_) => self.grow(self.size),
+                    },
                 },
                 Share::Requested(room) => {
                     self.share = Share::Room(futures::ready!(room.poll_unpin(cx)));
-                    self.grow(self.size);
+                    if self.buffer.len() < self.size {
+                        self.grow(self.size);
+                    }
                 }
                 Share::Room(_) => return Poll::Ready(()),
             }
@@ -286,7 +326,7 @@ impl Message {
             return false;
         };
         while room.turn.poll_tick(cx).is_ready() {
-            if ROOM.available_permits() == 0 {
+            if room.available_permits() == 0 {
                 return true;
             }
         }
@@ -466,6 +506,66 @@ impl Substream {
         )
     }
 
+    /// Read the next length-prefixed notification, reserving its bytes from `notif_room` before
+    /// reading past [`BACKPRESSURE_BOUNDARY`] and transferring that permit with the payload.
+    pub(crate) fn poll_notification(
+        &mut self,
+        notif_room: &Arc<Semaphore>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<(BytesMut, OwnedSemaphorePermit), SubstreamError>>> {
+        #[cfg(test)]
+        if let SubstreamType::Mock(inner) = &mut self.substream {
+            loop {
+                match &mut self.incoming {
+                    Incoming::Length { .. } => match futures::ready!(Pin::new(&mut *inner).poll_next(cx)) {
+                        None => return self.end_notification(None),
+                        Some(Err(error)) => return self.end_notification(Some(error)),
+                        Some(Ok(buffer)) if buffer.is_empty() => {
+                            let permit = Arc::clone(notif_room)
+                                .try_acquire_many_owned(0)
+                                .expect("the semaphore is never closed; qed");
+                            return Poll::Ready(Some(Ok((buffer, permit))));
+                        }
+                        Some(Ok(buffer)) => {
+                            let size = buffer.len();
+                            self.incoming = Incoming::Message(Message {
+                                size,
+                                buffer,
+                                filled: size,
+                                share: Share::Boundary,
+                            });
+                        }
+                    },
+                    Incoming::Message(message) => {
+                        futures::ready!(message.poll_room(self.direction, Some(notif_room), cx));
+                        let buffer = std::mem::take(&mut message.buffer);
+                        let permit = match std::mem::replace(&mut self.incoming, Incoming::NEXT) {
+                            Incoming::Message(Message {
+                                share: Share::Room(Room { permit: Permit::Owned(permit, _), .. }),
+                                ..
+                            }) => permit,
+                            _ => unreachable!("notification room was acquired"),
+                        };
+                        return Poll::Ready(Some(Ok((buffer, permit))));
+                    }
+                    Incoming::Ended => return Poll::Ready(None),
+                }
+            }
+        }
+
+        let ProtocolCodec::UnsignedVarint(max_size) = self.codec else {
+            panic!("notification substream requires unsigned varint codec");
+        };
+        match futures::ready!(self.poll_framed(max_size, Some(notif_room), cx)) {
+            None => Poll::Ready(None),
+            Some(Err(error)) => Poll::Ready(Some(Err(error))),
+            Some(Ok((buffer, permit))) => Poll::Ready(Some(Ok((
+                buffer,
+                permit.expect("notification poll acquires room"),
+            )))),
+        }
+    }
+
     /// Read the next length-prefixed message, of at most `max_size` bytes.
     pub(crate) fn poll_message(
         &mut self,
@@ -474,6 +574,19 @@ impl Substream {
     ) -> Poll<Option<Result<BytesMut, SubstreamError>>> {
         delegate_poll_next!(&mut self.substream, cx);
 
+        match futures::ready!(self.poll_framed(max_size, None, cx)) {
+            None => Poll::Ready(None),
+            Some(Err(error)) => Poll::Ready(Some(Err(error))),
+            Some(Ok((buffer, _))) => Poll::Ready(Some(Ok(buffer))),
+        }
+    }
+
+    fn poll_framed(
+        &mut self,
+        max_size: Option<usize>,
+        notif_room: Option<&Arc<Semaphore>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<(BytesMut, Option<OwnedSemaphorePermit>), SubstreamError>>> {
         loop {
             match &mut self.incoming {
                 Incoming::Length { bytes, filled } => {
@@ -481,11 +594,11 @@ impl Substream {
 
                     match futures::ready!(poll_read!(&mut self.substream, cx, &mut read_buf)) {
                         Err(error) =>
-                            return self.end(match error.into() {
+                            return self.end_framed(match error.into() {
                                 error @ SubstreamError::NegotiationError(_) => Some(error),
                                 _ => None,
                             }),
-                        Ok(_) if read_buf.filled().is_empty() => return self.end(None),
+                        Ok(_) if read_buf.filled().is_empty() => return self.end_framed(None),
                         Ok(_) => *filled += 1,
                     }
 
@@ -493,29 +606,45 @@ impl Substream {
                         Err(ReadError::NotEnoughBytes) => {}
                         Ok((0, _)) => {
                             self.incoming = Incoming::NEXT;
-                            return Poll::Ready(Some(Ok(BytesMut::new())));
+                            let permit = notif_room.map(|room| {
+                                Arc::clone(room)
+                                    .try_acquire_many_owned(0)
+                                    .expect("the semaphore is never closed; qed")
+                            });
+                            return Poll::Ready(Some(Ok((BytesMut::new(), permit))));
                         }
                         Ok((size, _)) if max_size.is_none_or(|max_size| size <= max_size) =>
                             self.incoming = Incoming::Message(Message::new(size)),
-                        Ok(_) | Err(_) => return self.refuse_message(),
+                        Ok(_) | Err(_) => return self.refuse_framed(),
                     }
                 }
                 Incoming::Message(message) => {
-                    futures::ready!(message.poll_room(self.direction, cx));
+                    futures::ready!(message.poll_room(self.direction, notif_room, cx));
 
-                    let mut read_buf = ReadBuf::new(&mut message.buffer[message.filled..]);
-                    let read = poll_read!(&mut self.substream, cx, &mut read_buf);
-                    match read.map_ok(|()| read_buf.filled().len()) {
-                        Poll::Pending if message.is_due(cx) => return self.refuse_message(),
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(_) | Ok(0)) => return self.end(None),
-                        Poll::Ready(Ok(read)) => message.filled += read,
+                    if message.filled < message.size {
+                        let mut read_buf = ReadBuf::new(&mut message.buffer[message.filled..]);
+                        let read = poll_read!(&mut self.substream, cx, &mut read_buf);
+                        match read.map_ok(|()| read_buf.filled().len()) {
+                            Poll::Pending if message.is_due(cx) => return self.refuse_framed(),
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(_) | Ok(0)) => return self.end_framed(None),
+                            Poll::Ready(Ok(read)) => message.filled += read,
+                        }
                     }
 
                     if message.filled == message.size {
+                        if notif_room.is_some() && !matches!(message.share, Share::Room(_)) {
+                            continue;
+                        }
                         let buffer = std::mem::take(&mut message.buffer);
-                        self.incoming = Incoming::NEXT;
-                        return Poll::Ready(Some(Ok(buffer)));
+                        let permit = match std::mem::replace(&mut self.incoming, Incoming::NEXT) {
+                            Incoming::Message(Message {
+                                share: Share::Room(Room { permit: Permit::Owned(permit, _), .. }),
+                                ..
+                            }) => Some(permit),
+                            _ => None,
+                        };
+                        return Poll::Ready(Some(Ok((buffer, permit))));
                     }
                 }
                 Incoming::Ended => return Poll::Ready(None),
@@ -523,22 +652,35 @@ impl Substream {
         }
     }
 
-    fn refuse_message(&mut self) -> Poll<Option<Result<BytesMut, SubstreamError>>> {
+    fn refuse_framed(
+        &mut self,
+    ) -> Poll<Option<Result<(BytesMut, Option<OwnedSemaphorePermit>), SubstreamError>>> {
         let error = SubstreamError::ReadFailure(Some(self.substream_id));
-        self.end(Some(error))
+        self.end_framed(Some(error))
     }
 
     /// Give back what the unfinished message holds.
-    fn end(
+    fn end_framed(
         &mut self,
         error: Option<SubstreamError>,
-    ) -> Poll<Option<Result<BytesMut, SubstreamError>>> {
+    ) -> Poll<Option<Result<(BytesMut, Option<OwnedSemaphorePermit>), SubstreamError>>> {
+        self.incoming = Incoming::Ended;
+        Poll::Ready(error.map(Err))
+    }
+
+    #[cfg(test)]
+    fn end_notification(
+        &mut self,
+        error: Option<SubstreamError>,
+    ) -> Poll<Option<Result<(BytesMut, OwnedSemaphorePermit), SubstreamError>>> {
         self.incoming = Incoming::Ended;
         Poll::Ready(error.map(Err))
     }
 
     /// Close the substream.
-    pub async fn close(self) {
+    pub async fn close(mut self) {
+        // Release any unfinished message and its room before waiting on shutdown.
+        self.incoming = Incoming::Ended;
         let _ = match self.substream {
             SubstreamType::Tcp(mut substream) => substream.shutdown().await,
             #[cfg(feature = "websocket")]
@@ -1122,6 +1264,42 @@ pub(crate) mod tests {
             assert!(accepted <= 2 * crate::yamux::DEFAULT_CREDIT as usize);
         }
         assert!(SinkExt::flush(&mut substream).now_or_never().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn large_notifications_wait_at_boundary_when_room_is_full() {
+        let size = BACKPRESSURE_BOUNDARY * 2;
+        let codec = ProtocolCodec::UnsignedVarint(Some(size));
+        let room = Arc::new(Semaphore::new(size));
+        let (mut first, mut from_first) = substream(codec, Direction::Inbound).await;
+        let (mut second, mut from_second) = substream(codec, Direction::Inbound).await;
+        send_part(&mut from_first, size, size).await;
+        send_part(&mut from_second, size, size).await;
+
+        let (payload, held) = futures::future::poll_fn(|cx| first.poll_notification(&room, cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.len(), size);
+        assert_eq!(room.available_permits(), 0);
+
+        let pending = tokio::time::timeout(
+            Duration::from_secs(1),
+            futures::future::poll_fn(|cx| second.poll_notification(&room, cx)),
+        )
+        .await;
+        assert!(pending.is_err(), "second peer waits while notification room is full");
+        assert!(matches!(
+            &second.incoming,
+            Incoming::Message(message) if message.buffer.len() == BACKPRESSURE_BOUNDARY
+        ));
+
+        drop((payload, held));
+        let (payload, _held) = futures::future::poll_fn(|cx| second.poll_notification(&room, cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.len(), size);
     }
 
     #[test]
