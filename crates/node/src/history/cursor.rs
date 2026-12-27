@@ -488,7 +488,7 @@ impl Committing {
 /// A reader's `error` as the reason it refuses its file: a file that does not read as its range's
 /// changes, or whose sizes pass its reader's budget. Any other error is the node's own and ends
 /// the climb.
-fn refusal(error: StoreError) -> Result<StoreError, WarpError> {
+pub(crate) fn refusal(error: StoreError) -> Result<StoreError, WarpError> {
     let budget = matches!(
         error,
         StoreError::InsufficientMemory | StoreError::BlockTooLarge { block: _, bound: _ }

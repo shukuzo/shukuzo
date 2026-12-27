@@ -59,24 +59,38 @@ fn protocol() -> ProtocolName {
     history::protocol(&GENESIS, None)
 }
 
-/// An answer naming a file of `length` bytes and carrying `bytes` bytes of it.
-fn part(length: u32, bytes: u32) -> Result<(Vec<u8>, ProtocolName), RequestFailure> {
-    filled(length, bytes, 7)
+/// An answer naming a file of `length` bytes and carrying `bytes` zeros.
+fn zeros(length: u32, bytes: u32) -> Result<(Vec<u8>, ProtocolName), RequestFailure> {
+    let mut answer = Vec::from(length.to_le_bytes());
+    answer.resize(4 + bytes as usize, 0);
+    Ok((answer, protocol()))
 }
 
-/// [`part`] with every byte `fill`.
-fn filled(length: u32, bytes: u32, fill: u8) -> Result<(Vec<u8>, ProtocolName), RequestFailure> {
-    let mut answer = Vec::from(length.to_le_bytes());
-    answer.resize(4 + bytes as usize, fill);
-    Ok((answer, protocol()))
+/// The answer that carries the part of `file` from `offset`.
+fn part(file: &[u8], offset: u32) -> Result<(Vec<u8>, ProtocolName), RequestFailure> {
+    let part = file[offset as usize..].iter().take(PART as usize);
+    Ok(((file.len() as u32).to_le_bytes().iter().chain(part).copied().collect(), protocol()))
+}
+
+/// A file of `length` bytes for `range` of the chain `files` receives.
+fn file(files: &Files, range: u32, length: u32) -> Vec<u8> {
+    let blocks = files.chain.changes_range(range).unwrap();
+    shukuzo_store::testing::changes_file(&files.chain, blocks, length as usize)
 }
 
 /// No fetch yet into `received` under `directory`, and the peer whose network it asks through.
 async fn files(directory: &Path) -> (Files, Peer) {
     let peer = shukuzo_test_support::network::polled_peer(&GENESIS);
+    (open(directory, &peer).await, peer)
+}
+
+/// The fetches of an empty store at `store` under `directory` into `received` beside it.
+async fn open(directory: &Path, peer: &Peer) -> Files {
+    let forks = [(shukuzo_test_support::generated::genesis().hash(), 0)];
+    let (store, _) = history::tests::empty(&directory.join("store"), &forks, None);
     let network = Arc::clone(peer.network());
-    let files = Files::open(network, &protocol(), directory.join("received")).await;
-    (files.unwrap(), peer)
+    let chain = Arc::clone(store.chain());
+    Files::open(network, &protocol(), chain, directory.join("received")).await.unwrap()
 }
 
 /// The only provider's failed request is sent again once [`files::RETRY`] has passed, for the part it
@@ -88,9 +102,10 @@ async fn a_provider_that_failed_sends_the_parts_still_missing() {
     let provider = PeerId::random();
     files.find(&[provider]);
 
+    let file = file(&files, 0, LONG);
     files.follow(0, 0).unwrap();
     assert_eq!(files.sender(0), Some(provider));
-    files.answer((0, 0), provider, part(LONG, PART));
+    files.answer((0, 0), provider, part(&file, 0));
     files.follow(0, 0).unwrap();
     assert_eq!(files.sender(0), Some(provider));
     files.answer((0, PART), provider, Err(RequestFailure::Refused));
@@ -102,10 +117,10 @@ async fn a_provider_that_failed_sends_the_parts_still_missing() {
     let _ = files.providers.insert(provider, self::provider(Standing::Failed(at - files::RETRY)));
     files.follow(0, 0).unwrap();
     assert_eq!(files.sender(0), Some(provider));
-    files.answer((0, PART), provider, part(LONG, LONG - PART));
+    files.answer((0, PART), provider, part(&file, PART));
     let (path, from) = files.complete(0).unwrap();
     assert_eq!(*from, provider);
-    assert_eq!(fs::metadata(path).unwrap().len(), u64::from(LONG));
+    assert_eq!(fs::read(path).unwrap(), file);
 }
 
 /// While no request is free a range keeps the parts of a provider that failed. Then another
@@ -117,7 +132,7 @@ async fn a_range_changes_provider_with_a_free_request() {
     let [first, second] = [PeerId::random(), PeerId::random()];
     files.find(&[first]);
     files.follow(0, 0).unwrap();
-    files.answer((0, 0), first, part(LONG, PART));
+    files.answer((0, 0), first, zeros(LONG, PART));
     files.follow(0, 0).unwrap();
     files.answer((0, PART), first, Err(RequestFailure::Refused));
     files.find(&[second]);
@@ -134,14 +149,18 @@ async fn a_range_changes_provider_with_a_free_request() {
 
 /// A provider sends one part more at once with each answer, in any order, and one fewer than
 /// refused: a part refused beside others is asked for again and the provider keeps the range. After
-/// a failure it starts at one again.
+/// a failure it starts at one again. The last parts, with the footer and the directory, come
+/// before those between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_provider_sends_as_many_parts_as_its_answers_allow() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (mut files, _peer) = files(directory.path()).await;
     let provider = PeerId::random();
     files.find(&[provider]);
-    let length = 7 * PART + 1;
+    let mut file = file(&files, 0, 9 * PART + 1);
+    for place in 1_u8..8 {
+        file[usize::from(place) * PART as usize] = place;
+    }
     let sending = |files: &mut Files| -> Vec<u32> {
         // The answers come from the test, so the requests of the parts end here.
         files.requests.clear();
@@ -150,37 +169,35 @@ async fn a_provider_sends_as_many_parts_as_its_answers_allow() {
     };
     let answer = |files: &mut Files, place: u8| {
         let offset = u32::from(place) * PART;
-        let bytes = PART.min(length - offset);
-        files.answer((0, offset), provider, filled(length, bytes, place));
+        files.answer((0, offset), provider, part(&file, offset));
     };
 
     assert_eq!(sending(&mut files), [0]);
     answer(&mut files, 0);
-    assert_eq!(sending(&mut files), [1, 2]);
+    assert_eq!(sending(&mut files), [8, 9]);
+    answer(&mut files, 9);
+    assert_eq!(sending(&mut files), [8]);
+    answer(&mut files, 8);
+    assert_eq!(sending(&mut files), [1, 2, 3, 4]);
     answer(&mut files, 2);
-    assert_eq!(sending(&mut files), [1, 3, 4]);
+    assert_eq!(sending(&mut files), [1, 3, 4, 5, 6]);
     files.answer((0, 3 * PART), provider, Err(RequestFailure::Refused));
-    assert_eq!(sending(&mut files), [1, 4]);
-    // Two fill its queue, so a third is not asked for again.
+    assert_eq!(sending(&mut files), [1, 4, 5, 6]);
+    // Four fill its queue, so a fifth is not asked for again.
     answer(&mut files, 1);
-    assert_eq!(sending(&mut files), [3, 4]);
+    assert_eq!(sending(&mut files), [3, 4, 5, 6]);
     answer(&mut files, 4);
-    assert_eq!(sending(&mut files), [3, 5]);
+    assert_eq!(sending(&mut files), [3, 5, 6, 7]);
     files.answer((0, 5 * PART), provider, Err(RequestFailure::Obsolete));
-    assert_eq!(sending(&mut files), [3]);
+    assert_eq!(sending(&mut files), [3, 6, 7]);
     answer(&mut files, 3);
-    assert_eq!(sending(&mut files), [5, 6]);
+    assert_eq!(sending(&mut files), [6, 7]);
     answer(&mut files, 6);
     assert_eq!(sending(&mut files), [5, 7]);
     answer(&mut files, 7);
     assert!(files.complete(0).is_none());
     answer(&mut files, 5);
-    let written = fs::read(&files.complete(0).unwrap().0).unwrap();
-    let parts: Vec<_> = written.chunks(PART as usize).map(|part| (part[0], part.len())).collect();
-    assert_eq!(
-        parts,
-        [0, 1, 2, 3, 4, 5, 6, 7].map(|place| (place, if place < 7 { PART as usize } else { 1 }))
-    );
+    assert_eq!(fs::read(&files.complete(0).unwrap().0).unwrap(), file);
 }
 
 /// A start keeps the whole files a run left and removes its parts. A lookup that names this node
@@ -218,8 +235,7 @@ async fn a_reserved_node_is_asked_first_and_a_failed_provider_last() {
     while peer.network().reserved_peers().await.unwrap().is_empty() {
         tokio::task::yield_now().await;
     }
-    let mut files =
-        Files::open(Arc::clone(peer.network()), &protocol(), received.clone()).await.unwrap();
+    let mut files = open(directory.path(), &peer).await;
     let (first, second) = (PeerId::random(), PeerId::random());
     files.find(&[first, second, found]);
     let ago = |times| provider(Standing::Failed(Instant::now() - files::RETRY * times));
@@ -227,7 +243,8 @@ async fn a_reserved_node_is_asked_first_and_a_failed_provider_last() {
 
     files.follow(0, 9).unwrap();
     assert_eq!([0, 1, 2].map(|range| files.sender(range)), [reserved, found, first].map(Some));
-    files.answer((0, 0), reserved, part(100, 100));
+    let file = file(&files, 0, 1000);
+    files.answer((0, 0), reserved, part(&file, 0));
     assert!(files.complete(0).is_some());
 
     files.follow(1, 9).unwrap();
@@ -246,18 +263,18 @@ async fn a_wrong_size_refuses_and_a_changed_length_lacks() {
     files.find(&[provider]);
 
     files.follow(0, 0).unwrap();
-    files.answer((0, 0), provider, part(0, 0));
+    files.answer((0, 0), provider, zeros(0, 0));
     files.follow(0, 1).unwrap();
     assert_eq!((files.sender(0), files.sender(1)), (None, Some(provider)));
-    files.answer((1, 0), provider, part(LONG, PART));
+    files.answer((1, 0), provider, zeros(LONG, PART));
     files.follow(0, 1).unwrap();
-    files.answer((1, PART), provider, part(LONG + 1, LONG + 1 - PART));
+    files.answer((1, PART), provider, zeros(LONG + 1, LONG + 1 - PART));
     files.follow(0, 2).unwrap();
     assert_eq!((files.sender(1), files.sender(2)), (None, Some(provider)));
     assert!(matches!(files.ranges[&1].held, Held::Nothing));
 
     let written = crate::cli::logging::tests::capture(|| {
-        files.answer((2, 0), provider, part(LONG, 100));
+        files.answer((2, 0), provider, zeros(LONG, 100));
     });
     assert_eq!(
         written,
@@ -269,6 +286,29 @@ async fn a_wrong_size_refuses_and_a_changed_length_lacks() {
     files.find(&[provider]);
     files.follow(2, 9).unwrap();
     assert_eq!(files.sending(), 0);
+}
+
+/// A file whose footer or directory is not its range's refuses its provider before its other parts
+/// are asked for, and nothing of it is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_is_checked_before_the_rest_is_asked_for() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (mut files, _peer) = files(directory.path()).await;
+    let length = 4 * PART + PART / 2;
+    let own = file(&files, 0, length);
+    let zeros = vec![0; own.len()];
+    for other in [zeros, file(&files, 1, length)] {
+        let provider = PeerId::random();
+        files.find(&[provider]);
+        files.follow(0, 0).unwrap();
+        assert_eq!(files.sender(0), Some(provider));
+        files.answer((0, 0), provider, part(&other, 0));
+        files.follow(0, 0).unwrap();
+        assert_eq!(files.providers[&provider].sending, BTreeSet::from([(0, 4 * PART)]));
+        files.answer((0, 4 * PART), provider, part(&other, 4 * PART));
+        assert_eq!(files.providers[&provider].standing, Standing::Refused);
+        assert_eq!(fs::read_dir(directory.path().join("received")).unwrap().count(), 0);
+    }
 }
 
 /// A range no provider is left for is looked up, once in each interval.

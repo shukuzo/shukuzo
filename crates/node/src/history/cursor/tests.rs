@@ -19,6 +19,7 @@ use sc_network_common::sync::message::{
 };
 use sc_network_sync::block_relay_protocol::{BlockDownloader, BlockResponseError};
 use shukuzo_core::block::{Block, Header};
+use shukuzo_store::execution::Requests;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{Materialized, Store};
 use shukuzo_test_support::network::Peer;
@@ -31,7 +32,7 @@ use crate::fetch::{Connected, Fetch};
 use crate::history::cursor::{Blocks, Committing, Done, End, Fetched, Job};
 use crate::history::files::Files;
 use crate::history::hashes;
-use crate::request::rep;
+use crate::request::{Downloader, rep};
 
 /// The genesis the history protocol of the tests' peers names.
 const GENESIS: H256 = H256::zero();
@@ -163,9 +164,9 @@ fn receiving_chain(
     (store, committing)
 }
 
-/// No fetch yet of received files into `directory`, by a peer connected to `providers`, its boot
-/// nodes, and the peer.
-async fn receiver(directory: &Path, providers: &[&Peer]) -> (Files, Peer) {
+/// No fetch yet of `store`'s received files into `directory`, by a peer connected to `providers`,
+/// its boot nodes, and the peer.
+async fn receiver(store: &Arc<Store>, directory: &Path, providers: &[&Peer]) -> (Files, Peer) {
     let protocol = protocol();
     let config = crate::history::config(protocol.clone(), 1).0;
     let peer = shukuzo_test_support::network::polled_request_peer(&GENESIS, providers, config);
@@ -180,7 +181,9 @@ async fn receiver(directory: &Path, providers: &[&Peer]) -> (Files, Peer) {
             tokio::task::yield_now().await;
         }
     }
-    let files = Files::open(Arc::clone(peer.network()), &protocol, directory.to_owned());
+    let network = Arc::clone(peer.network());
+    let chain = Arc::clone(store.chain());
+    let files = Files::open(network, &protocol, chain, directory.to_owned());
     (files.await.unwrap(), peer)
 }
 
@@ -291,7 +294,8 @@ async fn a_handed_file_is_read_after_its_provider_is_refused() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, committing) = receiving(directory.path());
     let peer = serving(&archive(&directory.path().join("archive"), agreeing, PER_FILE - 1));
-    let (mut files, _receiver) = receiver(&directory.path().join("received"), &[&peer]).await;
+    let (mut files, _receiver) =
+        receiver(&store, &directory.path().join("received"), &[&peer]).await;
     let provider = id(&peer);
     files.find(&[provider]);
     files.follow(0, 0).unwrap();
@@ -326,11 +330,11 @@ async fn a_handed_file_is_read_after_its_provider_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replacement_is_read_from_the_window_it_is_handed_to() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let (_, committing) = receiving(directory.path());
+    let (store, committing) = receiving(directory.path());
     let first = serving(&archive(&directory.path().join("diverging"), diverging, PER_FILE - 1));
     let second = serving(&archive(&directory.path().join("agreeing"), agreeing, PER_FILE - 1));
     let received = directory.path().join("received");
-    let (mut files, _receiver) = receiver(&received, &[&first, &second]).await;
+    let (mut files, _receiver) = receiver(&store, &received, &[&first, &second]).await;
     let headers = chain(agreeing);
     let (refused, replacement) = (id(&first), id(&second));
     files.find(&[refused]);
@@ -363,11 +367,11 @@ async fn a_replacement_is_read_from_the_window_it_is_handed_to() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replacement_after_an_executed_window_is_read_from_its_window() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let (_, committing) = receiving(directory.path());
-    let store = archive(&directory.path().join("archive"), agreeing, PER_FILE - 1);
-    let (first, second) = (serving(&store), serving(&store));
+    let (store, committing) = receiving(directory.path());
+    let archive = archive(&directory.path().join("archive"), agreeing, PER_FILE - 1);
+    let (first, second) = (serving(&archive), serving(&archive));
     let received = directory.path().join("received");
-    let (mut files, _receiver) = receiver(&received, &[&first, &second]).await;
+    let (mut files, _receiver) = receiver(&store, &received, &[&first, &second]).await;
     let headers = chain(agreeing);
     let (refused, replacement) = (id(&first), id(&second));
     files.find(&[refused]);
@@ -392,6 +396,42 @@ async fn a_replacement_after_an_executed_window_is_read_from_its_window() {
     };
     assert_eq!(counts(&committing), (24, 16, 8));
     assert_eq!(reading(&committing), Some((0, replacement)));
+}
+
+/// A file a start kept that does not read is deleted, and its range is fetched again from a peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_file_that_does_not_read_is_fetched_again() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, committing) = receiving(directory.path());
+    // Block 1 writes nothing and can be executed.
+    let written = |number| (number != 1).then(|| history::noise(number, 64));
+    let archive = archive(&directory.path().join("archive"), written, PER_FILE - 1);
+    let file = archive.history_file(0).unwrap();
+    let mut kept = vec![0; usize::try_from(file.file().bytes()).unwrap()];
+    file.read_at(0, &mut kept).unwrap();
+    // The byte before the footer ends the directory.
+    let last = kept.len() - 1 - shukuzo_store::replay::FOOTER_BYTES as usize;
+    kept[last] ^= 1;
+    let received = directory.path().join("received");
+    fs::create_dir(&received).unwrap();
+    fs::write(received.join("0"), kept).unwrap();
+    let peer = serving(&archive);
+    let (mut files, receiver) = receiver(&store, &received, &[&peer]).await;
+    let headers = chain(written);
+    let (committing, done) = commit(&files, committing, window(&headers, 1..=1)).await;
+    let Done { end: End::Committed, refused: Some((0, provider, reason)) } = done else {
+        panic!("the block commits by execution, the kept file refused")
+    };
+    assert_eq!(provider, id(&receiver));
+
+    files.refuse(0, &provider, &reason).unwrap();
+    assert!(!received.join("0").exists());
+    files.find(&[id(&peer)]);
+    files.follow(0, 0).unwrap();
+    complete(&mut files, 0).await;
+    let (committing, done) = commit(&files, committing, window(&headers, 2..=8)).await;
+    assert!(matches!(done, Done { end: End::Committed, refused: None }));
+    assert_eq!(counts(&committing), (8, 7, 1));
 }
 
 /// The counts of the requests for a file range's blocks go once its last block commits, also of

@@ -35,8 +35,20 @@ const ROW_BYTES: usize = size_of::<(Vec<u8>, Option<Vec<u8>>)>();
 /// What the collections hold of a child trie beside its key bytes and rows.
 const CHILD_BYTES: usize = size_of::<(Vec<u8>, StorageCollection)>();
 
+/// The bytes of the footer that ends a file.
+pub const FOOTER_BYTES: u32 = 128;
+const _: () =
+    assert!(cast::widen_u32_to_usize(FOOTER_BYTES) == packed::directory::PACKED_FOOTER, "one size");
 /// The bytes of the footer checksum that ends a file.
 const CRC_BYTES: u64 = 4;
+
+/// The offset at which the directory of the received file `file` starts, by its footer, which
+/// alone is read.
+pub fn directory_start(file: &fs::File) -> Result<u64, StoreError> {
+    let bytes = file.metadata().map_err(StoreError::Read)?.len();
+    let (footer, _) = packed::Footer::of(file, bytes)?;
+    Ok(footer.binding.0 + footer.payload)
+}
 
 /// The directory of the packed file `file` of `bytes` bytes, read within `budget`, and its
 /// binding, which names `chain` at `blocks_per_file` and covers the directory's domain; with the
@@ -58,6 +70,75 @@ pub(crate) fn declared(
         return Err(StoreError::BindingMismatch);
     }
     Ok((directory, binding, crc))
+}
+
+/// A received file's directory, checked, and what its Changes regions take of the reader budget.
+struct Checked {
+    directory: Directory,
+    /// The Changes regions.
+    count: usize,
+    /// What passes of all their rows hold.
+    want: u128,
+    /// What the budget leaves beside the least their readers hold.
+    spare: usize,
+}
+
+/// Checks that `file` is `chain`'s Changes file over `range` by its binding and directory, and
+/// that its regions are changes that fit the reader budget, reading nothing else of it.
+pub fn check(
+    file: &fs::File,
+    range: &RangeInclusive<u32>,
+    chain: &Chain,
+) -> Result<(), StoreError> {
+    checked(file, range, chain).map(|_| ())
+}
+
+/// What [`check`] checks, for the open.
+fn checked(
+    file: &fs::File,
+    range: &RangeInclusive<u32>,
+    chain: &Chain,
+) -> Result<Checked, StoreError> {
+    let (mut directory, binding, _) = declared(
+        file,
+        file.metadata().map_err(StoreError::Read)?.len(),
+        &chain.genesis_hash(),
+        chain.blocks_per_file(),
+        REPLAY_BYTES,
+    )?;
+    if binding.kind != packed::Kind::Changes || binding.range != Range::Changes(range.clone()) {
+        return Err(StoreError::BindingMismatch);
+    }
+    let mut count = 0;
+    let mut want: u128 = 0;
+    let (mut held, mut shared): (usize, usize) = (0, 0);
+    let mut spare = REPLAY_BYTES;
+    directory.visit(file, |region| {
+        match region.key().role {
+            RegionRole::Dictionary => return Ok(()),
+            RegionRole::Changes => {}
+            RegionRole::Snapshot
+            | RegionRole::Merkle
+            | RegionRole::Bodies
+            | RegionRole::Block
+            | RegionRole::IndexChanges
+            | RegionRole::IndexSnapshot => return Err(StoreError::MalformedPage),
+        }
+        let descriptor = region.descriptor()?;
+        let (least, wanted) = rows::budget_need(descriptor)?;
+        let dictionary = raw::host_len(descriptor.dictionary_bytes()?)?;
+        let kept = size_of::<Region>() + child(region).map(<[_]>::len).unwrap_or(0);
+        count += 1;
+        want += cast::widen_usize_to_u128(wanted);
+        held = held.saturating_add(least - dictionary).saturating_add(kept);
+        shared = shared.max(dictionary);
+        let Some(left) = REPLAY_BYTES.checked_sub(held.saturating_add(shared)) else {
+            return Err(StoreError::InsufficientMemory);
+        };
+        spare = left;
+        Ok(())
+    })?;
+    Ok(Checked { directory, count, want, spare })
 }
 
 /// A received closed Changes file, read in block order.
@@ -90,37 +171,7 @@ impl Received {
         first: u32,
         chain: &Chain,
     ) -> Result<Self, StoreError> {
-        let (mut directory, binding, _) = declared(
-            &file,
-            file.metadata().map_err(StoreError::Read)?.len(),
-            &chain.genesis_hash(),
-            chain.blocks_per_file(),
-            REPLAY_BYTES,
-        )?;
-        if binding.kind != packed::Kind::Changes || binding.range != Range::Changes(range.clone()) {
-            return Err(StoreError::BindingMismatch);
-        }
-        let mut count = 0;
-        let mut want: u128 = 0;
-        let (mut held, mut shared): (usize, usize) = (0, 0);
-        let mut spare = REPLAY_BYTES;
-        directory.visit(&file, |region| {
-            if region.key().role == RegionRole::Changes {
-                let descriptor = region.descriptor()?;
-                let (least, wanted) = rows::budget_need(descriptor)?;
-                let dictionary = raw::host_len(descriptor.dictionary_bytes()?)?;
-                let kept = size_of::<Region>() + child(region).map(<[_]>::len).unwrap_or(0);
-                count += 1;
-                want += cast::widen_usize_to_u128(wanted);
-                held = held.saturating_add(least - dictionary).saturating_add(kept);
-                shared = shared.max(dictionary);
-                let Some(left) = REPLAY_BYTES.checked_sub(held.saturating_add(shared)) else {
-                    return Err(StoreError::InsufficientMemory);
-                };
-                spare = left;
-            }
-            Ok(())
-        })?;
+        let Checked { mut directory, count, want, spare } = checked(&file, &range, chain)?;
         let blocks = first..=*range.end();
         let file = Arc::new(file);
         let mut keys = None;

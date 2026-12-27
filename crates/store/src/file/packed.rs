@@ -61,6 +61,13 @@ pub(crate) struct Binding {
 pub(crate) const TOP: u32 = 524_288;
 
 impl Binding {
+    /// The most bytes a binding encodes to: its chain, its kind, a range of blocks and the blocks
+    /// per file.
+    pub(crate) const BYTES: usize = size_of::<H256>()
+        + size_of::<u8>()
+        + (size_of::<u8>() + 2 * size_of::<u32>())
+        + size_of::<u32>();
+
     pub(crate) fn read(
         mut bytes: &[u8],
         chain: &H256,

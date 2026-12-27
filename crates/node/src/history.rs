@@ -203,6 +203,7 @@ pub(crate) async fn receive(
     let mut files = files::Files::open(
         Arc::clone(&network.service),
         &network.history,
+        Arc::clone(store.chain()),
         directory.join(RECEIVED),
     )
     .await?;

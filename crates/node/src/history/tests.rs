@@ -75,7 +75,7 @@ fn store(directory: &Path) -> Arc<Store> {
 
 /// An empty store at `directory` over the generated chain at 32 blocks per file with the hard
 /// forks `forks`, keeping `states` states, and the chain's genesis storage.
-fn empty(
+pub(crate) fn empty(
     directory: &Path,
     forks: &[(H256, u32)],
     states: Option<NonZeroU32>,

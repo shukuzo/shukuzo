@@ -90,6 +90,14 @@ pub(crate) struct Footer {
 }
 
 impl Footer {
+    /// The footer that ends the `bytes` bytes of `file`, and its CRC32C.
+    pub(crate) fn of(file: &File, bytes: u64) -> Result<(Self, u32), StoreError> {
+        let Some(at) = bytes.checked_sub(cast::widen_usize_to_u64(PACKED_FOOTER)) else {
+            return Err(StoreError::InvalidExtent);
+        };
+        Self::decode(&read(file, at, PACKED_FOOTER)?, at)
+    }
+
     pub(crate) fn encode(&self) -> (Vec<u8>, u32) {
         let mut bytes = Vec::with_capacity(PACKED_FOOTER);
         crate::format::FILE.encode_to(&mut bytes);
@@ -141,6 +149,7 @@ impl Footer {
             return Err(StoreError::MalformedPage);
         }
         if footer.domain.first > footer.domain.last
+            || footer.binding.0 > cast::widen_usize_to_u64(crate::file::packed::Binding::BYTES)
             || crate::file::raw::add(
                 crate::file::raw::add(footer.binding.0, footer.payload)?,
                 footer.directory,
@@ -553,12 +562,8 @@ impl Directory {
         footer_crc: u32,
         budget: usize,
     ) -> Result<(Self, Vec<u8>), StoreError> {
-        if bytes < cast::widen_usize_to_u64(PACKED_FOOTER) {
-            return Err(StoreError::InvalidExtent);
-        }
         Workspace::bounded(budget).hold(PACKED_FOOTER)?;
-        let at = bytes - cast::widen_usize_to_u64(PACKED_FOOTER);
-        let (footer, crc) = Footer::decode(&read(file, at, PACKED_FOOTER)?, at)?;
+        let (footer, crc) = Footer::of(file, bytes)?;
         if crc != footer_crc {
             return Err(StoreError::MalformedPage);
         }

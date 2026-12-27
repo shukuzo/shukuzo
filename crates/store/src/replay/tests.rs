@@ -91,8 +91,29 @@ fn received_open_counts_its_regions_as_the_directory_is_read() {
     assert!(matches!(refused, Err(StoreError::InsufficientMemory)), "{refused:?}");
 }
 
-/// A received file binds its chain, kind and range, and the open refuses any other. Its blocks
-/// are read in order.
+/// A received Changes file holds no region of another kind.
+#[test]
+fn received_open_refuses_a_region_of_another_role() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = Signed::new().open(directory.path(), None);
+    let chain = store.chain();
+    let range = Range::Changes(BLOCKS);
+    let bound = packed::Binding { chain: chain.genesis_hash(), kind: packed::Kind::Changes, range }
+        .bytes(chain.blocks_per_file());
+    let bodies = Descriptor {
+        kind: packed::Kind::Bodies.payload(),
+        ..crate::testing::declared(&BLOCKS, None)
+    };
+    let domain = bodies.domain;
+    let records = [record(None, RegionRole::Bodies, bound.len() as u64, bodies)];
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&crate::testing::leaf_file(&bound, &[], domain, &records)).unwrap();
+    let refused = Received::open(file, BLOCKS, 0, chain);
+    assert!(matches!(refused, Err(StoreError::MalformedPage)), "{refused:?}");
+}
+
+/// A received file binds its chain, kind and range, and the open refuses any other, as it does a
+/// binding longer than any. Its blocks are read in order.
 #[test]
 fn received_open_refuses_another_binding() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -115,6 +136,14 @@ fn received_open_refuses_another_binding() {
     ] {
         assert!(matches!(refused, Err(StoreError::BindingMismatch)), "{case}: {refused:?}");
     }
+    let mut bound = own.bytes(chain.blocks_per_file());
+    assert_eq!(bound.len(), packed::Binding::BYTES);
+    bound.push(0);
+    let mut file = tempfile::tempfile().unwrap();
+    let domain = own.domain();
+    file.write_all(&crate::testing::leaf_file(&bound, &[], domain, &[vec![0]])).unwrap();
+    let refused = Received::open(file, BLOCKS, 0, chain);
+    assert!(matches!(refused, Err(StoreError::InvalidExtent)), "{refused:?}");
     let mut received = open(&own, BLOCKS).unwrap();
     assert_eq!(received.rows(0).unwrap(), (Vec::new(), Vec::new()));
     assert!(matches!(received.rows(2), Err(StoreError::InvalidRange)));

@@ -120,6 +120,21 @@ pub fn oversized(chain: &Chain, blocks: RangeInclusive<u32>) -> Vec<u8> {
     region_file(&binding, chain.blocks_per_file(), declared(&blocks, Some(header)))
 }
 
+/// A file of `bytes` bytes that reads as `chain`'s Changes file of `blocks` up to its one region's
+/// pages, which hold no frame.
+pub fn changes_file(chain: &Chain, blocks: RangeInclusive<u32>, bytes: usize) -> Vec<u8> {
+    let range = Range::Changes(blocks.clone());
+    let binding =
+        packed::Binding { chain: chain.genesis_hash(), kind: packed::Kind::Changes, range };
+    let sized = |pages: usize| {
+        let mut descriptor = declared(&blocks, Some(4));
+        descriptor.sections[raw::paged::PAGES].0 =
+            u64::try_from(pages).expect("a length fits in u64");
+        region_file(&binding, chain.blocks_per_file(), descriptor)
+    };
+    sized(bytes + 1 - sized(1).len())
+}
+
 /// A region over `blocks`: empty, or of one row with a row header of at most `header` bytes,
 /// whose page and index sections take 64 bytes each.
 pub(crate) fn declared(blocks: &RangeInclusive<u32>, header: Option<u64>) -> Descriptor {
