@@ -16,7 +16,7 @@ testing = []
 [dependencies]
 shukuzo-allocator.workspace = true
 hex = { workspace = true, features = ["std"] }
-wasm-encoder.workspace = true
+wasm-encoder = { workspace = true, features = ["wasmparser"] }
 wasmparser.workspace = true
 rayon.workspace = true
 rustix = { workspace = true, features = ["event"] }

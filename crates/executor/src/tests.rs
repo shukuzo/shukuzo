@@ -1074,7 +1074,7 @@ fn the_recorded_binary_matches_the_form() {
     binary.push(crate::form::FORM);
     assert_eq!(
         hex::encode(sp_crypto_hashing::blake2_256(&binary)),
-        "574afbf7fa344912aca9ddd592fd120cee720a39cc9b4ceb3b1e4cb2366dc5f9"
+        "977f7c548648d775d430ab3f274f61fa121b362485293a41d502f07b0922410d"
     );
 }
 

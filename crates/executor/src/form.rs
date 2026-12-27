@@ -27,7 +27,7 @@ use crate::{FormError, Guest, MissingImports, PendingForm, Walk};
 pub(crate) const HASH_BYTES: usize = size_of::<sp_core::H256>();
 
 /// Changes when the binary handed to Wasmtime changes.
-pub(crate) const FORM: u8 = 1;
+pub(crate) const FORM: u8 = 2;
 
 pub(crate) fn directory(root: &Path, engine: &Engine, worker: &Engine) -> Directory {
     let digest = BuildHasherDefault::<DefaultHasher>::new().hash_one((

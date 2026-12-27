@@ -1,16 +1,21 @@
 use wasm_encoder::{
-    CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, MemorySection,
-    MemoryType, TypeSection, ValType,
+    CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection, ImportSection,
+    MemArg, MemorySection, MemoryType, TypeSection, ValType,
 };
-use wasmtime::{Engine, Instance, Module, Store, Trap, WasmBacktrace};
+use wasmtime::{Engine, Func, Instance, Module, Store, Trap, WasmBacktrace};
 
 const MEMORY_LEN: usize = 65_536;
 const RANDOM_PAIRS: usize = 250_000;
 type Operands = (i32, i64, i64, i64, i64);
 
+/// A caller of `body` that keeps the last operand in a local of its own over the call and then
+/// writes it to address 0.
 fn module(body: &[u8]) -> Vec<u8> {
     let mut types = TypeSection::new();
     types.ty().function([ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I64], []);
+    types.ty().function([], []);
+    let mut imports = ImportSection::new();
+    let _ = imports.import("env", "unused", EntityType::Function(1));
     let mut functions = FunctionSection::new();
     let _ = functions.function(0).function(0);
     let mut memories = MemorySection::new();
@@ -22,17 +27,25 @@ fn module(body: &[u8]) -> Vec<u8> {
         page_size_log2: None,
     });
     let mut exports = ExportSection::new();
-    let _ = exports.export("memory", ExportKind::Memory, 0).export("multiply", ExportKind::Func, 1);
-    let mut caller = Function::new([]);
+    let _ = exports.export("memory", ExportKind::Memory, 0).export("multiply", ExportKind::Func, 2);
+    let mut caller = Function::new([(1, ValType::I64)]);
+    let mut sink = caller.instructions();
+    let _ = sink.local_get(4).local_set(5);
     for index in 0..5 {
-        let _ = caller.instruction(&Instruction::LocalGet(index));
+        let _ = sink.local_get(index);
     }
-    let _ = caller.instruction(&Instruction::Call(0)).instruction(&Instruction::End);
+    let _ = sink
+        .call(1)
+        .i32_const(0)
+        .local_get(5)
+        .i64_store(MemArg { offset: 0, align: 3, memory_index: 0 })
+        .end();
     let mut code = CodeSection::new();
     let _ = code.raw(body).function(&caller);
     let mut wasm = wasm_encoder::Module::new();
     let _ = wasm
         .section(&types)
+        .section(&imports)
         .section(&functions)
         .section(&memories)
         .section(&exports)
@@ -46,7 +59,8 @@ fn store(
 ) -> (Store<()>, wasmtime::TypedFunc<Operands, ()>, wasmtime::Memory) {
     let module = Module::new(engine, binary).expect("valid Wasm");
     let mut store = Store::new(engine, ());
-    let instance = Instance::new(&mut store, &module, &[]).expect("instance");
+    let unused = Func::wrap(&mut store, || {});
+    let instance = Instance::new(&mut store, &module, &[unused.into()]).expect("instance");
     let memory = instance.get_memory(&mut store, "memory").expect("memory");
     let multiply = instance.get_typed_func(&mut store, "multiply").expect("multiply");
     (store, multiply, memory)
@@ -81,10 +95,8 @@ fn rewritten_products_equal_native_products() {
     let mut seed = 0x2843_90DB_4C56_20C1;
     for body in crate::wide_multiply::MULTIPLY_BODIES {
         let original = module(body);
-        let mut rewritten = original.clone();
-        crate::wide_multiply::lower(&mut rewritten);
+        let rewritten = crate::wide_multiply::lower(original.clone());
         assert_ne!(rewritten, original);
-        assert_eq!(rewritten.len(), original.len());
         let mut instances = [store(&engine, &original), store(&engine, &rewritten)];
         let mut check = |left, right| {
             let input = operands(19, left, right);
@@ -94,6 +106,9 @@ fn rewritten_products_equal_native_products() {
                 let mut answer = [0; 16];
                 memory.read(&*store, 19, &mut answer).expect("result words");
                 assert_eq!(answer, expected);
+                let mut kept = [0; 8];
+                memory.read(&*store, 0, &mut kept).expect("the caller's local");
+                assert_eq!(i64::from_le_bytes(kept), input.4);
             }
         };
         for &left in &edges {
@@ -110,7 +125,7 @@ fn rewritten_products_equal_native_products() {
 }
 
 #[test]
-fn rewritten_stores_keep_trap_frames_and_partial_writes() {
+fn rewritten_stores_keep_traps_and_partial_writes() {
     let engine = Engine::new(&crate::compiler()).expect("engine");
     let left = u128::MAX;
     let right = 0x1000_0000_FFFF_FFFF_8888_8888_1234_5678;
@@ -118,8 +133,7 @@ fn rewritten_stores_keep_trap_frames_and_partial_writes() {
     let offset = MEMORY_LEN - 17;
     for body in crate::wide_multiply::MULTIPLY_BODIES {
         let original = module(body);
-        let mut rewritten = original.clone();
-        crate::wide_multiply::lower(&mut rewritten);
+        let rewritten = crate::wide_multiply::lower(original.clone());
         let mut instances = [store(&engine, &original), store(&engine, &rewritten)];
         for ptr in
             (MEMORY_LEN - 15..=MEMORY_LEN + 1).chain([usize::try_from(u32::MAX).expect("pointer")])
@@ -131,7 +145,7 @@ fn rewritten_stores_keep_trap_frames_and_partial_writes() {
                     .expect("the low word")
                     .copy_from_slice(low.get(..8).expect("low bytes"));
             }
-            let mut traps = instances.iter_mut().map(|(store, multiply, memory)| {
+            for ((store, multiply, memory), frames) in instances.iter_mut().zip([2, 1]) {
                 let args = operands(
                     i32::from_ne_bytes(u32::try_from(ptr).expect("pointer").to_ne_bytes()),
                     left,
@@ -143,14 +157,9 @@ fn rewritten_stores_keep_trap_frames_and_partial_writes() {
                 memory.read(&*store, offset, &mut observed).expect("guard");
                 assert_eq!(observed, expected);
                 assert_eq!(trap.downcast_ref::<Trap>(), Some(&Trap::MemoryOutOfBounds));
-                assert_eq!(trap.downcast_ref::<WasmBacktrace>().expect("trace").frames().len(), 2);
-                format!("{trap:#}")
-            });
-            assert_eq!(
-                traps.next().expect("before"),
-                traps.next().expect("after"),
-                "pointer {ptr}"
-            );
+                let trace = trap.downcast_ref::<WasmBacktrace>().expect("trace");
+                assert_eq!(trace.frames().len(), frames, "pointer {ptr}");
+            }
         }
     }
 }
@@ -162,9 +171,7 @@ fn a_different_body_is_left_unchanged() {
             let mut changed = *body;
             *changed.get_mut(index).expect("body byte") ^= 1;
             let original = module(&changed);
-            let mut actual = original.clone();
-            crate::wide_multiply::lower(&mut actual);
-            assert_eq!(actual, original);
+            assert_eq!(crate::wide_multiply::lower(original.clone()), original);
         }
     }
 }

@@ -1210,9 +1210,7 @@ fn sized(mut blob: RuntimeBlob, heap: Heap) -> Result<Vec<u8>, WasmError> {
         Heap::Fixed(extra_pages) => HeapAllocStrategy::Static { extra_pages },
         Heap::Growable(max) => HeapAllocStrategy::Dynamic { maximum_pages: Some(max) },
     })?;
-    let mut binary = blob.serialize();
-    wide_multiply::lower(&mut binary);
-    Ok(binary)
+    Ok(wide_multiply::lower(blob.serialize()))
 }
 
 fn linker<V: View>(engine: &Engine) -> Result<Linker<Bound<Guest, V>>, WasmError> {
