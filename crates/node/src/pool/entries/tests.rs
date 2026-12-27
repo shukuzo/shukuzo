@@ -14,9 +14,9 @@ use crate::pool::tests::{sdk, transaction};
 use crate::pool::validation::tests::Node;
 
 fn insert_evicted(entries: &mut Entries, entry: Entry) -> Result<Vec<sp_core::H256>, Error> {
-    let mut evicted = Vec::new();
-    entries.insert(entry, &mut evicted)?;
-    Ok(evicted)
+    let displaced = entries.displaced(&entry)?;
+    entries.insert(entry, &displaced);
+    Ok(displaced)
 }
 
 fn now() -> Instant {
@@ -178,8 +178,7 @@ fn entry_growth_is_charged_and_owners_return_after_each_removal() {
             let old = entries.entries.capacity();
             let remaining = budget.remaining();
             let before = shukuzo_test_utils::allocations::thread().unwrap();
-            let mut evicted = Vec::new();
-            entries.insert(next, &mut evicted).unwrap();
+            let _ = insert_evicted(&mut entries, next).unwrap();
             let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before);
             if old != entries.entries.capacity() {
                 assert!(
@@ -200,8 +199,7 @@ fn entry_growth_is_charged_and_owners_return_after_each_removal() {
         for id in 0..count {
             let next = entry(id as u32, Some(1), time, &budget);
             let hash = next.transaction.hash;
-            let mut evicted = Vec::new();
-            entries.insert(next, &mut evicted).unwrap();
+            let _ = insert_evicted(&mut entries, next).unwrap();
             entries.remove(&[hash]);
             assert_eq!(budget.remaining(), empty);
         }

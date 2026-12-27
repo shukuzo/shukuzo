@@ -515,6 +515,151 @@ async fn full_pool_refusal_keeps_every_fork_and_the_ready_publication() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transaction_makes_room_only_once_a_fork_admits_it() {
+    let node = Node::new();
+    let mut unshared = sdk::validity(10, &[], &[4]).unwrap();
+    unshared.propagate = false;
+    let rows = [
+        (1, sdk::validity(1, &[], &[1])),
+        (2, sdk::validity(5, &[], &[2])),
+        (3, sdk::validity(10, &[], &[2])),
+        (4, Ok(unshared)),
+        (5, sdk::validity(10, &[], &[1])),
+    ];
+    let options = Options {
+        ready: PoolLimit { count: 2, total_bytes: 1024 },
+        future: PoolLimit { count: 0, total_bytes: 0 },
+        ..Options::default()
+    };
+    let mut forks = new_forks(node.at(node.runtime_table(&rows)), &[], &options, node.queue());
+    let hash = |id| sdk::hash(&development::extrinsic(id));
+    for id in [1, 2] {
+        assert_eq!(submit(&mut forks, id).await.result.unwrap(), hash(id));
+    }
+    for id in [3, 4] {
+        let before = forks.ready();
+        let refused = submit(&mut forks, id).await;
+        let error = refused.result.unwrap_err().into_pool_error().unwrap();
+        assert!(matches!((id, error), (3, Error::TemporarilyBanned) | (4, Error::Unactionable)));
+        assert!(refused.changes.is_empty() && refused.removed.is_empty());
+        assert!(Arc::ptr_eq(&before, &forks.ready()));
+        assert_eq!(ready(&forks), [hash(2), hash(1)]);
+        assert_eq!(forks.entries.len(), 2);
+        assert!((1..=4).all(|id| !forks.best.bans.contains(&hash(id))));
+    }
+    let admitted = submit(&mut forks, 5).await;
+    assert_eq!(admitted.result.unwrap(), hash(5));
+    assert_eq!(admitted.removed, [(hash(1), TransactionStatus::Dropped)]);
+    assert_eq!(ready(&forks), [hash(5), hash(2)]);
+    assert!(forks.best.bans.contains(&hash(1)));
+    drop(forks);
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_pool_keeps_its_entries_and_bans_when_budget_refuses_displacement() {
+    let node = Node::new();
+    let mut heavy = sdk::validity(10, &[], &[3]).unwrap();
+    heavy.requires = vec![vec![2]; 2000];
+    let rows = [(1, sdk::validity(1, &[], &[1])), (2, sdk::validity(5, &[], &[2])), (3, Ok(heavy))];
+    let options = Options {
+        ready: PoolLimit { count: 2, total_bytes: 1024 },
+        future: PoolLimit { count: 0, total_bytes: 0 },
+        ..Options::default()
+    };
+    let best = node.at(node.runtime_table(&rows));
+    let mut others = Vec::new();
+    for _ in 0..5 {
+        others.push(node.at(node.runtime_table(&rows)));
+    }
+    let mut forks = new_forks(best, &others, &options, node.queue());
+    let hash = |id| sdk::hash(&development::extrinsic(id));
+    for id in [1, 2] {
+        assert_eq!(submit(&mut forks, id).await.result.unwrap(), hash(id));
+    }
+    let before = forks.ready();
+    let remaining = forks.queue.budget().remaining();
+    let hold = forks.queue.budget().charge(remaining - 90_000).unwrap();
+    let outcome = tokio::time::timeout(
+        shukuzo_test_utils::wait::ANSWER,
+        forks.submit(
+            transaction(development::extrinsic(3)),
+            Submission::Checked(TransactionSource::External),
+        ),
+    )
+    .await
+    .unwrap();
+    drop(hold);
+    let refused = outcome.unwrap();
+    assert!(matches!(
+        refused.result.unwrap_err().into_pool_error().unwrap(),
+        Error::ImmediatelyDropped
+    ));
+    assert!(refused.changes.is_empty() && refused.removed.is_empty());
+    assert!(Arc::ptr_eq(&before, &forks.ready()));
+    assert_eq!(ready(&forks), [hash(2), hash(1)]);
+    assert_eq!(forks.entries.len(), 2);
+    assert!(!forks.best.bans.contains(&hash(1)) && !forks.best.bans.contains(&hash(2)));
+    assert!(forks.others.iter().all(|fork| {
+        fork.graph.contains(&hash(1))
+            && fork.graph.contains(&hash(2))
+            && !fork.bans.contains(&hash(1))
+    }));
+    drop((before, forks, others));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_displacement_trial_leaves_earlier_fork_bans_untouched() {
+    let node = Node::new();
+    let mut heavy_existing = sdk::validity(5, &[], &[2]).unwrap();
+    heavy_existing.requires = vec![vec![1]; 4000];
+    let best_rows = [
+        (1, sdk::validity(1, &[], &[1])),
+        (2, sdk::validity(5, &[], &[2])),
+        (3, sdk::validity(10, &[99], &[3])),
+    ];
+    let other_rows = [
+        (1, sdk::validity(1, &[], &[1])),
+        (2, Ok(heavy_existing)),
+        (3, sdk::validity(10, &[], &[3])),
+    ];
+    let options = Options {
+        ready: PoolLimit { count: 2, total_bytes: 1024 },
+        future: PoolLimit { count: 0, total_bytes: 0 },
+        ..Options::default()
+    };
+    let best = node.at(node.runtime_table(&best_rows));
+    let other = node.at(node.runtime_table(&other_rows));
+    let mut forks = new_forks(best, &[other], &options, node.queue());
+    let hash = |id| sdk::hash(&development::extrinsic(id));
+    for id in [1, 2] {
+        assert_eq!(submit(&mut forks, id).await.result.unwrap(), hash(id));
+    }
+    let before = forks.ready();
+    let remaining = forks.queue.budget().remaining();
+    let hold = forks.queue.budget().charge(remaining - 48_000).unwrap();
+    let outcome = tokio::time::timeout(
+        shukuzo_test_utils::wait::ANSWER,
+        forks.submit(
+            transaction(development::extrinsic(3)),
+            Submission::Checked(TransactionSource::External),
+        ),
+    )
+    .await
+    .unwrap();
+    drop(hold);
+    assert!(matches!(outcome, Err(Error::ImmediatelyDropped)));
+    assert!(Arc::ptr_eq(&before, &forks.ready()));
+    assert!(!forks.best.bans.contains(&hash(3)));
+    assert!(!forks.others[0].bans.contains(&hash(3)));
+    assert_eq!(ready(&forks), [hash(2), hash(1)]);
+    assert_eq!(forks.entries.len(), 2);
+    drop((before, forks));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn global_and_view_eviction_release_the_same_dependency_subtree_as_sdk() {
     let rows = [
         (1, sdk::validity(1, &[], &[1])),

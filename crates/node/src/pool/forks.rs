@@ -534,18 +534,10 @@ impl Forks {
         ) else {
             return Err(error::Error::ImmediatelyDropped);
         };
-        let mut hashes = Vec::with_capacity(affected);
         let published = Ready {
             at: Arc::clone(&self.best.at),
             transactions: self.best.graph.submission_ready()?,
             _charge: published_charge(&budget)?,
-        };
-        let mut submitted = Submitted {
-            result: Ok(hash),
-            held: false,
-            changes: Vec::with_capacity(2 * contexts),
-            removed: Vec::with_capacity(affected),
-            charge: reserved,
         };
         #[expect(clippy::disallowed_methods, reason = "the transaction pool owns admission time")]
         let now = Instant::now();
@@ -553,29 +545,23 @@ impl Forks {
         let preflight = if matches!(room, Room::Full) {
             let Some(validated) = self.preflight(&transaction, submission, &mut entry).await?
             else {
-                submitted.result = Err(SdkError::from(error::Error::ImmediatelyDropped));
-                return Ok(submitted);
+                return Ok(refused_submission(error::Error::ImmediatelyDropped, reserved));
             };
             Some(validated)
         } else {
             None
         };
-        if !self.make_room(entry, room, contexts, &mut submitted, &mut hashes)? {
-            return Ok(submitted);
-        }
-        let Submitted { result: _, held: _, changes, removed, charge } = submitted;
-        let mut pass = Pass {
-            failure: None,
-            admitted_priority: None,
-            evicted: Vec::with_capacity(affected),
-            hashes,
-            changes,
-            removed,
-            charge,
+        let displaced = match self.entries.displaced(&entry) {
+            Ok(displaced) => displaced,
+            Err(error) => return Ok(refused_submission(error, reserved)),
         };
-        self.apply_pass(&mut pass, &transaction, submission, preflight).await;
-        let concluded = self.conclude(pass, &transaction);
-        self.publish_submission(&concluded, published);
+        let answers = self.judge(&mut entry, submission, preflight).await;
+        let mut pass = Pass::new(contexts, affected, reserved);
+        let displaced = self.apply(&mut pass, displaced, answers, submission)?;
+        let concluded = self.conclude(pass, entry, &displaced);
+        if !concluded.changes.is_empty() {
+            self.publish_submission(&concluded, published);
+        }
         Ok(concluded)
     }
 
@@ -899,39 +885,186 @@ impl Forks {
         Ok(removed)
     }
 
-    async fn apply_pass(
+    /// The runtime's answer at every fork, the best one first.
+    async fn judge(
         &mut self,
-        pass: &mut Pass,
-        transaction: &Arc<Transaction>,
+        entry: &mut Entry,
         submission: Submission,
         mut preflight: Option<Validated>,
-    ) {
-        let hash = transaction.hash;
+    ) -> Vec<Result<Validated, Box<(Precedence, SdkError)>>> {
+        let mut answers = Vec::with_capacity(self.others.len() + 1);
         for (index, fork) in iter::once(&mut self.best).chain(&mut self.others).enumerate() {
-            let completed = if index == 0
-                && let Some(validated) = preflight.take()
-            {
-                if let Err(error) = fork.reserve_bans(transaction.encoded_len()) {
-                    choose(&mut pass.failure, Precedence::Operational, SdkError::from(error));
-                    continue;
-                }
-                validated
-            } else {
-                let Some(completed) =
-                    pass.validate(&self.queue, fork, index, transaction, submission).await
-                else {
-                    continue;
-                };
-                completed
+            let answer = match preflight.take() {
+                Some(validated) => match fork.reserve_bans(entry.transaction.encoded_len()) {
+                    Ok(()) => Ok(validated),
+                    Err(error) => Err(Box::new((Precedence::Operational, SdkError::from(error)))),
+                },
+                None => fork.validate(&self.queue, index, &entry.transaction, submission).await,
             };
-            pass.import(fork, index, &completed, submission, self.role);
-            // reason: insert owns the candidate until every captured fork is settled;
-            // try_new reserved one validity answer per fork, including the best preflight.
-            self.entries
-                .entry_mut(&hash)
-                .expect("the pending canonical entry")
-                .remember(completed.judgement())
-                .expect("one validity answer per captured fork");
+            if let Ok(completed) = &answer {
+                // reason: try_new reserved one validity answer per fork.
+                entry
+                    .remember(completed.judgement())
+                    .expect("one validity answer per captured fork");
+            }
+            answers.push(answer);
+        }
+        answers
+    }
+
+    /// Applies every fork's answer, removing `displaced` first only once a fork admits the new
+    /// transaction, and names the transactions that left.
+    fn apply(
+        &mut self,
+        pass: &mut Pass,
+        displaced: Vec<H256>,
+        answers: Vec<Result<Validated, Box<(Precedence, SdkError)>>>,
+        submission: Submission,
+    ) -> Result<Vec<H256>, error::Error> {
+        let any_valid = answers.iter().any(|answer| valid_answer(answer).is_some());
+        if displaced.is_empty() || !any_valid {
+            self.import(pass, answers, None, submission);
+            return Ok(Vec::new());
+        }
+        self.displace(pass, displaced, answers, submission)
+    }
+
+    /// Tries removing `displaced` and admitting the candidate on a copy of each fork's graph until
+    /// one admits it, then commits the displacement and every fork's answer.
+    fn displace(
+        &mut self,
+        pass: &mut Pass,
+        displaced: Vec<H256>,
+        mut answers: Vec<Result<Validated, Box<(Precedence, SdkError)>>>,
+        submission: Submission,
+    ) -> Result<Vec<H256>, error::Error> {
+        let contexts = self.others.len() + 1;
+        if pass.charge.grow(contexts * size_of::<Updates>()).is_err() {
+            return Err(error::Error::ImmediatelyDropped);
+        }
+        let mut removals = Vec::with_capacity(contexts);
+        for fork in iter::once(&mut self.best).chain(&mut self.others) {
+            fork.bans.reserve(fork.graph.entries_and_candidate())?;
+            removals.push(fork.graph.updates(self.queue.budget())?);
+        }
+        let mut trials = Vec::with_capacity(contexts);
+        let mut banned = Vec::with_capacity(displaced.len());
+        let mut admitted = None;
+        let forks = iter::once(&self.best).chain(&self.others);
+        // reason: answers and removals each hold one entry for every fork, in this order.
+        for (index, ((fork, answer), removal)) in forks.zip(&answers).zip(&mut removals).enumerate()
+        {
+            let Some(valid) = valid_answer(answer) else {
+                trials.push(None);
+                continue;
+            };
+            let mut graph = fork.graph.duplicate()?;
+            remove_displaced(&mut graph, &displaced, removal, &mut banned);
+            match graph.submit(Arc::clone(valid), submission, self.role) {
+                Ok(changes) => match changes.outcome {
+                    Ok(()) => {
+                        admitted = Some((index, graph, changes));
+                        break;
+                    }
+                    Err(error) => {
+                        removal.statuses.clear();
+                        trials.push(Some((Precedence::for_fork(index), error, true)));
+                    }
+                },
+                Err(error) => {
+                    removal.statuses.clear();
+                    let ban_candidate = matches!(error, error::Error::NoTagsProvided);
+                    trials.push(Some((refusal_precedence(index, &error), error, ban_candidate)));
+                }
+            }
+        }
+        if let Some((admitter, graph, changes)) = admitted {
+            self.commit_displaced(pass, &displaced, removals, admitter, graph, &banned);
+            self.import(pass, answers, Some((admitter, changes)), submission);
+            return Ok(displaced);
+        }
+        // reason: answers and trials each hold one entry for every fork, in this order.
+        for ((fork, answer), refusal) in
+            iter::once(&mut self.best).chain(&mut self.others).zip(&mut answers).zip(trials)
+        {
+            let Some((precedence, error, ban_candidate)) = refusal else { continue };
+            if ban_candidate && let Ok(completed) = &*answer {
+                // reason: judge reserved the candidate's ban.
+                ban(&mut fork.bans, &[completed.hash()]).expect("a reserved refusal ban");
+            }
+            *answer = Err(Box::new((precedence, SdkError::from(error))));
+        }
+        self.import(pass, answers, None, submission);
+        Ok(Vec::new())
+    }
+
+    fn commit_displaced(
+        &mut self,
+        pass: &mut Pass,
+        displaced: &[H256],
+        removals: Vec<Updates>,
+        admitter: usize,
+        trial: Graph,
+        admitter_banned: &[H256],
+    ) {
+        for leaving in displaced {
+            pass.removed.push((*leaving, TransactionStatus::Dropped));
+        }
+        let mut trial = Some(trial);
+        let mut banned = Vec::with_capacity(displaced.len());
+        let forks = iter::once(&mut self.best).chain(&mut self.others);
+        // reason: removals holds one entry for each fork, in this order.
+        for (index, (fork, mut removal)) in forks.zip(removals).enumerate() {
+            if index == admitter {
+                if !admitter_banned.is_empty() {
+                    // reason: the replacement reserved every occupied entry and the candidate.
+                    ban(&mut fork.bans, admitter_banned)
+                        .expect("the replacement reserved its bans");
+                }
+                fork.graph = trial.take().expect("the admitting fork is visited once");
+            } else {
+                remove_displaced(&mut fork.graph, displaced, &mut removal, &mut banned);
+                if !banned.is_empty() {
+                    // reason: the replacement reserved every occupied entry and the candidate.
+                    ban(&mut fork.bans, &banned).expect("the replacement reserved its bans");
+                }
+            }
+            for (changed, status) in &removal.statuses {
+                if matches!(status, TransactionStatus::Dropped | TransactionStatus::Invalid) {
+                    refuse(&mut pass.hashes, changed);
+                }
+            }
+            pass.changes.push((fork.at.block().hash, removal));
+        }
+    }
+
+    /// Hands every fork's answer to its graph.
+    fn import(
+        &mut self,
+        pass: &mut Pass,
+        answers: Vec<Result<Validated, Box<(Precedence, SdkError)>>>,
+        mut admitted: Option<(usize, Changes)>,
+        submission: Submission,
+    ) {
+        let forks = iter::once(&mut self.best).chain(&mut self.others);
+        // reason: judge answers once for each fork, in this order.
+        for (index, (fork, answer)) in forks.zip(answers).enumerate() {
+            match answer {
+                Ok(completed) => {
+                    if admitted.as_ref().is_some_and(|(at, _)| *at == index) {
+                        let (_, changes) =
+                            admitted.take().expect("the admitting fork is checked above");
+                        let valid = completed.result().as_ref().expect("an admitted fork is valid");
+                        pass.record(fork, index, valid, changes);
+                    } else {
+                        pass.import(fork, index, &completed, submission, self.role);
+                    }
+                }
+                Err(refusal) => {
+                    let (precedence, error) = *refusal;
+                    choose(&mut pass.failure, precedence, error);
+                }
+            }
         }
     }
 
@@ -1033,72 +1166,15 @@ impl Forks {
         Ok(Some(completed))
     }
 
-    fn make_room(
-        &mut self,
-        entry: Entry,
-        room: Room,
-        contexts: usize,
-        submitted: &mut Submitted,
-        hashes: &mut Vec<H256>,
-    ) -> Result<bool, error::Error> {
-        let mut removals = Vec::new();
-        if matches!(room, Room::Full) {
-            if submitted.charge.grow(contexts * size_of::<Updates>()).is_err() {
-                return Err(error::Error::ImmediatelyDropped);
-            }
-            removals = Vec::with_capacity(contexts);
-            for fork in iter::once(&mut self.best).chain(&mut self.others) {
-                let status = fork.graph.status();
-                fork.bans.reserve(status.ready + status.future + 1)?;
-                removals.push(fork.graph.updates(self.queue.budget())?);
-            }
-        }
-        if let Err(error) = self.entries.insert(entry, hashes) {
-            submitted.result = Err(SdkError::from(error));
-            return Ok(false);
-        }
-        for removed_hash in &*hashes {
-            submitted.removed.push((*removed_hash, TransactionStatus::Dropped));
-        }
-        // reason: removals holds one entry per fork in this chain's order when the pool is full; otherwise
-        // nothing is removed and the empty side ends the loop on purpose.
-        for (fork, mut updates) in iter::once(&mut self.best).chain(&mut self.others).zip(removals)
-        {
-            for removed_hash in &*hashes {
-                if fork.graph.contains(removed_hash) {
-                    // reason: replacement reserved every occupied entry and the candidate;
-                    // a preceding root can already have removed this root as its descendant.
-                    ban(&mut fork.bans, slice::from_ref(removed_hash))
-                        .expect("the replacement reserved its bans");
-                    fork.graph.remove_into(slice::from_ref(removed_hash), &mut updates);
-                }
-            }
-            submitted.changes.push((fork.at.block().hash, updates));
-        }
-        hashes.clear();
-        for (_, updates) in &submitted.changes {
-            for (changed, status) in &updates.statuses {
-                if matches!(status, TransactionStatus::Dropped | TransactionStatus::Invalid)
-                    && !hashes.contains(changed)
-                {
-                    hashes.push(*changed);
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    fn conclude(&mut self, pass: Pass, transaction: &Transaction) -> Submitted {
-        let hash = transaction.hash;
+    fn conclude(&mut self, pass: Pass, mut entry: Entry, displaced: &[H256]) -> Submitted {
+        let hash = entry.transaction.hash;
         let Pass { failure, admitted_priority, evicted: _, hashes, changes, mut removed, charge } =
             pass;
         let result = if let Some(priority) = admitted_priority {
-            // reason: admission has not removed its canonical entry.
-            self.entries.entry_mut(&hash).expect("the admitted canonical entry").priority =
-                Some(priority);
+            entry.priority = Some(priority);
+            self.entries.insert(entry, displaced);
             Ok(hash)
         } else {
-            let _ = self.entries.remove_one(&hash);
             // reason: best exists and every unsuccessful branch records its refusal.
             Err(failure.expect("at least one captured refusal").1)
         };
@@ -1423,63 +1499,65 @@ impl Fork {
     fn reserve_bans(&mut self, bytes: usize) -> Result<(), error::Error> {
         self.bans.reserve(self.affected(bytes))
     }
-}
 
-impl Pass {
+    /// Bans a transaction without tags, and ranks why the graph refuses one.
+    fn refusal(
+        &mut self,
+        index: usize,
+        hash: &H256,
+        error: error::Error,
+    ) -> (Precedence, SdkError) {
+        if matches!(error, error::Error::NoTagsProvided) {
+            // reason: the candidate's ban slot was reserved before validation.
+            ban(&mut self.bans, slice::from_ref(hash)).expect("a reserved missing-tag ban");
+        }
+        (refusal_precedence(index, &error), SdkError::from(error))
+    }
+
     async fn validate(
         &mut self,
         queue: &Queue,
-        fork: &mut Fork,
         index: usize,
         transaction: &Arc<Transaction>,
         submission: Submission,
-    ) -> Option<Validated> {
+    ) -> Result<Validated, Box<(Precedence, SdkError)>> {
         let hash = transaction.hash;
-        if submission.checks_bans() && fork.bans.contains(&hash) {
+        if submission.checks_bans() && self.bans.contains(&hash) {
             // reason: refreshing an existing record needs no additional slot.
-            ban(&mut fork.bans, &[hash]).expect("an existing ban record");
-            choose(
-                &mut self.failure,
-                Precedence::for_fork(index),
-                SdkError::from(error::Error::TemporarilyBanned),
-            );
-            return None;
+            ban(&mut self.bans, &[hash]).expect("an existing ban record");
+            let error = SdkError::from(error::Error::TemporarilyBanned);
+            return Err(Box::new((Precedence::for_fork(index), error)));
         }
-        if let Err(error) = fork.reserve_bans(transaction.encoded_len()) {
-            choose(&mut self.failure, Precedence::Operational, SdkError::from(error));
-            return None;
-        }
-        let validation =
-            match queue.validate(transaction, submission.source(), Arc::clone(&fork.at)).await {
-                Ok(validation) => Validation::wait(validation).await,
-                Err(error) => {
-                    choose(&mut self.failure, Precedence::Operational, SdkError::from(error));
-                    return None;
-                }
-            };
-        let completed = match validation {
-            Ok(completed) => completed,
-            Err(error) => {
-                choose(
-                    &mut self.failure,
-                    Precedence::Operational,
-                    SdkError::RuntimeApi(format!("{error}")),
-                );
-                return None;
-            }
-        };
+        self.reserve_bans(transaction.encoded_len())
+            .map_err(|error| Box::new((Precedence::Operational, SdkError::from(error))))?;
+        let validation = queue
+            .validate(transaction, submission.source(), Arc::clone(&self.at))
+            .await
+            .map_err(|error| Box::new((Precedence::Operational, SdkError::from(error))))?;
+        let completed = Validation::wait(validation).await.map_err(|error| {
+            Box::new((Precedence::Operational, SdkError::RuntimeApi(format!("{error}"))))
+        })?;
         match completed.validated() {
-            Ok(validated) => Some(validated),
+            Ok(validated) => Ok(validated),
             Err(failed) => {
                 // reason: validated returns its input only for an operational failure.
                 let error = failed.result().as_ref().expect_err("a failed runtime call");
-                choose(
-                    &mut self.failure,
-                    Precedence::Operational,
-                    SdkError::RuntimeApi(format!("{error}")),
-                );
-                None
+                Err(Box::new((Precedence::Operational, SdkError::RuntimeApi(format!("{error}")))))
             }
+        }
+    }
+}
+
+impl Pass {
+    fn new(contexts: usize, affected: usize, charge: Charge) -> Self {
+        Self {
+            failure: None,
+            admitted_priority: None,
+            evicted: Vec::with_capacity(affected),
+            hashes: Vec::with_capacity(affected),
+            changes: Vec::with_capacity(2 * contexts),
+            removed: Vec::with_capacity(affected),
+            charge,
         }
     }
 
@@ -1496,16 +1574,8 @@ impl Pass {
             Ok(valid) => match fork.graph.submit(Arc::clone(valid), submission, role) {
                 Ok(changes) => self.record(fork, index, valid, changes),
                 Err(error) => {
-                    if matches!(error, error::Error::NoTagsProvided) {
-                        // reason: the candidate's ban slot was reserved before validation.
-                        ban(&mut fork.bans, &[hash]).expect("a reserved missing-tag ban");
-                    }
-                    let precedence = if matches!(error, error::Error::ImmediatelyDropped) {
-                        Precedence::Operational
-                    } else {
-                        Precedence::for_fork(index)
-                    };
-                    choose(&mut self.failure, precedence, SdkError::from(error));
+                    let (precedence, error) = fork.refusal(index, &hash, error);
+                    choose(&mut self.failure, precedence, error);
                 }
             },
             Err(TransactionValidityError::Invalid(error)) => {
@@ -1573,6 +1643,46 @@ fn record_evictions(
     if !evicted.is_empty() {
         // reason: at most every previous entry and the candidate can be evicted.
         ban(bans, evicted).expect("reserved queue eviction bans");
+    }
+}
+
+fn refused_submission(error: error::Error, charge: Charge) -> Submitted {
+    Submitted {
+        result: Err(SdkError::from(error)),
+        held: false,
+        changes: Vec::new(),
+        removed: Vec::new(),
+        charge,
+    }
+}
+
+fn valid_answer(answer: &Result<Validated, Box<(Precedence, SdkError)>>) -> Option<&Arc<Valid>> {
+    match answer {
+        Ok(completed) => completed.result().as_ref().ok(),
+        Err(_) => None,
+    }
+}
+
+fn refusal_precedence(index: usize, error: &error::Error) -> Precedence {
+    if matches!(error, error::Error::ImmediatelyDropped) {
+        Precedence::Operational
+    } else {
+        Precedence::for_fork(index)
+    }
+}
+
+fn remove_displaced(
+    graph: &mut Graph,
+    displaced: &[H256],
+    updates: &mut Updates,
+    banned: &mut Vec<H256>,
+) {
+    banned.clear();
+    for leaving in displaced {
+        if graph.contains(leaving) {
+            banned.push(*leaving);
+            graph.remove_into(slice::from_ref(leaving), updates);
+        }
     }
 }
 

@@ -187,7 +187,9 @@ impl Entries {
         }
     }
 
-    pub(crate) fn insert(&mut self, entry: Entry, evicted: &mut Vec<H256>) -> Result<(), Error> {
+    /// Names the transactions of lower order that make room for `entry`, none while there is
+    /// some, and reserves its place.
+    pub(crate) fn displaced(&mut self, entry: &Entry) -> Result<Vec<H256>, Error> {
         if self.contains(&entry.transaction.hash) {
             return Err(Error::AlreadyImported(Box::new(entry.transaction.hash)));
         }
@@ -196,8 +198,7 @@ impl Entries {
         }
         if !self.full(entry.bytes()) {
             self.reserve()?;
-            self.push(entry);
-            return Ok(());
+            return Ok(Vec::new());
         }
         let Some(priority) = entry.priority else { return Err(Error::ImmediatelyDropped) };
         let Ok(_workspace_guard) = self.budget.charge(self.len() * size_of::<usize>()) else {
@@ -230,13 +231,30 @@ impl Entries {
         if free + removed_bytes < entry.bytes() {
             return Err(Error::ImmediatelyDropped);
         }
-        for slot in order.get(..count).expect("the count never passes the order length") {
-            let hash = self.occupied(*slot).transaction.hash;
-            drop(self.take(&hash));
-            evicted.push(hash);
-        }
-        self.push(entry);
-        Ok(())
+        let leaving = order.get(..count).expect("the count never passes the order length");
+        Ok(leaving.iter().map(|slot| self.occupied(*slot).transaction.hash).collect())
+    }
+
+    /// Takes `entry` in the place of the transactions `displaced` named for it.
+    pub(crate) fn insert(&mut self, mut entry: Entry, displaced: &[H256]) {
+        self.remove(displaced);
+        self.next_admission += 1;
+        entry.admission = self.next_admission;
+        let hash = entry.transaction.hash;
+        let bytes = entry.bytes();
+        let slot = match self.vacant.pop() {
+            Some(slot) => {
+                *self.entries.get_mut(slot).expect("a free index names a slot") = Some(entry);
+                slot
+            }
+            None => {
+                let slot = self.entries.len();
+                self.entries.push(Some(entry));
+                slot
+            }
+        };
+        self.bytes += bytes;
+        let _ = self.by_hash.insert(hash, slot);
     }
 
     pub(crate) fn remove(&mut self, hashes: &[H256]) {
@@ -284,26 +302,6 @@ impl Entries {
             self.charge.shrink(old * ENTRY_BYTES);
         }
         Ok(())
-    }
-
-    fn push(&mut self, mut entry: Entry) {
-        self.next_admission += 1;
-        entry.admission = self.next_admission;
-        let hash = entry.transaction.hash;
-        let bytes = entry.bytes();
-        let slot = match self.vacant.pop() {
-            Some(slot) => {
-                *self.entries.get_mut(slot).expect("a free index names a slot") = Some(entry);
-                slot
-            }
-            None => {
-                let slot = self.entries.len();
-                self.entries.push(Some(entry));
-                slot
-            }
-        };
-        self.bytes += bytes;
-        let _ = self.by_hash.insert(hash, slot);
     }
 
     fn take(&mut self, hash: &H256) -> Entry {
