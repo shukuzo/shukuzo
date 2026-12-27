@@ -1540,6 +1540,58 @@ async fn another_connected_peer_takes_over_a_rejected_sdk_download() {
     )));
 }
 
+/// A peer that greets with another number than its best block has is dropped once it sends the
+/// block, whether or not it announced a later one meanwhile.
+#[tokio::test]
+async fn a_peer_greets_with_the_number_of_its_best_block() {
+    for announces in [false, true] {
+        let client = Warped::new();
+        client.imported.store(true, Ordering::Relaxed);
+        let responses = BlockResponses::new(&client);
+        let (_directory, store, _) = crate::execution::state::tests::starting();
+        let mut strategy = bounded_full_strategy(&client, &responses, &store, 1);
+        let peer = PeerId::random();
+        let next = header(105, client.target.hash());
+        strategy.add_peer(peer, next.hash(), 101);
+        let handle = NetworkServiceProvider::new().handle();
+        *responses.response.lock() = block_response(core::slice::from_ref(&client.target));
+        let ancestry = one_block_request(strategy.actions(&handle).unwrap());
+        answer_block_request(&mut strategy, ancestry).await;
+        *responses.response.lock() = block_response(core::slice::from_ref(&next));
+        let download = one_block_request(strategy.actions(&handle).unwrap());
+        if announces {
+            let _ =
+                strategy.on_validated_block_announce(true, peer, &best(&header(106, next.hash())));
+        }
+        answer_block_request(&mut strategy, download).await;
+        assert_eq!(responses.requested.lock()[1].1.from, FromBlock::Hash(next.hash()));
+        let actions = strategy.actions(&handle).unwrap();
+        assert!(actions.iter().any(|action| matches!(action,
+            SyncingAction::DropPeer(sc_network_sync::types::BadPeer(id, _)) if *id == peer
+        )));
+        assert!(!actions.iter().any(|action| matches!(action, SyncingAction::ImportBlocks { .. })));
+    }
+}
+
+/// An announced block numbered above every chain is not taken for its peer's best.
+#[test]
+fn an_announced_block_has_a_number_a_chain_reaches() {
+    let client = Warped::new();
+    client.imported.store(true, Ordering::Relaxed);
+    let (_directory, store, _) = crate::execution::state::tests::starting();
+    let mut strategy = bounded_full_strategy(&client, &BlockResponses::new(&client), &store, 1);
+    let handle = NetworkServiceProvider::new().handle();
+    let peer = PeerId::random();
+    let (known, target) = (client.target.number, client.target.hash());
+    strategy.add_peer(peer, target, known);
+    for (number, requests) in [(u32::MAX, 0), (known + 1, 1)] {
+        let next = header(number, target);
+        let taken = strategy.on_validated_block_announce(true, peer, &best(&next));
+        let actions = strategy.actions(&handle).unwrap();
+        assert_eq!((taken.is_some(), actions.len()), (requests == 1, requests));
+    }
+}
+
 fn conversion_matches_sdk(
     ordinary: &dyn BlockDownloader<Block>,
     bounded: &dyn BlockDownloader<Block>,
@@ -1559,6 +1611,13 @@ fn conversion_matches_sdk(
             Err(BlockResponseError::ExtractionFailed(_)),
             Err(BlockResponseError::ExtractionFailed(_)),
         ) => true,
+        (Ok(expected), Err(BlockResponseError::ExtractionFailed(_)))
+            if expected.iter().filter_map(|block| block.header.as_ref()).any(
+                |header| !matches!(request.from, FromBlock::Number(from) if from == header.number),
+            ) =>
+        {
+            true
+        }
         (expected, actual) => {
             panic!("SDK conversion {expected:?} differs from bounded conversion {actual:?}")
         }

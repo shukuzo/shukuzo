@@ -11,7 +11,7 @@ use sc_network_common::sync::message::{
     BlockAttributes, BlockData, BlockRequest, Direction, FromBlock,
 };
 use sc_network_sync::block_relay_protocol::{BlockDownloader, BlockResponseError};
-use shukuzo_core::block::Block;
+use shukuzo_core::block::{Block, Header};
 use shukuzo_core::memory::Budget;
 use shukuzo_core::scale::{self, ScaleError};
 use shukuzo_store::execution::Requests;
@@ -127,9 +127,11 @@ impl Peer {
 }
 
 /// The requests that may be in flight at once to a peer `allowed` so many, once its answer after
-/// `elapsed` was accepted: one more where that is well within the protocol's `timeout`.
+/// `elapsed` was accepted: one more where that took less than an eighth of the protocol's
+/// `timeout`. The answers under way at that point raise it too, so its queue takes up to a
+/// quarter of the timeout, and a connection that becomes slower still answers in time.
 pub(crate) fn allowed(allowed: usize, elapsed: Duration, timeout: Duration) -> usize {
-    allowed + usize::from(elapsed < timeout / 2)
+    allowed + usize::from(elapsed < timeout / 8)
 }
 
 /// The peer of `connected` to ask first, of those `flying` gives the number of requests in flight
@@ -208,7 +210,7 @@ impl<K: Ord> Backoff<K> {
 /// One block decoded from a native block response under the response's shared memory budget.
 pub(crate) struct Decoded {
     pub hash: Option<sp_core::H256>,
-    pub header: Option<shukuzo_core::block::Header>,
+    pub header: Option<Header>,
     pub body: Vec<Vec<u8>>,
     pub justifications: Option<sp_runtime::Justifications>,
 }
@@ -222,7 +224,7 @@ pub(crate) struct Linked {
     blocks: BlockBodies,
 }
 
-type BlockBodies = Vec<(shukuzo_core::block::Header, Vec<Vec<u8>>)>;
+type BlockBodies = Vec<(Header, Vec<Vec<u8>>)>;
 
 impl Linked {
     pub(crate) fn try_new(
@@ -230,8 +232,7 @@ impl Linked {
         elapsed: Duration,
         blocks: Vec<Decoded>,
     ) -> Result<Self, ReputationChange> {
-        let mut linked: Vec<(shukuzo_core::block::Header, Vec<Vec<u8>>)> =
-            Vec::with_capacity(blocks.len());
+        let mut linked: Vec<(Header, Vec<Vec<u8>>)> = Vec::with_capacity(blocks.len());
         for block in blocks {
             let Some(header) = block.header else { return Err(rep::BAD_RESPONSE) };
             if let Some((child, _)) = linked.last()
@@ -565,7 +566,37 @@ fn extract_blocks(
             justifications,
         });
     }
+    consecutive(request, &blocks)?;
     Ok(blocks)
+}
+
+/// The highest block number a peer is believed. Chain sync adds to the numbers peers give without
+/// checking the sum, and no chain comes near this one.
+pub(crate) const HIGHEST: u32 = u32::MAX / 2;
+
+/// Checks that the headers of `blocks` start at the block `request` is from and go on in its
+/// direction without a gap, none above `HIGHEST`.
+fn consecutive(
+    request: &BlockRequest<Block>,
+    blocks: &[BlockData<Block>],
+) -> Result<(), BlockResponseError> {
+    let mut last = None::<u32>;
+    for header in blocks.iter().filter_map(|block| block.header.as_ref()) {
+        let number = header.number;
+        let follows = match (last, &request.direction, &request.from) {
+            (None, _, FromBlock::Hash(hash)) => header.hash() == *hash,
+            (None, _, FromBlock::Number(first)) => number == *first,
+            (Some(last), Direction::Ascending, _) => last + 1 == number,
+            (Some(last), Direction::Descending, _) => last.checked_sub(1) == Some(number),
+        };
+        if !follows || number > HIGHEST {
+            return Err(BlockResponseError::ExtractionFailed(format!(
+                "block {number} is not the one asked for in its place"
+            )));
+        }
+        last = Some(number);
+    }
+    Ok(())
 }
 
 #[derive(Debug)]

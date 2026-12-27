@@ -21,7 +21,7 @@ use sc_consensus::{BlockImportError, BlockImportStatus, ImportedState, IncomingB
 use sc_network::request_responses::RequestFailure;
 use sc_network::service::traits::NetworkService;
 use sc_network::{IfDisconnected, PeerId, ProtocolName};
-use sc_network_common::sync::message::{BlockAnnounce, BlockData, BlockRequest};
+use sc_network_common::sync::message::{BlockAnnounce, BlockData, BlockRequest, FromBlock};
 use sc_network_sync::block_relay_protocol::BlockResponseError;
 use sc_network_sync::service::network::NetworkServiceHandle;
 use sc_network_sync::strategy::warp::{
@@ -241,6 +241,12 @@ pub(crate) enum Mode {
     Warp,
 }
 
+/// The best block of a connected peer, in its handshake and now.
+struct Peer {
+    greeted: (H256, u32),
+    best: (H256, u32),
+}
+
 /// SDK sync's strategy.
 ///
 /// During a warping start, chain sync's peers join at the first best block the
@@ -256,7 +262,7 @@ pub struct Strategy {
     store: Arc<Store>,
     blocks: Arc<crate::request::Downloader>,
     budgeted: BTreeSet<PeerId>,
-    peers: BTreeMap<PeerId, (H256, u32)>,
+    peers: BTreeMap<PeerId, Peer>,
     warping: bool,
     committed: Option<u32>,
     /// The highest best any connected full peer announced, with that peer.
@@ -320,7 +326,8 @@ impl Strategy {
 impl SyncingStrategy<Block> for Strategy {
     fn add_peer(&mut self, peer_id: PeerId, best_hash: H256, best_number: u32) {
         let _ = self.budgeted.remove(&peer_id);
-        let _ = self.peers.insert(peer_id, (best_hash, best_number));
+        let best = (best_hash, best_number);
+        let _ = self.peers.insert(peer_id, Peer { greeted: best, best });
         self.announcement(&peer_id, best_number);
         if !self.warping {
             self.sdk.add_peer(peer_id, best_hash, best_number);
@@ -342,6 +349,9 @@ impl SyncingStrategy<Block> for Strategy {
         peer_id: PeerId,
         announce: &BlockAnnounce<Header>,
     ) -> Option<(H256, u32)> {
+        if announce.header.number > crate::request::HIGHEST {
+            return None;
+        }
         if !self.warping && self.blocks.take_denied_peer(&peer_id) {
             // The announcement may arrive before actions consumes the completed cancellation.
             self.sdk.remove_peer(&peer_id);
@@ -350,7 +360,7 @@ impl SyncingStrategy<Block> for Strategy {
         let best =
             if is_best { Some((announce.header.hash(), announce.header.number)) } else { None };
         if let Some(best) = best
-            && let Some(known) = self.peers.get_mut(&peer_id)
+            && let Some(Peer { best: known, greeted: _ }) = self.peers.get_mut(&peer_id)
         {
             let changed = *known != best;
             *known = best;
@@ -398,19 +408,35 @@ impl SyncingStrategy<Block> for Strategy {
         peer_id: &PeerId,
         key: StrategyKey,
         protocol_name: ProtocolName,
-        response: Box<dyn core::any::Any + Send>,
+        mut response: Box<dyn core::any::Any + Send>,
     ) {
-        let failed = response
-            .downcast_ref::<(
-                BlockRequest<Block>,
-                Result<Vec<BlockData<Block>>, BlockResponseError>,
-            )>()
-            .is_some_and(|(_, blocks)| blocks.is_err());
+        let failed = if let Some((request, blocks)) = response.downcast_mut::<(
+            BlockRequest<Block>,
+            Result<Vec<BlockData<Block>>, BlockResponseError>,
+        )>() {
+            // A handshake gives a hash and a number without the header that has both, and chain
+            // sync planned the request with that number.
+            if let FromBlock::Hash(hash) = &request.from
+                && let Ok(answer) = &*blocks
+                && let Some(header) = answer.first().and_then(|block| block.header.as_ref())
+                && let Some(Peer { greeted, best: _ }) = self.peers.get(peer_id)
+                && greeted.0 == *hash
+                && greeted.1 != header.number
+            {
+                *blocks = Err(BlockResponseError::ExtractionFailed(format!(
+                    "block {} is number {} in the peer's handshake",
+                    header.number, greeted.1
+                )));
+            }
+            blocks.is_err()
+        } else {
+            false
+        };
         self.sdk.on_generic_response(peer_id, key, protocol_name, response);
         if failed
             && !self.warping
             && !self.budgeted.contains(peer_id)
-            && let Some(&(hash, number)) = self.peers.get(peer_id)
+            && let Some(&Peer { best: (hash, number), greeted: _ }) = self.peers.get(peer_id)
         {
             // A conversion error returns before SDK chain sync clears its download. A reserved
             // connection can survive its DropPeer action, so release the download through peer
@@ -444,7 +470,7 @@ impl SyncingStrategy<Block> for Strategy {
         // the target move the best block too, so the hold ends here and not on a best block.
         if core::mem::take(&mut self.warping) {
             self.sdk.update_chain_info(hash, number);
-            for (peer, (best_hash, best_number)) in &self.peers {
+            for (peer, Peer { best: (best_hash, best_number), greeted: _ }) in &self.peers {
                 self.sdk.add_peer(*peer, *best_hash, *best_number);
             }
         }
@@ -456,7 +482,7 @@ impl SyncingStrategy<Block> for Strategy {
         self.committed = Some(best_number);
         if advanced && !self.warping {
             for peer in core::mem::take(&mut self.budgeted) {
-                if let Some(&(hash, number)) = self.peers.get(&peer) {
+                if let Some(&Peer { best: (hash, number), greeted: _ }) = self.peers.get(&peer) {
                     self.sdk.add_peer(peer, hash, number);
                 }
             }
