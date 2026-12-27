@@ -13,7 +13,8 @@ use shukuzo_core::memory::Budget;
 use sp_core::H256;
 use substrate_prometheus_endpoint::{Gauge, U64};
 
-use crate::file::packed::{Directory, Format};
+use crate::file::packed::Directory;
+use crate::file::raw::paged::Section;
 use crate::file::{File, Kind};
 use crate::store::{Core, Pins};
 use crate::{Store, StoreError};
@@ -62,13 +63,13 @@ pub(crate) struct CheckedRegion {
         reason = "the first open computes the workspace; concurrent opens share that one"
     )]
     workspace: std::sync::OnceLock<(usize, usize)>,
-    /// Where the Keys dictionary this region binds starts, `None` when it binds none: found
-    /// and checked by its first open.
+    /// The Keys dictionary this region binds, `None` when it binds none: found and checked by its
+    /// first open.
     #[expect(
         clippy::disallowed_types,
         reason = "the first open finds the dictionary; concurrent opens share that one"
     )]
-    dictionary: std::sync::OnceLock<Option<u64>>,
+    dictionary: std::sync::OnceLock<Option<Section>>,
     /// Whether `Checked` keeps this region for its file: set when it is kept, cleared when a read
     /// marks the file damaged or the file leaves, so a range file's slot answers only while it is.
     #[expect(
@@ -602,7 +603,7 @@ impl<'publication> Pin<'publication> {
             crate::file::Input::Identity(identity),
             &file,
             region,
-            dictionary,
+            dictionary.as_ref(),
             budget,
             cache,
             checked,
@@ -665,17 +666,17 @@ pub(crate) fn finding_bytes(kind: &Kind, range: &crate::file::Range) -> Result<u
     Ok(bytes)
 }
 
-/// Where the Keys dictionary `region` binds starts in `identity`'s file of `kind` over `range`,
-/// found as the file's dictionary region and checked against the binding, and the reads finding
-/// it took; `None` when the region binds none. The region keeps it once found.
+/// The Keys dictionary `region` binds in `identity`'s file of `kind` over `range`, found as the
+/// file's dictionary region and checked against the binding, and the reads finding it took; `None`
+/// when the region binds none. The region keeps it once found.
 fn dictionary(
     identity: &Arc<Identity>,
     binding: &Binding,
     checked: &CheckedRegion,
-) -> Result<(Option<u64>, crate::file::raw::Reads), StoreError> {
+) -> Result<(Option<Section>, crate::file::raw::Reads), StoreError> {
     let Binding { kind, range, footer_crc: _, chain } = binding;
-    if let Some(start) = checked.dictionary.get() {
-        return Ok((*start, crate::file::raw::Reads::default()));
+    if let Some(found) = checked.dictionary.get() {
+        return Ok((*found, crate::file::raw::Reads::default()));
     }
     let region = &checked.region;
     let dictionary = match region.descriptor()?.dictionary {
@@ -691,17 +692,15 @@ fn dictionary(
     .domain();
     let key = crate::file::packed::RegionKey::dictionary(domain);
     let (found, reads) = keyed(identity, binding, budget, key, &Bound::Included(&[]))?;
-    match found.region.format() {
-        Format::Dictionary { domain: _, sections: [declared] } if *declared == dictionary => {
-            Ok((*checked.dictionary.get_or_init(|| Some(found.region.base())), reads))
+    match found.region.dictionary() {
+        Some(section) if (section.length, section.crc) == dictionary => {
+            Ok((*checked.dictionary.get_or_init(|| Some(section)), reads))
         }
-        Format::Dictionary { domain: _, sections: _ } | Format::Paged { descriptor: _ } => {
-            Err(crate::file::raw::local_error(
-                &identity.file,
-                Some(&identity.shared.checked),
-                StoreError::BindingMismatch,
-            ))
-        }
+        Some(_) | None => Err(crate::file::raw::local_error(
+            &identity.file,
+            Some(&identity.shared.checked),
+            StoreError::BindingMismatch,
+        )),
     }
 }
 

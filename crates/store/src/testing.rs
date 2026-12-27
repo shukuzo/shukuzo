@@ -12,7 +12,8 @@ use shukuzo_core::merkle::Entry;
 use sp_state_machine::{ChildStorageCollection, StorageCollection};
 
 use crate::chain::Chain;
-use crate::file::packed::{self, Format, Region, RegionKey, RegionRole};
+use crate::file::packed::directory::Format;
+use crate::file::packed::{self, Region, RegionKey, RegionRole};
 use crate::file::raw::paged::{Counts, Descriptor, Maxima};
 use crate::file::{Domain, Range, raw};
 use crate::finality::Finalized;

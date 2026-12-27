@@ -1562,14 +1562,14 @@ enum Coding {
 }
 
 /// Bytes of a file a reader checks against their CRC32C.
-#[derive(Clone, Copy)]
-struct Section {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Section {
     /// Where the bytes start in the file.
-    at: u64,
+    pub at: u64,
     /// How many bytes there are.
-    length: u64,
+    pub length: u64,
     /// Their CRC32C.
-    crc: u32,
+    pub crc: u32,
 }
 
 /// What a region's open holds its workspace against and counts its reads in.
@@ -1621,8 +1621,8 @@ fn section_of(descriptor: &Descriptor, base: u64, section: usize) -> Result<Sect
 
 /// Where a region's reader takes its file's Keys dictionary from.
 pub(crate) enum Keys {
-    /// The file's Keys dictionary section, which starts at this offset.
-    At(u64),
+    /// The file's Keys dictionary region.
+    At(Section),
     /// The dictionary a reader of another of the file's regions prepared, from a section of
     /// `bound` length and CRC32C.
     Prepared { bound: (u64, u32), prepared: Arc<zstd::zstd_safe::DDict<'static>> },
@@ -1657,12 +1657,12 @@ impl<'file> Pages<'file> {
     }
 
     /// The reader of `region`, a descriptor the checked directory of `identity`'s file holds,
-    /// whose file's Keys dictionary starts at `dictionary` when the region binds one.
+    /// whose file's Keys dictionary is `dictionary` when the region binds one.
     pub(crate) fn open_region(
         file: crate::file::Input<'file>,
         identity: &crate::File,
         region: &crate::pin::CheckedRegion,
-        dictionary: Option<u64>,
+        dictionary: Option<&Section>,
         budget: usize,
         cache: Arc<Cache>,
         checked: Arc<parking_lot::Mutex<crate::pin::Checked>>,
@@ -1671,7 +1671,7 @@ impl<'file> Pages<'file> {
             file,
             region.region().base(),
             region.region().descriptor()?.clone(),
-            dictionary.map(Keys::At),
+            dictionary.copied().map(Keys::At),
             budget,
             Some(Cached { file: *identity, cache, checked }),
             Some(region),
@@ -2169,11 +2169,11 @@ impl<'file> Pages<'file> {
         };
         let dictionary = match (descriptor.dictionary, dictionary) {
             ((0, _), None) => None,
-            ((length @ 1.., crc), Some(Keys::At(at))) => {
+            (binding, Some(Keys::At(region))) if binding == (region.length, region.crc) => {
                 let Frame::Dictionary(prepared) = section(
                     file,
                     cached,
-                    &Section { at, length, crc },
+                    &region,
                     Role::Dictionary,
                     Reading { charge: &mut charge, reads: &mut reads },
                     |bytes| Ok(Frame::Dictionary(Arc::new(prepare(&bytes)?))),
@@ -2186,7 +2186,7 @@ impl<'file> Pages<'file> {
             (binding, Some(Keys::Prepared { bound, prepared })) if binding == bound => {
                 Some(prepared)
             }
-            (_, None | Some(Keys::Prepared { bound: _, prepared: _ })) | ((0, _), Some(_)) => {
+            (_, None | Some(Keys::At(_) | Keys::Prepared { bound: _, prepared: _ })) => {
                 return Err(StoreError::MalformedPage);
             }
         };

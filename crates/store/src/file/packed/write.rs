@@ -13,7 +13,7 @@ use crate::file::packed::directory::{
     self, DIRECTORY_PAGE_HEADER, Directory, DirectoryRoot, Footer, Format, RegionKey,
 };
 use crate::file::raw::paged::write::Sampling;
-use crate::file::raw::paged::{Compression, Keys, Pages};
+use crate::file::raw::paged::{Compression, Keys, Pages, Section};
 use crate::file::raw::{Claim, Reads, length};
 
 /// The writer's output buffer, and the chunk a region copy streams through.
@@ -269,8 +269,8 @@ pub(crate) struct Packed<'writer> {
     pending: &'writer Path,
     /// The file's compression context, with its trained Keys dictionary loaded when present.
     compression: Compression,
-    /// Where the file's Keys dictionary region starts.
-    keys: Option<u64>,
+    /// The file's Keys dictionary.
+    keys: Option<Section>,
 }
 
 impl<'writer> Packed<'writer> {
@@ -341,9 +341,9 @@ impl<'writer> Packed<'writer> {
                 format: Format::Dictionary { domain, sections: [binding] },
             };
             self.directory.describe(&mut self.footer, &mut self.record, &region)?;
+            self.keys = region.dictionary();
             self.previous = Some(region.key);
             self.compression = compression;
-            self.keys = Some(base);
         }
         Ok(self)
     }
@@ -468,8 +468,8 @@ impl crate::file::raw::paged::write::Cut for Parts<'_, '_> {
 
 /// A finished packed file, opening readers on request over regions its writer wrote.
 pub(crate) struct Finished {
-    /// Where the file's Keys dictionary starts.
-    dictionary: Option<u64>,
+    /// The file's Keys dictionary.
+    dictionary: Option<Section>,
     input: std::sync::Arc<File>,
 }
 

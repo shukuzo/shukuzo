@@ -9,12 +9,13 @@ use sp_state_machine::Backend as _;
 use zstd::zstd_safe::{CParameter, DCtx, DDict};
 
 use crate::cache::{Cache, Role};
-use crate::file::packed::{Format, Region, RegionKey};
+use crate::file::packed::directory::Format;
+use crate::file::packed::{Region, RegionKey};
 use crate::file::raw::paged::rows::{BlockRows, KeyRows};
 use crate::file::raw::paged::write::{Compression, Writing};
 use crate::file::raw::paged::{
     self, Array, ArrayIndex, At, Cached, Choice, Counts, Decoding, Descriptor, Keys, Layout,
-    Maxima, PageIndex, PageRow, Pages, Part, Place, Sample, Source, Window,
+    Maxima, PageIndex, PageRow, Pages, Part, Place, Sample, Section, Source, Window,
 };
 use crate::file::raw::{self, Encoder, PayloadKind, Row};
 use crate::file::{Domain, Kind, Storage};
@@ -189,10 +190,12 @@ fn region(
     (file, descriptor)
 }
 
-/// Where the dictionary [`written`] wrote after the region starts, if the region binds one.
+/// The dictionary [`written`] wrote after the region, if the region binds one.
 fn dictionary_at(descriptor: &Descriptor) -> Option<Keys> {
-    if descriptor.dictionary.0 != 0 {
-        Some(Keys::At(descriptor.sections.iter().map(|section| section.0).sum()))
+    let (length, crc) = descriptor.dictionary;
+    if length != 0 {
+        let at = descriptor.sections.iter().map(|section| section.0).sum();
+        Some(Keys::At(Section { at, length, crc }))
     } else {
         None
     }

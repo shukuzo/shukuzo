@@ -107,8 +107,8 @@ impl Received {
         let mut largest = 0;
         // Regions are visited in key order, the file's dictionary before any entry's region.
         directory.visit(&file, |region| {
-            if region.key().role == RegionRole::Dictionary {
-                keys = Some(Keys::At(region.base()));
+            if let Some(dictionary) = region.dictionary() {
+                keys = Some(Keys::At(dictionary));
             }
             if region.key().role == RegionRole::Changes {
                 let descriptor = region.descriptor()?;

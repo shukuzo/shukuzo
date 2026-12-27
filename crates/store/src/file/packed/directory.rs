@@ -11,7 +11,7 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_kernel::limits::Depth;
 
 use crate::file::packed::RegionRole;
-use crate::file::raw::paged::Descriptor;
+use crate::file::raw::paged::{Descriptor, Section};
 use crate::file::raw::{Reads, Workspace, checksum, read};
 use crate::file::{Chain, Domain, Kind, Range, Storage};
 use crate::{StoreError, cast};
@@ -375,9 +375,6 @@ impl Region {
     pub(crate) fn base(&self) -> u64 {
         self.base
     }
-    pub(crate) fn format(&self) -> &Format {
-        &self.format
-    }
 
     pub(crate) fn domain(&self) -> Domain {
         match &self.format {
@@ -391,6 +388,16 @@ impl Region {
         match &self.format {
             Format::Paged { descriptor } => Ok(descriptor),
             Format::Dictionary { domain: _, sections: _ } => Err(StoreError::MalformedPage),
+        }
+    }
+
+    /// The Keys dictionary this region is, where it is the file's.
+    pub(crate) fn dictionary(&self) -> Option<Section> {
+        match self.format {
+            Format::Dictionary { domain: _, sections: [(length, crc)] } => {
+                Some(Section { at: self.base, length, crc })
+            }
+            Format::Paged { descriptor: _ } => None,
         }
     }
 

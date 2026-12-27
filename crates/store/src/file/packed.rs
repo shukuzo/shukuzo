@@ -6,7 +6,7 @@ pub(crate) mod directory;
 mod tests;
 mod write;
 
-pub(crate) use directory::{Directory, Footer, Format, Location, Region, RegionKey, find_region};
+pub(crate) use directory::{Directory, Footer, Location, Region, RegionKey, find_region};
 use parity_scale_codec::{Decode as _, Encode as _};
 use sp_core::H256;
 pub(crate) use write::{Arrays, Facts, Finished, Packed};

@@ -72,10 +72,17 @@ impl<'file> Pages<'file> {
                 &checked,
             )?
             .0
-            .map(|found| found.region().base()),
+            .and_then(|found| found.region().dictionary()),
         };
-        let mut pages =
-            Self::open_region(file, &claim.file, &region, dictionary, budget, cache, checked)?;
+        let mut pages = Self::open_region(
+            file,
+            &claim.file,
+            &region,
+            dictionary.as_ref(),
+            budget,
+            cache,
+            checked,
+        )?;
         pages.add_reads(&reads);
         Ok(Some(pages))
     }

@@ -1,12 +1,13 @@
 use core::ops::RangeInclusive;
 use std::io::Write as _;
+use std::os::unix::fs::FileExt as _;
 
 use parity_scale_codec::Encode as _;
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 
 use crate::file::packed::{self, Packed, RegionKey, RegionRole};
-use crate::file::raw::paged::{Descriptor, Source};
+use crate::file::raw::paged::{self, Descriptor, Source};
 use crate::file::raw::{PayloadKind, Row};
 use crate::file::{Domain, Kind, Range, Storage};
 use crate::replay::{self, Received};
@@ -235,159 +236,127 @@ fn a_replay_decodes_each_page_once() {
     assert!(counts.pages == 1 && counts.array_pages > 4, "{counts:?}");
 }
 
-/// Three child regions of a received file trained with a shared Keys dictionary decode their rows.
-#[test]
-fn received_multi_child_file_decodes_with_trained_keys_dictionary() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = Signed::new().open(directory.path(), None);
-    let chain = store.chain();
+/// A Changes file of `chain` over [`BLOCKS`] under `directory` with a region for each child trie
+/// `children` names, all but child 0 of rows that block 1 writes, whose Keys pages share a trained
+/// dictionary; with its directory and those rows as a replay gives them.
+fn trained(
+    directory: &std::path::Path,
+    chain: &crate::chain::Chain,
+    children: core::ops::Range<u8>,
+) -> (std::fs::File, packed::Directory, sp_state_machine::ChildStorageCollection) {
     let binding = packed::Binding {
         chain: chain.genesis_hash(),
         kind: packed::Kind::Changes,
         range: Range::Changes(BLOCKS),
     };
     let domain = Domain { first: *BLOCKS.start(), last: *BLOCKS.end() };
-    let children: Vec<Vec<(Vec<u8>, Vec<u8>)>> = (0_u8..3)
+    let expected: sp_state_machine::ChildStorageCollection = children
+        .clone()
+        .filter(|child| *child != 0)
         .map(|child| {
-            (0_u16..512)
-                .map(|key| {
-                    let tag = [[child].as_slice(), &key.to_be_bytes()].concat();
-                    let letters = (0_u8..64)
-                        .flat_map(|at| sp_crypto_hashing::blake2_256(&[&tag[..], &[at]].concat()))
-                        .map(|byte| b'a' + byte % 26);
-                    (key.to_be_bytes().to_vec(), letters.collect())
-                })
-                .collect()
+            let rows = (0..96 * u16::from(child).pow(2)).map(|key| {
+                let tag = [[child].as_slice(), &key.to_be_bytes()].concat();
+                let letters = (0_u8..64)
+                    .flat_map(|at| sp_crypto_hashing::blake2_256(&[&tag[..], &[at]].concat()))
+                    .map(|byte| b'a' + byte % 26);
+                (key.to_be_bytes().to_vec(), Some(letters.collect()))
+            });
+            (vec![child], rows.collect())
         })
         .collect();
-    let rows: Vec<Vec<Row>> = children
-        .iter()
-        .map(|rows| {
-            let row = |(key, value): &(Vec<u8>, Vec<u8>)| {
-                crate::file::raw::storage(
-                    key,
-                    1,
-                    Some(StorageBytes::inline(value)),
-                    replay::REPLAY_BYTES,
-                )
-            };
-            rows.iter().map(row).collect::<Result<_, _>>().unwrap()
-        })
-        .collect();
+    let rows = |child: u8| -> Vec<Row> {
+        let row = |(key, value): &(Vec<u8>, Option<Vec<u8>>)| {
+            let value = value.as_deref().map(StorageBytes::inline);
+            crate::file::raw::storage(key, 1, value, replay::REPLAY_BYTES).unwrap()
+        };
+        let written = expected.iter().find(|(written, _)| *written == [child]);
+        written.map_or(Vec::new(), |(_, rows)| rows.iter().map(row).collect())
+    };
     let mut output = tempfile::tempfile().unwrap();
     let bound = binding.bytes(chain.blocks_per_file());
-    let mut writer =
-        Packed::try_new(directory.path(), &bound, domain, replay::REPLAY_BYTES, &mut output)
-            .unwrap()
-            .train_keys(|sampling| {
-                for rows in &rows {
-                    let source =
-                        Source::Rows(&mut |sink| rows.iter().cloned().try_for_each(&mut *sink));
-                    sampling.region(PayloadKind::Storage, domain, source)?;
-                }
-                Ok(())
-            })
-            .unwrap();
-    for (child, rows) in (0_u8..).zip(&rows) {
-        let entry = Some(Entry::Child(vec![child].into()));
-        let key = RegionKey { entry, role: RegionRole::Changes, from: domain.first };
-        writer = writer.push(key, domain, rows).unwrap();
-    }
-    let _ = writer.finish().unwrap();
-    let mut received = Received::open(output, BLOCKS, 0, chain).unwrap();
-    assert_eq!(received.rows(0).unwrap(), (Vec::new(), Vec::new()));
-    let expected: Vec<_> = (0_u8..)
-        .zip(children)
-        .map(|(child, rows)| {
-            (vec![child], rows.into_iter().map(|(key, value)| (key, Some(value))).collect())
-        })
-        .collect();
-    assert_eq!(received.rows(1).unwrap(), (Vec::new(), expected));
-}
-
-/// A received file trained with a shared Keys dictionary keeps that dictionary across an empty
-/// Changes region preceding dictionary-compressed Changes regions.
-#[test]
-fn received_file_keeps_shared_keys_dictionary_across_empty_regions() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = Signed::new().open(directory.path(), None);
-    let chain = store.chain();
-    let binding = packed::Binding {
-        chain: chain.genesis_hash(),
-        kind: packed::Kind::Changes,
-        range: Range::Changes(BLOCKS),
-    };
-    let domain = Domain { first: *BLOCKS.start(), last: *BLOCKS.end() };
-    let children: Vec<Vec<(Vec<u8>, Vec<u8>)>> = (1_u8..4)
-        .map(|child| {
-            (0_u16..512)
-                .map(|key| {
-                    let tag = [[child].as_slice(), &key.to_be_bytes()].concat();
-                    let letters = (0_u8..64)
-                        .flat_map(|at| sp_crypto_hashing::blake2_256(&[&tag[..], &[at]].concat()))
-                        .map(|byte| b'a' + byte % 26);
-                    (key.to_be_bytes().to_vec(), letters.collect())
-                })
-                .collect()
-        })
-        .collect();
-    let rows: Vec<Vec<Row>> = children
-        .iter()
-        .map(|rows| {
-            let row = |(key, value): &(Vec<u8>, Vec<u8>)| {
-                crate::file::raw::storage(
-                    key,
-                    1,
-                    Some(StorageBytes::inline(value)),
-                    replay::REPLAY_BYTES,
-                )
-            };
-            rows.iter().map(row).collect::<Result<_, _>>().unwrap()
-        })
-        .collect();
-    let mut output = tempfile::tempfile().unwrap();
-    let bound = binding.bytes(chain.blocks_per_file());
-    let mut writer =
-        Packed::try_new(directory.path(), &bound, domain, replay::REPLAY_BYTES, &mut output)
-            .unwrap()
-            .train_keys(|sampling| {
-                for rows in &rows {
-                    let source =
-                        Source::Rows(&mut |sink| rows.iter().cloned().try_for_each(&mut *sink));
-                    sampling.region(PayloadKind::Storage, domain, source)?;
-                }
-                Ok(())
-            })
-            .unwrap();
-    let empty_key = RegionKey {
-        entry: Some(Entry::Child(vec![0].into())),
-        role: RegionRole::Changes,
-        from: domain.first,
-    };
-    writer = writer.push(empty_key, domain, &[]).unwrap();
-    for (child, rows) in (1_u8..).zip(&rows) {
-        let entry = Some(Entry::Child(vec![child].into()));
-        let key = RegionKey { entry, role: RegionRole::Changes, from: domain.first };
-        writer = writer.push(key, domain, rows).unwrap();
-    }
-    let (_, mut written_directory, _) = writer.finish().unwrap();
-    let mut has_dictionary = false;
-    written_directory
-        .visit(&output, |region| {
-            has_dictionary |= region.key().role == RegionRole::Dictionary;
+    let mut writer = Packed::try_new(directory, &bound, domain, replay::REPLAY_BYTES, &mut output)
+        .unwrap()
+        .train_keys(|sampling| {
+            for child in children.clone() {
+                let source =
+                    Source::Rows(&mut |sink| rows(child).into_iter().try_for_each(&mut *sink));
+                sampling.region(PayloadKind::Storage, domain, source)?;
+            }
             Ok(())
         })
         .unwrap();
-    assert!(has_dictionary, "sample must train a shared Keys dictionary");
-    let mut received = Received::open(output, BLOCKS, 0, chain).unwrap();
-    assert_eq!(received.rows(0).unwrap(), (Vec::new(), Vec::new()));
-    let expected: Vec<_> = (1_u8..)
-        .zip(children)
-        .map(|(child, rows)| {
-            (vec![child], rows.into_iter().map(|(key, value)| (key, Some(value))).collect())
-        })
-        .collect();
-    assert_eq!(received.rows(1).unwrap(), (Vec::new(), expected));
+    for child in children {
+        let entry = Some(Entry::Child(vec![child].into()));
+        let key = RegionKey { entry, role: RegionRole::Changes, from: domain.first };
+        writer = writer.push(key, domain, &rows(child)).unwrap();
+    }
+    let (_, written, _) = writer.finish().unwrap();
+    (output, written, expected)
+}
+
+/// The regions of a received file decode their rows with the Keys dictionary they share, also
+/// after a region without rows.
+#[test]
+fn received_regions_share_the_trained_keys_dictionary() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = Signed::new().open(directory.path(), None);
+    for children in [1..4, 0..4] {
+        let (file, _, expected) = trained(directory.path(), store.chain(), children);
+        let mut received = Received::open(file, BLOCKS, 0, store.chain()).unwrap();
+        assert_eq!(received.rows(0).unwrap(), (Vec::new(), Vec::new()));
+        assert_eq!(received.rows(1).unwrap(), (Vec::new(), expected));
+    }
+}
+
+/// A region binds the Keys dictionary its file holds: one that names another length or CRC32C is
+/// refused as the file's content.
+#[test]
+fn a_received_region_binds_the_dictionary_of_its_file() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = Signed::new().open(directory.path(), None);
+    let (file, mut written, _) = trained(directory.path(), store.chain(), 1..4);
+    let mut regions = Vec::new();
+    let collect = |region: &packed::Region| {
+        regions.push(region.clone());
+        Ok(())
+    };
+    written.visit(&file, collect).unwrap();
+    assert!(regions[0].dictionary().is_some());
+    // The dictionary and the first region alone make a file shorter than the longest dictionary.
+    let end = usize::try_from(regions[2].base()).unwrap();
+    assert!(end < paged::DICTIONARY);
+    regions.truncate(2);
+    let packed::Footer { domain, binding: (binding, _), .. } = written.footer;
+    let mut bytes = vec![0; end];
+    file.read_exact_at(&mut bytes, 0).unwrap();
+    let (binding, payload) = bytes.split_at(usize::try_from(binding).unwrap());
+    let open = |edit: fn(&mut (u64, u32))| {
+        let mut regions = regions.clone();
+        let packed::directory::Format::Paged { descriptor } = &mut regions[1].format else {
+            panic!("the dictionary precedes the Changes region")
+        };
+        edit(&mut descriptor.dictionary);
+        let records: Vec<_> = regions
+            .iter()
+            .map(|region| {
+                let mut record = Vec::new();
+                region.encode_to(&mut record);
+                record
+            })
+            .collect();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&crate::testing::leaf_file(binding, payload, domain, &records)).unwrap();
+        Received::open(file, BLOCKS, 0, store.chain())
+    };
+    let _ = open(|_| ()).unwrap();
+    let edits: [fn(&mut (u64, u32)); 2] = [
+        |dictionary| dictionary.0 = u64::try_from(paged::DICTIONARY).unwrap(),
+        |dictionary| dictionary.1 ^= 1,
+    ];
+    for edit in edits {
+        let refused = open(edit);
+        assert!(matches!(refused, Err(StoreError::MalformedPage)), "{refused:?}");
+    }
 }
 
 /// A received block whose rows pass [`replay::BLOCK_BYTES`] is refused by its number and the bound.

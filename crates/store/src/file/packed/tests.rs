@@ -10,7 +10,7 @@ use parity_scale_codec::{Decode as _, Encode as _};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 
 use crate::file::packed::{
-    Arrays, Binding, Directory, Format, Kind, Packed, Region, RegionKey, RegionRole, directory,
+    Arrays, Binding, Directory, Kind, Packed, Region, RegionKey, RegionRole, directory,
 };
 use crate::file::raw::paged::rows::KeyRows;
 use crate::file::raw::paged::{Keys, Sink, Source};
@@ -1277,19 +1277,16 @@ fn packed_dictionary_compresses_every_region_with_one_context() {
         })
         .unwrap();
     assert_eq!(regions.len(), 4);
-    let Format::Dictionary { domain: _, sections: [binding] } = regions[0].format() else {
-        panic!("expected dictionary region first");
-    };
+    let dictionary = regions[0].dictionary().unwrap();
     assert_eq!(regions[0].key().role, RegionRole::Dictionary);
-    assert_ne!(binding.0, 0);
-    let dictionary_at = Some(regions[0].base());
+    assert_ne!(dictionary.length, 0);
     for (region, expected) in regions[1..].iter().zip(&sources) {
-        assert_eq!(region.descriptor().unwrap().dictionary, *binding);
+        assert_eq!(region.descriptor().unwrap().dictionary, (dictionary.length, dictionary.crc));
         let reader = Pages::open(
             Input::Shared(std::sync::Arc::new(output.try_clone().unwrap())),
             region.base(),
             region.descriptor().unwrap().clone(),
-            dictionary_at.map(Keys::At),
+            Some(Keys::At(dictionary)),
             BUDGET,
             None,
         )
