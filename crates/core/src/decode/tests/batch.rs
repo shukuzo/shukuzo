@@ -2,14 +2,16 @@
 //! refuses as it does decoding each value alone. A batch that refuses one of its values consumes
 //! its decoder: neither that batch's rows nor the rows appended before it can be read.
 
-use arrow::array::ArrayRef;
+use arrow::array::{Array as _, ArrayRef, AsArray as _};
 use arrow::datatypes::DataType;
 use parity_scale_codec::{Compact, Encode};
-use scale_info::PortableRegistry;
+use scale_info::interner::UntrackedSymbol;
+use scale_info::{Path, PortableRegistry, PortableRegistryBuilder, Type, TypeDef, TypeDefArray};
 
 use crate::decode::DecodeError;
 use crate::decode::program::Program;
 use crate::decode::tests::{self, differential};
+use crate::memory::MemoryError;
 
 /// A column's arrays and each value's unconsumed byte count.
 type Decoded = Result<(ArrayRef, Vec<usize>), DecodeError>;
@@ -157,12 +159,14 @@ fn shapes() -> Vec<(&'static str, PortableRegistry, u32, Vec<Vec<u8>>)> {
                 vec![None, Some(vec![]), Some(vec![None, Some(7)])].encode(),
             ],
         ),
-        shape::<((), [u8; 0], Vec<()>, Vec<[u16; 0]>)>(
+        shape::<((), [u8; 0], Vec<()>, Vec<([u16; 0], [((), [u8; 0]); 3])>)>(
             "zero-sized",
             lengths
                 .iter()
                 .map(|&length| {
-                    ((), [0_u8; 0], vec![(); length % 128], vec![[0_u16; 0]; 2]).encode()
+                    let items = length % 128;
+                    ((), [0_u8; 0], vec![(); items], vec![([0; 0], [((), [0; 0]); 3]); items])
+                        .encode()
                 })
                 .collect(),
         ),
@@ -319,5 +323,103 @@ fn batches_of_edge_shapes_decode_as_their_values_alone() {
         agree(&program, &rows, "unknown mixed leaf");
         let refused = batched(&program, &rows, rows.len()).unwrap_err();
         assert!(tests::same_refusal(&refused, &own), "row {at}: {refused:?}");
+    }
+}
+
+/// Items without bytes leave a list nothing but its length.
+#[test]
+fn a_list_of_items_without_bytes_is_its_length() {
+    let length = u32::try_from(i32::MAX).unwrap();
+    let max_encoded = Compact(length).encode();
+    for (registry, id) in [
+        differential::registered::<Vec<()>>(),
+        differential::registered::<Vec<[bool; 0]>>(),
+        differential::registered::<Vec<[u8; 0]>>(),
+    ] {
+        let mut input = &max_encoded[..];
+        differential::declared_of(registry, id).skip().pass(&mut input).unwrap();
+        assert_eq!(input, b"");
+    }
+    let (registry, id) = differential::registered::<Vec<()>>();
+    let program = differential::declared_of(registry, id).program(None);
+    let (rows, rests) = alone(&program, &[Some(&max_encoded)]).unwrap();
+    assert_eq!(rows.as_list::<i32>().value_length(0), i32::MAX);
+    assert_eq!(rests, [0]);
+
+    let count: u32 = 1 << 16;
+    let encoded = Compact(count).encode();
+    for (registry, id) in
+        [differential::registered::<Vec<[bool; 0]>>(), differential::registered::<Vec<[u8; 0]>>()]
+    {
+        let program = differential::declared_of(registry, id).program(None);
+        let (rows, rests) = alone(&program, &[Some(&encoded)]).unwrap();
+        let list = rows.as_list::<i32>();
+        assert_eq!(list.value_length(0), i32::try_from(count).unwrap());
+        assert_eq!(list.values().len(), usize::try_from(count).unwrap());
+        assert_eq!(rests, [0]);
+    }
+}
+
+/// A program for `Vec<[..[leaf; 65_536]..]>`, `depth` nested arrays deep.
+fn nested_sequence(leaf: Option<scale_info::TypeDefPrimitive>, depth: usize) -> Program {
+    let mut builder = PortableRegistryBuilder::new();
+    let mut id = match leaf {
+        None => builder.register_type(Type::new(
+            Path::default(),
+            Vec::new(),
+            TypeDef::Tuple(scale_info::TypeDefTuple::new_portable(Vec::new())),
+            Vec::new(),
+        )),
+        Some(primitive) => {
+            let item = builder.register_type(Type::new(
+                Path::default(),
+                Vec::new(),
+                TypeDef::Primitive(primitive),
+                Vec::new(),
+            ));
+            builder.register_type(Type::new(
+                Path::default(),
+                Vec::new(),
+                TypeDef::Array(TypeDefArray::new(0, UntrackedSymbol::from(item))),
+                Vec::new(),
+            ))
+        }
+    };
+    for _ in 0..depth {
+        id = builder.register_type(Type::new(
+            Path::default(),
+            Vec::new(),
+            TypeDef::Array(TypeDefArray::new(65_536, UntrackedSymbol::from(id))),
+            Vec::new(),
+        ));
+    }
+    let seq = builder.register_type(Type::new(
+        Path::default(),
+        Vec::new(),
+        TypeDef::Sequence(scale_info::TypeDefSequence::new(UntrackedSymbol::from(id))),
+        Vec::new(),
+    ));
+    differential::declared_of(builder.finish(), seq).program(None)
+}
+
+/// A sequence of nested fixed arrays whose expanded row count overflows or exceeds memory refuses
+/// with a memory error.
+#[test]
+fn nested_zero_byte_arrays_refuse_row_overflow_and_allocation() {
+    let units = nested_sequence(None, 3);
+    assert!(matches!(
+        alone(&units, &[Some(&Compact(65_536_u32).encode())]),
+        Err(DecodeError::Memory(MemoryError::Overflow))
+    ));
+    assert!(matches!(
+        alone(&units, &[Some(&Compact(65_535_u32).encode())]),
+        Err(DecodeError::Memory(MemoryError::Allocation))
+    ));
+    for primitive in [scale_info::TypeDefPrimitive::U8, scale_info::TypeDefPrimitive::Bool] {
+        let program = nested_sequence(Some(primitive), 2);
+        assert!(matches!(
+            alone(&program, &[Some(&Compact(65_536_u32).encode())]),
+            Err(DecodeError::Memory(MemoryError::Allocation))
+        ));
     }
 }
