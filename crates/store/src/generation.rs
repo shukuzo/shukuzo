@@ -230,66 +230,26 @@ fn storage_version<'held>(
     }
 }
 
-pub(crate) struct Rows {
-    changes: Arc<Changes>,
-    item: u32,
-    end: u32,
-}
-
-const _: () = assert!(size_of::<Rows>() == 16, "the DiffCursor heap entry stays at 16 bytes");
-
-impl Rows {
-    pub(crate) fn try_new(
-        changes: Arc<Changes>,
-        child: Option<&[u8]>,
-        prefix: &[u8],
-        after: Option<&[u8]>,
-    ) -> Option<Self> {
-        let rows = namespace(&changes, child)?;
-        let from = match after {
-            Some(after) => Bound::Excluded(after),
-            None => Bound::Included(prefix),
-        };
-        let item = rows_from(&rows, &from)?;
-        let end = rows.item(rows.partition_point(|key| within_prefix(key, prefix)));
-        if item >= end {
-            return None;
+/// The keys `changes` writes in one trie under `prefix`, in order and after `after` where given.
+pub(crate) fn keys<'changes>(
+    changes: &'changes Changes,
+    child: Option<&[u8]>,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+) -> impl Iterator<Item = &'changes [u8]> + use<'changes> {
+    let items = match namespace(changes, child) {
+        Some(rows) => {
+            let first = match after {
+                Some(after) => rows.partition_point(|key| key <= after),
+                None => rows.partition_point(|key| key < prefix),
+            };
+            let end = rows.partition_point(|key| within_prefix(key, prefix));
+            rows.item(first)..rows.item(end)
         }
-        Some(Self { changes, item, end })
-    }
-
-    pub(crate) fn key(&self) -> &[u8] {
-        self.changes.storage_key(self.item)
-    }
-
-    pub(crate) fn advance(mut self) -> Option<Self> {
-        self.item += 1;
-        if self.item == self.end {
-            return None;
-        }
-        Some(self)
-    }
+        None => 0..0,
+    };
+    items.map(|item| changes.storage_key(item))
 }
-
-impl Ord for Rows {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other.key().cmp(self.key()).then(self.changes.number().cmp(&other.changes.number()))
-    }
-}
-
-impl PartialOrd for Rows {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for Rows {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for Rows {}
 
 /// The row of `changes` that a cursor in `after`'s block continues with, in the entry and under
 /// its `prefixes`, or in the merkle rows where there is no entry.

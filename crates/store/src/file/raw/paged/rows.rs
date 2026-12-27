@@ -1286,14 +1286,6 @@ mod tests {
     use crate::file::raw::paged::rows::KeyRows;
 
     impl KeyRows<'_> {
-        pub(crate) fn decoded_bytes(&self) -> usize {
-            self.decoding.context.iter().map(zstd::zstd_safe::DCtx::sizeof).sum::<usize>()
-                + self.pages.dictionary.iter().map(|dictionary| dictionary.sizeof()).sum::<usize>()
-                + self.pages.last.iter().map(|(_, page)| page.len()).sum::<usize>()
-                + self.pages.last_array.iter().flatten().map(|(_, page)| page.len()).sum::<usize>()
-                + self.keyed.run.iter().map(|run| run.held.len()).sum::<usize>()
-        }
-
         pub(crate) const fn reads_mut(&mut self) -> &mut crate::file::raw::paged::rows::Reads {
             self.pages.reads_mut()
         }

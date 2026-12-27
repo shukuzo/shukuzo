@@ -629,9 +629,17 @@ fn assert_transition_keys_match(
         for &prefix in prefixes {
             let mut after: Option<Vec<u8>> = None;
             let mut actual_diff = Vec::new();
-            while let Some(key) =
-                candidates.next(child_info.as_ref(), prefix, after.as_deref()).unwrap()
-            {
+            let (keys, more) = candidates
+                .page(
+                    child_info.as_ref(),
+                    prefix,
+                    None,
+                    usize::MAX,
+                    &mut shukuzo_core::memory::Charge::default(),
+                )
+                .unwrap();
+            assert!(!more);
+            for key in keys {
                 assert!(after.as_ref().is_none_or(|prev| prev < &key));
                 assert!(key.starts_with(prefix));
                 let cur_val = match child_info {

@@ -5740,6 +5740,33 @@ fn index_blocks<'blocks, Blocks: IntoIterator<Item = &'blocks Finalized>>(
     Ok(())
 }
 
+/// The main entries of `catalogue` with a changes file that overlaps `blocks` and can hold a key
+/// under `prefix`, after `after` where given, in the order of their keys.
+pub(crate) fn changed_regions<'kinds>(
+    catalogue: &'kinds Catalogue,
+    blocks: &RangeInclusive<u32>,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+) -> Vec<(&'kinds Kind, &'kinds shukuzo_core::merkle::Key<Box<[u8]>>)> {
+    let mut regions = Vec::new();
+    for kind in catalogue.kinds() {
+        if let Kind::Storage(file::Storage::Changes(Entry::Main(region))) = kind
+            && !after.is_some_and(|after| region_at_or_before(region, after))
+            && (region.bytes().starts_with(prefix)
+                || match region {
+                    shukuzo_core::merkle::Key::Short(_) => false,
+                    shukuzo_core::merkle::Key::Prefix(_)
+                    | shukuzo_core::merkle::Key::ChildRoots => prefix.starts_with(region.bytes()),
+                })
+            && catalogue.overlapping(kind, blocks).next().is_some()
+        {
+            regions.push((kind, region));
+        }
+    }
+    regions.sort_unstable_by_key(|(_, region)| region.bytes());
+    regions
+}
+
 fn region_at_or_before(region: &shukuzo_core::merkle::Key<Box<[u8]>>, after: &[u8]) -> bool {
     let bytes = region.bytes();
     match region {
@@ -5774,40 +5801,26 @@ fn collect_packed_changes_page<F: FnMut(&[u8], Option<&[u8]>)>(
     receive: &mut F,
 ) -> Result<bool, StoreError> {
     let catalogue = published.public_catalogue();
-    let mut regions = Vec::new();
-    for kind in catalogue.candidates().kinds() {
-        if let Kind::Storage(file::Storage::Changes(Entry::Main(region))) = kind {
-            regions.push((kind, region));
-        }
-    }
-    regions.sort_unstable_by_key(|(_, region)| region.bytes());
-
     let blocks = number..=number;
     let mut page = ChangesPage::new(max_bytes);
-    for (kind, region) in regions {
-        if let Some(after) = after
-            && region_at_or_before(region, after)
-        {
-            continue;
-        }
+    for (kind, _) in changed_regions(catalogue.candidates(), &blocks, &[], after) {
         for (key, kept) in catalogue.candidates().overlapping(kind, &blocks) {
             if !catalogue.permits(key, kept) {
                 continue;
             }
-            let pin = kept.held(chain, kind).owned();
+            let (pages, mut held) = kept.held(chain, kind).charged(charge.budget())?;
             let mut rows = file::raw::paged::rows::BlockRows::new(
-                pin.into_sized()?,
+                pages,
                 blocks.clone(),
                 None,
                 crate::generation::Direction::Forward,
             );
-            let mut workspace_charge = charge.split(0);
-            workspace_charge.grow(rows.block_scan_bytes()?)?;
+            held.grow(rows.pass_bytes()?)?;
             if let Some(after) = after {
                 rows.seek_after(number, after);
             }
             scan_packed_block(&mut rows, number, &mut page, charge, receive)?;
-            drop((rows, workspace_charge));
+            drop((rows, held));
             if page.has_more {
                 return Ok(true);
             }

@@ -1668,7 +1668,12 @@ pub(crate) mod tests {
         let Some(candidates) = head.transition_keys(&state, parent.number).unwrap() else {
             panic!("complete generation transitions were not selected")
         };
-        let Some(first_key) = candidates.next(None, &[], None).unwrap() else {
+        let Some(first_key) = candidates
+            .page(None, &[], None, 0, &mut shukuzo_core::memory::Charge::default())
+            .unwrap()
+            .0
+            .pop()
+        else {
             panic!("generation transition candidate is missing")
         };
         assert_eq!(first_key, b"written");
@@ -1731,11 +1736,21 @@ pub(crate) mod tests {
         assert!(pairs.next_pair(&head).is_none());
         assert!(pairs.was_complete());
         drop((keys, pairs));
-        let Some(next_key) = candidates.next(None, &[], Some(&first_key)).unwrap() else {
+        let Some(next_key) = candidates
+            .page(None, &[], Some(&first_key), 0, &mut shukuzo_core::memory::Charge::default())
+            .unwrap()
+            .0
+            .pop()
+        else {
             panic!("closing lost the next native transition candidate")
         };
         assert_eq!(next_key, b"z_written");
-        assert!(candidates.next(None, &[], Some(&next_key)).unwrap().is_none());
+        assert_eq!(
+            candidates
+                .page(None, &[], Some(&next_key), 0, &mut shukuzo_core::memory::Charge::default())
+                .unwrap(),
+            (Vec::new(), false)
+        );
         drop((first_key, next_key, candidates));
         drop(head);
         check(&state, &delta, version);

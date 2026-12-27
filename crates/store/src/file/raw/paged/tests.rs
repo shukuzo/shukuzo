@@ -23,13 +23,6 @@ use crate::generation::Direction;
 use crate::store::drain::tests::History;
 use crate::{ErrorKind, StoreError};
 
-impl ArrayIndex {
-    /// The checked bytes and parsed offsets, without shared-allocation overhead.
-    pub(crate) fn memory_usage(&self) -> usize {
-        self.bytes.len() + size_of_val(&*self.offsets)
-    }
-}
-
 mod cursor;
 pub(crate) mod reader;
 

@@ -457,11 +457,11 @@ fn answers(store: &Arc<Store>) -> Answers {
     };
     let mut candidates = Vec::new();
     for identity in [None, Some(&child)] {
-        let mut after = None;
-        while let Some(key) = transitions.next(identity, b"", after.as_deref()).unwrap() {
-            candidates.push(key.clone());
-            after = Some(key);
-        }
+        let (keys, more) = transitions
+            .page(identity, b"", None, usize::MAX, &mut shukuzo_core::memory::Charge::default())
+            .unwrap();
+        assert!(!more);
+        candidates.extend(keys);
     }
     let mut proofs = Vec::new();
     for at in KEPT {

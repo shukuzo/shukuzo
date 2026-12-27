@@ -1,55 +1,43 @@
-#[expect(
-    clippy::disallowed_types,
-    reason = "a cursor moved out and back whole, read by one thread"
-)]
-use core::cell::Cell;
-use core::cmp::Reverse;
 use core::fmt;
-use core::ops::{Bound, RangeInclusive};
-use std::collections::BinaryHeap;
+use core::ops::{Bound, ControlFlow, RangeInclusive};
 use std::sync::Arc;
 
+use parity_scale_codec::Encode as _;
+use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
+use sp_core::H256;
 use sp_storage::ChildInfo;
 
-use crate::generation::Rows;
+use crate::changes::Changes;
+use crate::file::raw::paged::rows::KeyRows;
+use crate::file::{Kind, Storage};
 use crate::state::FlatStorage;
-use crate::store::Hold;
+use crate::store::{Committed, Hold};
 use crate::{BlockTrie, StoreError, availability};
 
 /// Ordered candidate keys from both states' complete transitions after one common ancestor.
 ///
-/// The coverage check and every batch use the same immutable file and lineage owners.
-#[expect(
-    clippy::disallowed_types,
-    reason = "reads take `&self` and share the keys across callers on one thread; the revision is \
-              a Copy pair and the cursor moves out and back whole, so no borrow is ever held"
-)]
+/// The coverage check and every page use the same immutable file and lineage owners.
 pub struct TransitionKeys<'state> {
-    state: &'state BlockTrie,
-    previous: &'state BlockTrie,
-    first: u64,
-    end: u32,
-    published: &'state crate::store::Committed,
-    #[expect(dead_code, reason = "the work lease keeps transition history across cursor reads")]
+    /// The unfinalized writes of both states.
+    payloads: [&'state [Arc<Changes>]; 2],
+    /// The common ancestor block; every changed block lies strictly after it.
+    ancestor: u32,
+    /// The blocks after the ancestor that generations and files hold.
+    blocks: RangeInclusive<u32>,
+    published: &'state Committed,
+    chain: H256,
+    #[expect(dead_code, reason = "the work lease keeps transition history across pages")]
     hold: Hold,
-    cursor: Cell<Option<DiffCursor>>,
 }
 
 impl fmt::Debug for TransitionKeys<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TransitionKeys")
-            .field("first", &self.first)
-            .field("end", &self.end)
-            .finish_non_exhaustive()
+        f.debug_struct("TransitionKeys").field("blocks", &self.blocks).finish_non_exhaustive()
     }
 }
 
 impl<'state> TransitionKeys<'state> {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "builds the cells the struct declares for its shared reads"
-    )]
     pub(crate) fn try_new(
         state: &'state BlockTrie,
         previous: &'state BlockTrie,
@@ -61,294 +49,191 @@ impl<'state> TransitionKeys<'state> {
             return Err(StoreError::InvalidRange);
         }
         let (Some(at), Some(before)) = (flat.at, earlier.at) else { return Ok(None) };
-        let first = u64::from(ancestor) + 1;
-        let end = at.number.max(before.number);
+        let blocks = match ancestor.checked_add(1) {
+            Some(first) => first..=at.number.max(before.number),
+            None => RangeInclusive::new(1, 0),
+        };
         let hold = flat.publication.hold(ancestor).captured();
-        let lowest = numbers.0.min(numbers.1).min(ancestor.saturating_add(1));
         let published = newest(flat, earlier);
-        hold.check(&published.published, lowest)?;
-        if first <= u64::from(end) {
-            let blocks = u32::try_from(first).expect("the first block is at most the end")..=end;
-            if !availability::transitions(published, &blocks) {
-                return Ok(None);
-            }
+        hold.check(&published.published, numbers.0.min(numbers.1).min(ancestor.saturating_add(1)))?;
+        if !blocks.is_empty() && !availability::transitions(published, &blocks) {
+            return Ok(None);
         }
         Ok(Some(TransitionKeys {
-            state,
-            previous,
-            first,
-            end,
+            payloads: [flat.changes(), earlier.changes()],
+            ancestor,
+            blocks,
             published,
+            chain: flat.chain.genesis_hash(),
             hold,
-            cursor: Cell::new(None),
         }))
     }
 }
 
-fn newest<'state>(
-    first: &'state FlatStorage,
-    second: &'state FlatStorage,
-) -> &'state crate::store::Committed {
+fn newest<'state>(first: &'state FlatStorage, second: &'state FlatStorage) -> &'state Committed {
     let first = first.publication.committed();
     let second = second.publication.committed();
     if first.commit >= second.commit { first } else { second }
 }
 
 impl TransitionKeys<'_> {
-    /// The next changed raw key in one trie and prefix, strictly after `after` when supplied.
-    pub fn next(
+    /// The changed raw keys of one trie under `prefix`, in order and strictly after `after` when
+    /// supplied: as many as encode within `max_bytes`, and at least one. Also says whether more
+    /// follow. `charge` holds the keys, and beside them one file's reader at a time.
+    pub fn page(
         &self,
         child: Option<&ChildInfo>,
         prefix: &[u8],
         after: Option<&[u8]>,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+        max_bytes: usize,
+        charge: &mut Charge,
+    ) -> Result<(Vec<Vec<u8>>, bool), StoreError> {
+        crate::import::check(charge)?;
         let after = after.filter(|after| *after >= prefix);
-        let flat = self.state.flat();
-        let mut cursor =
-            match self.cursor.take().filter(|cursor| cursor.matches(child, prefix, after)) {
-                Some(cursor) => cursor,
-                None => {
-                    let payloads = [flat.changes(), self.previous.flat().changes()];
-                    DiffCursor::try_new(
-                        self.published,
-                        &flat.chain,
-                        self.first,
-                        self.end,
-                        &Scan { child, prefix, after },
-                        &payloads,
-                    )?
+        let child = child.map(ChildInfo::storage_key);
+        let cut_charge = charge.split(0);
+        let mut page =
+            Page { keys: Vec::new(), bytes: 0, max_bytes, cut: None, cut_charge, charge };
+        let finalized = self
+            .published
+            .sources
+            .iter()
+            .filter(|(_, range, _)| {
+                range.start() <= self.blocks.end() && range.end() >= self.blocks.start()
+            })
+            .flat_map(|(_, _, lineage)| lineage.changes())
+            .filter(|changes| self.blocks.contains(&changes.number()));
+        let unfinalized =
+            self.payloads.into_iter().flatten().filter(|changes| changes.number() > self.ancestor);
+        let mut seen: usize = 0;
+        for changes in finalized.chain(unfinalized) {
+            for key in crate::generation::keys(changes, child, prefix, after) {
+                seen += 1;
+                crate::import::check_batch(page.charge, seen)?;
+                if page.keep(key)?.is_break() {
+                    break;
                 }
-            };
-        let next = cursor.next()?;
-        self.cursor.set(Some(cursor));
-        Ok(next)
-    }
-}
-
-/// The keys a scan walks: one trie's keys under `prefix`, strictly after `after` when supplied.
-#[derive(Clone, Copy)]
-struct Scan<'scan> {
-    /// The child trie, or none for the main trie.
-    child: Option<&'scan ChildInfo>,
-    /// The prefix every key starts with.
-    prefix: &'scan [u8],
-    /// The key the scan resumes after.
-    after: Option<&'scan [u8]>,
-}
-
-struct DiffCursor {
-    child: Option<ChildInfo>,
-    prefix: Vec<u8>,
-    after: Option<Vec<u8>>,
-    rows: BinaryHeap<Rows>,
-    files: Vec<Option<crate::file::raw::paged::rows::KeyRows<'static>>>,
-    decoder: Option<zstd::zstd_safe::DCtx<'static>>,
-    active_file: Option<usize>,
-    keys: BinaryHeap<Reverse<(Vec<u8>, usize)>>,
-}
-
-impl DiffCursor {
-    fn try_new(
-        published: &crate::store::Committed,
-        chain: &crate::chain::Chain,
-        first: u64,
-        end: u32,
-        scan: &Scan<'_>,
-        payloads: &[&[Arc<crate::changes::Changes>]; 2],
-    ) -> Result<Self, StoreError> {
-        let facts = &published.published;
-        let Scan { child, prefix, after } = *scan;
-        let mut cursor = Self {
-            child: child.cloned(),
-            prefix: Vec::from(prefix),
-            after: after.map(Vec::from),
-            rows: BinaryHeap::new(),
-            files: Vec::new(),
-            decoder: None,
-            active_file: None,
-            keys: BinaryHeap::new(),
-        };
-        if first <= u64::from(end) {
-            let blocks = u32::try_from(first).expect("the first block is at most the end")..=end;
-            let entries = match child {
-                Some(child) => vec![Entry::Child(Box::from(child.storage_key()))],
-                None => catalogue_entries(facts, prefix, &blocks),
-            };
-            cursor.open_files(facts, entries, &blocks, chain)?;
-            for (_, range, lineage) in &published.sources {
-                if range.start() > blocks.end() || range.end() < blocks.start() {
-                    continue;
-                }
-                let selected =
-                    lineage.changes().iter().filter(|changes| blocks.contains(&changes.number()));
-                cursor.overlay(selected, child, prefix, after);
             }
         }
-        let changes = (*payloads)
-            .into_iter()
-            .flatten()
-            .filter(|changes| u64::from(changes.number()) >= first);
-        cursor.overlay(changes, child, prefix, after);
-        if cursor.keys.is_empty() {
-            cursor.decoder = None;
+        if self.blocks.is_empty() {
+            return Ok((page.keys, page.cut.is_some()));
         }
-        Ok(cursor)
+        let mut decoder = None;
+        match child {
+            Some(child) => {
+                let kind = Kind::Storage(Storage::Changes(Entry::Child(Box::from(child))));
+                self.read_files(&kind, prefix, after, &mut decoder, &mut page)?;
+            }
+            None => {
+                let catalogue = &self.published.published.catalogue;
+                let regions = crate::store::changed_regions(catalogue, &self.blocks, prefix, after);
+                for (kind, region) in regions {
+                    if page.is_past(region.bytes()) {
+                        break;
+                    }
+                    self.read_files(kind, prefix, after, &mut decoder, &mut page)?;
+                }
+            }
+        }
+        Ok((page.keys, page.cut.is_some()))
     }
 
-    fn overlay<'changes, Input: Iterator<Item = &'changes Arc<crate::changes::Changes>>>(
-        &mut self,
-        overlays: Input,
-        child: Option<&ChildInfo>,
+    /// Offers `page` the keys that the files of `kind` changed in the blocks, a file at a time.
+    fn read_files(
+        &self,
+        kind: &Kind,
         prefix: &[u8],
         after: Option<&[u8]>,
-    ) {
-        for changes in overlays {
-            if let Some(row) =
-                Rows::try_new(Arc::clone(changes), child.map(ChildInfo::storage_key), prefix, after)
-            {
-                self.rows.push(row);
-            }
-        }
-    }
-
-    fn matches(&self, child: Option<&ChildInfo>, prefix: &[u8], after: Option<&[u8]>) -> bool {
-        self.child.as_ref().map(ChildInfo::storage_key) == child.map(ChildInfo::storage_key)
-            && self.prefix.as_slice() == prefix
-            && self.after.as_deref() == after
-    }
-
-    fn advance(&mut self, row: Rows) {
-        if let Some(row) = row.advance() {
-            self.rows.push(row);
-        }
-    }
-
-    fn open_files(
-        &mut self,
-        published: &crate::store::Published,
-        entries: Vec<Entry>,
-        blocks: &RangeInclusive<u32>,
-        chain: &crate::chain::Chain,
+        decoder: &mut Option<zstd::zstd_safe::DCtx<'static>>,
+        page: &mut Page<'_>,
     ) -> Result<(), StoreError> {
-        let chain = chain.genesis_hash();
-        for entry in entries {
-            let changes = crate::file::Kind::Storage(crate::file::Storage::Changes(entry));
-            for ((kind, _), kept) in published.catalogue.overlapping(&changes, blocks) {
-                self.park_file();
-                let pin = kept.held(&chain, kind).owned();
-                let mut rows = crate::file::raw::paged::rows::KeyRows::new(
-                    pin.into_sized()?,
-                    blocks.clone(),
-                    if self.prefix.is_empty() { None } else { Some(self.prefix.clone()) },
-                );
-                if let Some(after) = &self.after {
-                    rows.seek_key(Bound::Excluded(after.clone()));
+        for (_, kept) in self.published.published.catalogue.overlapping(kind, &self.blocks) {
+            let (pages, _held_guard) =
+                kept.held(&self.chain, kind).charged(page.charge.budget())?;
+            let prefix = if prefix.is_empty() { None } else { Some(Vec::from(prefix)) };
+            let mut rows = KeyRows::new(pages, self.blocks.clone(), prefix);
+            if let Some(after) = after {
+                rows.seek_key(Bound::Excluded(Vec::from(after)));
+            }
+            rows.restore_decoder(decoder.take());
+            let mut seen: usize = 0;
+            // Bound: each pass takes one changed key until the file ends or the page is past it.
+            while let Some(key) = rows.changed_key()? {
+                seen += 1;
+                crate::import::check_batch(page.charge, seen)?;
+                if page.keep(&key)?.is_break() {
+                    break;
                 }
-                let file = self.files.len();
-                self.files.push(Some(rows));
-                self.advance_file(file)?;
             }
+            *decoder = rows.take_decoder();
         }
         Ok(())
-    }
-
-    fn slot(
-        &mut self,
-        file: usize,
-    ) -> &mut Option<crate::file::raw::paged::rows::KeyRows<'static>> {
-        self.files.get_mut(file).expect("a selected file has a slot")
-    }
-
-    fn park_file(&mut self) {
-        if let Some(file) = self.active_file.take() {
-            // reason: a file stays open until its last advance parks it before dropping it.
-            let rows = self.slot(file).as_mut().expect("an active file is open");
-            self.decoder = rows.take_decoder();
-        }
-    }
-
-    fn advance_file(&mut self, file: usize) -> Result<(), StoreError> {
-        if self.active_file != Some(file) {
-            self.park_file();
-            // reason: a newly opened file or one whose key was popped stays open until EOF.
-            let decoder = self.decoder.take();
-            let rows = self.slot(file).as_mut().expect("a selected file is open");
-            rows.restore_decoder(decoder);
-            self.active_file = Some(file);
-        }
-        // reason: only a newly opened file or one whose key was popped reaches this call.
-        let rows = self.slot(file).as_mut().expect("a selected file is open");
-        match rows.changed_key()? {
-            Some(key) => self.keys.push(Reverse((key, file))),
-            None => {
-                self.park_file();
-                *self.slot(file) = None;
-            }
-        }
-        Ok(())
-    }
-
-    fn next(&mut self) -> Result<Option<Vec<u8>>, StoreError> {
-        let file_first = match (self.keys.peek(), self.rows.peek()) {
-            (Some(Reverse((key, _))), Some(row)) => key.as_slice() <= row.key(),
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        let candidate = if file_first {
-            // reason: the file heap's least key was inspected above.
-            let Reverse((key, file)) = self.keys.pop().expect("a file key exists");
-            self.advance_file(file)?;
-            key
-        } else if let Some(row) = self.rows.pop() {
-            let key = Vec::from(row.key());
-            self.advance(row);
-            key
-        } else {
-            return Ok(None);
-        };
-        // Bound: advance one file past its matching run until no file offers this key.
-        while self.keys.peek().is_some_and(|Reverse((key, _))| *key == candidate) {
-            // reason: the least file key was just matched against the candidate.
-            let Reverse((_, file)) = self.keys.pop().expect("a matching file key exists");
-            self.advance_file(file)?;
-        }
-        // Bound: consume matching generation rows until the heap empties or the key changes.
-        while self.rows.peek().is_some_and(|row| row.key() == candidate.as_slice()) {
-            // reason: the heap's least row has the key inspected above.
-            let row = self.rows.pop().expect("a matching row exists");
-            self.advance(row);
-        }
-        if file_first && self.keys.is_empty() {
-            self.decoder = None;
-        }
-        self.after.get_or_insert_with(Vec::new).clone_from(&candidate);
-        Ok(Some(candidate))
     }
 }
 
-/// The entries of the catalogue whose changes files may hold a key under `prefix` in `blocks`.
-fn catalogue_entries(
-    published: &crate::store::Published,
-    prefix: &[u8],
-    blocks: &RangeInclusive<u32>,
-) -> Vec<Entry> {
-    let mut entries = Vec::new();
-    for held in published.catalogue.kinds() {
-        if let crate::file::Kind::Storage(crate::file::Storage::Changes(
-            entry @ Entry::Main(region),
-        )) = held
-            && (region.bytes().starts_with(prefix)
-                || match region {
-                    shukuzo_core::merkle::Key::Short(_) => false,
-                    shukuzo_core::merkle::Key::Prefix(_)
-                    | shukuzo_core::merkle::Key::ChildRoots => prefix.starts_with(region.bytes()),
-                })
-            && published.catalogue.overlapping(held, blocks).next().is_some()
-        {
-            entries.push(entry.clone());
-        }
+/// The least keys offered so far that fit one page, in order.
+struct Page<'charge> {
+    keys: Vec<Vec<u8>>,
+    /// The encoded bytes of `keys`.
+    bytes: usize,
+    max_bytes: usize,
+    /// The least key without room: the page ends before it.
+    cut: Option<Vec<u8>>,
+    cut_charge: Charge,
+    charge: &'charge mut Charge,
+}
+
+impl Page<'_> {
+    /// Whether `key` and every later one lie past the page.
+    fn is_past(&self, key: &[u8]) -> bool {
+        self.cut.as_ref().is_some_and(|cut| key >= cut.as_slice())
     }
-    entries
+
+    /// Releases any prior `cut` and charges `bytes` for the next one.
+    fn charge_cut(&mut self, bytes: usize) -> Result<(), StoreError> {
+        self.cut = None;
+        self.cut_charge.shrink(self.cut_charge.bytes());
+        self.cut_charge.grow(bytes)?;
+        Ok(())
+    }
+
+    /// Keeps `key` in order, or breaks where it lies past the page.
+    fn keep(&mut self, key: &[u8]) -> Result<ControlFlow<()>, StoreError> {
+        if self.is_past(key) {
+            return Ok(ControlFlow::Break(()));
+        }
+        let place = match self.keys.last() {
+            Some(last) if last.as_slice() >= key => {
+                self.keys.binary_search_by(|kept| kept.as_slice().cmp(key))
+            }
+            _ => Err(self.keys.len()),
+        };
+        let Err(at) = place else { return Ok(ControlFlow::Continue(())) };
+        if at == self.keys.len()
+            && !self.keys.is_empty()
+            && self.bytes.saturating_add(key.encoded_size()) > self.max_bytes
+        {
+            self.charge_cut(key.len())?;
+            self.cut = Some(Vec::from(key));
+            return Ok(ControlFlow::Break(()));
+        }
+        self.charge.grow(size_of::<Vec<u8>>() + key.len())?;
+        self.bytes += key.encoded_size();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a binary search position is at most the length"
+        )]
+        self.keys.insert(at, Vec::from(key));
+        // Bound: each pass takes the greatest key until the rest fits or one is left.
+        while self.bytes > self.max_bytes && self.keys.len() > 1 {
+            let Some(last) = self.keys.pop() else { break };
+            self.charge.shrink(size_of::<Vec<u8>>() + last.len());
+            self.bytes -= last.encoded_size();
+            self.charge_cut(last.len())?;
+            self.cut = Some(last);
+        }
+        Ok(ControlFlow::Continue(()))
+    }
 }
 
 #[cfg(test)]
@@ -358,7 +243,23 @@ pub(crate) mod tests {
     mod generated;
 
     use super::*;
-    use crate::file::{Kind, Range, Storage};
+    use crate::file::Range;
+
+    /// The keys that the generations and files of `published` changed in `blocks`.
+    fn persisted<'published>(
+        store: &crate::Store,
+        published: &'published Committed,
+        blocks: RangeInclusive<u32>,
+    ) -> TransitionKeys<'published> {
+        TransitionKeys {
+            payloads: [&[], &[]],
+            ancestor: blocks.start().saturating_sub(1),
+            hold: Hold::Captured(*blocks.start()),
+            blocks,
+            published,
+            chain: store.chain().genesis_hash(),
+        }
+    }
 
     fn candidate(
         store: &crate::Store,
@@ -367,15 +268,10 @@ pub(crate) mod tests {
         prefix: &[u8],
     ) -> Result<Option<Vec<u8>>, StoreError> {
         let published = store.core().published.load_full();
-        DiffCursor::try_new(
-            &published,
-            store.chain(),
-            u64::from(*blocks.start()),
-            *blocks.end(),
-            &Scan { child, prefix, after: None },
-            &[&[], &[]],
-        )?
-        .next()
+        Ok(persisted(store, &published, blocks.clone())
+            .page(child, prefix, None, 0, &mut Charge::default())?
+            .0
+            .pop())
     }
 
     /// A segment's version in the blocks is found whatever a later segment holds, and each
@@ -446,5 +342,39 @@ pub(crate) mod tests {
             panic!("the nested file hid the outer file's write at 20")
         };
         assert_eq!(found, key(3));
+    }
+
+    /// Comparing block `u32::MAX` with itself needs no transition history and yields no keys.
+    #[test]
+    fn self_diff_at_max_block_needs_no_transitions() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let mut facts = store.core().facts();
+        facts.committed = None;
+        let published = Arc::new(store.core().opened(facts).unwrap());
+        let state = BlockTrie::try_new(
+            crate::state::FinalizedView {
+                core: Arc::clone(store.core()),
+                published,
+                hold: None,
+                at: Some(crate::block::Key { number: u32::MAX, hash: [0; 32] }),
+                root: H256::zero(),
+                merkle: None,
+                code: None,
+            },
+            Arc::clone(store.chain()),
+            Arc::clone(store.runtimes()),
+            None,
+            &mut Charge::default(),
+        )
+        .unwrap();
+        let keys = state.transition_keys(&state, u32::MAX).unwrap().unwrap();
+        assert_eq!(
+            keys.page(None, &[], None, 1 << 20_u32, &mut Charge::default()).unwrap(),
+            (Vec::new(), false)
+        );
     }
 }

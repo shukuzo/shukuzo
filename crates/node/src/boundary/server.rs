@@ -86,6 +86,9 @@ const BOUNDARY_TOTAL_BYTES: usize = shukuzo_workers::budget::BOUNDARY_BYTES;
 /// Initial shared-budget slice reserved for a store-gated boundary call before escalating.
 const GATED_SLICE_INITIAL_BYTES: usize = 256 << 10;
 
+/// Initial shared-budget slice for a store-gated call that reads packed history files.
+const FILE_SLICE_INITIAL_BYTES: usize = shukuzo_store::file::READ_BYTES + MAX_PAGE_PAYLOAD_BYTES;
+
 /// Medium shared-budget slice reserved when a store-gated call exceeds `GATED_SLICE_INITIAL_BYTES`.
 const GATED_SLICE_MEDIUM_BYTES: usize = 4 << 20;
 
@@ -929,7 +932,7 @@ struct CallReply<'call> {
 
 #[derive(Clone, Copy)]
 enum SliceGate {
-    ReadGated,
+    ReadGated(usize),
     Direct,
 }
 
@@ -977,7 +980,11 @@ impl CallReply<'_> {
             return self.limit(op);
         }
         let reserved_headroom = self.charge.bytes().saturating_sub(self.decoded_bytes);
-        let tiers = [reserved_headroom, GATED_SLICE_MEDIUM_BYTES, boundary::CALL_BYTES];
+        let initial = match gate {
+            SliceGate::ReadGated(minimum) => reserved_headroom.max(minimum),
+            SliceGate::Direct => reserved_headroom,
+        };
+        let tiers = [initial, GATED_SLICE_MEDIUM_BYTES, boundary::CALL_BYTES];
         let mut tried = 0;
         for target in tiers {
             let slice = target.min(available);
@@ -992,7 +999,7 @@ impl CallReply<'_> {
             let raw_budget = Budget::try_new(slice).expect("slice size is positive");
             let budget =
                 match gate {
-                    SliceGate::ReadGated => {
+                    SliceGate::ReadGated(_) => {
                         let active_socket = Arc::clone(self.socket);
                         Arc::new(self.frames.budget(raw_budget, move || {
                             shukuzo_store::import::waiting(&active_socket)
@@ -1001,12 +1008,12 @@ impl CallReply<'_> {
                     SliceGate::Direct => Arc::new(raw_budget),
                 };
             let mut slice_charge = budget.charge(0).expect("zero charge always fits");
-            if matches!(gate, SliceGate::ReadGated) {
+            if matches!(gate, SliceGate::ReadGated(_)) {
                 self.frames.begin(&self.services.reads);
             }
             let outcome = work(&op, self.services, &mut slice_charge);
             if matches!(outcome, Err(WireError::Limit)) && slice < available {
-                if matches!(gate, SliceGate::ReadGated) {
+                if matches!(gate, SliceGate::ReadGated(_)) {
                     self.frames.pass().end();
                 }
                 continue;
@@ -1030,7 +1037,20 @@ impl CallReply<'_> {
         op: Op,
         work: F,
     ) -> Result<(), FrameError> {
-        self.sliced(op, SliceGate::ReadGated, |op, svc, budget| work(op, &svc.store, budget))
+        self.sliced(op, SliceGate::ReadGated(0), |op, svc, budget| work(op, &svc.store, budget))
+    }
+
+    fn file_gated<
+        Op: wire::Operation,
+        F: Fn(&Op, &Store, &mut Charge) -> Result<Op::Reply, WireError>,
+    >(
+        &mut self,
+        op: Op,
+        work: F,
+    ) -> Result<(), FrameError> {
+        self.sliced(op, SliceGate::ReadGated(FILE_SLICE_INITIAL_BYTES), |op, svc, budget| {
+            work(op, &svc.store, budget)
+        })
     }
 
     fn direct_read<
@@ -1096,9 +1116,9 @@ fn dispatch(
         Request::StateSize(op) => reply.gated(op, handle_state_size),
         Request::EthLogs(op) => reply.gated(op, handle_eth_logs),
         Request::HaveState(op) => reply.gated(op, |op, store, _| handle_have_state(op, store)),
-        Request::BlockChanges(op) => reply.gated(op, handle_block_changes),
+        Request::BlockChanges(op) => reply.file_gated(op, handle_block_changes),
         Request::StorageChanges(op) => reply.gated(op, handle_storage_changes),
-        Request::TransitionKeys(op) => reply.gated(op, handle_transition_keys),
+        Request::TransitionKeys(op) => reply.file_gated(op, handle_transition_keys),
         Request::Header(op) => reply.gated(op, |op, store, _| {
             let header = store.header(op.block).map_err(map_blockchain_wire_error)?;
             read_at(store, &op.block, header)
@@ -1705,30 +1725,9 @@ fn handle_transition_keys(
         return Ok(None);
     };
     let child = op.child.as_deref().map(ChildInfo::new_default);
-    let mut keys: Vec<Vec<u8>> = Vec::new();
-    let mut used: usize = 0;
-    let mut has_more = false;
-    // Bound: stops when no candidate key remains or adding the next key would exceed the page cap.
-    while let Some(next) = candidates
-        .next(
-            child.as_ref(),
-            &op.prefix,
-            match keys.last() {
-                Some(last) => Some(last.as_slice()),
-                None => op.cursor.as_deref(),
-            },
-        )
-        .map_err(map_store_error)?
-    {
-        let encoded_len = next.encoded_size();
-        if !keys.is_empty() && used.saturating_add(encoded_len) > MAX_PAGE_PAYLOAD_BYTES {
-            has_more = true;
-            break;
-        }
-        charge.grow(size_of::<Vec<u8>>() + next.len()).map_err(map_memory_error)?;
-        keys.push(next);
-        used = used.saturating_add(encoded_len);
-    }
+    let (keys, has_more) = candidates
+        .page(child.as_ref(), &op.prefix, op.cursor.as_deref(), MAX_PAGE_PAYLOAD_BYTES, charge)
+        .map_err(map_store_error)?;
     drop(candidates);
     drop(to_state);
     drop(from_state);
@@ -4032,6 +4031,38 @@ mod tests {
         let fetched = done_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
         assert_eq!(fetched.len(), ESCALATING_AUX_BYTES);
         caller.join().unwrap();
+
+        // A history-file call reserves `FILE_SLICE_INITIAL_BYTES` before its first pass, so it
+        // waits when only `GATED_SLICE_INITIAL_BYTES` is free and finishes once that slice is
+        // available, without escalating to `GATED_SLICE_MEDIUM_BYTES`.
+        let mut held = lanes
+            .shared
+            .charge(shared_limit - boundary::server::GATED_SLICE_INITIAL_BYTES)
+            .unwrap();
+        let (diff_tx, diff_rx) = std::sync::mpsc::channel();
+        let diff_client = lanes.client.clone();
+        let diff_caller = std::thread::spawn(move || {
+            let reply = diff_client
+                .call(TransitionKeysRequest {
+                    from: genesis,
+                    to: genesis,
+                    ancestor: 0,
+                    child: None,
+                    prefix: Vec::new(),
+                    cursor: None,
+                })
+                .unwrap();
+            diff_tx.send(reply).unwrap();
+        });
+        let _ = diff_rx.recv_timeout(Duration::from_millis(50)).unwrap_err();
+        held.shrink(
+            boundary::server::FILE_SLICE_INITIAL_BYTES + 1024
+                - boundary::server::GATED_SLICE_INITIAL_BYTES,
+        );
+        let diff = diff_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        assert!(diff.keys.is_empty() && !diff.has_more);
+        diff_caller.join().unwrap();
+        drop(held);
 
         // A request whose decoded bytes exceed `2 * wire_len` must wait under contention instead
         // of failing immediately with `WireError::Limit`.

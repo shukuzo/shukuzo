@@ -312,10 +312,7 @@ impl Inventory {
         budget: Option<&Arc<Budget>>,
     ) -> Result<Self, StoreError> {
         let pin = record.held(chain, &Kind::Chain(file::Chain::Merkle)).owned();
-        let (region, opening) = pin.region()?;
-        let bytes = pin.region_bytes(&region)?;
-        let workspace = crate::import::charge(budget, bytes)?;
-        let pages = pin.into_region(&region, opening, bytes)?;
+        let (pages, workspace) = pin.charged(budget)?;
         Ok(Self { pages, decoding: file::raw::paged::Decoding::default(), workspace })
     }
 

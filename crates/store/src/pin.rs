@@ -9,7 +9,7 @@ use std::{fs, io};
 
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
-use shukuzo_core::memory::Budget;
+use shukuzo_core::memory::{Budget, Charge};
 use sp_core::H256;
 use substrate_prometheus_endpoint::{Gauge, U64};
 
@@ -568,6 +568,22 @@ impl<'publication> Pin<'publication> {
         let (region, opening) = self.region()?;
         let bytes = self.region_bytes(&region)?;
         self.into_region(&region, opening, bytes)
+    }
+
+    /// [`Self::into_sized`] for a reader of `budget`: its workspace is charged before it is
+    /// allocated and for as long as the caller keeps the charge, and a reader that has left opens
+    /// nothing.
+    pub(crate) fn charged(
+        self,
+        budget: Option<&Arc<Budget>>,
+    ) -> Result<(crate::file::raw::Pages<'publication>, Charge), StoreError> {
+        if budget.is_some_and(|budget| !budget.active()) {
+            return Err(StoreError::QueryClosed);
+        }
+        let (region, opening) = self.region()?;
+        let bytes = self.region_bytes(&region)?;
+        let held = crate::import::charge(budget, bytes)?;
+        Ok((self.into_region(&region, opening, bytes)?, held))
     }
 
     /// A native reader taking this pin's hold, for a reader outliving the pin; nothing is cloned.

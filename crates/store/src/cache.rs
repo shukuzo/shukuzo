@@ -1343,18 +1343,6 @@ pub(crate) mod tests {
         core::hash::BuildHasherDefault<std::hash::DefaultHasher>,
     >;
 
-    impl Frame {
-        /// The decoded bytes and parsed facts the frame holds, without shared-allocation
-        /// overhead.
-        pub(crate) fn len(&self) -> usize {
-            match self {
-                Self::Payload { bytes, runs } => bytes.len() + Self::runs_len(runs.as_ref()),
-                Self::ArrayIndex(arrays) => arrays.memory_usage(),
-                Self::Dictionary(dictionary) => size_of_val(&**dictionary) + dictionary.sizeof(),
-            }
-        }
-    }
-
     impl Cache {
         pub(crate) fn clear(&self) {
             for shard in &self.pool.nodes {
