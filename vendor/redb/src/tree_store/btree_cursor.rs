@@ -1825,7 +1825,7 @@ impl<'a, K: Key + 'static, V: Value + 'static> BtreeCursorMut<'a, K, V> {
             let entry = cursor
                 .next()?
                 .expect("the captured next key is in the tree");
-            return Ok(Some(entry_guards(entry)));
+            return Ok(Some(entry.to_guards()));
         }
         self.with_cursor(|cursor| Ok(cursor.peek_next()?.map(|entry| entry.to_guards())))
     }
