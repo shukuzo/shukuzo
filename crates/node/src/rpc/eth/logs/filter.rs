@@ -162,21 +162,21 @@ fn compute_bloom(address: Option<&List<H160>>, topics: Option<&Topics>) -> Bloom
     Bloom { addresses, topics: topic_bits }
 }
 
-/// Bits that Ethereum's M3:2048 bloom sets for one input: the low 11 bits of each of the first
-/// three big-endian byte pairs of its Keccak-256 hash.
+/// Bits that Ethereum's M3:2048 bloom sets for one input: each of the first three big-endian byte
+/// pairs of its Keccak-256 hash names one by its low 11 bits.
 const INPUT_BITS: usize = 3;
 
 fn bits(input: &[u8]) -> [u16; INPUT_BITS] {
     let [first, second, third, fourth, fifth, sixth, ..] = sp_core::keccak_256(input);
-    [[first, second], [third, fourth], [fifth, sixth]].map(|pair| u16::from_be_bytes(pair) & 2047)
+    [[first, second], [third, fourth], [fifth, sixth]].map(u16::from_be_bytes)
 }
 
 /// Whether `bloom` has every one of `bits` set, each counted from the last byte of the
-/// big-endian bloom; `wrapping_shr` takes the bit within its byte modulo eight.
+/// big-endian bloom by its low 11 bits; `wrapping_shr` takes the bit within its byte modulo eight.
 fn all_set(bloom: &[u8; crate::rpc::eth::BLOOM_BYTES], bits: [u16; INPUT_BITS]) -> bool {
     bits.iter().all(|&bit| {
         bloom
-            .get(crate::rpc::eth::BLOOM_BYTES - 1 - usize::from(bit / 8))
+            .get(crate::rpc::eth::BLOOM_BYTES - 1 - usize::from(bit & 2047) / 8)
             .is_some_and(|byte| byte.wrapping_shr(u32::from(bit)) & 1 == 1)
     })
 }
@@ -403,5 +403,22 @@ mod tests {
             format!(r#"{{"topics":[[{valid_row}],[{valid_row}],[{valid_row}],[{valid_row}]]}}"#);
         let filter = serde_json::from_str::<RawFilter>(&valid).unwrap().into_filter().unwrap();
         assert!(filter.bloom().admits(&[0xFF; crate::rpc::eth::BLOOM_BYTES]));
+    }
+
+    #[test]
+    fn a_bloom_bit_is_named_by_its_low_eleven_bits() {
+        let named = |bits: [u16; INPUT_BITS]| {
+            let encoded = (Some(vec![bits]), Vec::<Vec<[u16; INPUT_BITS]>>::new()).encode();
+            Bloom::decode(&mut encoded.as_slice()).unwrap()
+        };
+        let mut bloom = [0; crate::rpc::eth::BLOOM_BYTES];
+        bloom[0] = 0x80;
+        bloom[255] = 1;
+        for admitted in [[2047, 0, 0], [u16::MAX, 2048, 0]] {
+            assert!(named(admitted).admits(&bloom));
+        }
+        for refused in [[1, 0, 0], [2049, 0, 0]] {
+            assert!(!named(refused).admits(&bloom));
+        }
     }
 }
