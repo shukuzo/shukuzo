@@ -1598,6 +1598,29 @@ async fn an_author_does_not_wait_behind_queued_submissions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reorg_restores_a_transaction_although_an_author_asks_during_its_check() {
+    let node = Node::new();
+    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
+    let retracted = node.block(base, vec![development::extrinsic(37)]);
+    let side = node.runtime_table_at(base, &[(37, sdk::validity(9, &[], &[10]))]);
+    let (own, mut worker) = node.pool_with_spawn(node.spawn()).unwrap();
+    let route = sp_blockchain::tree_route(&*worker.chain.client, retracted, side).unwrap();
+    let event = ChainEvent::NewBestBlock { hash: side, tree_route: Some(Arc::new(route)) };
+    let (done, maintained) = tokio::sync::oneshot::channel();
+    worker.begin_maintenance(crate::pool::worker::Maintenance { event, done }).unwrap();
+    assert!(worker.pruning.is_some());
+    let (reply, light) = tokio::sync::oneshot::channel();
+    worker.light(&side, reply).unwrap();
+    assert_eq!(within(light).await.unwrap().transactions().len(), 0);
+    let worker_task = tokio::spawn(worker.run());
+    within(maintained).await.unwrap();
+    assert_eq!(ready(&own), [hash(37)]);
+    drop(own);
+    within(worker_task).await.unwrap().unwrap();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finality_mempool_recheck_is_not_starved_by_continuous_commands() {
     let mut node = Node::new();
     let future = sdk::validity(10, &[1], &[10]);

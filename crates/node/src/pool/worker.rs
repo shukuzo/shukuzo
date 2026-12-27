@@ -1728,10 +1728,12 @@ impl Worker {
 
     /// Publishes the pool after a change and announces the transactions that became ready. A
     /// pool without transactions, bans and waiting requests gives up its forks: it pins no block
-    /// and follows no chain until the next submission starts it at the leaves of that time.
+    /// and follows no chain until the next submission starts it at the leaves of that time. It
+    /// keeps them while a reorg is checked, whose transactions return to them.
     fn rest(&mut self, announced: &[H256], former: Option<FormerReady>) {
         let Some(forks) = &self.forks else { return };
-        if forks.idle() && self.waiting.iter().all(|(_, reply)| reply.is_closed()) {
+        let unasked = self.waiting.iter().all(|(_, reply)| reply.is_closed());
+        if forks.idle() && unasked && self.pruning.is_none() {
             self.forks = None;
             self.waiting.clear();
             self.background = Background::EMPTY;
