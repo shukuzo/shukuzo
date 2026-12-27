@@ -199,14 +199,32 @@ struct Zygote {
 }
 
 async fn take(pool: &Pool<u8>, expected: u8) -> (Call, Pid, Zygote) {
+    let (call, key, worker, parent) = take_any(pool).await;
+    assert_eq!(key, expected);
+    (call, worker, parent)
+}
+
+/// Publishes `key` and returns once a call reaches its generation.
+async fn renew(pool: &Pool<u8>, key: u8) {
+    pool.finalized(key);
+    // Bound: the older generation answers only until the one of `key` has loaded.
+    loop {
+        let (call, reached, _, _) = take_any(pool).await;
+        finish(call).await;
+        if reached == key {
+            return;
+        }
+    }
+}
+
+async fn take_any(pool: &Pool<u8>) -> (Call, u8, Pid, Zygote) {
     let call = pool.acquire().await.unwrap();
     let request = Arc::clone(&call.request);
-    let (worker, parent) = tokio::task::spawn_blocking(move || {
+    let ([key], worker, parent) = tokio::task::spawn_blocking(move || {
         let mut socket = request.socket();
         socket.write_all(b"o").unwrap();
         let mut key = [0];
         socket.read_exact(&mut key).unwrap();
-        assert_eq!(key, [expected]);
         let mut worker = [0; 4];
         socket.read_exact(&mut worker).unwrap();
         let mut parent = [0; 4];
@@ -217,11 +235,11 @@ async fn take(pool: &Pool<u8>, expected: u8) -> (Call, Pid, Zygote) {
             pid: Pid::from_raw(i32::from_le_bytes(parent)).unwrap(),
             image: usize::try_from(u64::from_le_bytes(image)).unwrap(),
         };
-        (Pid::from_raw(i32::from_le_bytes(worker)).unwrap(), zygote)
+        (key, Pid::from_raw(i32::from_le_bytes(worker)).unwrap(), zygote)
     })
     .await
     .unwrap();
-    (call, worker, parent)
+    (call, key, worker, parent)
 }
 
 async fn finish(call: Call) {
@@ -259,7 +277,7 @@ async fn calls(pool: Pool<u8>, mode: &str) {
     let (same, _, parent) = take(&pool, 1).await;
     assert_eq!(first, parent);
     finish(same).await;
-    pool.finalized(2);
+    renew(&pool, 2).await;
     let (next, next_pid, second) = take(&pool, 2).await;
     assert_ne!(first, second);
     finish(busy).await;
@@ -430,11 +448,10 @@ fn check_zygote_reload_failure_retries() {
         let driver = async {
             let (first, _, parent1) = take(&pool, 1).await;
             finish(first).await;
-            pool.finalized(2);
-            let (second, _, parent2) =
-                tokio::time::timeout(core::time::Duration::from_secs(15), take(&pool, 2))
-                    .await
-                    .expect("zygote reload must retry past transient errors");
+            tokio::time::timeout(core::time::Duration::from_secs(15), renew(&pool, 2))
+                .await
+                .expect("zygote reload must retry past transient errors");
+            let (second, _, parent2) = take(&pool, 2).await;
             assert_ne!(parent1, parent2);
             finish(second).await;
             drop(pool);
@@ -451,6 +468,51 @@ fn check_zygote_reload_failure_retries() {
         report.contains("query zygote reload failed") && report.contains("retrying in"),
         "expected reload retry log: {report}"
     );
+}
+
+fn check_calls_across_changes() {
+    let (pool, supervisor) = pool::channel(&BUDGET, 1_u8).unwrap();
+    let (loads, mut loading) = tokio::sync::mpsc::unbounded_channel();
+    // A generation loads until the test sends its key.
+    let load = |key: &u8| {
+        let (writer, reader) = UnixStream::pair()?;
+        loads.send((*key, writer)).unwrap();
+        Ok(reader)
+    };
+    let mut output = Vec::new();
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let test = async {
+            let (key, mut start) = loading.recv().await.unwrap();
+            start.write_all(&[key]).unwrap();
+            let mut calls = vec![take(&pool, 1).await];
+            for next in 2..5 {
+                pool.finalized(next);
+                let (key, mut start) = loading.recv().await.unwrap();
+                assert_eq!(key, next);
+                calls.push(take(&pool, next - 1).await);
+                finish(take(&pool, next - 1).await.0).await;
+                start.write_all(&[key]).unwrap();
+                renew(&pool, next).await;
+            }
+            // Each generation lives until its last call ends.
+            while let Some((call, _, zygote)) = calls.pop() {
+                let ending = calls.last().is_none_or(|(_, _, older)| *older != zygote);
+                finish(call).await;
+                if ending {
+                    workers::wait_reaped(&[zygote.pid]).await;
+                }
+                for (_, _, older) in &calls {
+                    process::test_kill_process(older.pid).unwrap();
+                }
+            }
+            drop(pool);
+        };
+        let both = async { tokio::join!(run_supervisor(supervisor, load, &mut output), test) };
+        let (outcome, ()) = tokio::time::timeout(core::time::Duration::from_secs(15), both)
+            .await
+            .expect("a call must not wait for one of an older generation");
+        assert_eq!(outcome.unwrap().len(), 4);
+    });
 }
 
 fn check_workers_dead_at_start() {
@@ -525,6 +587,7 @@ fn main() {
         check_zygote_killed_on_startup_cancel();
         check_per_core_saturation();
         check_zygote_reload_failure_retries();
+        check_calls_across_changes();
         check_workers_dead_at_start();
         workers::node_death();
         workers::pre_fork_burst();
@@ -535,6 +598,7 @@ fn main() {
         workers::check_small_6g();
         workers::check_ask_before_new();
         workers::check_ask_after_refused();
+        workers::check_asks_across_generations();
         workers::check_dead_asker();
     }
     let (pool, supervisor) = pool::channel(&BUDGET, 1).unwrap();

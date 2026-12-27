@@ -798,6 +798,41 @@ pub(crate) fn check_ask_after_refused() {
     });
 }
 
+/// The calls of all generations share the memory: one gets the bytes of the newer spares, and one
+/// waits for the bytes of an older call.
+pub(crate) fn check_asks_across_generations() {
+    let limits = Limits { pre_fork: 5, ..crate::BUDGET };
+    let (pool, supervisor) = pool::channel(&limits, 1_u8).unwrap();
+    let mut output = Vec::new();
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let test = async {
+            let (older, _, _) = crate::take(&pool, 1).await;
+            crate::renew(&pool, crate::LARGE_KEY).await;
+            let (newer, _, parent) = crate::take(&pool, crate::LARGE_KEY).await;
+            // Bound: beside the two that run, the pool forks three spare workers.
+            while testing::children(parent.pid).len() < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let hold = pool.serving().reserve_initial().await.unwrap();
+            leave(&pool, &hold, 100 << 20);
+            older.request.socket().write_all(b"c").unwrap();
+            assert_eq!(reply(&older).await, Some(b'c'));
+            newer.request.socket().write_all(b"c").unwrap();
+            let end = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                crate::finish(older).await;
+            };
+            let (answer, ()) = tokio::join!(reply(&newer), end);
+            assert_eq!(answer, Some(b'c'));
+            crate::finish(newer).await;
+            drop((hold, pool));
+        };
+        let (outcome, ()) =
+            tokio::join!(crate::run_supervisor(supervisor, crate::declaration, &mut output), test);
+        let _ = outcome.unwrap();
+    });
+}
+
 /// A worker that is dead when its ask is answered ends its call with its own status.
 pub(crate) fn check_dead_asker() {
     let limits = Limits { pre_fork: 1, ..crate::BUDGET };
@@ -982,7 +1017,7 @@ pub(crate) fn check_clean_reuse() {
             wait_reaped(&[unheard]).await;
 
             let (old_pid, old_parent, _) = run_reuse(&pool, 1, ReuseOp::Trivial).await;
-            pool.finalized(2);
+            crate::renew(&pool, 2).await;
             let (new_pid, new_parent, _) = run_reuse(&pool, 2, ReuseOp::Trivial).await;
             assert_ne!(new_parent, old_parent);
             assert_ne!(new_pid, old_pid);
@@ -1121,8 +1156,7 @@ async fn check_large_catalogue_under_held_pool(pool: &Pool<u8>) {
     let (holder, _, holder_parent) = crate::take(pool, 3).await;
     holder.request.socket().write_all(b"H").unwrap();
     assert_eq!(reply(&holder).await, Some(b'H'));
-    pool.finalized(crate::LARGE_KEY);
-    let next = crate::take(pool, crate::LARGE_KEY);
+    let next = crate::renew(pool, crate::LARGE_KEY);
     tokio::pin!(next);
     // While the holder occupies the pool, the new zygote must spawn and wait in handshake/wait_up.
     let self_pid = process::getpid();
@@ -1144,7 +1178,8 @@ async fn check_large_catalogue_under_held_pool(pool: &Pool<u8>) {
     holder.request.socket().write_all(b"x").unwrap();
     assert!(holder.status.await.unwrap().status.success());
     drop(holder.request);
-    let (call, pid, parent) = next.await;
+    next.await;
+    let (call, pid, parent) = crate::take(pool, crate::LARGE_KEY).await;
     assert!(parent.image >= crate::LARGE_CATALOGUE, "image {} without catalogue", parent.image);
     let image = testing::counted_bytes(parent.pid);
     for sibling in testing::children(parent.pid) {
@@ -1198,12 +1233,12 @@ async fn replace(pool: &Pool<u8>, first: Zygote) {
         calls.push((call, pid));
     }
     assert!(testing::children(first.pid).len() <= pool::PER_CORE);
-    pool.finalized(3);
     let mut next_parent = first;
     for turn in 0..4 {
         let (old, old_pid) = calls.remove(0);
         crate::finish(old).await;
         wait_reaped(&[old_pid]).await;
+        crate::renew(pool, 3).await;
         let (next, pid, current) = full(pool, 3).await;
         next_parent = current;
         calls.push((next, pid));
@@ -1272,7 +1307,7 @@ pub(crate) async fn exits(pool: &Pool<u8>, parent: Zygote) {
     assert_idle_pool(pool, replacement, &crate::BUDGET).await;
     // Kill a retiring zygote and verify the current generation continues unaffected.
     let (old, _, _) = crate::take(pool, 2).await;
-    pool.finalized(4);
+    crate::renew(pool, 4).await;
     let (live, _, current) = crate::take(pool, 4).await;
     let old_workers = testing::children(replacement.pid);
     process::kill_process(replacement.pid, Signal::KILL).unwrap();
@@ -1285,7 +1320,7 @@ pub(crate) async fn exits(pool: &Pool<u8>, parent: Zygote) {
     wait_reaped(&[replacement.pid]).await;
     wait_orphans(&old_workers).await;
     assert_idle_pool(pool, current, &crate::BUDGET).await;
-    pool.finalized(2);
+    crate::renew(pool, 2).await;
     let (ready, _, gen2) = crate::take(pool, 2).await;
     crate::finish(ready).await;
     wait_reaped(&[current.pid]).await;

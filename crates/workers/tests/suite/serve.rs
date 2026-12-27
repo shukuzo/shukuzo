@@ -1032,7 +1032,7 @@ fn preemption_forwards_to_retiring_zygote_when_current_is_idle() {
             assert_eq!(workers::reply(&old_call).await, Some(b'c'));
 
             // Advance finalized key so old_parent becomes retiring while the new zygote is idle.
-            pool.finalized(2);
+            crate::renew(&pool, 2).await;
             let (probe, _, new_parent) = crate::take(&pool, 2).await;
             assert_ne!(new_parent, old_parent);
             crate::finish(probe).await;
