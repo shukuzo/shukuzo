@@ -833,6 +833,48 @@ pub(crate) fn check_asks_across_generations() {
     });
 }
 
+/// The next generation loads again when the serving process or a statement lacks its memory.
+pub(crate) fn check_load_gives_way() {
+    let limits = Limits { pre_fork: 1, ..crate::BUDGET };
+    let (pool, supervisor) = pool::channel(&limits, 1_u8).unwrap();
+    let (loads, mut loading) = tokio::sync::mpsc::unbounded_channel();
+    let load = |key: &u8| {
+        let (mut writer, reader) = UnixStream::pair()?;
+        if *key == 1 {
+            writer.write_all(&[1])?;
+        } else {
+            loads.send(writer).unwrap();
+        }
+        Ok(reader)
+    };
+    let mut output = Vec::new();
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let test = async {
+            let (call, _, _) = crate::take(&pool, 1).await;
+            let hold = pool.serving().reserve_initial().await.unwrap();
+            pool.finalized(2);
+            let first = loading.recv().await.unwrap();
+            leave(&pool, &hold, 10 << 20);
+            let more = hold.granted_bytes() + (40 << 20);
+            assert_eq!(hold.up(more, more).await, more);
+            assert_eq!(hold.down(64 << 20).unwrap(), 64 << 20);
+            let second = loading.recv().await.unwrap();
+            leave(&pool, &hold, 225 << 20);
+            call.request.socket().write_all(b"c").unwrap();
+            assert_eq!(reply(&call).await, Some(b'c'));
+            crate::finish(call).await;
+            let mut third = loading.recv().await.unwrap();
+            third.write_all(&[2]).unwrap();
+            crate::renew(&pool, 2).await;
+            drop((first, second, hold, pool));
+        };
+        let both =
+            async { tokio::join!(crate::run_supervisor(supervisor, load, &mut output), test) };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(15), both).await.unwrap();
+        assert_eq!(outcome.unwrap().len(), 2);
+    });
+}
+
 /// A worker that is dead when its ask is answered ends its call with its own status.
 pub(crate) fn check_dead_asker() {
     let limits = Limits { pre_fork: 1, ..crate::BUDGET };

@@ -599,6 +599,7 @@ fn main() {
         workers::check_ask_before_new();
         workers::check_ask_after_refused();
         workers::check_asks_across_generations();
+        workers::check_load_gives_way();
         workers::check_dead_asker();
     }
     let (pool, supervisor) = pool::channel(&BUDGET, 1).unwrap();
