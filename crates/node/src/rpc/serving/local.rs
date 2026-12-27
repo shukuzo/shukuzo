@@ -224,7 +224,7 @@ pub fn start(
     let _ = rpc_module.extensions_mut().insert(DenyUnsafe::No);
     let scraped = serving_registry.cloned();
     let prometheus = prom_listener.map(|listener| {
-        runtime.spawn(scrape(listener, scraped, client_boundary, Arc::clone(&serving)))
+        runtime.spawn(scrape(listener, scraped, client_boundary, memory, Arc::clone(&serving)))
     });
     let listen_addrs = server.listen_addrs().iter().map(socket_multiaddr).collect();
     let inner = ServingRpcInner {
@@ -245,6 +245,7 @@ async fn scrape(
     listener: std::net::TcpListener,
     registry: Option<Registry>,
     boundary: crate::boundary::BoundaryClient,
+    root: Arc<Budget>,
     serving: Arc<tokio::sync::Semaphore>,
 ) {
     let registry = match registry {
@@ -255,6 +256,7 @@ async fn scrape(
         listener,
         registry,
         boundary,
+        root,
         crate::sockets::FIRST_REQUEST,
         serving,
     )

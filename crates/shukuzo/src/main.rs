@@ -615,6 +615,7 @@ impl PreparedServing {
         if let Some(listener) = self.child.prometheus.take() {
             let registry = self.child.registry.clone();
             let boundary = self.child.boundary.clone();
+            let budget = Arc::clone(&self.child.memory);
             let serving = Arc::clone(&self.child.serving);
             let _ = servers.spawn_on(
                 async move {
@@ -622,6 +623,7 @@ impl PreparedServing {
                         listener,
                         registry,
                         boundary,
+                        budget,
                         shukuzo_node::sockets::FIRST_REQUEST,
                         serving,
                     )

@@ -49,7 +49,8 @@ fn counted(slots: usize, pause: Option<Pause>) -> (Scrape, Arc<AtomicUsize>, Arc
     let calls = Arc::new(AtomicUsize::new(0));
     registry.register(Box::new(Counted { metric, calls: Arc::clone(&calls), pause })).unwrap();
     let serving = Arc::new(Semaphore::new(slots));
-    (Scrape::new(registry, tests::prometheus::boundary(&[]), Arc::clone(&serving)), calls, serving)
+    let (boundary, root) = (tests::prometheus::boundary(&[]), tests::input().unwrap());
+    (Scrape::new(registry, boundary, root, Arc::clone(&serving)), calls, serving)
 }
 
 #[tokio::test]
@@ -100,13 +101,39 @@ async fn collection_panics_return_capacity() {
         .register(Box::new(Panics(IntCounter::new("collections", "Collections").unwrap())))
         .unwrap();
     let serving = Arc::new(Semaphore::new(1));
-    let scrape = Scrape::new(registry, tests::prometheus::boundary(&[]), Arc::clone(&serving));
+    let (boundary, root) = (tests::prometheus::boundary(&[]), tests::input().unwrap());
+    let scrape = Scrape::new(registry, boundary, root, Arc::clone(&serving));
     let collecting = Arc::clone(&scrape.collecting);
     let work = tokio::spawn(async move { scrape.bytes(Route::Metrics).await });
     let error = tokio::time::timeout(Duration::from_secs(3), work).await.unwrap().unwrap_err();
     assert!(error.is_panic());
     assert_eq!(serving.available_permits(), 1);
     assert_eq!(collecting.available_permits(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_share_the_snapshot_that_is_collected_while_they_ask() {
+    let started = Arc::new(Notify::new());
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (scrape, calls, _serving) = counted(1, Some((Arc::clone(&started), Mutex::new(held))));
+    let free = scrape.root.remaining();
+    let asked = futures::future::join(scrape.bytes(Route::Metrics), scrape.bytes(Route::Metrics));
+    let released = async {
+        started.notified().await;
+        release.send(()).unwrap();
+    };
+    let work = futures::future::join(asked, released);
+    let ((first, second), ()) = tokio::time::timeout(Duration::from_secs(3), work).await.unwrap();
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_eq!(first.as_ptr(), second.as_ptr());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(scrape.root.remaining() <= free - first.len());
+    drop((first, second));
+    assert_eq!(scrape.root.remaining(), free);
+    release.send(()).unwrap();
+    let later = scrape.bytes(Route::Metrics);
+    let _later = tokio::time::timeout(Duration::from_secs(3), later).await.unwrap().unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]
