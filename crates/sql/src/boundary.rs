@@ -1514,17 +1514,18 @@ impl Node {
         history.require(&input.entries, blocks.hull(), None)?;
         let prefixes = match sought {
             Sought::Keys(keys) => {
-                let mut written = BlockSet::default();
+                let mut written = Vec::new();
+                let mut gathered = charge.split(0);
                 for (position, key) in keys.iter().enumerate() {
                     import::check_batch(charge, position)?;
-                    // reason: the set holds what the keys' ranges have in common once.
                     let mut scratch = charge.split(0);
                     let hull = blocks.hull();
                     let ranges =
                         view.key_write_ranges(&self.head, entry, key, &hull, &mut scratch)?;
-                    written = written.union(&ranges.into_iter().collect());
+                    BlockSet::gather(&mut written, &ranges, &mut gathered)?;
                 }
-                blocks = blocks.intersect(&written);
+                blocks = blocks.intersect(&BlockSet::joined(written));
+                drop(gathered);
                 held.grow(blocks.encoded_size())?;
                 keys
             }

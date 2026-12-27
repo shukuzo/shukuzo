@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 
 use either::Either;
 use parity_scale_codec::{Decode, Encode, Input};
+use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_store::import::Direction;
 
 /// Block numbers as sorted ranges, the first of each to its last, that neither touch nor overlap.
@@ -32,6 +33,29 @@ impl Decode for BlockSet {
 }
 
 impl BlockSet {
+    /// Adds `more`, none of them empty, to the `ranges` of a set to come. They are joined before
+    /// their memory grows, so it stays within twice what the set and `more` need.
+    pub(crate) fn gather(
+        ranges: &mut Vec<(u32, u32)>,
+        more: &[RangeInclusive<u32>],
+        charge: &mut Charge,
+    ) -> Result<(), MemoryError> {
+        if ranges.capacity() - ranges.len() < more.len() {
+            ranges.sort_unstable();
+            ranges.dedup_by(join);
+            charge.reserve(ranges, ranges.len() + 2 * more.len())?;
+        }
+        ranges.extend(more.iter().map(|range| (*range.start(), *range.end())));
+        Ok(())
+    }
+
+    /// The blocks of `ranges`, none of them empty, in the memory that holds them.
+    pub(crate) fn joined(mut ranges: Vec<(u32, u32)>) -> Self {
+        ranges.sort_unstable();
+        ranges.dedup_by(join);
+        Self(VecDeque::from(ranges))
+    }
+
     pub(crate) fn ranges(&self) -> impl DoubleEndedIterator<Item = RangeInclusive<u32>> + Clone {
         self.0.iter().map(|&(first, last)| first..=last)
     }
@@ -170,13 +194,6 @@ impl BlockSet {
             }
         }
         Self(taken)
-    }
-
-    /// The blocks of `ranges`, none of them empty, in the memory that holds them.
-    fn joined(mut ranges: Vec<(u32, u32)>) -> Self {
-        ranges.sort_unstable();
-        ranges.dedup_by(join);
-        Self(VecDeque::from(ranges))
     }
 
     fn overlaps(&self, low: u32, high: u32) -> impl Iterator<Item = RangeInclusive<u32>> {
