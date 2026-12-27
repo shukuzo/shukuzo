@@ -3216,3 +3216,32 @@ async fn failed_block_response_does_not_readd_budgeted_peer() {
         SyncingAction::StartRequest { peer_id: _, key: _, request: _, remove_obsolete: _ }
     )));
 }
+
+/// The import of a received target reads the runtime of its state and the authority change the
+/// state holds, if any.
+#[test]
+fn a_received_target_gives_its_runtime_and_its_scheduled_change() {
+    let (_directory, store, _) = crate::execution::state::tests::starting();
+    let row = |key: &[u8], value| (key.to_vec(), vec![value]);
+    let code = row(b":code", 1);
+    let change = [b"Grandpa".as_slice(), b"PendingChange"].map(sp_core::twox_128).concat();
+    let change = row(&change, 2);
+    let other = row(b"other", 3);
+    for (state, entries) in [
+        (vec![&code, &other], Some(vec![&code])),
+        (vec![&code, &change, &other], Some(vec![&code, &change])),
+        (vec![&change, &other], None),
+    ] {
+        let mut source = sp_state_machine::new_in_mem::<BlakeTwo256>();
+        let rows = state.iter().map(|(key, value)| (key.clone(), Some(value.clone())));
+        source.insert([(None, rows.collect())], StateVersion::V1);
+        let (storage, root) = (source.backend_storage(), *source.root());
+        let parent = store.chain().genesis().hash();
+        let target = shukuzo_core::block::Header { state_root: root, ..header(1, parent) };
+        let pool = shukuzo_store::execution::Pool::try_new(&store, target, 1 << 20).unwrap();
+        pool.insert(&shukuzo_store::execution::Response::whole(storage, &root).unwrap()).unwrap();
+        let target = shukuzo_store::prepare::Target::Received(Arc::new(pool.complete().unwrap()));
+        let imported = crate::warp::imported(&store, &target, 1).ok();
+        assert_eq!(imported, entries.map(|rows| rows.into_iter().cloned().collect()));
+    }
+}

@@ -93,9 +93,9 @@ pub enum WarpError {
         /// The warp target.
         target: u32,
     },
-    /// The received state refused to read the target's `:code`; its message is attached, the
+    /// The received state refused to read an entry of the target's; its message is attached, the
     /// only form the state's backend gives it in.
-    ReadCode(String),
+    ReadState(String),
     /// The hash files do not record block `number` as the block above it names it.
     Records {
         /// The block's number.
@@ -134,7 +134,7 @@ impl core::fmt::Display for WarpError {
                 "the store's head #{head} is at or above #{target}, the finalized block peers \
                  proved; start again once they follow the chain past it"
             ),
-            Self::ReadCode(message) => write!(f, "state read failed: {message}"),
+            Self::ReadState(message) => write!(f, "state read failed: {message}"),
             Self::Records { number } => {
                 write!(f, "the hash files do not record block #{number} as its child names it")
             }
@@ -159,7 +159,7 @@ impl core::error::Error for WarpError {
             Self::Foreign { path: _ }
             | Self::MissingCode { number: _ }
             | Self::Passed { head: _, target: _ }
-            | Self::ReadCode(_)
+            | Self::ReadState(_)
             | Self::Records { number: _ }
             | Self::Refused(_)
             | Self::Stopped
@@ -617,6 +617,8 @@ pub async fn warp(
             let fetching = Warping::Proving(WarpSyncPhase::DownloadingTargetBlock);
             let _ = status.send_replace(Some(fetching));
             let block = cursor::fetch_block(&mut peers, number, &hash).await?;
+            // reason: nothing reads its events from here on.
+            drop(peers);
             let completed =
                 receive(&store, target, &network, futures::stream::pending(), &status).await?;
             (None, Target::Received(Arc::new(completed)), block)
@@ -628,11 +630,9 @@ pub async fn warp(
     let header = block.header.clone();
     let state = Arc::clone(&store);
     let imported = crate::blocking::run(move || {
-        let Some(code) = code(&state, &received)? else {
-            return Err(WarpError::MissingCode { number });
-        };
+        let entries = imported(&state, &received, number)?;
         drop(received);
-        let block = target_block(&hash, block, code);
+        let block = target_block(&hash, block, entries);
         let mut importing = engines.clone();
         Ok::<_, WarpError>(runtime.block_on(sc_consensus::import_single_block(
             &mut importing,
@@ -654,9 +654,12 @@ pub async fn warp(
     Ok(())
 }
 
-/// Builds the incoming warp target block carrying only its runtime `:code` entry, as SDK state
-/// sync imports its target (`strategy/state.rs:222-233`).
-fn target_block(hash: &H256, target: Fetched, code: Vec<u8>) -> IncomingBlock<Block> {
+/// Keys and values of a state.
+type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Builds the incoming warp target block with the `entries` of its state that its import reads, as
+/// SDK state sync imports its target (`strategy/state.rs:222-233`).
+fn target_block(hash: &H256, target: Fetched, entries: Entries) -> IncomingBlock<Block> {
     let Fetched { header, body, justification } = target;
     IncomingBlock {
         hash: *hash,
@@ -674,22 +677,32 @@ fn target_block(hash: &H256, target: Fetched, code: Vec<u8>) -> IncomingBlock<Bl
             state: sp_state_machine::KeyValueStates(vec![sp_state_machine::KeyValueStorageLevel {
                 state_root: Vec::new(),
                 parent_storage_keys: Vec::new(),
-                key_values: vec![(Vec::from(sp_storage::well_known_keys::CODE), code)],
+                key_values: entries,
             }]),
         }),
     }
 }
 
-/// The `:code` of the warp target's state: the received state's, or the materialized target's
-/// over the committed head.
-fn code(store: &Store, target: &Target) -> Result<Option<Vec<u8>>, WarpError> {
+/// The entries that the import of the warp target reads, from the received state or the
+/// materialized target's over the committed head: the runtime's code and a scheduled authority
+/// change, with which GRANDPA starts from no state (`import.rs:698-715`).
+fn imported(store: &Store, target: &Target, number: u32) -> Result<Entries, WarpError> {
+    let code = Vec::from(sp_storage::well_known_keys::CODE);
+    let runtime = stored(store, target, &code)?.ok_or(WarpError::MissingCode { number })?;
+    let change =
+        [sp_core::hashing::twox_128(b"Grandpa"), sp_core::hashing::twox_128(b"PendingChange")]
+            .concat();
+    let scheduled = stored(store, target, &change)?.map(|value| (change, value));
+    Ok(core::iter::once((code, runtime)).chain(scheduled).collect())
+}
+
+fn stored(store: &Store, target: &Target, key: &[u8]) -> Result<Option<Vec<u8>>, WarpError> {
     match target {
         Target::Received(completed) => {
-            sp_state_machine::Backend::storage(&**completed, sp_storage::well_known_keys::CODE)
-                .map_err(WarpError::ReadCode)
+            sp_state_machine::Backend::storage(&**completed, key).map_err(WarpError::ReadState)
         }
         Target::Committed { block, body: _ } => {
-            Ok(block.code(&store.state().map_err(Box::new)?).map_err(Box::new)?)
+            Ok(block.storage(&store.state().map_err(Box::new)?, key).map_err(Box::new)?)
         }
     }
 }

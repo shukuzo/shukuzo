@@ -288,12 +288,12 @@ impl Materialized {
         Err(StoreError::RecordMismatch)
     }
 
-    /// The block's `:code`: its own write, else the one its `parent`, the state it was
+    /// The block's value at `key`: its own write, else the one its `parent`, the state it was
     /// materialized over, holds.
-    pub fn code(&self, parent: &BlockTrie) -> Result<Option<Vec<u8>>, StoreError> {
-        match crate::generation::written(&self.changes, None, sp_storage::well_known_keys::CODE) {
+    pub fn storage(&self, parent: &BlockTrie, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        match crate::generation::written(&self.changes, None, key) {
             Some(at) => Ok(self.changes.storage_row(at).1.map(Vec::from)),
-            None => sp_state_machine::Backend::storage(parent, sp_storage::well_known_keys::CODE),
+            None => sp_state_machine::Backend::storage(parent, key),
         }
     }
 
