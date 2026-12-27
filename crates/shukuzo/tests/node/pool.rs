@@ -376,21 +376,33 @@ async fn finalized_submissions_release_their_transaction_owners() {
         transactions.iter().map(Weak::strong_count).sum()
     };
     assert!(node.pool.status().is_empty());
+    let rpc = node.rpc.handlers().handle();
     for value in 1..=16 {
         let extrinsic = development::extrinsic(value);
         let hash = BlakeTwo256::hash_of(&extrinsic);
         let bytes = format!("0x{}", hex::encode(extrinsic.encode()));
-        assert_eq!(
-            node.direct("author_submitExtrinsic", json!([bytes])).await,
-            json!({"jsonrpc": "2.0", "id": 1, "result": hash}),
-        );
+        let mut watch = node
+            .wait(
+                "the transaction submission subscription is accepted",
+                rpc.subscribe("author_submitAndWatchExtrinsic", jsonrpsee::rpc_params![bytes], 16),
+            )
+            .await
+            .unwrap();
+        let ready = event(&node, &mut watch).await;
+        assert_eq!(ready, serde_json::to_value(TransactionStatus::<H256, H256>::Ready).unwrap());
         let transaction = node.pool.ready_transaction(&hash).unwrap();
         transactions.push(Arc::downgrade(transaction.data()));
         drop(transaction);
         assert_ne!(owners(&transactions), 0);
         let block = node.include(extrinsic).await;
         node.client.finalize_block(block, None, true).unwrap();
-        // The ready log holds the newest promotion until a request confirms it.
+        // An update after `Ready` reaches the subscription once the serving process has taken the
+        // promotion, so the next request confirms it and the ready log holds only the newest.
+        while node
+            .wait("the finalized transaction subscription ends", watch.next::<Value>())
+            .await
+            .is_some()
+        {}
         shukuzo_test_utils::wait::eventually(
             "finalized transaction owners released",
             shukuzo_test_utils::wait::ANSWER,
@@ -406,5 +418,6 @@ async fn finalized_submissions_release_their_transaction_owners() {
         node.direct("author_pendingExtrinsics", json!([])).await,
         json!({"jsonrpc": "2.0", "id": 1, "result": []}),
     );
+    drop(rpc);
     node.shutdown().await;
 }
