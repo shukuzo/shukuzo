@@ -10,12 +10,14 @@
 //! Each forced change appends its median and enactment after the hash trailer so a
 //! resumed forward replay knows which earlier rotations the change discarded.
 
+use core::time::Duration;
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use futures::StreamExt as _;
 use parity_scale_codec::Encode as _;
+use sc_network::PeerId;
 use sc_network_common::sync::message::{BlockAttributes, Direction};
 use shukuzo_core::block::Header;
 use shukuzo_store::sync;
@@ -140,12 +142,12 @@ impl Hashes {
             Records { file: fs::File::create_new(&partial)?, first, forced: Vec::new() };
         records.write(top.number, &[top.hash()])?;
         records.forced.extend(shukuzo_store::finality::forced_interval(top));
-        let lowest = if top.number == first {
-            top.clone()
+        let parent = if top.number == first {
+            top.parent_hash
         } else {
             fetch(peers, top.number - 1, &top.parent_hash, first, &mut records).await?
         };
-        if below.is_some_and(|below| *below != lowest.parent_hash) {
+        if below.is_some_and(|below| *below != parent) {
             return Err(WarpError::Records { number: first - 1 });
         }
         let records_count = u64::from(top.number - first) + 1;
@@ -181,8 +183,37 @@ impl Records {
     }
 }
 
+/// What the descent holds of an answer: the hashes of its linked blocks.
+struct Run {
+    peer: PeerId,
+    elapsed: Duration,
+    /// Its first block's number.
+    top: u32,
+    /// The hashes of its blocks, newest first, then its last block's parent's.
+    hashes: Vec<H256>,
+    /// The intervals of the forced changes in its blocks.
+    forced: Vec<(u32, u32)>,
+}
+
+impl Run {
+    fn new(linked: Linked) -> Self {
+        let (peer, elapsed, blocks) = linked.into_blocks();
+        let (top, _) = blocks.first().expect("a served response holds a block");
+        let parents = blocks.iter().map(|(header, _)| header.parent_hash);
+        Self {
+            peer,
+            elapsed,
+            top: top.number,
+            hashes: core::iter::once(top.hash()).chain(parents).collect(),
+            forced: (blocks.iter())
+                .filter_map(|(header, _)| shukuzo_store::finality::forced_interval(header))
+                .collect(),
+        }
+    }
+}
+
 /// Fetches the headers from `next`, whose hash is `hash`, down to `first`, newest first, recording
-/// each block's hash in `records`, and gives the header of `first`.
+/// each block's hash in `records`, and gives the parent hash of `first`.
 ///
 /// The first header of each response must be the one the block above names; `Linked` holds the
 /// rest to their children. A response that does not link is refused with its peer's reputation
@@ -193,10 +224,10 @@ async fn fetch(
     hash: &H256,
     first: u32,
     records: &mut Records,
-) -> Result<Header, WarpError> {
+) -> Result<H256, WarpError> {
     let mut expected = *hash;
     let connected = core::mem::take(&mut peers.connected);
-    let mut fetch = Fetch::<Linked>::new(
+    let mut fetch = Fetch::<Run>::new(
         Direction::Descending,
         peers.blocks_per_request,
         peers.timeout,
@@ -206,33 +237,28 @@ async fn fetch(
     // reaches `first` ends the descent.
     loop {
         // Bound: each pass removes the held window at `next` and moves `next` below it.
-        while let Some((window_blocks, asked, linked)) = fetch.take_held(next) {
-            let (peer, elapsed, blocks) = linked.into_blocks();
-            let (top, _) = blocks.first().expect("a served response holds a block");
-            if top.number != next || top.hash() != expected {
+        while let Some((window_blocks, asked, run)) = fetch.take_held(next) {
+            let Run { peer, elapsed, top, mut hashes, forced } = run;
+            let parent = hashes.pop().expect("a run ends with its last block's parent");
+            if top != next || hashes.first() != Some(&expected) {
                 fetch.refused(next, window_blocks, asked, &peer);
                 (peers.handlers.report)(peer, rep::VERIFICATION_FAIL);
                 break;
             }
             fetch.accepted(&peer, elapsed);
-            let mut hashes = Vec::with_capacity(blocks.len());
-            for (header, _) in &blocks {
-                records.forced.extend(shukuzo_store::finality::forced_interval(header));
-                hashes.push(expected);
-                expected = header.parent_hash;
-            }
+            records.forced.extend(forced);
             records.write(next, &hashes)?;
-            let (lowest, _) = blocks.into_iter().last().expect("a served response holds a block");
-            if lowest.number == first {
+            let received = u32::try_from(hashes.len()).expect("one response's blocks fit in u32");
+            if next - first < received {
                 peers.connected = fetch.connected;
-                return Ok(lowest);
+                return Ok(parent);
             }
-            let received = next - lowest.number + 1;
+            expected = parent;
+            next -= received;
             if received < window_blocks {
                 let rest = Window::wanted(window_blocks - received);
-                let _ = fetch.windows.insert(lowest.number - 1, rest);
+                let _ = fetch.windows.insert(next, rest);
             }
-            next = lowest.number - 1;
         }
         let _ = peers.status.send_replace(Some(Warping::Headers { to: first, next }));
         fetch
@@ -254,15 +280,15 @@ async fn fetch(
     }
 }
 
-/// Holds the linked headers an answer gave for the window it requested.
-fn answered(fetch: &mut Fetch<Linked>, answer: Answer, peers: &Peers<'_>) {
+/// Holds the run of headers an answer gave for the window it requested.
+fn answered(fetch: &mut Fetch<Run>, answer: Answer, peers: &Peers<'_>) {
     let Target::Window(key) = answer.target else { return };
     let Ok(_) = fetch.accept::<core::convert::Infallible, _>(
         key,
         answer,
         BlockAttributes::HEADER,
         &peers.handlers,
-        |peer, blocks, elapsed| Ok(Linked::try_new(peer, elapsed, blocks)),
+        |peer, blocks, elapsed| Ok(Linked::try_new(peer, elapsed, blocks).map(Run::new)),
     );
 }
 

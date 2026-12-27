@@ -27,8 +27,8 @@ use tokio::sync::watch;
 use crate::backfill::Handlers;
 use crate::fetch::{Answer, Connected, Delivery, Fetch, Reply, Target};
 use crate::history::Peers;
-use crate::history::hashes::Hashes;
-use crate::request::{Linked, Peer, rep};
+use crate::history::hashes::{Hashes, Run};
+use crate::request::{Peer, rep};
 use crate::warp::WarpError;
 
 /// The generated chain's last block.
@@ -278,8 +278,8 @@ async fn header_requests_in_flight_follow_a_peers_answers() {
         let [fast, slow] = known;
         let connected = Connected::from([(fast, Peer::Unasked), (slow, Peer::Unasked)]);
         let mut fetch =
-            Fetch::<Linked>::new(Direction::Descending, 1, Duration::from_secs(20), connected);
-        let step = async |fetch: &mut Fetch<Linked>, next| {
+            Fetch::<Run>::new(Direction::Descending, 1, Duration::from_secs(20), connected);
+        let step = async |fetch: &mut Fetch<Run>, next| {
             let fields = BlockAttributes::HEADER;
             fetch.step(Some(next), 3, |_| 0, peers.downloader, fields).await.unwrap();
             let asked = fetch.windows.iter().rev();
@@ -292,7 +292,7 @@ async fn header_requests_in_flight_follow_a_peers_answers() {
                 })
                 .collect::<Vec<_>>()
         };
-        let answer = |fetch: &mut Fetch<Linked>, number: u32, peer, response: Option<Reply>| {
+        let answer = |fetch: &mut Fetch<Run>, number: u32, peer, response: Option<Reply>| {
             let header = &headers[number as usize];
             let served = || Ok(Ok((encoded(core::slice::from_ref(header)), "/blocks/1".into())));
             let response = response.unwrap_or_else(served);
@@ -300,9 +300,9 @@ async fn header_requests_in_flight_follow_a_peers_answers() {
             let answer = Answer { target: Target::Window(number), peer, response, elapsed };
             crate::history::hashes::answered(fetch, answer, peers);
         };
-        let accept = |fetch: &mut Fetch<Linked>, number, elapsed| {
-            let (_, _, linked) = fetch.take_held(number).unwrap();
-            fetch.accepted(&linked.into_blocks().0, elapsed);
+        let accept = |fetch: &mut Fetch<Run>, number, elapsed| {
+            let (_, _, run) = fetch.take_held(number).unwrap();
+            fetch.accepted(&run.peer, elapsed);
         };
         let refused = || Some(Ok(Err(RequestFailure::Refused)));
 
