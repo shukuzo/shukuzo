@@ -663,37 +663,43 @@ fn captured_history_keeps_its_original_sources() {
     let only =
         crate::import::Requested { entries: BTreeSet::from([live.clone()]), blocks: 4093..=4093 };
     let capture = store.read_view().history(&head, &[only], None).unwrap();
-    let mut points = Vec::new();
-    let mut cursors = Vec::new();
-    for provenance in [Provenance::Applied, Provenance::Reported] {
-        let (row, _) = capture.point_row(
-            &live,
-            4093,
-            b"key",
-            provenance,
-            &mut shukuzo_core::memory::Charge::default(),
-        );
+    let [applied, reported] = [Provenance::Applied, Provenance::Reported].map(|provenance| {
+        let mut charge = shukuzo_core::memory::Charge::default();
+        let (row, _) = capture.point_row(&live, 4093, b"key", provenance, &mut charge);
         let row = row.unwrap().unwrap();
         assert_eq!(crate::file::storage(row.payload()).unwrap().unwrap().bytes, &[7; 64]);
-        points.push(vec![row]);
-        let mut scanned = Vec::new();
-        for (batch, _) in capture
-            .point_rows(
-                live.clone(),
-                4093,
-                b"key".to_vec(),
-                16,
-                1 << 20,
-                provenance,
-                shukuzo_core::memory::Charge::default(),
-            )
-            .unwrap()
-        {
-            scanned.extend(batch.unwrap());
-        }
-        cursors.push(scanned);
-    }
-    assert_eq!((announced, cursors), (false, points));
+        row
+    });
+    let scanned: Vec<_> = capture
+        .point_rows(
+            live.clone(),
+            4093,
+            b"key".to_vec(),
+            16,
+            1 << 20,
+            Provenance::Applied,
+            shukuzo_core::memory::Charge::default(),
+        )
+        .unwrap()
+        .flat_map(|(batch, _)| batch.unwrap())
+        .collect();
+    let (page, _) = store
+        .read_view()
+        .as_of_rows(
+            &head,
+            live.clone(),
+            4093,
+            Arc::from([b"key".to_vec()]),
+            None,
+            crate::import::Columns { keys: false, blocks: Provenance::Reported, values: false },
+            16,
+            1 << 20,
+            &mut shukuzo_core::memory::Charge::default(),
+        )
+        .unwrap();
+    assert_eq!((announced, scanned), (false, vec![applied]));
+    assert_eq!((page.blocks, page.seeded), (vec![reported.block], Some(reported.block)));
+    assert_eq!(page.keys.get(0), None);
 }
 
 #[test]

@@ -39,7 +39,9 @@ pub(crate) mod snapshot;
 pub(crate) const SNAPSHOT_MULTIPLE: u64 = 4;
 
 // reason: bounds the changes files a historic scan or decoded read opens beside the entry's
-// snapshot; not yet measured against storage snapshot bytes.
+// snapshot; not yet measured against storage snapshot bytes. With a page of 64 KiB and a prepared
+// dictionary of at most 288 KiB each, the 65 files keep at most 22.4 MiB of a reader's 30 MiB,
+// beside their page indexes and 32 bytes for each run of the pages.
 pub(crate) const SNAPSHOT_FILES: usize = 64;
 
 pub(crate) struct Writing<'store> {

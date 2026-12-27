@@ -55,7 +55,7 @@ pub(crate) struct CheckedRegion {
         reason = "the first reader of the index copies the bounds; concurrent readers share them"
     )]
     bounds: std::sync::OnceLock<Option<crate::file::raw::paged::Bounds>>,
-    /// The reader workspace of this region and what its reader holds between reads, computed by
+    /// The reader workspace of this region and what its reader holds from its open on, computed by
     /// its first open.
     #[expect(
         clippy::disallowed_types,
@@ -476,10 +476,31 @@ impl<'publication> Pin<'publication> {
         Ok(workspace_bytes(self.kind(), &self.binding.range, region)?.0)
     }
 
-    /// What a reader of `region`, this pin's region its hold found, holds between reads: its
-    /// [`Pin::region_bytes`] without the decoding a merge lends its readers.
+    /// What a reader of `region`, this pin's region its hold found, holds from its open on: its
+    /// [`Pin::region_bytes`] without the pages it keeps and the decoding a merge lends its readers.
     pub(crate) fn held_bytes(&self, region: &CheckedRegion) -> Result<usize, StoreError> {
         Ok(workspace_bytes(self.kind(), &self.binding.range, region)?.1)
+    }
+
+    /// Has `region`, this pin's region its hold found, keep its key bounds, within its
+    /// [`Pin::held_bytes`], and adds the reads that took to `opening`.
+    pub(crate) fn learn_bounds(
+        &self,
+        region: &CheckedRegion,
+        opening: &mut crate::file::raw::Reads,
+    ) -> Result<(), StoreError> {
+        let identity = self.identity.as_ref();
+        let reads = crate::file::raw::Pages::learn_bounds(
+            &crate::file::Input::Identity(Cow::Borrowed(identity)),
+            &identity.file,
+            region,
+            self.held_bytes(region)?,
+            Arc::clone(&identity.shared.cache),
+            Arc::clone(&identity.shared.checked),
+        )?;
+        opening.span_requests += reads.span_requests;
+        opening.requested_bytes += reads.requested_bytes;
+        Ok(())
     }
 
     /// This pin's region, found through its file's checked directory, and the reads finding it
@@ -615,8 +636,7 @@ fn binding_bytes(kind: &Kind, range: &crate::file::Range) -> Result<usize, Store
 }
 
 /// The reader workspace of `region`, a region of a native file of `kind` over `range`, and what
-/// its reader holds between reads without the decoding a merge lends it, kept with the region
-/// once computed.
+/// its reader holds from its open on, kept with the region once computed.
 fn workspace_bytes(
     kind: &Kind,
     range: &crate::file::Range,

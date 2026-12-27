@@ -399,7 +399,8 @@ impl Region {
         crate::file::raw::host_len(self.descriptor()?.workspace()?)
     }
 
-    /// What one reader of this region holds between reads, without the decoding lent to it.
+    /// What one reader of this region holds from its open on, without the pages it keeps and the
+    /// decoding lent to it.
     pub(crate) fn held_bytes(&self) -> Result<usize, StoreError> {
         crate::file::raw::host_len(self.descriptor()?.held_workspace()?)
     }

@@ -102,7 +102,7 @@ pub(crate) struct Request {
     pub prefixes: Arc<[Vec<u8>]>,
     /// The most one batch holds.
     pub limit: Limit,
-    /// Whether the rows carry the block that wrote them.
+    /// Whether the rows carry the block that wrote them; a snapshot's rows carry its own.
     pub provenance: Provenance,
     /// The admission each batch's workspace is charged to.
     pub admit: shukuzo_core::memory::Charge,
@@ -304,7 +304,7 @@ pub(crate) struct Input<'file> {
     ended: bool,
 }
 
-const _: () = assert!(size_of::<Input<'static>>() == 728, "each merge input occupies 728 bytes");
+const _: () = assert!(size_of::<Input<'static>>() == 744, "each merge input occupies 744 bytes");
 
 impl fmt::Debug for Input<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -368,12 +368,14 @@ struct Keys<'file> {
     /// The least run at or after the cursor with a version this source serves, with its chosen
     /// `(block, payload)`.
     head: Option<(file::raw::paged::Walked, u32, usize)>,
+    /// The most its pages kept after a step, admitted beside what its open holds.
+    kept: usize,
     capacity: usize,
 }
 
-/// A closed range's Keys or a snapshot's, not yet opened: its region's kept fences place its
-/// first key after the cursor's bound, so it opens only when the merge reaches that key, and one
-/// the merge never reaches costs no reader.
+/// A closed range's Keys or a snapshot's, not yet opened: its region's first key is after the
+/// cursor's bound, so it opens only when the merge reaches that key, and one the merge never
+/// reaches costs no reader.
 struct Fenced {
     /// The file's hold, its region and the reads finding it, which its opening takes.
     opening: Option<(crate::pin::Pin<'static>, Arc<crate::pin::CheckedRegion>, file::raw::Reads)>,
@@ -391,8 +393,10 @@ struct Indexed {
     head: Option<file::raw::paged::Selected>,
     /// The open segment's first block, its file and its reader.
     reader: Option<(u32, crate::File, file::raw::paged::Pages<'static>)>,
-    /// What its readers hold between reads, admitted for the largest.
+    /// What its readers hold from their open on, admitted for the largest.
     workspace: usize,
+    /// The most its readers' pages kept after a step.
+    kept: usize,
     capacity: usize,
     /// The counters of the readers released.
     reads: Reads,
@@ -405,7 +409,9 @@ impl<R: StorageRow> Rows<R> {
         publication: Arc<crate::state::kept::Publication>,
     ) -> Self {
         let Request { entry, block, prefixes, limit, provenance, admit } = request;
-        let seed = Seed::state(&publication.committed().published, &entry, block, provenance);
+        let facts = &publication.committed().published;
+        // reason: the seed before the retained writes would leave a source to each of their files.
+        let seed = Seed::state(facts, &entry, block, Provenance::Applied);
         let branch = Arc::clone(publication.layers(block).branch);
         Self {
             entry,
@@ -956,8 +962,8 @@ fn open_files<'frame, F: FnMut(usize) -> Result<(), StoreError>>(
 }
 
 /// The source of a file opened as `opened`, its hold, region and the reads finding it, walked
-/// within the bounds of `frame` over the versions in `window`: fenced while the region's kept
-/// fences place its first key after `from`, none when they hold no key within the bounds.
+/// within the bounds of `frame` over the versions in `window`: fenced where the region's first
+/// key is after `from`, none when it holds no key within the bounds.
 fn file_source<F: FnMut(usize) -> Result<(), StoreError>>(
     opened: (crate::pin::Pin<'static>, Arc<crate::pin::CheckedRegion>, file::raw::Reads),
     frame: &Frame<'_>,
@@ -965,36 +971,35 @@ fn file_source<F: FnMut(usize) -> Result<(), StoreError>>(
     lent: &mut Lent,
     reserve: &mut F,
 ) -> Result<Option<Source<'static>>, StoreError> {
-    // reason: the kept fences tell, with no reader, whether the region holds a key in the
-    // cursor's bounds and whether its first key is after the cursor's bound.
-    let fenced = match opened.1.bounds().get().map(Option::as_ref) {
-        None => false,
-        Some(None) => return Ok(None),
-        Some(Some(bounds)) => {
-            let (first, last) = (&*bounds.first, &*bounds.last);
-            let (past, from) = match frame.from {
-                Bound::Included(from) => (from > last, from),
-                Bound::Excluded(from) => (from >= last, from),
-                // reason: only a cursor of no prefix has no lower bound, and it reads no key.
-                Bound::Unbounded => return Ok(None),
-            };
-            let beyond = match frame.standing(from.max(first)) {
-                Standing::Within => false,
-                Standing::Before(prefix) => prefix > last,
-                Standing::Past => true,
-            };
-            if past || beyond {
-                return Ok(None);
-            }
-            from < first
-        }
+    let (held, region, mut opening) = opened;
+    // reason: the region's bounds tell, with no reader, whether it holds a key in the cursor's
+    // bounds and whether its first key is after the cursor's bound.
+    if region.bounds().get().is_none() {
+        grow(&mut lent.admitted, held.held_bytes(&region)?, reserve)?;
+        held.learn_bounds(&region, &mut opening)?;
+    }
+    let Some(bounds) = region.bounds().get().and_then(Option::as_ref) else { return Ok(None) };
+    let (first, last) = (&*bounds.first, &*bounds.last);
+    let (past, from) = match frame.from {
+        Bound::Included(from) => (from > last, from),
+        Bound::Excluded(from) => (from >= last, from),
+        // reason: only a cursor of no prefix has no lower bound, and it reads no key.
+        Bound::Unbounded => return Ok(None),
     };
-    if fenced {
-        return Ok(Some(Source::Fenced(Fenced { opening: Some(opened), window })));
+    let beyond = match frame.standing(from.max(first)) {
+        Standing::Within => false,
+        Standing::Before(prefix) => prefix > last,
+        Standing::Past => true,
+    };
+    if past || beyond {
+        return Ok(None);
+    }
+    if from < first {
+        let opening = Some((held, region, opening));
+        return Ok(Some(Source::Fenced(Fenced { opening, window })));
     }
     reserve(frame.longest.len())?;
     let start = frame.from.map(Vec::from);
-    let (held, region, opening) = opened;
     Ok(Some(Source::Keys(Keys::open(held, &region, opening, start, window, lent, reserve)?)))
 }
 
@@ -1050,6 +1055,7 @@ fn open_indexed<F: FnMut(usize) -> Result<(), StoreError>>(
                 head: None,
                 reader: None,
                 workspace: 0,
+                kept: 0,
                 capacity: 0,
                 reads: Reads::new(),
             }),
@@ -1210,15 +1216,17 @@ impl Keys<'_> {
             from,
             window,
             head: None,
+            kept: 0,
             capacity: 0,
         })
     }
 
     /// Walks to the next run with a version this source serves.
-    fn advance(
+    fn advance<F: FnMut(usize) -> Result<(), StoreError>>(
         &mut self,
         frame: &Frame<'_>,
         decoding: &mut file::raw::paged::Decoding,
+        reserve: &mut F,
     ) -> Result<(), StoreError> {
         let window = self.window;
         // Bound: pass runs and seek later prefixes until a wanted version, the upper bound, EOF
@@ -1271,7 +1279,7 @@ impl Keys<'_> {
             }
         };
         self.head = head;
-        Ok(())
+        grow(&mut self.kept, self.pages.kept_bytes(), reserve)
     }
 
     fn head(&self) -> Option<(&[u8], u32)> {
@@ -1287,7 +1295,7 @@ impl Fenced {
     /// The source's first key, ordered before every version of that key.
     fn head(&self) -> Option<(&[u8], u32)> {
         let (_, region, _) = self.opening.as_ref()?;
-        // reason: a region is fenced only once its bounds are kept with a row.
+        // reason: a region is fenced only by the bounds of its rows.
         let bounds = region.bounds().get().and_then(Option::as_ref);
         Some((&bounds.expect("a fenced region holds its fences").first, u32::MAX))
     }
@@ -1580,6 +1588,7 @@ impl Indexed {
                 Some(array) => pages.select_array(&mut lent.decoding, array, block)?,
                 None => pages.select_at(&mut lent.decoding, place.at, block)?,
             };
+            grow(&mut self.kept, pages.kept_bytes(), reserve)?;
             if let Some(chosen) = chosen.filter(|chosen| chosen.block() > boundary) {
                 break Some(chosen);
             }
@@ -1655,10 +1664,10 @@ impl Input<'_> {
         match &mut self.source {
             Source::Flat(flat) => flat.advance::<R>(frame)?,
             Source::Held(held) => held.advance(frame)?,
-            Source::Keys(keys) => keys.advance(frame, &mut lent.decoding)?,
+            Source::Keys(keys) => keys.advance(frame, &mut lent.decoding, reserve)?,
             Source::Fenced(fenced) => {
                 let mut keys = fenced.open(lent, reserve)?;
-                keys.advance(frame, &mut lent.decoding)?;
+                keys.advance(frame, &mut lent.decoding, reserve)?;
                 self.source = Source::Keys(keys);
             }
             Source::Indexed(indexed) => indexed.advance(frame, lent, reserve)?,
@@ -1740,6 +1749,11 @@ impl Rows<file::Row> {
             page.after = None;
         }
         Some((Ok(page), reads))
+    }
+
+    /// What this cursor read and its entry, once it holds nothing else.
+    fn into_read(self) -> (Arc<crate::state::kept::Publication>, Entry) {
+        (self.layers.0, self.entry)
     }
 }
 
@@ -3182,12 +3196,62 @@ pub(crate) fn as_of_rows(
     if let Some(key) = after {
         rows.seek(&Bound::Excluded(key), &Bound::Unbounded)?;
     }
-    let Some((filled, reads)) = rows.page(columns) else { return Ok(Default::default()) };
-    let page::Filling { columns: _, page, charge } = filled?;
-    drop(rows);
+    let seeded = provenance == Provenance::Reported && matches!(rows.seed, Seed::Snapshot(_));
+    let read = Columns { keys: columns.keys || seeded, blocks: provenance, values: columns.values };
+    let Some((filled, mut reads)) = rows.page(read) else { return Ok(Default::default()) };
+    let page::Filling { columns: _, mut page, charge } = filled?;
+    let (captured, wanted) = rows.into_read();
     admit.absorb(charge);
+    if seeded {
+        name_writes(core, captured.committed(), &wanted, &mut page, &mut reads, admit)?;
+        if !columns.keys {
+            page.keys = page::Strings::default();
+        }
+    }
     admit.grow(reads.capacity() * READ_ROW_BYTES)?;
     Ok((page, reads))
+}
+
+/// Gives each row of `page` that a snapshot supplied the block of its write, which the snapshot
+/// does not keep, from the files the key's flat row names, one open at a time.
+fn name_writes(
+    core: &Core,
+    published: &Committed,
+    entry: &Entry,
+    page: &mut Page,
+    reads: &mut Reads,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<(), StoreError> {
+    let Some(at) = page.seeded else { return Ok(()) };
+    // reason: no write is retained before a snapshot that is itself the seed of reported writes.
+    if Seed::at(&published.published, at, Provenance::Reported) == at {
+        return Ok(());
+    }
+    let mut held = admit.split(0);
+    let mut asked = Vec::new();
+    held.reserve(&mut asked, page.blocks.len())?;
+    for (row, block) in page.blocks.iter().enumerate() {
+        // reason: the merge's other sources serve only writes after the snapshot.
+        if *block == at {
+            asked.push((page.keys.get(row), at));
+        }
+    }
+    let provenance = Provenance::Reported;
+    let (rows, found) = pairs(core, published, entry, &asked, provenance, usize::MAX, &mut held)?;
+    page.seeded = None;
+    // reason: a batch answers one row for each pair asked, in their order.
+    for (block, row) in page.blocks.iter_mut().filter(|block| **block == at).zip(rows) {
+        let row = row.expect("a batch without an end reads every pair");
+        let row = row.ok_or(StoreError::MissingVersion { block: at })?;
+        *block = row.block;
+        if row.write_block().is_none() {
+            page.seeded = page.seeded.max(Some(row.block));
+        }
+    }
+    for FileReads { file, bytes, payloads, metadata, cached } in found {
+        count(&file, &[bytes, payloads, metadata, cached], reads);
+    }
+    Ok(())
 }
 
 /// How many more rows `entry` holds at `block` than in the flat state, from the writes after it,
@@ -4002,11 +4066,12 @@ pub(crate) mod tests {
         assert!(!store.core().shared.directory.join(file.name()).exists());
     }
 
-    /// A full fan-in read fits within one shared decoding buffer across one or multiple batches
-    /// and returns every admitted byte when the cursor drops.
+    /// A map read at an old block answers within a reader's memory through files whose pages at
+    /// their largest would not fit it together, and returns every admitted byte with its cursor.
     #[test]
-    fn paged_batches_admit_one_decoding_and_release_on_drop() {
-        let last = u32::try_from(crate::close::SNAPSHOT_FILES).unwrap();
+    fn a_map_of_many_files_reads_within_a_reader() {
+        let reader_bytes = 30 << 20;
+        let last = u32::try_from(reader_bytes / file::raw::paged::PAGE).unwrap() + 1;
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::open(
             directory.path(),
@@ -4017,13 +4082,22 @@ pub(crate) mod tests {
         let mut latest = BTreeMap::new();
         let mut published = store.core().facts();
         for block in 1..=last {
-            let (storage, range) = match block {
-                1 => (Storage::Snapshot(entry.clone()), file::Range::Snapshot(1)),
-                _ => (Storage::Changes(entry.clone()), file::Range::Changes(block..=block)),
+            // Every file holds the first and the last key, so the read keeps all of them open.
+            let (storage, range, indexes) = match block {
+                1 => (
+                    Storage::Snapshot(entry.clone()),
+                    file::Range::Snapshot(1),
+                    (0..=last + 1).collect(),
+                ),
+                _ => (
+                    Storage::Changes(entry.clone()),
+                    file::Range::Changes(block..=block),
+                    vec![0, block, last + 1],
+                ),
             };
             let kind = Kind::Storage(storage);
-            let rows = (0..256_u32)
-                .filter(|index| block == 1 || index % (last - 1) == block - 2)
+            let rows = indexes
+                .into_iter()
                 .map(|index| {
                     let key = [prefix.as_slice(), &index.to_be_bytes()].concat();
                     let value = [block.to_be_bytes().as_slice(), &[3; 60]].concat();
@@ -4058,45 +4132,48 @@ pub(crate) mod tests {
         }
         store.core().install(store.core().opened(published).unwrap());
         let expected: Vec<_> = latest.into_values().collect();
-        let chain = store.chain().genesis_hash();
-        let committed = store.core().published.load_full();
-        let (mut held, mut decoding) = (0, 0);
-        for block in 1..=last {
-            let kind = Kind::Storage(match block {
-                1 => Storage::Snapshot(entry.clone()),
-                _ => Storage::Changes(entry.clone()),
-            });
-            let (_, kept) = committed.published.catalogue.row(&(kind.clone(), block)).unwrap();
-            let pin = kept.held(&chain, &kind);
-            let (region, _) = pin.region().unwrap();
-            let reader = pin.held_bytes(&region).unwrap();
-            held += reader;
-            decoding = core::cmp::max(decoding, pin.region_bytes(&region).unwrap() - reader);
+        let reader = || Arc::new(shukuzo_core::memory::Budget::try_new(reader_bytes).unwrap());
+        for (columns, rows) in [
+            (Columns { keys: true, blocks: Provenance::Reported, values: true }, 5),
+            (Columns { keys: false, blocks: Provenance::Applied, values: false }, usize::MAX),
+        ] {
+            let (page, _) = as_of_rows(
+                store.core(),
+                store.core().published.load_full(),
+                entry.clone(),
+                last,
+                Arc::from([prefix.clone()]),
+                None,
+                columns,
+                rows,
+                512 << 10,
+                &mut reader().charge(0).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(page.rows as usize, rows.min(expected.len()));
+            for (row, block) in expected.iter().zip(page.blocks) {
+                assert_eq!(row.block, block);
+            }
         }
-        drop(committed);
-        let batch_bytes = 512 << 10;
-        for row_limit in [1_024, 128, 73] {
-            let budget = Arc::new(
-                shukuzo_core::memory::Budget::try_new(held + decoding + batch_bytes).unwrap(),
-            );
+        for rows in [1_024, 73] {
+            let budget = reader();
             let mut cursor = Rows::<file::Row>::new(
                 Request {
                     entry: entry.clone(),
                     block: last,
                     prefixes: Arc::from([prefix.clone()]),
-                    limit: Limit { rows: row_limit, bytes: batch_bytes },
+                    limit: Limit { rows, bytes: 512 << 10 },
                     provenance: Provenance::Reported,
                     admit: budget.charge(0).unwrap(),
                 },
                 crate::store::Hold::Work(store.core().lease(last)),
                 Arc::new(crate::state::kept::Publication::current(store.core())),
             );
-            let mut actual = Vec::new();
-            for (batch, _) in cursor.by_ref() {
-                actual.extend(batch.unwrap());
-            }
+            let (actual, peak) = crate::tests::allocated(|| {
+                cursor.by_ref().flat_map(|(batch, _)| batch.unwrap()).collect::<Vec<_>>()
+            });
             assert_eq!(actual, expected);
-            assert!(budget.remaining() < budget.limit());
+            assert!(peak <= budget.limit() - budget.remaining(), "{peak}");
             drop(cursor);
             assert_eq!(budget.remaining(), budget.limit());
         }
