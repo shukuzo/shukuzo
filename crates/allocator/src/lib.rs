@@ -463,7 +463,8 @@ impl Ledger {
         }
         let Ok(count) = self.count() else { exit_grant() };
         record_peak(count);
-        let want = want(self, count);
+        let effective = if self.in_flight == 0 { count } else { count.max(self.tracked_bytes) };
+        let want = want(self, effective);
         let current = self.soft_bytes;
         let accounted = self.accounted(self.charged_bytes);
         // Any jemalloc `base` mapping runs under `RLIMIT_DATA`, so `count > current` can only come
@@ -471,7 +472,6 @@ impl Ledger {
         if count <= current {
             observe_base_rise(count, self.tracked_bytes);
         }
-        let effective = if self.in_flight == 0 { count } else { count.max(self.tracked_bytes) };
         let Some(sum) = effective.checked_add(want) else { return Plan::Refused };
         let Some(head) = head_bytes(effective) else { return Plan::Refused };
         let reserve = if want == 0 { 0 } else { reserve_bytes() };

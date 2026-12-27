@@ -300,6 +300,7 @@ fn freed_memory_is_kept_within_the_floor() {
 
 const APART_CHILD: &str = "SHUKUZO_TEST_APART";
 const RANGE_BYTES: usize = 4 << 30;
+const BODY_BYTES: usize = 256 << 20;
 
 /// Maps a range of addresses that no access reaches.
 fn range() -> *mut core::ffi::c_void {
@@ -353,7 +354,8 @@ fn a_range_apart_leaves_the_grant_as_it_goes() {
     let _pool = std::thread::Builder::new().spawn(move || serve(peer, &counter, &started)).unwrap();
     let _ = ready.wait();
     shukuzo_allocator::install(socket, 32 << 20).unwrap();
-    let body = vec![1_u8; 256 << 20];
+    assert!(shukuzo_allocator::reserve(BODY_BYTES));
+    let body = vec![1_u8; BODY_BYTES];
     assert!(shukuzo_allocator::settle());
     let asks = asked.load(Ordering::Relaxed);
 
@@ -377,4 +379,11 @@ fn a_range_apart_leaves_the_grant_as_it_goes() {
 
     assert_eq!(asked.load(Ordering::Relaxed), asks, "the grant covers the body throughout");
     assert!(shukuzo_allocator::data_bytes().unwrap() >= body.len());
+
+    let apart = Apart::default();
+    let mapping = Mapping::File { bytes: BODY_BYTES, apart: &apart };
+    let reserved = shukuzo_allocator::try_granted(&mapping, || {
+        if shukuzo_allocator::reserve(BODY_BYTES + (64 << 20)) { Ok(()) } else { Err(()) }
+    });
+    assert_eq!(reserved, Some(Ok(())), "a file not mapped yet adds nothing to an ask");
 }
