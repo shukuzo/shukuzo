@@ -474,13 +474,9 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
         hasher,
         query_storage_rpc,
     )?;
-    let chain_head = remote::chain_head::module(
-        &client,
-        spawner.clone(),
-        Arc::clone(&serving),
-        Arc::clone(&runtime_slots),
-    )
-    .map_err(application)?;
+    let calls = RuntimeCalls { client: Arc::clone(&client), memo, chain_spec_id };
+    let chain_head =
+        remote::chain_head::module(calls.clone(), spawner.clone()).map_err(application)?;
     replace(&mut module, chain_head).map_err(application)?;
     let broadcast =
         remote::broadcast::module(Arc::clone(&client), Arc::clone(&pool), spawner.clone())
@@ -517,7 +513,6 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
     )
     .map_err(application)?;
 
-    let calls = RuntimeCalls { client: Arc::clone(&client), memo, chain_spec_id };
     if warp_sync_checkpoint_rpc {
         module.merge(recovery_module(calls.clone()).map_err(application)?).map_err(application)?;
         module = answer::pool_exempt(module, &["grandpa_genRecoveryWarpSyncCheckpoint"]);

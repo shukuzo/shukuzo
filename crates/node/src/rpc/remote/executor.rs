@@ -8,6 +8,7 @@ use std::fs::File;
 use std::sync::Arc;
 
 use frame_metadata::RuntimeMetadataPrefixed;
+use jsonrpsee::types::ErrorObjectOwned;
 use parity_scale_codec::Decode as _;
 use parking_lot::{Condvar, Mutex};
 use sc_client_api::execution_extensions::ExecutionExtensions;
@@ -18,7 +19,7 @@ use schnellru::{ByLength, LruMap};
 use serde_json::value::RawValue;
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::Budget;
-use shukuzo_executor::{Failure, Linked, Worker};
+use shukuzo_executor::{Linked, Worker};
 use shukuzo_store::runtime;
 use shukuzo_workers::serve::FormReceiver;
 use sp_api::ProofRecorder;
@@ -34,6 +35,8 @@ use sp_state_machine::{OverlayedChanges, StateMachine, StorageProof, TrieBackend
 
 use crate::boundary::BoundaryError;
 use crate::boundary::wire::{self, StateCodeReply, WireBlockchainError, WireError};
+use crate::rpc::RpcError;
+use crate::rpc::memo::Failure;
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
 use crate::rpc::remote::cache::FlightError;
 use crate::rpc::remote::metadata::{Form, Metadata};
@@ -137,6 +140,11 @@ impl Drop for LoadCleanup<'_> {
     }
 }
 
+tokio::task_local! {
+    /// The memo's answer to the one call that the running task makes.
+    pub(crate) static ANSWER: Result<bytes::Bytes, Failure>;
+}
+
 struct PrelinkedCode;
 
 impl FetchRuntimeCode for PrelinkedCode {
@@ -185,7 +193,10 @@ impl CodeExecutor for LinkedExecutor {
         data: &[u8],
         _context: CallContext,
     ) -> (Result<Vec<u8>, Self::Error>, bool) {
-        let outcome = self.worker.call(&self.linked, ext, method, data).map_err(Failure::sdk);
+        let outcome = self
+            .worker
+            .call(&self.linked, ext, method, data)
+            .map_err(shukuzo_executor::Failure::sdk);
         (outcome, false)
     }
 }
@@ -523,6 +534,16 @@ impl CallExecutor<Block> for RemoteCallExecutor {
         call_data: &[u8],
         context: CallContext,
     ) -> Result<Vec<u8>, sp_blockchain::Error> {
+        if let Ok(answer) = ANSWER.try_with(Clone::clone) {
+            return answer.map(Vec::from).map_err(|failure| {
+                sp_blockchain::Error::Application(match failure {
+                    Failure::Execution(source) => Box::new(source),
+                    Failure::Busy | Failure::Exceeded { maximum: _ } | Failure::Join(_) => {
+                        Box::new(ErrorObjectOwned::from(RpcError::Call(failure)))
+                    }
+                })
+            });
+        }
         let mut extensions = self.extensions_for(&at_hash).map_err(|error| *error)?;
         let (state, exec) = self.prepare_call(&at_hash).map_err(|error| *error)?;
         let mut changes = OverlayedChanges::default();

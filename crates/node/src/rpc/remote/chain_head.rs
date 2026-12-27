@@ -1,6 +1,5 @@
 //! The SDK's subscriptions of the JSON-RPC specification, bounded across the process.
 
-use core::pin::Pin;
 use core::task::Context;
 use std::sync::Arc;
 
@@ -22,8 +21,8 @@ use sp_core::traits::SpawnNamed;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::rpc::remote::archive::StorageQuery;
-use crate::rpc::remote::client::RemoteClient;
-use crate::rpc::{self, concurrency};
+use crate::rpc::remote::executor;
+use crate::rpc::{self, ArchiveCallParams, RuntimeCalls, concurrency, memo};
 
 /// Follow subscriptions the process serves at once.
 const FOLLOWS: usize = 1024;
@@ -34,33 +33,27 @@ const FOLLOWS: usize = 1024;
 const FOLLOW_EVENTS: usize = 256;
 
 tokio::task_local! {
-    /// Set while a method that starts a runtime call runs.
-    static CALL: ();
+    /// The runtime call that the running method starts.
+    static CALL: Mutex<Option<ArchiveCallParams>>;
     /// The place of the task that the running method spawns.
     static PLACE: Mutex<Option<OwnedSemaphorePermit>>;
 }
 
-/// `chainHead_v1`, whose runtime calls take the permits of any other runtime call.
+/// `chainHead_v1`, whose runtime calls are answered as any other runtime call.
 pub(crate) fn module(
-    client: &Arc<RemoteClient>,
+    calls: RuntimeCalls,
     spawner: SpawnTaskHandle,
-    serving: Arc<Semaphore>,
-    runtime: Arc<Semaphore>,
 ) -> Result<RpcModule<()>, RegisterMethodError> {
+    let client = Arc::clone(&calls.client);
     // The blocking pool has two threads for each serving permit, so at least two thirds stay free
     // of operations that wait for their client.
-    let scans = serving.available_permits().div_ceil(2);
-    let operations = Operations { spawner, serving, runtime };
+    let scans = calls.memo.serving().available_permits().div_ceil(2);
+    let backend = Arc::clone(client.backend());
+    let operations = Operations { spawner, calls };
     let config =
         ChainHeadConfig { subscription_buffer_cap: FOLLOW_EVENTS, ..ChainHeadConfig::default() };
-    let mut module = ChainHead::new(
-        Arc::clone(client),
-        Arc::clone(client.backend()),
-        Arc::new(operations),
-        config,
-    )
-    .into_rpc()
-    .remove_context();
+    let mut module =
+        ChainHead::new(client, backend, Arc::new(operations), config).into_rpc().remove_context();
     limit_follows(&mut module, FOLLOWS)?;
     limit_scans(&mut module, scans)?;
     mark_calls(&mut module)?;
@@ -148,19 +141,27 @@ fn mark_calls(module: &mut RpcModule<()>) -> Result<(), RegisterMethodError> {
     let _ = module.verify_and_insert(
         name,
         MethodCallback::Async(Arc::new(move |id, params, connection, maximum, extensions| {
-            CALL.scope((), start(id, params, connection, maximum, extensions)).boxed()
+            let call = rpc::parameters(&params, |sequence| {
+                let _: IgnoredAny = sequence.next().map_err(Box::new)?;
+                Ok(ArchiveCallParams {
+                    hash: sequence.next().map_err(Box::new)?,
+                    function: sequence.next().map_err(Box::new)?,
+                    call_parameters: sequence.next().map_err(Box::new)?,
+                })
+            });
+            let started = start(id, params, connection, maximum, extensions);
+            CALL.scope(Mutex::new(call.ok()), started).boxed()
         })),
     )?;
     Ok(())
 }
 
 /// Runs the tasks `ChainHead` spawns. Its blocking tasks also wait for the client to read, which
-/// must hold neither a thread nor a permit.
+/// must not hold a thread.
 #[derive(Clone)]
 struct Operations {
     spawner: SpawnTaskHandle,
-    serving: Arc<Semaphore>,
-    runtime: Arc<Semaphore>,
+    calls: RuntimeCalls,
 }
 
 impl SpawnNamed for Operations {
@@ -170,13 +171,12 @@ impl SpawnNamed for Operations {
         group: Option<&'static str>,
         future: BoxFuture<'static, ()>,
     ) {
-        let pools = CALL
-            .try_with(|()| Pools {
-                serving: Arc::clone(&self.serving),
-                runtime: Arc::clone(&self.runtime),
-            })
-            .ok();
-        self.spawner.spawn(name, group, step(pools, future));
+        match CALL.try_with(|call| call.lock().take()).unwrap_or(None) {
+            Some(call) => {
+                self.spawner.spawn(name, group, answered(self.calls.clone(), call, future))
+            }
+            None => self.spawner.spawn(name, group, step(future)),
+        }
     }
 
     fn spawn(
@@ -193,9 +193,15 @@ impl SpawnNamed for Operations {
     }
 }
 
-struct Pools {
-    serving: Arc<Semaphore>,
-    runtime: Arc<Semaphore>,
+/// Runs the operation of `call` once its answer is there, so that it blocks no thread.
+async fn answered(calls: RuntimeCalls, call: ArchiveCallParams, operation: BoxFuture<'static, ()>) {
+    let ArchiveCallParams { hash, function, call_parameters } = call;
+    // reason: the SDK starts an operation only for parameters that parse.
+    let input = rpc::parse_hex_param(&call_parameters).expect("the parameters are hex digits");
+    let waiting = concurrency::Subscription::new(None, Arc::clone(calls.memo.serving()));
+    let output = memo::Output::Subscription(&waiting);
+    let answer = calls.execute_bytes(output, function, sp_core::Bytes(input), &hash).await;
+    executor::ANSWER.scope(answer, operation).await;
 }
 
 struct Woken(Notify);
@@ -206,23 +212,14 @@ impl ArcWake for Woken {
     }
 }
 
-/// Polls `future` on the blocking pool, each time under one permit of both `pools`, and returns
-/// thread and permits while it is pending.
-async fn step(pools: Option<Pools>, mut future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+/// Polls `future` on the blocking pool and returns the thread while it is pending.
+async fn step(mut future: BoxFuture<'static, ()>) {
     let woken = Arc::new(Woken(Notify::new()));
     let waker = futures::task::waker(Arc::clone(&woken));
     // Bound: each turn follows a wake of `future` and the last one completes it.
     loop {
-        let permits = match &pools {
-            Some(Pools { serving, runtime }) => {
-                let slot = concurrency::owned_permit(runtime).await;
-                Some((slot, concurrency::owned_permit(serving).await))
-            }
-            None => None,
-        };
         let waker = waker.clone();
         let polled = crate::blocking::run(move || {
-            let _permits_guard = permits;
             let polled = future.as_mut().poll(&mut Context::from_waker(&waker));
             if polled.is_ready() { None } else { Some(future) }
         })
@@ -236,56 +233,62 @@ async fn step(pools: Option<Pools>, mut future: Pin<Box<dyn Future<Output = ()> 
 
 #[cfg(test)]
 mod tests {
-    use core::task::Poll;
-
     use jsonrpsee::core::server::{
         BoundedSubscriptions, ConnectionId, MethodSink, SubscriptionState,
     };
-    use jsonrpsee::types::Id;
+    use jsonrpsee::types::{Id, SubscriptionId};
     use jsonrpsee::{Extensions, SubscriptionCloseResponse};
+    use sc_client_api::{CallExecutor as _, ExecutorProvider as _};
+    use sp_core::traits::CallContext;
 
     use super::*;
     use crate::rpc::remote::archive;
 
-    #[tokio::test]
-    async fn a_pending_operation_holds_no_permit() {
-        let (serving, runtime) = (Arc::new(Semaphore::new(1)), Arc::new(Semaphore::new(1)));
-        let (resume, mut resumed) = tokio::sync::oneshot::channel::<()>();
-        let (seen, mut polls) = tokio::sync::mpsc::unbounded_channel();
-        let held = [Arc::clone(&serving), Arc::clone(&runtime)];
-        let future = core::future::poll_fn(move |context| {
-            seen.send(held.each_ref().map(|pool| pool.available_permits())).unwrap();
-            resumed.poll_unpin(context).map(|resumed| resumed.unwrap())
-        });
-        let pools = Pools { serving: Arc::clone(&serving), runtime: Arc::clone(&runtime) };
-        let mut operation = Box::pin(step(Some(pools), future.boxed()));
-
-        let slot = Arc::clone(&runtime).acquire_owned().await.unwrap();
-        assert_eq!(futures::poll!(operation.as_mut()), Poll::Pending);
-        assert!(polls.try_recv().is_err(), "the operation waits for a runtime slot");
-        drop(slot);
-
-        let waiting = async {
-            assert_eq!(polls.recv().await, Some([0, 0]));
-            drop(serving.acquire().await.unwrap());
-            drop(runtime.acquire().await.unwrap());
-            resume.send(()).unwrap();
-            assert_eq!(polls.recv().await, Some([0, 0]));
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_runs_once_and_fails_in_the_executors_words() {
+        let (_directory, store, client, fork) = rpc::tests::runtime_client_at_fork();
+        shukuzo_store::testing::commit_empty(&store, &fork).unwrap();
+        let hash = fork.header().hash();
+        let remote = rpc::tests::RemoteFixture::new(store, client);
+        let memo = memo::tests::memo(1 << 20);
+        let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+        let module = module(remote.calls(Arc::clone(&memo)), tasks.spawn_handle()).unwrap();
+        let mut follow = module.subscribe_unbounded("chainHead_v1_follow", [true]).await.unwrap();
+        let id = match follow.subscription_id() {
+            SubscriptionId::Num(id) => id.to_string(),
+            SubscriptionId::Str(id) => id.to_string(),
         };
-        shukuzo_test_utils::wait::completed("the operation ends", async {
-            tokio::join!(operation, waiting)
-        })
-        .await;
+        let _initialized = follow.next::<serde_json::Value>().await.unwrap().unwrap();
+        for (function, executions) in [("Core_version", 1), ("Core_version", 1), ("absent", 2)] {
+            let started: serde_json::Value =
+                module.call("chainHead_v1_call", (&id, hash, function, "0x")).await.unwrap();
+            let ended = async {
+                loop {
+                    let (event, _) = follow.next::<serde_json::Value>().await.unwrap().unwrap();
+                    if event["operationId"] == started["operationId"] {
+                        return event;
+                    }
+                }
+            };
+            let event = shukuzo_test_utils::wait::completed("the call ends", ended).await;
+            let direct = remote.client.executor().call(hash, function, &[], CallContext::Offchain);
+            match direct {
+                Ok(output) => {
+                    assert_eq!(event["output"], serde_json::json!(sp_core::Bytes(output)));
+                }
+                Err(error) => assert_eq!(event["error"], format!("{error}")),
+            }
+            assert_eq!(memo.executions(), executions);
+        }
     }
 
     #[tokio::test]
     async fn follows_beyond_their_places_are_refused() {
         let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-        let operations = Operations {
-            spawner: tasks.spawn_handle(),
-            serving: Arc::new(Semaphore::new(1)),
-            runtime: Arc::new(Semaphore::new(1)),
-        };
+        let (_directory, store, client, _) = rpc::tests::runtime_client_at_fork();
+        let remote = rpc::tests::RemoteFixture::new(store, client);
+        let calls = remote.calls(memo::tests::memo(1));
+        let operations = Operations { spawner: tasks.spawn_handle(), calls };
         let name = "chainHead_v1_follow";
         let mut module = RpcModule::new(operations);
         let _ = module
@@ -318,9 +321,8 @@ mod tests {
         let hash = archive::tests::commit(&store, fork.header());
         let remote = rpc::tests::RemoteFixture::new(store, client);
         let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-        let pools = [Arc::new(Semaphore::new(1)), Arc::new(Semaphore::new(1))];
-        let [serving, runtime] = pools;
-        let follow = module(&remote.client, tasks.spawn_handle(), serving, runtime).unwrap();
+        let calls = remote.calls(memo::tests::memo(1));
+        let follow = module(calls, tasks.spawn_handle()).unwrap();
         let storage = archive::module(Arc::clone(&remote.client), tasks.spawn_handle()).unwrap();
         let items = serde_json::json!([{"key": "0xcc", "type": "descendantsValues"}]);
         for (module, name, params) in [
