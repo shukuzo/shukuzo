@@ -903,7 +903,6 @@ impl Graph {
         self.stack.push(root);
         // Bound: drain the root and each slot leaving Future once, or refuse the root.
         while let Some(current) = self.stack.pop() {
-            self.unlock(current);
             self.insertion += 1;
             let conflict =
                 self.entry(current).fact.provides().iter().any(|tag| self.provider(tag).is_some());
@@ -917,12 +916,12 @@ impl Graph {
                     current,
                 );
                 if current == root {
-                    self.discard_pending();
                     return Err(Error::TemporarilyBanned);
                 }
                 updates.statuses.push((*entry.fact.hash(), TransactionStatus::Invalid));
             } else {
                 self.make_ready(current, updates);
+                self.unlock(current);
             }
         }
         let mut failed = start + 1;
@@ -1007,20 +1006,6 @@ impl Graph {
         let entries = &self.entries;
         // reason: group contains only occupied, newly pending slots.
         self.group.sort_unstable_by_key(|index| occupied(entries, *index).rank());
-    }
-
-    fn discard_pending(&mut self) {
-        #[expect(clippy::disallowed_methods, reason = "the full range cannot be out of bounds")]
-        let pending = self.stack.drain(..);
-        for index in pending {
-            drop(take(
-                &mut self.entries,
-                &mut self.status,
-                &mut self.indices,
-                &mut self.edge_count,
-                index,
-            ));
-        }
     }
 
     fn reset_selection(&mut self) {
