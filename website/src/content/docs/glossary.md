@@ -22,7 +22,7 @@ Subtensor produces one block every 12 seconds, 7,200 a day.
 
 ### Chain spec
 
-JSON file defining a chain's name, id, boot nodes and genesis (raw storage or `runtimeGenesis` config or patch). `--chain` takes `finney` (default), `dev`, `local` or a file path.
+JSON file defining a chain's name, id, boot nodes and genesis (raw storage or `runtimeGenesis` config or patch). `--chain` takes `finney` (default), `test_finney`, `dev`, `local` or a file path.
 
 ### Coldkey
 
@@ -74,7 +74,7 @@ Integer identifying a subnet. Netuid 0 is the root network (TAO staking, no mine
 
 ### Network names
 
-Bittensor's tools name four networks: `finney` (mainnet), `test` (testnet), `devnet` (development chain) and `local` (`ws://127.0.0.1:9944`). Shukuzo embeds `finney`, `dev` and `local`. A file selects another chain.
+Bittensor's tools name four networks: `finney` (mainnet), `test` (testnet), `devnet` (development chain) and `local` (`ws://127.0.0.1:9944`). Shukuzo embeds `finney`, `test_finney` (the testnet), `dev` and `local`. A file selects another chain.
 
 ### Pruning window
 

@@ -27,7 +27,7 @@ Follow or author blocks and serve JSON-RPC and Flight SQL from one store.
 
 | Flag | Value | Default | Effect |
 |---|---|---|---|
-| `--chain` | `CHAIN` | `finney` | `finney`, `dev`, `local` or a chain spec file |
+| `--chain` | `CHAIN` | `finney` | `finney`, `test_finney`, `dev`, `local` or a chain spec file |
 | `--base-path`, `-d` | `PATH` | platform data dir | Data directory ([Backups](/docs/data#base-path)) |
 | `--dev` | | off | Default to the dev chain, Alice, forced authoring and a temporary base |
 | `--validator` | | off | Run as an authority with installed keys |
@@ -183,7 +183,7 @@ Writes a state proof of storage values at one finalized block, or of entries' ch
 | `--to` | `BLOCK` | none | The last block, below the file range open at the head |
 | `--entry` | `ENTRY` | none | `Pallet.Entry`, a 0x-prefixed child trie key or an `a::b` type path, repeatable |
 | `--base-path`, `-d` | `PATH` | platform data dir | The stopped store's data directory |
-| `--chain` | `CHAIN` | `finney` | `finney`, `dev`, `local` or a chain spec file |
+| `--chain` | `CHAIN` | `finney` | `finney`, `test_finney`, `dev`, `local` or a chain spec file |
 
 `prove` refuses any proof that needs more memory than `verify`'s 256 MiB budget, which holds [one block at a time](/docs/proofs#prove-changes-over-a-range).
 

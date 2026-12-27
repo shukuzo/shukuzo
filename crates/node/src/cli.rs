@@ -57,6 +57,11 @@ use tracing_subscriber::filter::Directive;
 )]
 const FINNEY: &[u8] = include_bytes!("../../../vectors/chain/finney/source.json.zst");
 
+/// The test network's raw chain spec, zstd-compressed: Subtensor's
+/// `chainspecs/raw_spec_testfinney.json` with an id of its own, so both networks fit under one base
+/// path, and a `grandpaWarpSyncCheckpoint` at block 5,534,451.
+const TEST_FINNEY: &[u8] = include_bytes!("../../../vectors/chain/test-finney/source.json.zst");
+
 /// The standard runtime shared by the pinned development and local specs.
 #[expect(clippy::large_include_file, reason = "the local presets share one embedded runtime")]
 const LOCAL_RUNTIME: &[u8] = include_bytes!("../../../vectors/chain/local/runtime.wasm");
@@ -179,6 +184,8 @@ pub struct Log {
 pub enum Chain {
     /// Finney, from the spec built into the binary.
     Finney,
+    /// Bittensor's test network, from the spec built into the binary.
+    TestFinney,
     Dev,
     Local,
     /// The chain spec in this file.
@@ -592,7 +599,7 @@ impl Chain {
     /// Loads the network fields and genesis, reading a file through a bounded buffer.
     pub fn document(&self, runtime: Option<&std::ffi::OsStr>) -> Result<Input, ConfigurationError> {
         let source = self.source()?;
-        if matches!(self, Self::File(_) | Self::Finney) {
+        if matches!(self, Self::File(_) | Self::Finney | Self::TestFinney) {
             return Input::read(source).map_err(|error| ConfigurationError::Input(Box::new(error)));
         }
         let wasm = match runtime {
@@ -612,6 +619,9 @@ impl Chain {
             }
             Self::Finney => {
                 Box::new(zstd::Decoder::new(FINNEY).expect("the built-in Finney spec is zstd"))
+            }
+            Self::TestFinney => {
+                Box::new(zstd::Decoder::new(TEST_FINNEY).expect("the built-in test spec is zstd"))
             }
             Self::File(path) => {
                 Box::new(std::fs::File::open(path).map_err(|source| {
@@ -901,7 +911,9 @@ fn network(
             listen_addresses.push(address);
         }
     }
-    let local = matches!(spec.chain_type(), ChainType::Local | ChainType::Development);
+    // Subtensor's spec of the public test network calls itself a development chain.
+    let local = run.chain != Chain::TestFinney
+        && matches!(spec.chain_type(), ChainType::Local | ChainType::Development);
     let mut boot_nodes = Vec::from(spec.boot_nodes());
     boot_nodes.extend(run.bootnodes.iter().cloned());
     Ok(NetworkConfiguration {

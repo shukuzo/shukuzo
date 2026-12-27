@@ -162,7 +162,7 @@ Commands:
   help         Print this help or a command's
 
 Options:
-      --chain <CHAIN>             finney, dev, local, or a chain spec file [default: finney]
+      --chain <CHAIN>             finney, test_finney, dev, local, or a chain spec file [default: finney]
   -d, --base-path <PATH>          The data directory [default: the platform's data directory
                                   for shukuzo]
       --dev                       Use dev, Alice, forced authoring and a temporary base by default
@@ -288,7 +288,7 @@ Options:
       --to <BLOCK>         The last block whose changes an interval proof covers
       --entry <ENTRY>      A Pallet.Entry, 0x-prefixed child key or type path; repeat for more
   -d, --base-path <PATH>   The stopped store's data directory
-      --chain <CHAIN>      finney, dev, local, or a chain spec file [default: finney]
+      --chain <CHAIN>      finney, test_finney, dev, local, or a chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
                            Log filter directives, as RUST_LOG takes them
       --disable-log-color  Write log lines without terminal colour
@@ -301,7 +301,7 @@ Verify a state proof.
 Usage: shukuzo verify [OPTIONS] <PROOF>
 
 Options:
-      --chain <CHAIN>      finney, dev, local, or a chain spec file [default: finney]
+      --chain <CHAIN>      finney, test_finney, dev, local, or a chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
                            Log filter directives, as RUST_LOG takes them
       --disable-log-color  Write log lines without terminal colour
@@ -328,7 +328,7 @@ Usage: shukuzo check-store [OPTIONS]
 
 Options:
   -d, --base-path <PATH>   The stopped store's data directory
-      --chain <CHAIN>      finney, dev, local, or a chain spec file [default: finney]
+      --chain <CHAIN>      finney, test_finney, dev, local, or a chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
                            Log filter directives, as RUST_LOG takes them
       --disable-log-color  Write log lines without terminal colour
@@ -1176,6 +1176,7 @@ const fn exposed(given: Option<()>) -> Interfaces {
 fn chain(value: &OsStr) -> Chain {
     match value.to_str() {
         Some("finney") => Chain::Finney,
+        Some("test_finney") => Chain::TestFinney,
         Some("dev") => Chain::Dev,
         Some("local") => Chain::Local,
         _ => Chain::File(PathBuf::from(value)),

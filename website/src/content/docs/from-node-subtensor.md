@@ -29,7 +29,7 @@ Most `node-subtensor` flags, RPC methods and peer protocols carry over unchanged
 
 | Area | In Shukuzo |
 |---|---|
-| `--chain` | Takes `finney` (default), `dev`, `local` or a chain spec file (raw storage or `runtimeGenesis` config/patch) |
+| `--chain` | Takes `finney` (default), `test_finney`, `dev`, `local` or a chain spec file (raw storage or `runtimeGenesis` config/patch) |
 | `--sync` | Defaults to `warp` on live chains (`full` on local). `fast` and `fast-unsafe` are refused |
 | Other Substrate flags | Options Shukuzo decides itself, such as cache sizes, pool limits, peer counts and `--no-telemetry`, are accepted with no effect and listed once at start in `Ignoring options with no effect` |
 | Override flags | `--enable-dev-signer`, `--experimental-rpc-endpoint`, `--password-interactive` and `--wasm-runtime-overrides` are refused with a one-line remedy (exit status 2) |
@@ -38,7 +38,7 @@ Most `node-subtensor` flags, RPC methods and peer protocols carry over unchanged
 | Offchain workers | Workers run on authorities by default. The node exposes no offchain storage RPC |
 | `archive_v1` | Served when both `--state-pruning archive-canonical` and `--blocks-pruning archive-canonical` are set |
 | `shukuzo_status` | Returns chain, store, history and sync state |
-| Data layout | Store in `chains/ID/store` under the base path. Finney's `ID` is `bittensor` |
+| Data layout | Store in `chains/ID/store` under the base path. Finney's `ID` is `bittensor`, the testnet's `bittensor-testnet` |
 | Database | Flat state (`state.redb`), store (`store.redb`) and immutable history files |
 | SQL | Arrow Flight SQL on port 8815. `--rpc-external` opens it with JSON-RPC, and `--query-memory` bounds serving and query memory |
 | Peer history sync | Serves and fetches checked `Changes` files over `/<genesis>/shukuzo/history/1` |

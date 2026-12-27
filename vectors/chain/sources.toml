@@ -5,6 +5,12 @@ revision = "14cde6410fe8ec81a940e290c56f94a632a0988d"
 path = "chainspecs/raw_spec_finney.json"
 
 [[chain]]
+name = "test-finney"
+repository = "https://github.com/RaoFoundation/subtensor.git"
+revision = "9276780bd6bcae64bc509eb905686daa07d9adec"
+path = "chainspecs/raw_spec_testfinney.json"
+
+[[chain]]
 name = "asset-hub"
 repository = "https://github.com/paritytech/polkadot-sdk.git"
 revision = "1dce1e4c9029215c6f2c1c082d02cb42f80e39d3"

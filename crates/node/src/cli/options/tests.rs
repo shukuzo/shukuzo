@@ -179,6 +179,7 @@ fn every_fact_option_is_read_in_each_spelling() {
     assert_eq!(self::run(&["--rpc-cors", "*"]).cors, Some(Cors::All));
     assert_eq!(self::run(&["--node-key", "0x01"]).node_key, NodeKey::Secret(String::from("0x01")));
     assert_eq!(self::run(&["--chain", "finney"]).chain, Chain::Finney);
+    assert_eq!(self::run(&["--chain", "test_finney"]).chain, Chain::TestFinney);
     assert!(
         matches!(misuse(&["--sync", "fast"]), Misuse::InvalidValue(invalid) if invalid.expected == "full or warp")
     );

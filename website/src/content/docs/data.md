@@ -13,7 +13,7 @@ lede: Where the node writes data, and how to back up, restore and check a store.
 | Linux | `~/.local/share/shukuzo`, or `$XDG_DATA_HOME/shukuzo` where that is set |
 | macOS | `~/Library/Application Support/shukuzo` |
 
-Each chain lives under `chains/ID/` (the chain spec's id). Finney's store is `chains/bittensor/store`.
+Each chain lives under `chains/ID/` (the chain spec's id). Finney's store is `chains/bittensor/store`, the testnet's `chains/bittensor-testnet/store`.
 
 `prove`, `check-store` and `purge-chain` need an exclusive lock (stop the node first) and the same `--base-path` (plus `--chain` if not Finney). `purge-chain` removes `store/` and `history/`.
 
