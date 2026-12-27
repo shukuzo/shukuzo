@@ -67,12 +67,14 @@ pub use crate::pool::validation::Valid;
 pub use crate::prepared::{HeadExecuting, Import};
 pub use crate::rpc::{Listeners, reserve};
 use crate::service::consensus::{Consensus, Shutdown};
+use crate::service::network::NetworkClient;
 use crate::service::proof::WarpProvider;
 
 mod authoring;
 pub mod consensus;
 pub(crate) mod engines;
 pub(crate) mod keystore;
+mod network;
 mod proof;
 mod sealing;
 
@@ -1071,7 +1073,7 @@ fn new_full(
             ipfs_server: config.network.ipfs_server,
             announce_block: config.announce_block,
             net_config,
-            client: Arc::clone(&client),
+            client: Arc::new(NetworkClient::new(Arc::clone(&client))),
             transaction_pool: Arc::clone(&transaction_pool),
             spawn_handle: task_manager.spawn_handle(),
             import_queue,
