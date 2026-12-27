@@ -105,12 +105,18 @@ async fn ask(
     peer: PeerId,
     payload: &[u8],
 ) -> Result<OutgoingResponse, oneshot::Canceled> {
+    send(queue, peer, payload).await
+}
+
+/// Queues `payload` from `peer`, and gives where the handler's response to it comes.
+fn send(
+    queue: &async_channel::Sender<IncomingRequest>,
+    peer: PeerId,
+    payload: &[u8],
+) -> oneshot::Receiver<OutgoingResponse> {
     let (pending_response, response) = oneshot::channel();
-    queue
-        .send(IncomingRequest { peer, payload: payload.to_vec(), pending_response })
-        .await
-        .unwrap();
-    response.await
+    queue.try_send(IncomingRequest { peer, payload: payload.to_vec(), pending_response }).unwrap();
+    response
 }
 
 /// The answer a new peer gets to `(range, offset)`.
@@ -216,6 +222,31 @@ async fn one_peer_takes_as_many_places_as_a_node_asks_for() {
     assert_eq!(ask(&queue, peer, &request).await.unwrap_err(), oneshot::Canceled);
     drop(answers.pop());
     assert!(ask(&queue, peer, &request).await.unwrap().result.is_ok());
+}
+
+/// While all places are taken one request a peer waits, as many as there are places, and a free
+/// place goes to the one that waits longest: a peer that asks again waits behind the others.
+#[tokio::test]
+async fn waiting_peers_take_turns() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = store(directory.path());
+    let queue = handler(&store, 2);
+    let request = parity_scale_codec::Encode::encode(&(1_u32, 0_u32));
+    let taken = ask(&queue, PeerId::random(), &request).await.unwrap();
+    let _kept = ask(&queue, PeerId::random(), &request).await.unwrap();
+    let (first, second) = (PeerId::random(), PeerId::random());
+
+    let one = send(&queue, first, &request);
+    assert_eq!(ask(&queue, first, &request).await.unwrap_err(), oneshot::Canceled);
+    let other = send(&queue, second, &request);
+    assert_eq!(ask(&queue, PeerId::random(), &request).await.unwrap_err(), oneshot::Canceled);
+    drop(taken);
+    drop(one.await.unwrap());
+    let mut again = send(&queue, first, &request);
+    let answer = other.await.unwrap();
+    assert!(again.try_recv().unwrap().is_none(), "the second peer waited longer");
+    drop(answer);
+    assert!(again.await.unwrap().result.is_ok());
 }
 
 /// A payload other than two SCALE `u32`s is refused.

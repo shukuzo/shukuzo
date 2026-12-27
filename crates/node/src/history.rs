@@ -11,6 +11,7 @@
 use core::num::NonZeroU32;
 use core::time::Duration;
 use core::{error, fmt};
+use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,7 +23,7 @@ use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_network::config::SyncMode;
 use sc_network::request_responses::{IncomingRequest, OutgoingResponse};
 use sc_network::service::traits::NetworkService;
-use sc_network::{KademliaKey, Litep2pNetworkBackend, NetworkBackend, ProtocolName};
+use sc_network::{KademliaKey, Litep2pNetworkBackend, NetworkBackend, PeerId, ProtocolName};
 use sc_network_sync::SyncEvent;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::chain::Chain;
@@ -398,18 +399,29 @@ pub(crate) fn config(
     (config, requests)
 }
 
+/// A peer's request for the part of `range`'s file from `offset`.
+struct Asked {
+    peer: PeerId,
+    range: u32,
+    offset: u32,
+    response: oneshot::Sender<OutgoingResponse>,
+}
+
 /// Answers requests until the network ends, each read off the runtime, as many at once as the queue
 /// has places. An answer is in flight until the network reports it written or dropped. While fewer
 /// than half the places are taken a peer has as many in flight as a node asks for at once, and one
-/// otherwise; a further request of it is refused.
+/// otherwise; a further request of it is refused. While all are taken one request a peer waits, as
+/// many as there are places, and the next place goes to the one that waits longest.
 pub(crate) async fn serve(store: Arc<Store>, requests: async_channel::Receiver<IncomingRequest>) {
     // The peer of each answer in flight.
     let mut busy = Vec::new();
+    // The requests waiting for a place, in the order they came.
+    let mut waiting: VecDeque<Asked> = VecDeque::new();
     let mut answering = FuturesUnordered::new();
     let places = requests.capacity().expect("the queue is bounded");
     // Bound: take a completion first or one request until the request channel closes and drains.
     loop {
-        tokio::select! {
+        let asked = tokio::select! {
             biased;
             Some(peer) = answering.next() => {
                 if let Some(place) = busy.iter().position(|busy| *busy == peer) {
@@ -419,9 +431,10 @@ pub(crate) async fn serve(store: Arc<Store>, requests: async_channel::Receiver<I
                     )]
                     let _ = busy.swap_remove(place);
                 }
+                let Some(asked) = waiting.pop_front() else { continue };
+                asked
             }
-            request = requests.recv(), if busy.len() < places =>
-            {
+            request = requests.recv() => {
                 let Ok(IncomingRequest { peer, payload, pending_response }) = request else {
                     return;
                 };
@@ -431,40 +444,52 @@ pub(crate) async fn serve(store: Arc<Store>, requests: async_channel::Receiver<I
                     continue;
                 };
                 let share = if 2 * busy.len() < places { PARTS } else { 1 };
-                if busy.iter().filter(|busy| **busy == peer).count() >= share {
+                if busy.iter().filter(|busy| **busy == peer).count() >= share
+                    || waiting.iter().any(|asked| asked.peer == peer)
+                    || waiting.len() == places
+                {
                     continue;
                 }
-                busy.push(peer);
-                let store = Arc::clone(&store);
-                answering.push(async move {
-                    let read = crate::blocking::run(move || answer(&store, range, offset)).await;
-                    let (result, sent_feedback, written) = match read {
-                        Ok(Ok(answer)) => {
-                            let (sent, written) = oneshot::channel();
-                            (Ok(answer), Some(sent), Some(written))
-                        }
-                        Ok(Err(error)) => {
-                            tracing::debug!(
-                                target: "shukuzo::serve", %peer, range, offset, %error, "History refused"
-                            );
-                            (Err(()), None, None)
-                        }
-                        // reason: the runtime is shutting down, and a dropped response refuses.
-                        Err(_) => return peer,
-                    };
-                    let response =
-                        OutgoingResponse { result, reputation_changes: Vec::new(), sent_feedback };
-                    // reason: a requester that left no longer waits, and the dropped feedback ends
-                    // the wait for it.
-                    pending_response.send(response).unwrap_or(());
-                    if let Some(written) = written {
-                        written.await.unwrap_or(());
-                    }
-                    peer
-                });
+                let asked = Asked { peer, range, offset, response: pending_response };
+                if busy.len() == places {
+                    waiting.push_back(asked);
+                    continue;
+                }
+                asked
             }
-        }
+        };
+        busy.push(asked.peer);
+        answering.push(respond(Arc::clone(&store), asked));
     }
+}
+
+/// Answers `asked` from `store`, and gives its peer once the network reports the answer written or
+/// dropped.
+async fn respond(store: Arc<Store>, asked: Asked) -> PeerId {
+    let Asked { peer, range, offset, response } = asked;
+    let read = crate::blocking::run(move || answer(&store, range, offset)).await;
+    let (result, sent_feedback, written) = match read {
+        Ok(Ok(answer)) => {
+            let (sent, written) = oneshot::channel();
+            (Ok(answer), Some(sent), Some(written))
+        }
+        Ok(Err(error)) => {
+            tracing::debug!(
+                target: "shukuzo::serve", %peer, range, offset, %error, "History refused"
+            );
+            (Err(()), None, None)
+        }
+        // reason: the runtime is shutting down, and a dropped response refuses.
+        Err(_) => return peer,
+    };
+    let answer = OutgoingResponse { result, reputation_changes: Vec::new(), sent_feedback };
+    // reason: a requester that left no longer waits, and its dropped feedback ends the wait below.
+    response.send(answer).unwrap_or(());
+    if let Some(written) = written {
+        // reason: an answer the network dropped is in flight no more.
+        written.await.unwrap_or(());
+    }
+    peer
 }
 
 /// The answer to `(range, offset)`: the length of the range's changes file, then its bytes from
