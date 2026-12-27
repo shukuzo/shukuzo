@@ -27,11 +27,15 @@ use crate::protocol::libp2p::kademlia::{
 
 use std::{
     collections::{hash_map::Entry, HashMap},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Logging target for the file.
 const LOG_TARGET: &str = "litep2p::ipfs::kademlia::store";
+
+/// Bytes of a provider record in one place of the store, which an ordinary record with all its
+/// addresses does not fill.
+const PLACE_BYTES: usize = 4096;
 
 /// Memory store.
 pub struct MemoryStore {
@@ -41,12 +45,15 @@ pub struct MemoryStore {
     records: HashMap<Key, Record>,
     /// Provider records.
     provider_keys: HashMap<Key, Vec<ProviderRecord>>,
+    /// Free places for provider records.
+    free_places: usize,
 }
 
 impl MemoryStore {
     /// Create new [`MemoryStore`] with the provided configuration.
     pub fn with_config(config: MemoryStoreConfig) -> Self {
         Self {
+            free_places: config.max_providers,
             config,
             records: HashMap::new(),
             provider_keys: HashMap::new(),
@@ -116,9 +123,9 @@ impl MemoryStore {
     ///
     /// Returns a non-empty list of providers, if any.
     pub fn get_providers(&mut self, key: &Key) -> Vec<ContentProvider> {
+        let now = Instant::now();
         let drop_key = self.provider_keys.get_mut(key).is_some_and(|providers| {
-            let now = std::time::Instant::now();
-            providers.retain(|p| !p.is_expired(now));
+            retain(providers, &mut self.free_places, |p| !p.is_expired(now));
 
             providers.is_empty()
         });
@@ -147,84 +154,136 @@ impl MemoryStore {
     ///
     /// Returns `true` if the provider was added, `false` otherwise.
     pub fn put_provider(&mut self, key: Key, provider: ContentProvider) -> bool {
-        let now = std::time::Instant::now();
-        self.provider_keys.retain(|_, providers| {
-            providers.retain(|p| !p.is_expired(now));
-            !providers.is_empty()
-        });
-
         // Make sure we have no more than `max_provider_addresses`.
-        let provider_record = {
-            let mut record = ProviderRecord {
-                key,
-                provider: provider.peer,
-                addresses: provider.addresses,
-                expires: now + self.config.provider_ttl,
-            };
-            record.addresses.truncate(self.config.max_provider_addresses);
-            record
+        let ContentProvider { peer, mut addresses } = provider;
+        addresses.truncate(self.config.max_provider_addresses);
+        addresses.shrink_to_fit();
+
+        let now = Instant::now();
+        let provider_record = ProviderRecord {
+            key,
+            provider: peer,
+            addresses,
+            expires: now + self.config.provider_ttl,
         };
+        let needed = places(&provider_record);
+        if needed > self.config.max_providers || self.config.max_providers_per_key == 0 {
+            return false;
+        }
 
-        let can_insert_new_key = self.provider_keys.len() < self.config.max_provider_keys;
+        // Expire stale entries for this key, reject a distant provider, or handle replacement
+        // before making room.
+        if let Some(providers) = self.provider_keys.get_mut(&provider_record.key) {
+            retain(providers, &mut self.free_places, |p| !p.is_expired(now));
 
-        match self.provider_keys.entry(provider_record.key.clone()) {
-            Entry::Vacant(entry) =>
-                if can_insert_new_key {
-                    entry.insert(vec![provider_record]);
-
-                    true
-                } else {
-                    tracing::warn!(
+            // Providers under every key are sorted by distance from the provided key, with
+            // equal distances meaning peer IDs (more strictly, their hashes) are equal.
+            let distance = provider_record.distance();
+            match providers.binary_search_by(|p| p.distance().cmp(&distance)) {
+                Ok(i) => {
+                    self.free_places += places(&providers[i]);
+                    if needed <= self.free_places {
+                        providers[i] = provider_record;
+                        self.free_places -= needed;
+                        return true;
+                    }
+                    providers.remove(i);
+                }
+                Err(i) if i == self.config.max_providers_per_key => {
+                    tracing::trace!(
                         target: LOG_TARGET,
-                        max_provider_keys = self.config.max_provider_keys,
-                        "discarding a provider record, because the provider key limit reached",
+                        key = ?provider_record.key,
+                        provider = ?provider_record.provider,
+                        max_providers_per_key = self.config.max_providers_per_key,
+                        "discarding a provider record, because it's further than \
+                         existing `max_providers_per_key`",
                     );
 
-                    false
-                },
-            Entry::Occupied(mut entry) => {
-                let providers = entry.get_mut();
-
-                // Providers under every key are sorted by distance from the provided key, with
-                // equal distances meaning peer IDs (more strictly, their hashes)
-                // are equal.
-                let provider_position =
-                    providers.binary_search_by(|p| p.distance().cmp(&provider_record.distance()));
-
-                match provider_position {
-                    Ok(i) => {
-                        // Update the provider in place.
-                        providers[i] = provider_record.clone();
-
-                        true
+                    return false;
+                }
+                Err(i) => {
+                    if providers.len() == self.config.max_providers_per_key {
+                        let furthest = providers.pop().expect("max_providers_per_key > 0; qed");
+                        self.free_places += places(&furthest);
                     }
-                    Err(i) => {
-                        // `Err(i)` contains the insertion point.
-                        if i == self.config.max_providers_per_key {
-                            tracing::trace!(
-                                target: LOG_TARGET,
-                                key = ?provider_record.key,
-                                provider = ?provider_record.provider,
-                                max_providers_per_key = self.config.max_providers_per_key,
-                                "discarding a provider record, because it's further than \
-                                 existing `max_providers_per_key`",
-                            );
-
-                            false
-                        } else {
-                            if providers.len() == self.config.max_providers_per_key {
-                                providers.pop();
-                            }
-
-                            providers.insert(i, provider_record.clone());
-
-                            true
-                        }
+                    if needed <= self.free_places {
+                        providers.insert(i, provider_record);
+                        self.free_places -= needed;
+                        return true;
                     }
                 }
             }
+            if providers.is_empty() {
+                self.provider_keys.remove(&provider_record.key);
+            }
+        }
+
+        if needed > self.free_places {
+            self.make_room(needed, now);
+        }
+
+        let providers = self.provider_keys.entry(provider_record.key.clone()).or_default();
+        let i = providers
+            .binary_search_by(|p| p.distance().cmp(&provider_record.distance()))
+            .unwrap_or_else(|i| i);
+        providers.insert(i, provider_record);
+        self.free_places -= needed;
+
+        true
+    }
+
+    /// Discard provider records until `needed` places are free: the expired ones, then, while that
+    /// is not enough, the half that expires first of what the providers with the most places have.
+    fn make_room(&mut self, needed: usize, now: Instant) {
+        self.retain_providers(|record| !record.is_expired(now));
+
+        while needed > self.free_places {
+            let mut held = HashMap::new();
+            for record in self.provider_keys.values().flatten() {
+                *held.entry(record.provider).or_insert(0) += places(record);
+            }
+
+            let most = *held.values().max().expect("needed <= max_providers; qed");
+
+            let records = self.provider_keys.values().flatten();
+            let mut expires: Vec<_> =
+                records.filter(|p| held[&p.provider] == most).map(|p| p.expires).collect();
+            let middle = (expires.len() - 1) / 2;
+            let last = *expires.select_nth_unstable(middle).1;
+            self.retain_providers(|p| held[&p.provider] != most || p.expires > last);
         }
     }
+
+    /// Discard the other provider records and credit their places.
+    fn retain_providers(&mut self, keep: impl Fn(&ProviderRecord) -> bool) {
+        self.provider_keys.retain(|_, providers| {
+            retain(providers, &mut self.free_places, &keep);
+            !providers.is_empty()
+        });
+    }
+}
+
+/// Places a provider record takes in the store.
+fn places(record: &ProviderRecord) -> usize {
+    let bytes = size_of::<ProviderRecord>() +
+        record.key.as_ref().len() +
+        record.addresses.iter().map(|address| size_of_val(address) + address.len()).sum::<usize>();
+    bytes.div_ceil(PLACE_BYTES)
+}
+
+/// Keep matching records and credit the places of discarded ones.
+fn retain(
+    providers: &mut Vec<ProviderRecord>,
+    free_places: &mut usize,
+    keep: impl Fn(&ProviderRecord) -> bool,
+) {
+    providers.retain(|p| {
+        let kept = keep(p);
+        if !kept {
+            *free_places += places(p);
+        }
+        kept
+    });
 }
 
 pub struct MemoryStoreConfig {
@@ -234,8 +293,9 @@ pub struct MemoryStoreConfig {
     /// Maximum size of a record in bytes.
     pub max_record_size_bytes: usize,
 
-    /// Maximum number of provider keys this node stores.
-    pub max_provider_keys: usize,
+    /// Maximum number of provider records this node stores. A record larger than 4 KiB counts as
+    /// several.
+    pub max_providers: usize,
 
     /// Maximum number of cached addresses per provider.
     pub max_provider_addresses: usize,
@@ -253,7 +313,7 @@ impl Default for MemoryStoreConfig {
         Self {
             max_records: 1024,
             max_record_size_bytes: 65 * 1024,
-            max_provider_keys: 1024,
+            max_providers: 1024 * 20,
             max_provider_addresses: 30,
             max_providers_per_key: 20,
             provider_ttl: DEFAULT_PROVIDER_TTL,
@@ -592,7 +652,7 @@ mod tests {
         let key = Key::from(vec![1, 2, 3]);
         let config = MemoryStoreConfig {
             provider_ttl: Duration::ZERO,
-            max_provider_keys: 1,
+            max_providers: 1,
             max_providers_per_key: 1,
             ..Default::default()
         };
@@ -672,34 +732,87 @@ mod tests {
     }
 
     #[test]
-    fn max_provider_keys() {
+    fn the_largest_provider_makes_room() {
         let mut store = MemoryStore::with_config(MemoryStoreConfig {
-            max_provider_keys: 2,
+            max_providers: 4,
             ..Default::default()
         });
-
-        let key1 = Key::from(vec![1, 1, 1]);
-        let provider1 = ContentProvider {
+        let provider = || ContentProvider {
             peer: PeerId::random(),
             addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(10001u16))],
         };
-        let key2 = Key::from(vec![2, 2, 2]);
-        let provider2 = ContentProvider {
-            peer: PeerId::random(),
-            addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(10002u16))],
-        };
-        let key3 = Key::from(vec![3, 3, 3]);
-        let provider3 = ContentProvider {
+        let key = |byte| Key::from(vec![byte; 3]);
+        let (one, other, last) = (provider(), provider(), provider());
+
+        assert!(store.put_provider(key(0), other.clone()));
+        for byte in 1..=4 {
+            assert!(store.put_provider(key(byte), one.clone()));
+        }
+        assert_eq!(store.get_providers(&key(0)), vec![other.clone()]);
+        assert_eq!(store.get_providers(&key(1)), vec![]);
+        assert_eq!(store.get_providers(&key(2)), vec![]);
+        assert_eq!(store.get_providers(&key(3)), vec![one.clone()]);
+        assert_eq!(store.get_providers(&key(4)), vec![one.clone()]);
+
+        // A record larger than a place takes several.
+        let large = Key::from(vec![5; PLACE_BYTES]);
+        assert!(store.put_provider(large.clone(), one.clone()));
+        assert_eq!(store.get_providers(&key(0)), vec![other.clone()]);
+        assert_eq!(store.get_providers(&key(3)), vec![]);
+        assert_eq!(store.get_providers(&key(4)), vec![one.clone()]);
+        assert_eq!(store.get_providers(&large), vec![one.clone()]);
+
+        // Between equals the records that expire first go.
+        assert!(store.put_provider(key(6), provider()));
+        assert!(store.put_provider(key(7), last.clone()));
+        for byte in 8..=9 {
+            assert!(store.put_provider(key(byte), provider()));
+        }
+        assert_eq!(store.get_providers(&key(0)), vec![]);
+        assert_eq!(store.get_providers(&key(6)), vec![]);
+        assert_eq!(store.get_providers(&key(7)), vec![last]);
+    }
+
+    #[test]
+    fn rejected_and_refreshed_providers_do_not_evict() {
+        let mut store = MemoryStore::with_config(MemoryStoreConfig {
+            max_providers: 3,
+            max_providers_per_key: 2,
+            ..Default::default()
+        });
+        let key = Key::from(vec![1, 2, 3]);
+        let other_key = Key::from(vec![4, 5, 6]);
+        let mut peers: Vec<_> = (0..3u16)
+            .map(|port| ContentProvider {
+                peer: PeerId::random(),
+                addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(10000 + port))],
+            })
+            .collect();
+        peers.sort_by_key(|p| KademliaKey::from(p.peer).distance(&KademliaKey::new(key.clone())));
+        let other = ContentProvider {
             peer: PeerId::random(),
             addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(10003u16))],
         };
 
-        assert!(store.put_provider(key1.clone(), provider1.clone()));
-        assert!(store.put_provider(key2.clone(), provider2.clone()));
-        assert!(!store.put_provider(key3.clone(), provider3.clone()));
+        assert!(store.put_provider(key.clone(), peers[0].clone()));
+        assert!(store.put_provider(key.clone(), peers[1].clone()));
+        assert!(store.put_provider(other_key.clone(), other.clone()));
 
-        assert_eq!(store.get_providers(&key1), vec![provider1]);
-        assert_eq!(store.get_providers(&key2), vec![provider2]);
-        assert_eq!(store.get_providers(&key3), vec![]);
+        // A record larger than the store is rejected without evicting anything.
+        let oversized = Key::from(vec![7; 3 * PLACE_BYTES]);
+        assert!(!store.put_provider(oversized, other.clone()));
+
+        // A provider further than `max_providers_per_key` is rejected without evicting anything.
+        assert!(!store.put_provider(key.clone(), peers[2].clone()));
+
+        // Refreshing an existing provider in a full store evicts nothing.
+        let refreshed = ContentProvider {
+            peer: peers[0].peer,
+            addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(20000u16))],
+        };
+        assert!(store.put_provider(key.clone(), refreshed.clone()));
+
+        assert_eq!(store.get_providers(&key), vec![refreshed, peers[1].clone()]);
+        assert_eq!(store.get_providers(&other_key), vec![other]);
     }
 }
