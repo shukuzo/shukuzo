@@ -471,28 +471,6 @@ impl Stream for TcpTransport {
     type Item = TransportEvent;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Poll::Ready(Some(Ok((connection, address)))) = self.listener.poll_next_unpin(cx) {
-            let connection_id = self.context.next_connection_id();
-            tracing::trace!(
-                target: LOG_TARGET,
-                ?connection_id,
-                ?address,
-                "pending inbound TCP connection",
-            );
-
-            self.pending_inbound_connections.insert(
-                connection_id,
-                PendingInboundConnection {
-                    connection,
-                    address,
-                },
-            );
-
-            return Poll::Ready(Some(TransportEvent::PendingInboundConnection {
-                connection_id,
-            }));
-        }
-
         while let Poll::Ready(Some(result)) = self.pending_raw_connections.poll_next_unpin(cx) {
             tracing::trace!(target: LOG_TARGET, ?result, "raw connection result");
 
@@ -583,6 +561,28 @@ impl Stream for TcpTransport {
                     }
                 }
             }
+        }
+
+        if let Poll::Ready(Some(Ok((connection, address)))) = self.listener.poll_next_unpin(cx) {
+            let connection_id = self.context.next_connection_id();
+            tracing::trace!(
+                target: LOG_TARGET,
+                ?connection_id,
+                ?address,
+                "pending inbound TCP connection",
+            );
+
+            self.pending_inbound_connections.insert(
+                connection_id,
+                PendingInboundConnection {
+                    connection,
+                    address,
+                },
+            );
+
+            return Poll::Ready(Some(TransportEvent::PendingInboundConnection {
+                connection_id,
+            }));
         }
 
         Poll::Pending
@@ -882,6 +882,46 @@ mod tests {
         assert!(std::matches!(
             transport2.next().await,
             Some(TransportEvent::DialFailure { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn accepted_connections_are_served_before_more_are_accepted() {
+        let (manager, _handle) = TransportManager::new(
+            Keypair::generate(),
+            HashSet::new(),
+            BandwidthSink::new(),
+            8usize,
+            ConnectionLimitsConfig::default(),
+        );
+        let config = Config {
+            listen_addresses: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            ..Default::default()
+        };
+        let handle = manager.transport_handle(Arc::new(DefaultExecutor {}));
+        let (mut transport, addresses) = TcpTransport::new(handle, config).unwrap();
+        let Some(Protocol::Tcp(port)) = addresses[0].iter().nth(1) else {
+            panic!("not a TCP address");
+        };
+
+        let first = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let Some(TransportEvent::PendingInboundConnection { connection_id }) =
+            transport.next().await
+        else {
+            panic!("unexpected event");
+        };
+        transport.accept_pending(connection_id).unwrap();
+        drop(first);
+        let _second = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert!(std::matches!(
+            transport.next().await,
+            Some(TransportEvent::PendingInboundFailure { .. })
+        ));
+        assert!(std::matches!(
+            transport.next().await,
+            Some(TransportEvent::PendingInboundConnection { .. })
         ));
     }
 

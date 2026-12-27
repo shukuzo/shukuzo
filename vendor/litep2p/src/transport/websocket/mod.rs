@@ -548,28 +548,6 @@ impl Stream for WebSocketTransport {
     type Item = TransportEvent;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Poll::Ready(Some(Ok((connection, address)))) = self.listener.poll_next_unpin(cx) {
-            let connection_id = self.context.next_connection_id();
-            tracing::trace!(
-                target: LOG_TARGET,
-                ?connection_id,
-                ?address,
-                "pending inbound Websocket connection",
-            );
-
-            self.pending_inbound_connections.insert(
-                connection_id,
-                PendingInboundConnection {
-                    connection,
-                    address,
-                },
-            );
-
-            return Poll::Ready(Some(TransportEvent::PendingInboundConnection {
-                connection_id,
-            }));
-        }
-
         while let Poll::Ready(Some(result)) = self.pending_raw_connections.poll_next_unpin(cx) {
             tracing::trace!(target: LOG_TARGET, ?result, "raw connection result");
 
@@ -660,6 +638,28 @@ impl Stream for WebSocketTransport {
                     }
                 }
             }
+        }
+
+        if let Poll::Ready(Some(Ok((connection, address)))) = self.listener.poll_next_unpin(cx) {
+            let connection_id = self.context.next_connection_id();
+            tracing::trace!(
+                target: LOG_TARGET,
+                ?connection_id,
+                ?address,
+                "pending inbound Websocket connection",
+            );
+
+            self.pending_inbound_connections.insert(
+                connection_id,
+                PendingInboundConnection {
+                    connection,
+                    address,
+                },
+            );
+
+            return Poll::Ready(Some(TransportEvent::PendingInboundConnection {
+                connection_id,
+            }));
         }
 
         Poll::Pending
