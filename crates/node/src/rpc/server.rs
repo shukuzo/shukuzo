@@ -286,19 +286,15 @@ impl Endpoint {
         self.max_body + framing::HEAD_BYTES
     }
 
-    /// The SDK's rate limiter of a request or session from `peer`, unless its address, or the
+    /// Whether a request or session from `peer` is rate limited: not where its address, or the
     /// trusted proxy headers' address, is whitelisted (`sc-rpc-server` `lib.rs:205-242`).
-    fn limiter(&self, head: &framing::Head, peer: &SocketAddr) -> Option<metrics::Limiter> {
-        let limit = self.rate_limit?;
+    fn limits(&self, head: &framing::Head, peer: &SocketAddr) -> bool {
         let proxy = if self.trust_proxy_headers { proxy_address(head) } else { None };
         let address = match proxy {
             Some(address) => address,
             None => peer.ip(),
         };
-        if self.whitelist.iter().any(|network| network.contains(address)) {
-            return None;
-        }
-        Some(metrics::Limiter::per_minute(limit))
+        !self.whitelist.iter().any(|network| network.contains(address))
     }
 }
 

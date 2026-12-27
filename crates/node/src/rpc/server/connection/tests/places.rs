@@ -385,7 +385,7 @@ async fn input_that_arrives_as_its_connection_is_chosen_gets_no_answer() {
         }
     };
     let calls = connection.calls(ConnectionId(0), None, None);
-    assert!(matches!(connection.request(pending, &calls).await, Next::Request));
+    assert!(matches!(connection.request(pending, &calls, None).await, Next::Request));
     drop(calls);
     assert_eq!(connection.read.bytes(), b"");
     connection.read = input::Buffer::default();

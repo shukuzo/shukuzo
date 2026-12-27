@@ -365,12 +365,8 @@ enum Next {
     Close,
     /// Stalled, aborted, or peer-dropped request: close immediately without `clean_close` (`RST`).
     Abort,
-    /// The handshake succeeded: what follows the request's end is a WebSocket's, which holds the
-    /// connection's rate limiter.
-    Upgrade(
-        #[expect(dead_code, reason = "it proves that the request left the buffer")] Ended,
-        Option<Box<Limiter>>,
-    ),
+    /// The handshake succeeded: what follows the request's end is a WebSocket's.
+    Upgrade(#[expect(dead_code, reason = "it proves that the request left the buffer")] Ended),
 }
 
 impl Next {
@@ -469,6 +465,8 @@ impl Connection {
         // reason: the id only tells connections apart; no other memory is published through it.
         let id = ConnectionId(self.shared.connections.fetch_add(1, Ordering::Relaxed));
         let calls = self.calls(id, None, None);
+        // Every request of the connection and its WebSocket draw on one limiter.
+        let limiter = self.endpoint.rate_limit.map(|limit| Box::new(Limiter::per_minute(limit)));
         let mut clean = false;
         // Bound: read or serve one request at a time until close, stop or upgrade.
         loop {
@@ -501,8 +499,10 @@ impl Connection {
             if !self.admitted(input::completion_for(pending.header_bytes, capacity)).await {
                 break;
             }
-            let next = self.request(pending, &calls).await;
-            if self.read.bytes().is_empty() && !matches!(&next, Next::Upgrade(_, _)) {
+            let limited = limiter.is_some() && self.endpoint.limits(&pending.head, &self.peer);
+            let applied = limiter.as_deref().filter(|_| limited);
+            let next = self.request(pending, &calls, applied).await;
+            if self.read.bytes().is_empty() && !matches!(&next, Next::Upgrade(_)) {
                 self.read = Buffer::default();
             }
             match next {
@@ -521,9 +521,9 @@ impl Connection {
                     self.read = Buffer::default();
                     return;
                 }
-                Next::Upgrade(_, limiter) => {
+                Next::Upgrade(_) => {
                     drop(calls);
-                    return self.serve_websocket(id, limiter).await;
+                    return self.serve_websocket(id, limiter.filter(|_| limited)).await;
                 }
             }
         }
@@ -649,16 +649,20 @@ impl Connection {
     }
 
     /// Answers one request whose head is read, in the SDK's layer order.
-    async fn request(&mut self, mut pending: Pending, calls: &Calls) -> Next {
+    async fn request(
+        &mut self,
+        mut pending: Pending,
+        calls: &Calls,
+        limiter: Option<&Limiter>,
+    ) -> Next {
         let endpoint = Arc::clone(&self.endpoint);
         if endpoint.hosts
             && let Some(next) = self.host_refusal(&mut pending)
         {
             return next;
         }
-        let limiter = endpoint.limiter(&pending.head, &self.peer);
         if pending.head.path != Path::Rpc {
-            return self.health(pending, calls, limiter.as_ref()).await;
+            return self.health(pending, calls, limiter).await;
         }
         if pending.head.method == Some(Method::Options) {
             let next = Next::after(&self.skip(&mut pending));
@@ -672,7 +676,7 @@ impl Connection {
             if !endpoint.upgrades(&pending.head) {
                 return self.origin_refusal(&mut pending);
             }
-            return self.upgrade(&mut pending, &upgrade, limiter);
+            return self.upgrade(&mut pending, &upgrade);
         }
         if let Some(next) = self.unsupported(&mut pending) {
             return next;
@@ -683,7 +687,7 @@ impl Connection {
         };
         self.socket.requested();
         let next = if pending.head.keep_alive { Next::Request } else { Next::Close };
-        let answer = match self.answered(&mut pending, &body, calls, limiter.as_ref()).await {
+        let answer = match self.answered(&mut pending, &body, calls, limiter).await {
             InFlight::Answered(answer) => answer,
             InFlight::PeerClosed => return Next::Close,
             InFlight::Aborted => return Next::Abort,
@@ -924,12 +928,7 @@ impl Connection {
 
     /// The WebSocket handshake by soketto, answered through CORS: 101 and the switch, or
     /// jsonrpsee's 200 refusal text on a connection that stays HTTP (`server.rs:1128-1131`).
-    fn upgrade(
-        &mut self,
-        pending: &mut Pending,
-        request: &http::Request<()>,
-        limiter: Option<Limiter>,
-    ) -> Next {
+    fn upgrade(&mut self, pending: &mut Pending, request: &http::Request<()>) -> Next {
         let ended = self.skip(pending);
         let mut handshake = soketto::handshake::http::Server::new();
         match handshake.receive_request(request) {
@@ -941,7 +940,7 @@ impl Connection {
                 }
                 self.endpoint.cors(&pending.head, output, CorsHeaders::Appended);
                 framing::end(output, None, None);
-                Next::Upgrade(ended, limiter.map(Box::new))
+                Next::Upgrade(ended)
             }
             Err(error) => {
                 let next = Next::after(&ended);

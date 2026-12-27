@@ -1077,6 +1077,43 @@ async fn every_socket_shares_one_input_byte_ceiling_across_both_listeners() {
     wait::completed("the RPC server stops", stopped.stopped()).await;
 }
 
+#[tokio::test]
+async fn one_rate_limit_covers_the_requests_and_the_websocket_of_a_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (stream, peer) = listener.accept().await.unwrap();
+    let (mut connection, _stop) =
+        crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
+    let endpoint = Arc::get_mut(&mut connection.endpoint).unwrap();
+    endpoint.rate_limit = core::num::NonZeroU32::new(1);
+    endpoint.trust_proxy_headers = true;
+    endpoint.whitelist = vec!["192.0.2.0/24".parse().unwrap()];
+    let mut module = RpcModule::new(());
+    let _ = module.register_method("held", |_, _, _| "ok").unwrap();
+    connection.methods = Arc::new(Methods::from(module));
+    let (limited, _) = sized_request(1, Transport::Http, 64);
+    let mut exempt = Vec::from(b"POST / HTTP/1.1\r\nx-real-ip: 192.0.2.7\r\n");
+    exempt.extend_from_slice(limited.strip_prefix(b"POST / HTTP/1.1\r\n").unwrap());
+    let local = tokio::task::LocalSet::new();
+    let _served = local.spawn_local(connection.serve());
+    local
+        .run_until(async {
+            let mut received = Vec::new();
+            for request in [&limited, &exempt] {
+                client.write_all(request).await.unwrap();
+                let answer =
+                    crate::rpc::server::connection::tests::answer(&mut client, &mut received);
+                assert_eq!(answer.await["result"], "ok");
+            }
+            client.write_all(&sized_request(2, Transport::WebSocket, 64).0).await.unwrap();
+            upgrade(&mut client).await;
+            let answer = websocket_value(&mut client);
+            let answer = tokio::time::timeout(Duration::from_millis(300), answer).await;
+            assert!(answer.is_err(), "the minute's call was spent before the WebSocket");
+        })
+        .await;
+}
+
 /// The bytes sent at once in [`only_payload_extends_the_input_deadline`].
 const PART: usize = 32 << 10;
 /// The server's first frame on a WebSocket.
