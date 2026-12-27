@@ -20,7 +20,7 @@ use serde_json::value::RawValue;
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::Budget;
 use shukuzo_executor::{Linked, Worker};
-use shukuzo_store::runtime;
+use shukuzo_store::runtime::{self, Call};
 use shukuzo_workers::serve::FormReceiver;
 use sp_api::ProofRecorder;
 use sp_core::traits::{
@@ -34,7 +34,9 @@ use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{OverlayedChanges, StateMachine, StorageProof, TrieBackendBuilder};
 
 use crate::boundary::BoundaryError;
-use crate::boundary::wire::{self, StateCodeReply, WireBlockchainError, WireError};
+use crate::boundary::wire::{
+    self, RuntimeResponseRequest, StateCodeReply, WireBlockchainError, WireError,
+};
 use crate::rpc::RpcError;
 use crate::rpc::memo::Failure;
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
@@ -330,9 +332,9 @@ impl RemoteCallExecutor {
         &self,
         at_hash: &H256,
     ) -> Result<Arc<RawValue>, Box<sp_blockchain::Error>> {
-        let resolved = self.resolve_code(at_hash)?;
-        self.serialized.shared(&H256(resolved.code.code_hash), || {
-            let opaque = self.opaque_metadata(at_hash, &resolved)?;
+        let code = self.backend.state_code_sync(at_hash)?;
+        self.serialized.shared(&H256(code.code_hash), || {
+            let opaque = self.opaque_metadata(at_hash)?;
             let value = serde_json::value::to_raw_value(&Bytes(opaque))
                 .map(Arc::<RawValue>::from)
                 .map_err(|error| Box::new(sp_blockchain::Error::Backend(format!("{error}"))))?;
@@ -354,7 +356,7 @@ impl RemoteCallExecutor {
         resolved: &ResolvedCode,
     ) -> Result<Arc<RuntimeMetadataPrefixed>, Box<sp_blockchain::Error>> {
         self.decoded.shared(&H256(resolved.code.code_hash), || {
-            let opaque = self.opaque_metadata(at_hash, resolved)?;
+            let opaque = self.opaque_metadata(at_hash)?;
             let value = RuntimeMetadataPrefixed::decode(&mut opaque.as_slice())
                 .map(Arc::new)
                 .map_err(|error| Box::new(sp_blockchain::Error::Backend(format!("{error}"))))?;
@@ -380,25 +382,9 @@ impl RemoteCallExecutor {
         Ok(self.execution_extensions.extensions(*at_hash, number))
     }
 
-    fn opaque_metadata(
-        &self,
-        at_hash: &H256,
-        resolved: &ResolvedCode,
-    ) -> Result<Vec<u8>, Box<sp_blockchain::Error>> {
-        let state = self.backend.trie(at_hash, &resolved.code.root);
-        let exec = LinkedExecutor {
-            worker: Arc::clone(&self.worker),
-            linked: Arc::clone(&resolved.linked),
-        };
-        let mut changes = OverlayedChanges::default();
-        let mut extensions = self.extensions_for(at_hash)?;
-        let call = RuntimeCall {
-            at_hash,
-            method: "Metadata_metadata",
-            data: &[],
-            context: CallContext::Offchain,
-        };
-        let raw = execute_on(&state, &exec, &call, &mut changes, &mut extensions)?;
+    fn opaque_metadata(&self, at_hash: &H256) -> Result<Vec<u8>, Box<sp_blockchain::Error>> {
+        let raw =
+            CallExecutor::call(self, *at_hash, "Metadata_metadata", &[], CallContext::Offchain)?;
         Vec::<u8>::decode(&mut raw.as_slice())
             .map_err(|error| Box::new(sp_blockchain::Error::Backend(format!("{error}"))))
     }
@@ -545,6 +531,14 @@ impl CallExecutor<Block> for RemoteCallExecutor {
             });
         }
         let mut extensions = self.extensions_for(&at_hash).map_err(|error| *error)?;
+        if let Some(call) = Call::metadata_of(method, call_data) {
+            let code_hash =
+                self.backend.state_code_sync(&at_hash).map_err(|error| *error)?.code_hash;
+            let recorded = self.backend.boundary().call(RuntimeResponseRequest { code_hash, call });
+            if let Some(response) = recorded.map_err(BoundaryError::into_blockchain_error)? {
+                return Ok(response);
+            }
+        }
         let (state, exec) = self.prepare_call(&at_hash).map_err(|error| *error)?;
         let mut changes = OverlayedChanges::default();
         let call = RuntimeCall { at_hash: &at_hash, method, data: call_data, context };

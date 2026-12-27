@@ -33,6 +33,17 @@ impl Cache {
     pub(crate) fn forget_code(&self, hash: [u8; 32]) {
         let _ = self.codes.lock().remove(&hash);
     }
+
+    /// Leaves `hash` as a store that recorded its version and selection alone holds it.
+    pub(crate) fn forget_responses(&self, hash: [u8; 32]) {
+        self.forget_code(hash);
+        let store = self.store.upgrade().unwrap();
+        let write = store.core().db.begin_write().unwrap();
+        let responses = (hash, 0, 0)..=(hash, u8::MAX, u32::MAX);
+        write.open_table(runtime::RESPONSES).unwrap().retain_in(responses, |_, _| false).unwrap();
+        let durability = crate::store::Durability::Unflushed;
+        store.core().publish(write, store.core().facts(), durability).unwrap();
+    }
 }
 
 #[test]
@@ -621,4 +632,21 @@ fn metadata_is_stored_once() {
         bytes += response.unwrap().1.value().len();
     }
     assert!((metadata.len()..2 * metadata.len()).contains(&bytes));
+}
+
+#[test]
+fn a_metadata_call_is_named_by_its_method_and_exact_input() {
+    let four = 15_u32.encode();
+    for (method, input, expected) in [
+        ("Metadata_metadata", &[][..], Some(Call::METADATA)),
+        ("Metadata_metadata_versions", &[], Some(Call::VERSIONS)),
+        ("Metadata_metadata_at_version", &four, Some(Call::version(15))),
+        ("Metadata_metadata", &[0], None),
+        ("Metadata_metadata_versions", &four, None),
+        ("Metadata_metadata_at_version", &four[..3], None),
+        ("Metadata_metadata_at_version", &[15, 0, 0, 0, 0], None),
+        ("Core_version", &[], None),
+    ] {
+        assert_eq!(Call::metadata_of(method, input), expected, "{method} {input:?}");
+    }
 }

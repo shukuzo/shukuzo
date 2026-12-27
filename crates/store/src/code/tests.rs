@@ -23,6 +23,7 @@ use crate::availability::Provenance;
 use crate::chain::Request;
 use crate::code::history::{CodeHash, Family, HeapPages};
 use crate::file::{Kind, Storage};
+use crate::frame::Pass;
 use crate::import::tests::kept;
 use crate::pruning::Pruning;
 use crate::{ErrorKind, Store, StoreError, Unfinalized, genesis};
@@ -359,8 +360,12 @@ fn cold_and_warm_metadata_answers_match_the_runtime() {
     let answer = || {
         let hash = store.state().unwrap().code().unwrap().code().hash();
         let mut charge = Charge::default();
-        let (_, metadata) =
-            crate::runtime::record(&store.read_view(), &hash, Some(&mut charge)).unwrap();
+        let (_, metadata) = crate::runtime::record(
+            &store.read_view(),
+            &hash,
+            Some((&Pass::default(), &mut charge)),
+        )
+        .unwrap();
         (hash, metadata.unwrap())
     };
     let (hash, cold) = answer();
@@ -369,6 +374,46 @@ fn cold_and_warm_metadata_answers_match_the_runtime() {
     assert_eq!(warm, cold);
     let metadata = store.runtime(&upgrade).unwrap().metadata().unwrap();
     assert_eq!(cold, metadata.original().encode());
+}
+
+/// Admission records the unversioned metadata of a runtime typed from another export, or admits it
+/// without. A record that an earlier release left out is made by the first read, which keeps no
+/// compiled code.
+#[test]
+fn unversioned_metadata_is_recorded_at_admission_or_by_the_first_read() {
+    let typed = shukuzo_test_support::runtime::empty_metadata().encode();
+    let unversioned = [typed.as_slice(), &[0]].concat();
+    let runtime = |spec, unversioned: Option<&Vec<u8>>| {
+        let apis = [("Core", 5), ("Metadata", 2)];
+        let version = shukuzo_test_support::runtime::version("typed", spec, 1, &apis);
+        let mut exports = vec![
+            ("Core_version", version.encode()),
+            ("Metadata_metadata_versions", vec![14_u32].encode()),
+            ("Metadata_metadata_at_version", Some(&typed).encode()),
+            ("AuraApi_slot_duration", 1000_u64.encode()),
+        ];
+        exports.extend(unversioned.map(|metadata| ("Metadata_metadata", metadata.encode())));
+        shukuzo_test_support::runtime::module(&exports)
+    };
+    let codes = [runtime(1, None), runtime(2, Some(&unversioned)), runtime(3, None)];
+    let input = Input { first: 0, codes, substitutes: serde_json::json!({}) };
+    let (_directory, store, codes) =
+        coded(input, |number| number as usize, &[], |_| None, 2, None, 32);
+    let [without, with, _] = codes.each_ref().map(|code| sp_crypto_hashing::blake2_256(code));
+    let call = crate::runtime::Call::metadata_of("Metadata_metadata", &[]).unwrap();
+    let recorded = |hash| store.runtime_response(hash, call, &mut Charge::default()).unwrap();
+    let _ = crate::runtime::record(&store.read_view(), &without, None).unwrap();
+    assert_eq!(recorded(&without), None);
+    assert_eq!(recorded(&with), Some(unversioned.encode()));
+
+    store.runtimes().forget_responses(with);
+    assert_eq!(recorded(&with), None);
+    let mut charge = Charge::default();
+    let wanted = Some((&Pass::default(), &mut charge));
+    let (_, read) = crate::runtime::record(&store.read_view(), &with, wanted).unwrap();
+    assert_eq!(read.unwrap(), unversioned);
+    assert!(store.runtimes().cached(&with).is_none());
+    assert_eq!(recorded(&with), Some(unversioned.encode()));
 }
 
 /// A store bootstrapped at 4091 whose `:code` alternates between two runtimes at each of
@@ -549,8 +594,8 @@ fn code_bytes_read_the_value_path_only() {
         }
         store.runtimes().forget_code(expected);
         assert!(store.runtimes().cached(&expected).is_none());
-        let read = crate::code::history::runtime(&store, &expected, None).unwrap();
-        assert_eq!(read.blob(), codes[1]);
+        let read = crate::code::history::content(&store, &expected).unwrap();
+        assert_eq!(read.bytes(), codes[1]);
     }
 }
 

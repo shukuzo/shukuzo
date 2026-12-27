@@ -24,7 +24,7 @@ use shukuzo_store::file::{self, Row, RowRef};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::frame::{self, FrameError, Frames, Pass, ReplyKind, Wire};
 use shukuzo_store::import::{self, Direction, Occurrence, Requested};
-use shukuzo_store::runtime::RecordedVersion;
+use shukuzo_store::runtime::{Call, RecordedVersion};
 use shukuzo_store::{BlockTrie, Clock, HeadRuntime, ReadView, StateBlock, Store, StoreError};
 use shukuzo_workers::socket::{CallSocket, DontWaitSocket};
 use sp_core::H256;
@@ -972,6 +972,7 @@ requests! {
     NextDefinitions [Clone, Copy] next_definitions(id: Handle, limit: NonZeroU32) -> Vec<NameRun>;
     Layouts layouts(id: Handle, values: Vec<LayoutRequest>) -> Vec<Option<(u32, [Option<Stored>; 2])>>;
     Executed executed_codes(blocks: Blocks) -> Vec<declared::Execution>;
+    Response [Clone, Copy] response(block: u32, call: Call) -> Option<Vec<u8>>;
     RecordBatch records(hashes: Vec<[u8; HASH_BYTES]>, metadata: bool) -> Records;
     Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Bytes>, u32)>, whole: bool, provenance: Provenance) -> (Vec<import::Answer>, Reads);
     AsOf as_of_rows(entry: Entry, block: u32, prefixes: Vec<Vec<u8>>, after: Option<Vec<u8>>, columns: import::Columns, rows: NonZeroU32) -> (import::Page, Reads);
@@ -1169,6 +1170,14 @@ impl Node {
         Ok(declared::executed_codes(&self.view(), &self.head, &blocks, charge)?)
     }
 
+    fn response(&self, request: Response, charge: &mut Charge) -> Answer<Response> {
+        let Response { block, call } = request;
+        let view = self.view();
+        let at = view.state_block(&self.head, block, charge)?;
+        let hash = view.call_state(&self.head, &at, charge)?.code()?.code().hash();
+        Ok(view.store().runtime_response(&hash, call, charge)?)
+    }
+
     fn records(&self, request: RecordBatch, charge: &mut Charge) -> Answer<RecordBatch> {
         let RecordBatch { hashes, metadata } = request;
         let view = self.view();
@@ -1180,7 +1189,7 @@ impl Node {
             let (version, bytes) = shukuzo_store::runtime::record(
                 &view,
                 &hash,
-                if metadata { Some(&mut held) } else { None },
+                if metadata { Some((&self.pass, &mut held)) } else { None },
             )?;
             charge.absorb(held);
             rows.push((RecordedVersion(version), bytes));

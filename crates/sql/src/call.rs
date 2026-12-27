@@ -24,6 +24,7 @@ use shukuzo_core::decode::DecodeError;
 use shukuzo_executor::Worker;
 use shukuzo_store::StoreError;
 use shukuzo_store::code::declared::{Held, Kind};
+use shukuzo_store::runtime::Call;
 use shukuzo_wasm_form::FormFile;
 
 use crate::boundary::{Calls, Client, Failure, Remote};
@@ -886,6 +887,11 @@ impl Runtime {
         method: &str,
         input: &[u8],
     ) -> Result<Vec<u8>> {
+        if let Some(call) = Call::metadata_of(method, input)
+            && let Some(response) = client.response(block, call).map_err(Failure::into_error)?
+        {
+            return Ok(response);
+        }
         let mut worker = self.worker.lock();
         let have = worker.head().map(|(hash, _)| *hash);
         let mut remote = self.calls.begin(block, have.as_ref()).map_err(Failure::into_error)?;

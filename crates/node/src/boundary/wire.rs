@@ -6,7 +6,7 @@ use parity_scale_codec::{Decode, Encode};
 use sc_transaction_pool_api::TransactionStatus;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::ethereum::{Lookup, Scope, Target};
-use shukuzo_store::runtime::RecordedVersion;
+use shukuzo_store::runtime::{Call, RecordedVersion};
 use sp_consensus::BlockOrigin;
 use sp_core::H256;
 use sp_core::crypto::Zeroize as _;
@@ -42,6 +42,8 @@ pub enum Request {
     StateCode(StateCodeRequest),
     /// Fetch the compiled `FormFile` descriptor for `code_hash`, or `WireError::FormPending` (never waits).
     StateForm(StateFormRequest),
+    /// Read the recorded response of one runtime metadata call.
+    RuntimeResponse(RuntimeResponseRequest),
     /// Point read of a top-level or child storage value.
     StateGet(StateGetRequest),
     /// Point hash lookup of a top-level or child storage value without transferring value bytes.
@@ -148,6 +150,20 @@ impl Operation for StateCodeRequest {
 pub struct StateFormRequest {
     /// BLAKE2-256 content hash of the runtime code returned by `StateCode`.
     pub code_hash: [u8; CODE_HASH_BYTES],
+}
+
+/// Request for `RuntimeResponse`, which executes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
+pub struct RuntimeResponseRequest {
+    /// Content hash of the runtime code returned by `StateCode`.
+    pub code_hash: [u8; CODE_HASH_BYTES],
+    /// The call whose response is read.
+    pub call: Call,
+}
+
+impl Operation for RuntimeResponseRequest {
+    type Reply = Option<Vec<u8>>;
+    const REQUEST: fn(Self) -> Request = Request::RuntimeResponse;
 }
 
 /// Request for `StateGet`.

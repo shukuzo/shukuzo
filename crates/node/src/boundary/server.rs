@@ -61,11 +61,12 @@ use crate::boundary::wire::{
     BranchRequest, ChainEventKind, ChainEventRecord, ChainEventsReply, EthLogsReply,
     EthLogsRequest, FlightEnding, FlightExecReply, FlightExecRequest, FlightExit, HaveStateRequest,
     PoolRemoveRequest, PoolStatusesReply, PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest,
-    PooledTransaction, ReadAt, Request, ServiceCallReply, ServiceCallRequest, StateAvailability,
-    StateCodeReply, StateCodeRequest, StateHashRequest, StateNodeRequest, StatePageReply,
-    StatePageRequest, StateProofRequest, StateSizeReply, StateSizeRequest, StorageChangesReply,
-    StorageChangesRequest, StorageWrite, TransitionKeysReply, TransitionKeysRequest,
-    WireBlockchainError, WireError, WirePoolError, WireRefusal,
+    PooledTransaction, ReadAt, Request, RuntimeResponseRequest, ServiceCallReply,
+    ServiceCallRequest, StateAvailability, StateCodeReply, StateCodeRequest, StateHashRequest,
+    StateNodeRequest, StatePageReply, StatePageRequest, StateProofRequest, StateSizeReply,
+    StateSizeRequest, StorageChangesReply, StorageChangesRequest, StorageWrite,
+    TransitionKeysReply, TransitionKeysRequest, WireBlockchainError, WireError, WirePoolError,
+    WireRefusal,
 };
 use crate::boundary::{self, UnsafeGate};
 use crate::informant::Status;
@@ -1081,6 +1082,7 @@ fn dispatch(
     match request {
         Request::StateCode(op) => reply.gated(op, handle_state_code),
         Request::StateForm(op) => reply.form(&op),
+        Request::RuntimeResponse(op) => reply.gated(op, handle_runtime_response),
         Request::StateGet(op) => reply.gated(op, |op, store, budget| {
             let keys = core::slice::from_ref(&op.key);
             let value = state_values(store, &op.block, op.child.as_deref(), keys, budget)?.pop();
@@ -1279,6 +1281,14 @@ fn handle_state_code(
     drop(selected);
     drop(trie);
     read_at(store, &op.block, StateCodeReply { root, code_hash, version })
+}
+
+fn handle_runtime_response(
+    op: &RuntimeResponseRequest,
+    store: &Store,
+    charge: &mut Charge,
+) -> Result<Option<Vec<u8>>, WireError> {
+    store.runtime_response(&op.code_hash, op.call, charge).map_err(map_store_error)
 }
 
 fn map_value_error(store: &Store, block: &H256, error: StoreError) -> WireError {

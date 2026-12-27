@@ -589,8 +589,8 @@ pub(crate) fn fold(write: &WriteTransaction, store: &Store) -> Result<(), StoreE
     for recorded in &codes {
         let until = later.next().map(|(block, _)| *block);
         let selected = boundaries(write, store, recorded, until, || {
-            let code = recorded.1.map(|hash| history::runtime(store, &hash.0, None)).transpose()?;
-            Ok(code.map(|code| Vec::from(code.blob())))
+            let content = recorded.1.map(|hash| history::content(store, &hash.0)).transpose()?;
+            Ok(content.map(|content| Vec::from(content.bytes())))
         })?;
         for (at, admission) in selected {
             history.select(at, admission, None);

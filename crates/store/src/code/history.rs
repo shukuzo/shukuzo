@@ -290,19 +290,6 @@ pub(crate) fn retain(
     Ok(())
 }
 
-/// A runtime named by authenticated code history or the chain input, without hashing bytes.
-pub(crate) fn runtime(
-    store: &Store,
-    hash: &[u8; HASH_BYTES],
-    facts: Option<Arc<crate::runtime::Prepared>>,
-) -> Result<Arc<Code>, StoreError> {
-    let content = content(store, hash)?;
-    match content {
-        Content::Code(code) => Ok(code),
-        Content::Blob(blob) => store.runtimes().code_with(hash, || Ok(blob.bytes()), || Ok(facts)),
-    }
-}
-
 /// Fetches one authenticated blob without preparing or executing the runtime.
 pub(crate) fn content(store: &Store, hash: &[u8; HASH_BYTES]) -> Result<Content, StoreError> {
     if let Some(code) = store.runtimes().cached(hash) {
@@ -417,7 +404,7 @@ impl Content {
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
             Self::Code(code) => code.blob(),
-            Self::Blob(bytes) => bytes,
+            Self::Blob(blob) => blob.bytes(),
         }
     }
 

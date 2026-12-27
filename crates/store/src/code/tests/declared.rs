@@ -607,7 +607,7 @@ fn pruning_leaves_the_declarations_of_the_kept_codes() {
 
 fn record_code(store: &Store, number: u32, blob: &[u8]) {
     let hash = BlakeTwo256::hash(blob).0;
-    let code = store.runtimes().code_with(&hash, || Ok(blob), || Ok(None)).unwrap();
+    let code = store.runtimes().code(&hash, || Ok(blob)).unwrap();
     let transaction = store.core().db.begin_write().unwrap();
 
     crate::code::history::record::<crate::code::history::CodeHash>(

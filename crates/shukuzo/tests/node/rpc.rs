@@ -1815,7 +1815,8 @@ async fn metadata_answers_as_the_sdk() {
 }
 
 /// Every call that waits for the form of code the workers cannot run ends in the SDK client's
-/// refusal of that code, while its recorded version still answers.
+/// refusal of that code, while its recorded version still answers, and its metadata once the
+/// finalized block's admission records it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_without_a_form_is_refused_as_the_sdk_refuses_it() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -1862,6 +1863,10 @@ async fn code_without_a_form_is_refused_as_the_sdk_refuses_it() {
     assert!(form.wait(None).is_err());
     let version = node.call("state_getRuntimeVersion", json!([block.hash()])).await;
     assert_eq!(version["result"]["specVersion"], 2, "{version}");
+    node.client.finalize_block(block.hash(), None, true).unwrap();
+    let metadata = node.call("state_getMetadata", json!([block.hash()])).await;
+    let recorded = format!("0x{}", hex::encode(named_metadata("Typed").encode()));
+    assert_eq!(metadata["result"], recorded, "{metadata}");
     node.shutdown().await;
 }
 

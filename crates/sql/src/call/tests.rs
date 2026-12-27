@@ -742,3 +742,27 @@ async fn runtime_call_resolves_module_error_against_post_state() {
         rows.column(1).as_any().downcast_ref::<arrow::array::StringArray>().unwrap().value(0);
     assert_eq!((pallet, name), ("Ledger", "Frozen"));
 }
+
+/// A recorded metadata response needs no form of the runtime, which `pair` could not provide.
+/// With another input it does.
+#[test]
+fn a_recorded_metadata_call_runs_nothing() {
+    let metadata = runtime::empty_metadata();
+    let recorded = metadata.encode().encode();
+    let (_directory, store, _) = series_store([runtime::metadata_code(1, 1, metadata)]);
+    let (socket, server) = crate::boundary::tests::pair(store.read_view());
+    let client = Arc::new(crate::call::Client::connect(socket).unwrap().unwrap());
+    let worker = Arc::new(parking_lot::Mutex::new(crate::call::Worker::in_process().unwrap()));
+    let mut calls = crate::call::Runtime::new(&client, worker);
+    let request = crate::call::Descriptor {
+        name: Arc::from("Metadata.metadata"),
+        entry: datafusion::common::TableReference::partial("Metadata", "metadata"),
+        function: crate::call::Function::Method(crate::call::MethodKind::Api),
+        conflict: None,
+    };
+    let mut call = |method, input| calls.invoke(&client, &request, 0, method, input);
+    assert_eq!(call("Metadata_metadata", &[]).unwrap(), recorded);
+    let _ = call("Metadata_metadata", &[0]).unwrap_err();
+    drop((calls, client));
+    let _ = server.join().unwrap();
+}

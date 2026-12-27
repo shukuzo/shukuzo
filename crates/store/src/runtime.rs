@@ -25,6 +25,7 @@ use crate::chain::Spec;
 use crate::code::declared::compile::{self, Names};
 use crate::code::declared::{Duration, Resolution, Unread};
 use crate::code::history::Content;
+use crate::frame::Pass;
 use crate::{Store, StoreError};
 
 /// The length of a BLAKE2-256 digest in bytes: a code hash and a metadata identity.
@@ -120,21 +121,32 @@ pub(crate) struct Instance {
 pub(crate) const OFFCHAIN: Instance = Instance { context: CallContext::Offchain, heap_pages: None };
 
 /// A code's storage-free metadata or version call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Call(Selector);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, parity_scale_codec::Encode)]
+pub struct Call(Selector);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Selector {
-    Metadata,
-    Versions,
-    Version(u32),
-    Core,
-}
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::disallowed_methods,
+    trivial_numeric_casts,
+    reason = "the SCALE derive casts variant indices to bytes and converts their tags"
+)]
+mod tags;
+use tags::Selector;
 
 impl Call {
     const METADATA: Self = Self(Selector::Metadata);
     const VERSIONS: Self = Self(Selector::Versions);
     const CORE: Self = Self(Selector::Core);
+
+    /// The metadata call that `method` with exactly `input` makes, whose response a store may hold.
+    pub fn metadata_of(method: &str, input: &[u8]) -> Option<Self> {
+        let version = scale::decode_all(input).ok().map(Self::version);
+        [Self::METADATA, Self::VERSIONS]
+            .into_iter()
+            .chain(version)
+            .find(|call| call.method() == method && call.input() == input)
+    }
 
     fn version(version: u32) -> Self {
         Self(Selector::Version(version))
@@ -471,14 +483,15 @@ fn payload(mut bytes: &[u8], version: Option<u32>) -> Result<&[u8], StoreError> 
     Ok(metadata)
 }
 
-/// Reads the executing code's version and its RPC metadata when projected.
+/// Reads the executing code's version and its RPC metadata when projected. Metadata that no
+/// response holds is made outside the read gate of `pass`.
 pub fn record(
     view: &crate::ReadView,
     hash: &[u8; DIGEST_BYTES],
-    metadata: Option<&mut Charge>,
+    metadata: Option<(&Pass, &mut Charge)>,
 ) -> Result<(RuntimeVersion, Option<Vec<u8>>), StoreError> {
     let read = &view.committed().read;
-    let Some(charge) = metadata else {
+    let Some((pass, charge)) = metadata else {
         let facts = row::<Resolution, _>(read.open_table(PREPARED), hash, crate::error::scale)?
             .ok_or(StoreError::MissingRecord)?;
         return Ok((facts.version, None));
@@ -488,25 +501,50 @@ pub fn record(
     if let Some(Err(reason)) = facts.selected.get() {
         return Err(StoreError::UnreadDeclaration(Box::new(reason.clone())));
     }
-    let _preparing_guard = facts.preparing.lock();
     // reason: API 2 may have selected a different export for typing.
-    let value = match facts.legacy.get() {
-        Some(response) => admitted(response, charge)?,
-        None => {
-            let code = crate::code::history::runtime(store, hash, Some(Arc::clone(&facts)))?;
-            let response = code.call(Call::METADATA.method(), &[])?;
-            let value = admitted(&response, charge)?;
-            let responses = vec![(Call::METADATA, &facts.legacy, Arc::from(response))];
-            code.publish(&facts, Preparation { responses, ..Preparation::default() })?;
-            value
-        }
+    let response = match facts.legacy.get() {
+        Some(response) => Arc::clone(response),
+        None => pass.outside(|| legacy(store, hash, &facts, charge))?,
     };
+    let value = copied(payload(&response, None)?, charge)?;
     Ok((facts.version.clone(), Some(value)))
 }
 
-/// The metadata a legacy `response` carries, copied under `charge`.
-fn admitted(response: &[u8], charge: &mut Charge) -> Result<Vec<u8>, StoreError> {
-    let bytes = payload(response, None)?;
+/// Records the metadata of a code whose admission kept none. One code at a time is compiled, in
+/// memory, and dropped after its call.
+#[expect(
+    clippy::disallowed_types,
+    reason = "cached code holds the store weakly, so the cache does not keep it open"
+)]
+fn legacy(
+    store: &Store,
+    hash: &[u8; DIGEST_BYTES],
+    facts: &Arc<Prepared>,
+    charge: &Charge,
+) -> Result<Arc<[u8]>, StoreError> {
+    let cache = store.runtimes();
+    let _compiling_guard = cache.compiling.lock();
+    crate::import::check(charge)?;
+    if let Some(response) = facts.legacy.get() {
+        return Ok(Arc::clone(response));
+    }
+    let content = crate::code::history::content(store, hash)?;
+    let executor = cache.executor.in_memory()?;
+    let code = Code::authenticated(
+        content.bytes(),
+        hash,
+        Some(Arc::clone(facts)),
+        &executor,
+        Weak::clone(&cache.store),
+    )?;
+    let response = Arc::<[u8]>::from(code.call(Call::METADATA.method(), &[])?);
+    let responses = vec![(Call::METADATA, &facts.legacy, Arc::clone(&response))];
+    code.publish(facts, Preparation { responses, ..Preparation::default() })?;
+    Ok(response)
+}
+
+/// `bytes`, copied under `charge`.
+fn copied(bytes: &[u8], charge: &mut Charge) -> Result<Vec<u8>, StoreError> {
     let mut value = Vec::new();
     charge.reserve(&mut value, bytes.len())?;
     value.extend_from_slice(bytes);
@@ -523,6 +561,17 @@ impl Store {
     ) -> Result<Option<(RuntimeVersion, [u8; DIGEST_BYTES])>, StoreError> {
         let Some(prepared) = stored_preparation(self, hash)? else { return Ok(None) };
         Ok(prepared.metadata()?.map(|metadata| (prepared.version.clone(), metadata.identity())))
+    }
+
+    /// The recorded response of `call` to the code `hash` names, copied under `charge`.
+    pub fn runtime_response(
+        &self,
+        hash: &[u8; DIGEST_BYTES],
+        call: Call,
+        charge: &mut Charge,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let table = self.core().published.load().read.open_table(RESPONSES)?;
+        table.get(call.key(hash))?.map(|response| copied(response.value(), charge)).transpose()
     }
 
     /// Queues the worker form of an authenticated code without retaining its bytes.
@@ -646,6 +695,8 @@ fn map<K: core::hash::Hash + PartialEq, V>(capacity: u32) -> Map<K, V> {
 pub(crate) struct Cache {
     codes: Mutex<Map<[u8; DIGEST_BYTES], Arc<Code>>>,
     preparations: Mutex<Owners>,
+    /// Held while a read compiles a code, so that one is in memory at a time.
+    compiling: Mutex<()>,
     executor: Executor,
     #[expect(
         clippy::disallowed_types,
@@ -673,6 +724,7 @@ impl Cache {
         Self {
             codes: Mutex::new(codes),
             preparations: Mutex::new(Owners::default()),
+            compiling: Mutex::new(()),
             executor: chain.executor().clone(),
             store,
         }
@@ -700,12 +752,27 @@ impl Cache {
 
     /// The code named by `hash`, derived from `blob` only when the cache holds none. A miss
     /// derives outside the guard; the first insert wins.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "cached code holds the store weakly, so the cache does not keep it open"
+    )]
     pub(crate) fn code<B: AsRef<[u8]>, F: FnOnce() -> Result<B, StoreError>>(
         &self,
         hash: &[u8; DIGEST_BYTES],
         blob: F,
     ) -> Result<Arc<Code>, StoreError> {
-        self.code_with(hash, blob, || self.stored(hash))
+        if let Some(code) = self.cached(hash) {
+            return Ok(code);
+        }
+        let blob = blob()?;
+        let code = Code::authenticated(
+            blob.as_ref(),
+            hash,
+            self.stored(hash)?,
+            &self.executor,
+            Weak::clone(&self.store),
+        )?;
+        Ok(self.insert(hash, || code))
     }
 
     /// What `runtimes` records for the code `hash` names.
@@ -717,35 +784,6 @@ impl Cache {
             Some(store) => stored_preparation(&store, hash),
             None => Ok(None),
         }
-    }
-
-    /// A cache miss uses the caller's one lookup of prepared facts.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "cached code holds the store weakly, so the cache does not keep it open"
-    )]
-    pub(crate) fn code_with<
-        B: AsRef<[u8]>,
-        F: FnOnce() -> Result<B, StoreError>,
-        G: FnOnce() -> Result<Option<Arc<Prepared>>, StoreError>,
-    >(
-        &self,
-        hash: &[u8; DIGEST_BYTES],
-        blob: F,
-        facts: G,
-    ) -> Result<Arc<Code>, StoreError> {
-        if let Some(code) = self.cached(hash) {
-            return Ok(code);
-        }
-        let blob = blob()?;
-        let code = Code::authenticated(
-            blob.as_ref(),
-            hash,
-            facts()?,
-            &self.executor,
-            Weak::clone(&self.store),
-        )?;
-        Ok(self.insert(hash, || code))
     }
 
     /// The facts `runtimes` holds of the code `hash` in `write`, and beside them the code
@@ -822,6 +860,13 @@ impl Cache {
                 return Err(error);
             }
             names.clear();
+        }
+        // Metadata API 2 typing reads another export. Admission does not depend on this one.
+        if held.legacy.get().is_none()
+            && code.version.api_version(&METADATA_API) == Some(2)
+            && let Ok(response) = code.call(Call::METADATA.method(), &[])
+        {
+            let _ = held.legacy.get_or_init(|| Arc::from(response));
         }
         let aura = held.aura.get().map(|aura| aura.response.as_slice());
         write_row(write, &code.hash, &held.version, held.selected.get(), aura)?;
