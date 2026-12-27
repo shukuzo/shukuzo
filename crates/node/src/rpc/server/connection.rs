@@ -1019,13 +1019,12 @@ impl Connection {
         unlocked: &mut Option<Charge>,
     ) -> Result<Option<Body>, BodyRefusal> {
         let started = tokio::time::Instant::now();
-        let mut received = self.read.bytes().len();
+        let mut received = 0;
         // Bound: each read adds input until the body ends, refusal, stop or EOF.
         loop {
             if let Some(body) = pending.body(self.read.bytes_mut(), self.endpoint.max_body)? {
                 return Ok(Some(body));
             }
-            self.socket.waiting();
             let limit = pending.read_limit(self.endpoint.input_limit());
             let (capacity, large) = match pending.length {
                 framing::Length::Fixed(length) => (
@@ -1038,6 +1037,13 @@ impl Connection {
                     self.read.bytes().len() > crate::listener::SOCKET_BUFFER_BYTES,
                 ),
             };
+            // Decoding left the body's own bytes alone, so only those extend the deadline.
+            let arrived = self.read.bytes().len();
+            if large && arrived > received && keeps_pace(started, arrived) {
+                self.socket.requested();
+            }
+            received = arrived;
+            self.socket.waiting();
             let allowance = input::completion_for(pending.header_bytes, capacity);
             if large {
                 if !self.admitted(allowance).await {
@@ -1045,16 +1051,8 @@ impl Connection {
                 }
                 unlock_recv(&self.stream, &self.shared.budget.root, unlocked);
             }
-            let before = self.read.bytes().len();
             match self.fill(limit, allowance).await {
-                Filled::More => {
-                    let added = self.read.bytes().len().saturating_sub(before);
-                    received = received.saturating_add(added);
-                    if large && added > 0 && keeps_pace(started, received) {
-                        self.socket.requested();
-                        self.socket.waiting();
-                    }
-                }
+                Filled::More => {}
                 Filled::Closed | Filled::Aborted => return Ok(None),
             }
         }

@@ -476,8 +476,7 @@ fn prepare<'calls>(
         !session.fragmented && session.discard == 0 && connection.read.bytes().is_empty();
     if between_messages {
         crate::rpc::server::connection::pin_recv(&connection.stream, &mut session.recv_unlocked);
-        session.upload_started = None;
-        session.upload_bytes = 0;
+        session.upload = None;
     }
     // reason: unread messages held at the bound are not input the client withholds.
     if holding || between_messages && session.probed == 0 {
@@ -555,8 +554,25 @@ struct Session {
     input: Control,
     /// Receive-buffer unlock credit held while a large message (`> 64 KiB`) is arriving.
     recv_unlocked: Option<Charge>,
-    upload_started: Option<tokio::time::Instant>,
-    upload_bytes: usize,
+    upload: Option<Upload>,
+}
+
+/// A large message that is arriving: since when, and how much of its payload has.
+struct Upload {
+    started: tokio::time::Instant,
+    payload: usize,
+}
+
+impl Upload {
+    /// Moves the input deadline where more of the payload has arrived at pace.
+    fn progress(&mut self, payload: usize, data: &Observed) {
+        if payload > self.payload
+            && crate::rpc::server::connection::keeps_pace(self.started, payload)
+        {
+            data.set(Some(tokio::time::Instant::now()));
+        }
+        self.payload = payload;
+    }
 }
 
 /// Free the control allocation before returning its credit.
@@ -595,8 +611,7 @@ impl Session {
             probed: 0,
             input: Control { bytes: Box::new([0; CONTROL_INPUT_BYTES]), credit },
             recv_unlocked: None,
-            upload_started: None,
-            upload_bytes: 0,
+            upload: None,
         }
     }
 
@@ -649,7 +664,7 @@ impl Session {
             let frame = self.probed().get(..arrived).expect("a part of the probed bytes");
             let Ok(()) = read.append(frame, limit) else { return Err(End::Gone) };
             self.consume(arrived);
-            if self.probed > 0 {
+            if header.fin && self.probed > 0 {
                 // The bytes left begin a message of their own.
                 data.set(None);
             }
@@ -659,18 +674,18 @@ impl Session {
                     &budgets.root,
                     &mut self.recv_unlocked,
                 );
-                if self.upload_started.is_none() {
-                    self.upload_started = Some(tokio::time::Instant::now());
-                    self.upload_bytes = 0;
-                }
+                let upload = self.upload.get_or_insert_with(|| Upload {
+                    started: tokio::time::Instant::now(),
+                    payload: 0,
+                });
+                upload.progress(read.bytes().len() - header.size, data);
             }
             return Ok(Received::Bytes);
         }
         let pending = read.bytes().get(self.message..).expect("the message is buffered");
         let (limit, allowance, whole) = if self.discard > 0 {
             crate::rpc::server::connection::pin_recv(stream, &mut self.recv_unlocked);
-            self.upload_started = None;
-            self.upload_bytes = 0;
+            self.upload = None;
             (self.discard, 2 * self.discard.min(input::READ_BYTES), true)
         } else if let Some(header) = Header::parse(pending) {
             let (limit, allowance) = self.frame_credit(&header, maximum, read);
@@ -690,11 +705,9 @@ impl Session {
             Ok(0) | Err(_) => Err(End::Gone),
             Ok(bytes) => {
                 self.probed = bytes - (read.bytes().len() - before);
-                if let Some(started) = self.upload_started {
-                    self.upload_bytes = self.upload_bytes.saturating_add(bytes);
-                    if crate::rpc::server::connection::keeps_pace(started, self.upload_bytes) {
-                        data.set(Some(tokio::time::Instant::now()));
-                    }
+                let frame = read.bytes().get(self.message..).expect("the message is buffered");
+                if let (Some(upload), Some(header)) = (&mut self.upload, Header::parse(frame)) {
+                    upload.progress(read.bytes().len() - header.size, data);
                 }
                 Ok(Received::Bytes)
             }

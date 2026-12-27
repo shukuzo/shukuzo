@@ -1,4 +1,5 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -1076,6 +1077,62 @@ async fn every_socket_shares_one_input_byte_ceiling_across_both_listeners() {
     wait::completed("the RPC server stops", stopped.stopped()).await;
 }
 
+/// The bytes sent at once in [`only_payload_extends_the_input_deadline`].
+const PART: usize = 32 << 10;
+/// The server's first frame on a WebSocket.
+const PING: [u8; 2] = [0x89, 0];
+
+/// The payload of a large body or message extends its deadline, what frames it does not.
+#[tokio::test]
+async fn only_payload_extends_the_input_deadline() {
+    let chunked = b"POST / HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+          transfer-encoding: chunked\r\n\r\n";
+    let (mut fragmented, _) = sized_request(1, Transport::WebSocket, 64);
+    let head = fragmented.array_windows::<4>().position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
+    fragmented.truncate(head);
+    let fragment: &[u8] = &[0x01, 0xFF, 0, 0, 0, 0, 0, 0x02, 0x80, 0, 0, 0, 0, 0];
+    let continued: &[u8] = &[0, 0x80, 0, 0, 0, 0].repeat(4);
+    for (request, opening, closing, framing) in [
+        (&chunked[..], &b"28000\r\n"[..], &b"\r\n1"[..], &b"    "[..]),
+        (&fragmented, fragment, b"", continued),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let (mut connection, _owner) = crate::rpc::server::connection::tests::connection(
+            stream,
+            peer,
+            Duration::from_millis(500),
+        );
+        Arc::get_mut(&mut connection.endpoint).unwrap().max_body = 8 * PART;
+        let local = tokio::task::LocalSet::new();
+        let _served = local.spawn_local(connection.serve());
+        let sent = local.run_until(async {
+            client.write_all(request).await.unwrap();
+            if request == fragmented {
+                upgrade(&mut client).await;
+            }
+            client.write_all(opening).await.unwrap();
+            for _ in 0..5 {
+                client.write_all(&[b' '; PART]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            client.write_all(closing).await.unwrap();
+            // An open connection has nothing to read but the server's first ping.
+            let open = match client.try_read(&mut [0; PING.len()]) {
+                Ok(bytes) => bytes == PING.len(),
+                Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+            };
+            assert!(open, "the deadline passed while payload arrived");
+            while client.write_all(framing).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let ended = tokio::time::timeout(Duration::from_secs(3), sent).await;
+        ended.expect("the deadline passes without payload");
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Finish {
     Deadline,
@@ -1399,10 +1456,7 @@ async fn chunked_holders_filling_input_root_expire_instead_of_deadlocking() {
             })
             .await;
             tokio::time::pause();
-            tokio::time::advance(
-                crate::sockets::FIRST_REQUEST + core::time::Duration::from_secs(1),
-            )
-            .await;
+            tokio::time::advance(crate::sockets::FIRST_REQUEST + Duration::from_secs(1)).await;
             tokio::time::resume();
             for task in served {
                 task.await.unwrap();
