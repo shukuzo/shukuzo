@@ -754,14 +754,14 @@ async fn streamed_state_splits_key_space_across_peers() {
                         let request = request.unwrap();
                         let start = StateRequest::decode(request.payload.as_slice()).unwrap().start;
                         starts.0.push(start.clone());
-                        // The lower peer answers only once the upper half is requested.
-                        if starts.1.is_empty() {
+                        // The first answer waits until both halves are requested.
+                        if starts.0.len() == 1 {
                             lower_held = Some((request, start));
                         } else {
                             answer(request, Ok(response(&source, &start, 1).encode_to_vec()));
-                        }
-                        if starts.0.len() > 1 && let Some((request, start)) = upper_held.take() {
-                            answer(request, Ok(response(&source, &start, usize::MAX).encode_to_vec()));
+                            if let Some((request, start)) = upper_held.take() {
+                                answer(request, Ok(response(&source, &start, usize::MAX).encode_to_vec()));
+                            }
                         }
                     }
                     request = upper_requests.recv() => {
@@ -771,17 +771,15 @@ async fn streamed_state_splits_key_space_across_peers() {
                         // The upper peer's first answer waits for the lower peer's next request:
                         // while it is in flight, the lower peer is the only free one, so the
                         // lower interval's rest goes to it.
-                        match lower_held.take() {
-                            Some((lower, from)) => {
-                                upper_held = Some((request, start));
-                                answer(lower, Ok(response(&source, &from, 1).encode_to_vec()));
-                            }
-                            None => answer(
-                                request,
-                                Ok(response(&source, &start, usize::MAX).encode_to_vec()),
-                            ),
+                        if starts.0.len() < 2 {
+                            upper_held = Some((request, start));
+                        } else {
+                            answer(request, Ok(response(&source, &start, usize::MAX).encode_to_vec()));
                         }
                     }
+                }
+                if upper_held.is_some() && let Some((request, start)) = lower_held.take() {
+                    answer(request, Ok(response(&source, &start, 1).encode_to_vec()));
                 }
             }
         }
