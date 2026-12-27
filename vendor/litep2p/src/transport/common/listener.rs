@@ -22,17 +22,17 @@
 
 use crate::{
     error::{AddressError, DialError, DnsError},
-    transport::{common::reach::may_dial, manager::address::AddressSource},
+    transport::{common::reach::may_dial, manager::address::AddressSource, MAX_PARALLEL_DIALS},
     PeerId,
 };
 
-use futures::{future::select_ok, Stream};
+use futures::{stream, Stream, StreamExt};
 use multiaddr::{Multiaddr, Protocol};
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
 use socket2::{Domain, Socket, TcpKeepalive, Type};
 use tokio::{
     net::{TcpListener as TokioTcpListener, TcpStream},
-    sync::oneshot,
+    sync::{oneshot, Semaphore},
 };
 
 use std::{
@@ -57,6 +57,12 @@ const KEEPALIVE: TcpKeepalive = TcpKeepalive::new()
     .with_time(Duration::from_secs(30))
     .with_interval(Duration::from_secs(10))
     .with_retries(3);
+
+/// Number of names of other nodes looked up at the same time.
+const MAX_LOOKUPS: usize = 64;
+
+/// A place for every such lookup. The names of the operator are few and do not wait for them.
+static LOOKUPS: Semaphore = Semaphore::const_new(MAX_LOOKUPS);
 
 /// Address type.
 #[derive(Debug)]
@@ -85,7 +91,7 @@ pub enum DnsType {
 
 impl AddressType {
     /// Resolve the address to every IP address it stands for.
-    async fn resolve(self) -> Result<Vec<SocketAddr>, DnsError> {
+    async fn resolve(self, source: AddressSource) -> Result<Vec<SocketAddr>, DnsError> {
         let (name, port, dns_type) = match self {
             AddressType::Socket(address) => return Ok(vec![address]),
             AddressType::Dns {
@@ -95,7 +101,7 @@ impl AddressType {
             } => (address, port, dns_type),
         };
 
-        let mut addresses = match lookup(name.clone(), port).await {
+        let mut addresses = match lookup(name.clone(), port, source).await {
             Ok(addresses) => addresses,
             Err(error) => {
                 tracing::debug!(target: LOG_TARGET, ?error, "failed to resolve DNS address `{name}`");
@@ -121,26 +127,35 @@ impl AddressType {
         dial_addresses: DialAddresses,
         nodelay: bool,
     ) -> Result<TcpStream, DialError> {
-        let connects: Vec<_> = self
-            .resolve()
-            .await?
-            .into_iter()
-            .filter(|remote| source == AddressSource::Operator || may_dial(remote.ip()))
-            .map(|remote| Box::pin(connect(remote, &dial_addresses, nodelay)))
-            .collect();
-        if connects.is_empty() {
-            return Err(AddressError::AddressNotAvailable.into());
-        }
+        let mut connects = stream::iter(self.resolve(source).await?)
+            .filter(|remote| {
+                let is_allowed = source == AddressSource::Operator || may_dial(remote.ip());
+                std::future::ready(is_allowed)
+            })
+            .map(|remote| connect(remote, &dial_addresses, nodelay))
+            .buffer_unordered(MAX_PARALLEL_DIALS);
 
-        Ok(select_ok(connects).await?.0)
+        let mut result = Err(AddressError::AddressNotAvailable.into());
+        while let Some(connected) = connects.next().await {
+            result = connected.map_err(Into::into);
+            if result.is_ok() {
+                break;
+            }
+        }
+        result
     }
 }
 
 /// Ask the system for the addresses of `name`, on a thread of its own: where no name server answers
 /// this takes half a minute, for which a runtime that shuts down would wait.
-async fn lookup(name: String, port: u16) -> io::Result<Vec<SocketAddr>> {
+async fn lookup(name: String, port: u16, source: AddressSource) -> io::Result<Vec<SocketAddr>> {
+    let place = match source {
+        AddressSource::Operator => None,
+        _ => Some(LOOKUPS.acquire().await.map_err(io::Error::other)?),
+    };
     let (answer, answered) = oneshot::channel();
     std::thread::Builder::new().name("resolver".into()).spawn(move || {
+        let _place = place;
         let _ = answer.send((name, port).to_socket_addrs().map(Iterator::collect));
     })?;
 
@@ -1104,6 +1119,25 @@ mod tests {
             let stream = stream.expect("`localhost` stands for both addresses");
             assert_eq!(stream.unwrap().peer_addr().unwrap().ip(), answering);
         }
+    }
+
+    #[tokio::test]
+    async fn names_of_other_nodes_wait_for_a_place_to_be_looked_up() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let address = format!("/dns4/localhost/tcp/{port}").parse().unwrap();
+        let connect = |source| {
+            let (address, _) = TcpAddress::multiaddr_to_socket_address(&address).unwrap();
+            address.connect(source, DialAddresses::NoReuse, false)
+        };
+
+        let places = LOOKUPS.acquire_many(MAX_LOOKUPS as u32).await.unwrap();
+        connect(AddressSource::Operator).await.unwrap();
+        let connect = connect(AddressSource::Peer);
+        tokio::pin!(connect);
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut connect).await.is_err());
+        drop(places);
+        connect.await.unwrap();
     }
 
     #[tokio::test]
