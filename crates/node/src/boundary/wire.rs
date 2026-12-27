@@ -18,6 +18,7 @@ use sp_runtime::transaction_validity::{
 };
 
 use crate::boundary::CallLane;
+use crate::rpc::eth::logs::filter::Bloom;
 
 /// Length in bytes of a runtime code hash.
 pub const CODE_HASH_BYTES: usize = 32;
@@ -99,6 +100,8 @@ pub enum Request {
     StateProof(StateProofRequest),
     /// One step over the values under a prefix, answering their total length.
     StateSize(StateSizeRequest),
+    /// One step over the finalized Ethereum blocks that may hold a log of a filter.
+    EthLogs(EthLogsRequest),
 }
 
 /// What was read at one block, with the block's number where the block is finalized.
@@ -283,6 +286,32 @@ pub struct StateSizeReply {
 impl Operation for StateSizeRequest {
     type Reply = StateSizeReply;
     const REQUEST: fn(Self) -> Request = Request::StateSize;
+}
+
+/// One step over the finalized blocks `first..=last`, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct EthLogsRequest {
+    /// First block of this step.
+    pub first: u32,
+    /// Last block of the range.
+    pub last: u32,
+    /// What a block's logs bloom has to admit.
+    pub bloom: Bloom,
+}
+
+/// Reply for `EthLogs`.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct EthLogsReply {
+    /// The blocks whose logs bloom has a log and admits the filter's.
+    pub blocks: Vec<H256>,
+    /// The block the next step starts at, or none after the last.
+    pub next: Option<u32>,
+}
+
+impl Operation for EthLogsRequest {
+    /// None where the node's history does not cover the range.
+    type Reply = Option<EthLogsReply>;
+    const REQUEST: fn(Self) -> Request = Request::EthLogs;
 }
 
 /// State availability of a block on the node.

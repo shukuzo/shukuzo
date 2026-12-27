@@ -1,3 +1,5 @@
+//! The Ethereum JSON-RPC methods.
+
 use std::sync::Arc;
 
 use jsonrpsee::RpcModule;
@@ -19,7 +21,7 @@ use crate::rpc::{self, RpcError};
 mod block;
 mod fee;
 pub(crate) mod filters;
-mod logs;
+pub mod logs;
 mod pending;
 mod read;
 mod receipt;

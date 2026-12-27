@@ -11,6 +11,7 @@ use jsonrpsee::core::client::{ReceivedMessage, TransportReceiverT, TransportSend
 use jsonrpsee::core::server::MethodsError;
 use parity_scale_codec::{Decode as _, Encode as _};
 use parking_lot::Mutex;
+use sc_client_api::Finalizer as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, TrieCacheContext};
 use sc_consensus::{
     BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult, StateAction,
@@ -188,6 +189,36 @@ async fn a_missing_middle_receipt_fails_the_whole_log_range() {
         tests::response(&node.module, METHOD, json!([{"fromBlock":format!("{first:#x}")}])).await;
     assert!(reply.get("result").is_none());
     assert_eq!(reply["error"]["code"], -32603);
+}
+
+#[tokio::test]
+async fn a_finalized_range_answers_as_the_walk_and_skips_blocks_before_ethereum() {
+    let node = tests::native();
+    let first = installed(&node, 11, Some(receipts(11)));
+    let _ = installed(&node, 12, Some(receipts(12)));
+    let finalized = tests::read::import_storage(&node, code(13, Some(receipts(13))));
+    let middle = finalized.number;
+    let _ = installed(&node, 14, Some(receipts(14)));
+    let topic = sp_core::H256::repeat_byte(2);
+    let ranges = [
+        json!([{"fromBlock":first,"toBlock":middle}]),
+        json!([{"fromBlock":first,"toBlock":middle,"topics":[null,topic]}]),
+        json!([{"fromBlock":first,"toBlock":middle,"address":sp_core::H160::repeat_byte(12)}]),
+        json!([{"fromBlock":first,"toBlock":middle,"address":[]}]),
+        json!([{"blockHash":mined(12).header.hash()}]),
+        json!([{"fromBlock":first}]),
+    ];
+    let mut walked = Vec::new();
+    for range in &ranges {
+        walked.push(tests::response(&node.module, METHOD, range.clone()).await);
+    }
+    node.client.finalize_block(finalized.hash(), None, true).unwrap();
+    node.remote.sync_chain();
+    for (range, walked) in ranges.into_iter().zip(&walked) {
+        assert_eq!(&tests::response(&node.module, METHOD, range).await, walked);
+    }
+    let whole = json!([{"fromBlock":"earliest","toBlock":middle}]);
+    assert_eq!(&tests::response(&node.module, METHOD, whole).await, &walked[0]);
 }
 
 #[tokio::test]

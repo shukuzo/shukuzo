@@ -11,7 +11,7 @@
 pub(crate) mod answer;
 pub(crate) mod babe;
 pub(crate) mod concurrency;
-mod eth;
+pub mod eth;
 pub(crate) mod keys;
 pub(crate) mod memo;
 mod payment;

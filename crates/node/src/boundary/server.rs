@@ -18,7 +18,7 @@ use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::core::server::{ConnectionId, MethodCallback, Methods};
 use jsonrpsee::types::{ErrorCode, Id, Params, ResponsePayload};
 use jsonrpsee::{Extensions, RpcModule};
-use parity_scale_codec::Encode as _;
+use parity_scale_codec::{Decode as _, Encode as _};
 use parking_lot::Mutex;
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use sc_consensus_manual_seal::EngineCommand;
@@ -29,7 +29,7 @@ use sc_rpc_api::DenyUnsafe;
 use sc_service::config::RpcConfiguration;
 use sc_transaction_pool_api::error::IntoPoolError as _;
 use sc_utils::mpsc::TracingUnboundedSender;
-use shukuzo_core::block::Block;
+use shukuzo_core::block::{self, Block};
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::scale;
 use shukuzo_executor::{FormError, PendingForm};
@@ -58,12 +58,12 @@ use tokio::sync::watch;
 
 use crate::boundary::wire::{
     self, AuxGetRequest, BlockChangesReply, BlockChangesRequest, BodyRawRequest, BranchReply,
-    BranchRequest, ChainEventKind, ChainEventRecord, ChainEventsReply, FlightEnding,
-    FlightExecReply, FlightExecRequest, FlightExit, HaveStateRequest, PoolRemoveRequest,
-    PoolStatusesReply, PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, PooledTransaction,
-    ReadAt, Request, ServiceCallReply, ServiceCallRequest, StateAvailability, StateCodeReply,
-    StateCodeRequest, StateHashRequest, StateNodeRequest, StatePageReply, StatePageRequest,
-    StateProofRequest, StateSizeReply, StateSizeRequest, StorageChangesReply,
+    BranchRequest, ChainEventKind, ChainEventRecord, ChainEventsReply, EthLogsReply,
+    EthLogsRequest, FlightEnding, FlightExecReply, FlightExecRequest, FlightExit, HaveStateRequest,
+    PoolRemoveRequest, PoolStatusesReply, PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest,
+    PooledTransaction, ReadAt, Request, ServiceCallReply, ServiceCallRequest, StateAvailability,
+    StateCodeReply, StateCodeRequest, StateHashRequest, StateNodeRequest, StatePageReply,
+    StatePageRequest, StateProofRequest, StateSizeReply, StateSizeRequest, StorageChangesReply,
     StorageChangesRequest, StorageWrite, TransitionKeysReply, TransitionKeysRequest,
     WireBlockchainError, WireError, WirePoolError, WireRefusal,
 };
@@ -1092,6 +1092,7 @@ fn dispatch(
         Request::StateNode(op) => reply.gated(op, handle_state_node),
         Request::StateProof(op) => reply.gated(op, handle_state_proof),
         Request::StateSize(op) => reply.gated(op, handle_state_size),
+        Request::EthLogs(op) => reply.gated(op, handle_eth_logs),
         Request::HaveState(op) => reply.gated(op, |op, store, _| handle_have_state(op, store)),
         Request::BlockChanges(op) => reply.gated(op, handle_block_changes),
         Request::StorageChanges(op) => reply.gated(op, handle_storage_changes),
@@ -1523,6 +1524,54 @@ fn handle_state_size(
         })
         .map_err(|error| map_value_error(store, &op.block, error))?;
     Ok(reply)
+}
+
+/// Reads the logs blooms of a range in the versions of the one key that holds the Ethereum block.
+/// A block without a stored Ethereum block has no logs. A step ends once it has read a page.
+fn handle_eth_logs(
+    op: &EthLogsRequest,
+    store: &Store,
+    charge: &mut Charge,
+) -> Result<Option<EthLogsReply>, WireError> {
+    let last = finalized_hash(store, op.last)?;
+    let state = match open_state(store, &last, charge) {
+        Err(WireError::StateDiscarded { hash: _ }) => return Ok(None),
+        state => state?,
+    };
+    let blocks = op.first..=op.last;
+    let versions = match state.storage_changes(None, &block::ethereum::CURRENT_BLOCK, blocks) {
+        Ok(Some(versions)) => versions,
+        Ok(None) | Err(StoreError::MissingHistory { block: _ }) => return Ok(None),
+        Err(error) => return Err(map_store_error(error)),
+    };
+    let mut reply = EthLogsReply { blocks: Vec::new(), next: None };
+    let mut read: usize = 0;
+    for version in versions {
+        let (number, block) = version.map_err(map_store_error)?;
+        let Some(block) = block else { continue };
+        let admitted = match ::ethereum::Header::decode(&mut block.as_slice()) {
+            Ok(header) => {
+                !header.logs_bloom.0.iter().all(|&byte| byte == 0)
+                    && op.bloom.admits(&header.logs_bloom.0)
+            }
+            // The caller reads the block and reports it.
+            Err(_error) => true,
+        };
+        if admitted {
+            charge.grow(H256::len_bytes()).map_err(map_memory_error)?;
+            reply.blocks.push(finalized_hash(store, number)?);
+        }
+        read += block.len();
+        if read > MAX_PAGE_PAYLOAD_BYTES {
+            reply.next = number.checked_add(1).filter(|next| next <= &op.last);
+            break;
+        }
+    }
+    Ok(Some(reply))
+}
+
+fn finalized_hash(store: &Store, number: u32) -> Result<H256, WireError> {
+    store.expect_block_hash_from_id(&BlockId::Number(number)).map_err(map_blockchain_wire_error)
 }
 
 fn handle_have_state(op: &HaveStateRequest, store: &Store) -> Result<StateAvailability, WireError> {

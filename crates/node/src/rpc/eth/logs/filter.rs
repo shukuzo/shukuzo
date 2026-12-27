@@ -1,6 +1,9 @@
+//! What a log filter names, as JSON and as bloom bits.
+
 use core::fmt;
 use core::marker::PhantomData;
 
+use parity_scale_codec::{Decode, Encode};
 use serde::de::{DeserializeSeed, Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
@@ -179,7 +182,8 @@ fn all_set(bloom: &[u8; crate::rpc::eth::BLOOM_BYTES], bits: [u16; INPUT_BITS]) 
 }
 
 /// A filter's addresses and constrained topic positions as their bloom bits.
-pub(crate) struct Bloom {
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct Bloom {
     addresses: Option<Vec<[u16; INPUT_BITS]>>,
     topics: Vec<Vec<[u16; INPUT_BITS]>>,
 }
