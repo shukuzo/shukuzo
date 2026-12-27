@@ -40,6 +40,9 @@ const LOG_TARGET: &str = "litep2p::notification::negotiation";
 /// Maximum timeout wait before for handshake before operation is considered failed.
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Largest handshake a remote may send, the same as in Substrate's libp2p backend.
+const MAX_HANDSHAKE_SIZE: usize = 1024;
+
 /// Substream direction.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Direction {
@@ -283,7 +286,10 @@ impl Stream for HandshakeService {
                             ))),
                         Poll::Pending => continue 'outer,
                     },
-                    HandshakeState::ReadHandshake => match pinned.poll_next(cx) {
+                    HandshakeState::ReadHandshake => match pinned
+                        .get_mut()
+                        .poll_message(Some(MAX_HANDSHAKE_SIZE), cx)
+                    {
                         Poll::Ready(Some(Ok(handshake))) => {
                             inner.ready.push_back((*peer, *direction, handshake.freeze().into()));
                             continue 'outer;
@@ -326,10 +332,13 @@ impl Stream for HandshakeService {
 mod tests {
     use super::*;
     use crate::{
+        codec::ProtocolCodec,
         mock::substream::{DummySubstream, MockSubstream},
+        substream::tests::substream,
         types::SubstreamId,
     };
     use futures::StreamExt;
+    use tokio_util::compat::FuturesAsyncReadCompatExt;
 
     #[tokio::test]
     async fn substream_error_when_sending_handshake() {
@@ -403,6 +412,34 @@ mod tests {
                 assert_eq!(direction, Direction::Inbound);
             }
             _ => panic!("invalid event received"),
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_has_a_size_of_its_own() {
+        let mut service = HandshakeService::new(Arc::new(RwLock::new(vec![1, 2, 3, 4])));
+        let codec = ProtocolCodec::UnsignedVarint(None);
+
+        for (size, accepted) in [(MAX_HANDSHAKE_SIZE, true), (MAX_HANDSHAKE_SIZE + 1, false)] {
+            let (substream, remote) =
+                substream(codec, crate::protocol::Direction::Inbound).await;
+            let mut remote = remote.compat();
+            let peer = PeerId::random();
+            service.read_handshake(peer, substream);
+            let length = [size as u8 | 0x80, 8];
+            tokio::io::AsyncWriteExt::write_all(&mut remote, &length).await.unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut remote, &vec![1; size]).await.unwrap();
+
+            match service.next().await.unwrap().1 {
+                HandshakeEvent::Negotiated { handshake, .. } => {
+                    assert!(accepted);
+                    assert_eq!(handshake, vec![1; size]);
+                }
+                HandshakeEvent::NegotiationError { .. } => {
+                    assert!(!accepted);
+                    service.remove_inbound(&peer);
+                }
+            }
         }
     }
 
