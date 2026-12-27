@@ -161,9 +161,12 @@ async fn empty_fee_history_preserves_full_width_parent_and_next_quotes() {
         tests::result(&node.module, "eth_getBlockByNumber", json!([head.number, false])).await;
     assert_eq!(answer["baseFeePerGas"], json!(price));
     assert_eq!(answer["transactions"], json!([]));
+    let most = tests::response(&node.module, "eth_feeHistory", json!([1024, "latest"])).await;
+    for count in [json!(1025), json!("0x10000000000000001")] {
+        let clamped = tests::response(&node.module, "eth_feeHistory", json!([count, "latest"]));
+        assert_eq!(clamped.await, most);
+    }
     for arguments in [
-        json!([1025, "latest"]),
-        json!(["0x10000000000000001", "latest"]),
         json!([1, "latest", [-1.0]]),
         json!([1, "latest", [50.0, 49.0]]),
         json!([1, "latest", [101.0]]),

@@ -92,10 +92,7 @@ fn count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
             Err(_) => text.parse::<U256>().map_err(D::Error::custom)?,
         },
     };
-    if count > U256::from(MAX_BLOCKS) {
-        return Err(D::Error::custom("fee history exceeds 1024 blocks"));
-    }
-    Ok(count.low_u32())
+    Ok(count.min(U256::from(MAX_BLOCKS)).low_u32())
 }
 
 #[derive(Clone, Serialize)]
