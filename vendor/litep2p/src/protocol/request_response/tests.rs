@@ -23,7 +23,7 @@ use crate::{
     mock::substream::{DummySubstream, MockSubstream},
     protocol::{
         request_response::{
-            ConfigBuilder, DialOptions, RequestResponseError, RequestResponseEvent,
+            ConfigBuilder, DialOptions, PeerContext, RequestResponseError, RequestResponseEvent,
             RequestResponseHandle, RequestResponseProtocol,
         },
         InnerTransportEvent, SubstreamError, TransportService,
@@ -399,4 +399,23 @@ async fn unknown_protocol_is_reported_as_unsupported() {
             ..
         })
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn inbound_request_has_the_request_timeout() {
+    let (mut protocol, _handle, _manager, _tx) = protocol();
+    let peer = PeerId::random();
+    protocol.peers.insert(peer, PeerContext::new());
+
+    let mut substream = MockSubstream::new();
+    substream.expect_poll_next().returning(|_| Poll::Pending);
+    let substream = Substream::new_mock(peer, SubstreamId::from(0usize), Box::new(substream));
+    protocol.on_inbound_substream(peer, None, substream).await.unwrap();
+
+    let (_, _, request, _) =
+        tokio::time::timeout(protocol.timeout * 2, protocol.pending_inbound_requests.next())
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(request.is_err());
 }

@@ -21,7 +21,7 @@
 //! Request-response protocol implementation.
 
 use crate::{
-    error::{Error, SubstreamError},
+    error::{Error, NegotiationError, SubstreamError},
     protocol::{
         request_response::handle::InnerRequestResponseEvent, Direction, TransportEvent,
         TransportService,
@@ -183,7 +183,7 @@ pub(crate) struct RequestResponseProtocol {
     /// Next request ID.
     next_request_id: Arc<AtomicUsize>,
 
-    /// Timeout for outbound requests.
+    /// Timeout for a request in either direction.
     timeout: Duration,
 
     /// Maximum concurrent inbound requests, if specified.
@@ -560,11 +560,13 @@ impl RequestResponseProtocol {
             .active_inbound
             .insert(request_id, fallback);
 
+        let timeout = self.timeout;
         self.pending_inbound_requests.push(Box::pin(async move {
-            let request = match substream.next().await {
-                Some(Ok(request)) => Ok(request),
-                Some(Err(error)) => Err(error),
-                None => Err(SubstreamError::ConnectionClosed),
+            let request = match tokio::time::timeout(timeout, substream.next()).await {
+                Ok(Some(Ok(request))) => Ok(request),
+                Ok(Some(Err(error))) => Err(error),
+                Ok(None) => Err(SubstreamError::ConnectionClosed),
+                Err(_) => Err(NegotiationError::Timeout.into()),
             };
 
             (peer, request_id, request, substream)
