@@ -31,9 +31,9 @@ use sc_network_sync::strategy::{StrategyKey, SyncingAction, SyncingStrategy};
 use sc_network_sync::types::{BadPeer, SyncState, SyncStatus};
 use sc_network_sync::{SyncEvent, SyncEventStream as _, SyncingService};
 use shukuzo_core::block::{Block, Header};
-use shukuzo_store::Store;
 use shukuzo_store::execution::{Completed, Pool, Requests};
 use shukuzo_store::prepare::Target;
+use shukuzo_store::{Store, finality};
 use sp_consensus::BlockOrigin;
 use sp_consensus_grandpa::{AuthorityList, SetId};
 use sp_core::H256;
@@ -48,6 +48,9 @@ use crate::history::cursor::{self, Fetched};
 
 /// How often the warp reads the sync service's peers and their best blocks.
 const PEERS: Duration = Duration::from_secs(1);
+
+/// The least time between two requests to one peer for a warp proof from the same start.
+const AGAIN: Duration = Duration::from_secs(10);
 
 /// Reasons the startup warp stops.
 #[derive(Debug)]
@@ -584,7 +587,8 @@ pub async fn warp(
     status: tokio::sync::watch::Sender<Option<Warping>>,
 ) -> Result<(), WarpError> {
     let (start, data) = &history;
-    let target = proofs(proving, &network, &status).await?;
+    let least = crate::history::least(&store, data)?;
+    let target = proofs(proving, least, &network, &status).await?;
     let (number, hash) = (target.number, target.hash());
     let (blocks_per_request, timeout) = network.fetch;
     let mut peers = crate::history::Peers {
@@ -704,108 +708,116 @@ pub struct Proving {
 /// A warp proof request's answer, or its cancellation by the network.
 type ProofAnswer = Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, oneshot::Canceled>;
 
-/// The warp proof `peer` answered, as `provider` verifies it from set `set_id` of
-/// `authorities`; `None` where the proof does not verify, which names the peer and the cause.
+/// The warp proof `peer` answered, as `proving` verifies it; `None` where the proof does not verify,
+/// with which the peer has `left` the warp.
 fn verify_proof(
-    provider: &dyn WarpSyncProvider<Block>,
+    proving: &Proving,
+    left: &mut BTreeSet<PeerId>,
     peer: &PeerId,
     bytes: Vec<u8>,
-    set_id: SetId,
-    authorities: AuthorityList,
 ) -> Result<Option<VerificationResult<Block>>, WarpError> {
-    match provider.verify(&EncodedProof(bytes), set_id, authorities) {
-        Ok(verified) => Ok(Some(verified)),
+    let authorities = proving.authorities.clone();
+    match proving.provider.verify(&EncodedProof(bytes), proving.set_id, authorities) {
+        Ok(verified) => return Ok(Some(verified)),
         Err(error) => match error.downcast::<shukuzo_store::StoreError>() {
             Ok(local) if local.kind() != shukuzo_store::ErrorKind::Source => {
-                Err(WarpError::Store(local))
+                return Err(WarpError::Store(local));
             }
-            Ok(local) => Ok(refused(peer, &*local)),
-            Err(error) => Ok(refused(peer, &*error)),
+            Ok(local) => refused(left, peer, &*local),
+            Err(error) => refused(left, peer, &*error),
         },
     }
+    Ok(None)
 }
 
-/// Names `peer` leaving the warp for `reason`: its answer proves nothing.
+/// Names `peer`, which has `left` the warp for `reason`: its answer proves nothing.
 fn refused(
+    left: &mut BTreeSet<PeerId>,
     peer: &PeerId,
     reason: &(dyn core::error::Error + 'static),
-) -> Option<VerificationResult<Block>> {
+) {
     crate::cli::logging::event::Warp::Refused { peer: &format!("{peer}"), reason }.emit();
-    None
+    let _ = left.insert(*peer);
 }
 
-/// Asks the sync peers, one at a time, for a warp proof from `proving`'s start, and continues a
-/// partial proof from its last verified fragment, as SDK warp sync does, until a proof completes;
-/// SDK warp sync always asks from genesis (`warp.rs:323-336`). A peer that refuses, lacks the
-/// protocol or answers a proof that does not verify leaves this warp and nothing else: it keeps
-/// its reputation and its connection, so it still serves the target block and state, which their
-/// own proofs check. A peer whose request failed in transport is reported and disconnected as
-/// SDK sync does, and is asked again only once the next read of the sync peers lists it. The
-/// least recently asked peer at or above the peers' median best block is asked next. A peer that
-/// has left is not asked again in this warp, for the declared start or a continuation: an honest
-/// one answers from the blocks it holds, which a new request does not change. Where no listed
-/// peer remains to ask, the warp says so once and waits for the next peer the sync peers list,
-/// the only peer that can still prove the target.
+/// Asks every sync peer at once for a warp proof from `proving`'s start and verifies the answer that
+/// ends highest, or the next highest where one does not verify; SDK warp sync takes the first
+/// answer (`warp.rs:323-336`). A partial proof moves the start to its last block, as in SDK warp
+/// sync. A complete one that ends at block `least` or above proves the target, for no peer showed a
+/// later one; its last block is no start for the others, since a peer that holds the declared start
+/// and the set changes may not hold that block.
+///
+/// A peer that refuses, lacks the protocol or answers a proof that does not verify leaves this warp
+/// and nothing else: it keeps its reputation and its connection, so it still serves the target
+/// block and state, which their own proofs check. It is not asked again in this warp: an honest one
+/// answers from the blocks it holds, which a new request does not change. A peer whose request
+/// failed in transport is reported and disconnected as SDK sync does. While it stays listed it is
+/// asked again after `AGAIN`, as is one that has not finalized `least`. Where no listed peer is due,
+/// the warp says so once and waits.
 async fn proofs(
-    proving: Proving,
+    mut proving: Proving,
+    least: u32,
     network: &Network,
     status: &tokio::sync::watch::Sender<Option<Warping>>,
 ) -> Result<Header, WarpError> {
-    let Proving { provider, mut begin, mut set_id, mut authorities, protocol, required } = proving;
-    let mut listed = Vec::<(PeerId, u32)>::new();
+    let mut listed = Vec::new();
     let mut left = BTreeSet::new();
-    let mut asked = BTreeMap::<PeerId, u64>::new();
-    let mut asks = 0;
+    let mut asked = BTreeMap::<PeerId, tokio::time::Instant>::new();
     let mut started = false;
-    let mut pending = None::<futures::future::BoxFuture<'static, (PeerId, ProofAnswer)>>;
+    // The lowest block a proof from the start may begin with.
+    let mut from = 0;
+    let mut pending = futures::stream::FuturesUnordered::new();
+    // The proofs of this round, each under the number after its last block and its peer.
+    let mut answers = BTreeMap::<(u32, PeerId), Vec<u8>>::new();
     let mut events = network.sync.event_stream("warp-proofs").fuse();
     let mut clock = tokio::time::interval(PEERS);
     // Bound: each pass handles one proof answer, peer event or peer-list refresh, stopping on
     // verified completion, failure or cancellation.
     loop {
-        if started
-            && pending.is_none()
-            && let Some(peer) = next_peer(&listed, &left, &asked)
-        {
-            asks += 1;
-            let _ = asked.insert(peer, asks);
-            pending = Some(ask_proof(&network.handle, &peer, protocol.clone(), &begin));
-        }
-        let _ = status.send_replace(Some(match (started, &pending) {
-            (false, _) => {
-                Warping::Proving(WarpSyncPhase::AwaitingPeers { required_peers: required })
+        let idle = started && pending.is_empty();
+        for peer in listed.iter().filter(|peer| idle && !left.contains(*peer)) {
+            if asked.get(peer).is_none_or(|at| at.elapsed() >= AGAIN) {
+                let _ = asked.insert(*peer, tokio::time::Instant::now());
+                pending.push(ask_proof(&network.handle, peer, &proving));
             }
-            (true, Some(_)) => Warping::Proving(WarpSyncPhase::DownloadingWarpProofs),
-            (true, None) => Warping::Unproven,
+        }
+        let _ = status.send_replace(Some(match (started, pending.is_empty()) {
+            (false, _) => {
+                Warping::Proving(WarpSyncPhase::AwaitingPeers { required_peers: proving.required })
+            }
+            (true, false) => Warping::Proving(WarpSyncPhase::DownloadingWarpProofs),
+            (true, true) => Warping::Unproven,
         }));
         tokio::select! {
-            Some((peer, answer)) = futures::future::OptionFuture::from(pending.as_mut()) => {
-                pending = None;
-                let verified = match answer {
-                    Ok(Ok((bytes, _))) => {
-                        verify_proof(&*provider, &peer, bytes, set_id, authorities.clone())?
-                    }
+            Some((peer, answer)) = pending.next() => {
+                match answer {
+                    Ok(Ok((bytes, _))) => match finality::well_formed_warp(&bytes, from) {
+                        Ok((next, finished)) if !finished || next > least => {
+                            let _ = answers.insert((next, peer), bytes);
+                        }
+                        Ok(_) => {}
+                        Err(error) => refused(&mut left, &peer, &error),
+                    },
                     // reason: the network backend answers a request to a peer without the
                     // protocol as refused (`litep2p/shim/request_response/mod.rs:431-471`).
-                    Ok(Err(failure @ RequestFailure::Refused)) => refused(&peer, &failure),
-                    Ok(Err(failure)) => {
-                        listed.retain(|(listed, _)| *listed != peer);
-                        punish(network, &peer, &failure);
-                        continue;
+                    Ok(Err(failure @ RequestFailure::Refused)) => {
+                        refused(&mut left, &peer, &failure);
                     }
+                    Ok(Err(failure)) => punish(network, &peer, &failure),
                     Err(oneshot::Canceled) => {
-                        listed.retain(|(listed, _)| *listed != peer);
                         network.handle.disconnect_peer(peer, network.announce.clone());
-                        continue;
                     }
-                };
-                match verified {
-                    Some(VerificationResult::Partial(next, voters, last)) => {
-                        (set_id, authorities, begin) = (next, voters, last);
-                    }
-                    Some(VerificationResult::Complete(_, _, header)) => return Ok(header),
-                    None => {
-                        let _ = left.insert(peer);
+                }
+                while pending.is_empty() && let Some(((next, highest), bytes)) = answers.pop_last() {
+                    match verify_proof(&proving, &mut left, &highest, bytes)? {
+                        Some(VerificationResult::Complete(_, _, header)) => return Ok(header),
+                        Some(VerificationResult::Partial(set_id, authorities, last)) => {
+                            proving = Proving { begin: last, set_id, authorities, ..proving };
+                            from = next;
+                            asked.clear();
+                            answers.clear();
+                        }
+                        None => {}
                     }
                 }
             }
@@ -813,27 +825,26 @@ async fn proofs(
                 if matches!(event, Some(SyncEvent::PeerConnected(_))) {
                     listed = listed_peers(network).await?;
                     // reason: the SDK's waiting phase ends once and for all (`warp.rs:313-327`).
-                    started |= listed.len() >= required;
+                    started |= listed.len() >= proving.required;
                 }
             }
             _ = clock.tick() => {
                 listed = listed_peers(network).await?;
                 // reason: the SDK's waiting phase ends once and for all (`warp.rs:313-327`).
-                started |= listed.len() >= required;
+                started |= listed.len() >= proving.required;
             }
         }
     }
 }
 
-/// Asks `peer` for a warp proof from `begin` on `protocol`, once the returned future is polled.
+/// Asks `peer` for a warp proof from `proving`'s start, once the returned future is polled.
 fn ask_proof(
     handle: &NetworkServiceHandle,
     peer: &PeerId,
-    protocol: ProtocolName,
-    begin: &H256,
+    proving: &Proving,
 ) -> futures::future::BoxFuture<'static, (PeerId, ProofAnswer)> {
-    let (handle, peer) = (handle.clone(), *peer);
-    let payload = WarpProofRequest::<Block> { begin: *begin }.encode();
+    let (handle, peer, protocol) = (handle.clone(), *peer, proving.protocol.clone());
+    let payload = WarpProofRequest::<Block> { begin: proving.begin }.encode();
     Box::pin(async move {
         let (sender, receiver) = oneshot::channel();
         handle.start_request(peer, protocol, payload, sender, IfDisconnected::ImmediateError);
@@ -841,28 +852,9 @@ fn ask_proof(
     })
 }
 
-/// The peer that is asked next: the least recently asked of those at or above the median best.
-fn next_peer(
-    listed: &[(PeerId, u32)],
-    left: &BTreeSet<PeerId>,
-    asked: &BTreeMap<PeerId, u64>,
-) -> Option<PeerId> {
-    let candidates: Vec<&(PeerId, u32)> =
-        listed.iter().filter(|(peer, _)| !left.contains(peer)).collect();
-    let mut bests: Vec<u32> = candidates.iter().map(|(_, best)| *best).collect();
-    bests.sort_unstable();
-    let median = bests.get(bests.len() / 2)?;
-    let (peer, _) = candidates
-        .iter()
-        .filter(|(_, best)| best >= median)
-        .min_by_key(|(peer, _)| (asked.get(peer), *peer))
-        .expect("the median is a candidate's");
-    Some(*peer)
-}
-
-async fn listed_peers(network: &Network) -> Result<Vec<(PeerId, u32)>, WarpError> {
+async fn listed_peers(network: &Network) -> Result<Vec<PeerId>, WarpError> {
     let Ok(infos) = network.sync.peers_info().await else { return Err(WarpError::Stopped) };
-    Ok(infos.into_iter().map(|(peer, info)| (peer, info.best_number)).collect())
+    Ok(infos.into_iter().map(|(peer, _)| peer).collect())
 }
 
 fn punish(network: &Network, peer: &PeerId, failure: &RequestFailure) {

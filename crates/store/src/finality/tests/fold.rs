@@ -423,6 +423,39 @@ fn a_justification_counts_votes_at_their_blocks() {
     }
 }
 
+/// The blocks of a warp proof rise from the lowest it may begin with, each justified in shape.
+#[test]
+fn a_warp_proof_rises_from_its_start() {
+    let first = next(&root(), vec![]);
+    let second = next(&first, vec![]);
+    let third = next(&second, vec![]);
+    let mut other = first.clone();
+    other.number = u32::MAX;
+    let keys = [sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32])];
+    let fragment = |header: &Header, votes| {
+        let mut justification = proof(header, &keys, 1).justification;
+        justification.votes_ancestries = votes;
+        crate::finality::WarpSyncFragment { header: header.clone(), justification }
+    };
+    let whole = |header| fragment(header, vec![]);
+    for (fragments, from, end) in [
+        (vec![whole(&first), whole(&third)], 0, Some(4)),
+        (vec![whole(&second)], 2, Some(3)),
+        (vec![whole(&second)], 3, None),
+        (vec![whole(&second), whole(&second)], 0, None),
+        (vec![whole(&second), whole(&first)], 0, None),
+        (vec![whole(&other)], 0, None),
+        (vec![fragment(&second, vec![root(), other.clone()])], 0, None),
+        (vec![], 0, None),
+    ] {
+        for finished in [false, true] {
+            let proof = (&fragments, finished).encode();
+            let walked = crate::finality::well_formed_warp(&proof, from).ok();
+            assert_eq!(walked, end.map(|end| (end, finished)));
+        }
+    }
+}
+
 #[test]
 fn finality_uses_sdk_verification() {
     let keys = [sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32])];

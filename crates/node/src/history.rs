@@ -138,6 +138,15 @@ pub(crate) fn directory(data: &Path) -> PathBuf {
     data.join("history")
 }
 
+/// The lowest block the warp's target may be for the history under `data` to go on to it: above
+/// `store`'s head and no lower than a hash file records.
+pub(crate) fn least(store: &Store, data: &Path) -> Result<u32, WarpError> {
+    let directory = directory(data);
+    let recorded =
+        if directory.try_exists()? { hashes::Hashes::open(&directory)?.top() } else { None };
+    Ok(recorded.max(store.head().map(|(head, _)| head + 1)).unwrap_or(0))
+}
+
 /// The directory in history's that holds the received changes files.
 const RECEIVED: &str = "received";
 

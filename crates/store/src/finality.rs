@@ -1737,6 +1737,22 @@ fn bad_justification(cause: &str) -> StoreError {
     StoreError::from(sp_blockchain::Error::BadJustification(message))
 }
 
+/// Walks the warp proof `proof`, whose blocks rise from `from` or above, each with a well formed
+/// justification: the number after its last block, and whether the proof ends there.
+pub fn well_formed_warp(proof: &[u8], mut from: u32) -> Result<(u32, bool), StoreError> {
+    for fragment in WarpSyncProof::try_new(proof)? {
+        let (mut header, justification) = fragment?;
+        let number = Header::decode_all(&mut header)?.number;
+        // reason: GRANDPA also verifies a proof that starts over at a hard fork, which the store
+        // refuses, and then no longer knows the set the other proofs go on from.
+        let next = number.checked_add(1).filter(|_| number >= from);
+        from = next.ok_or(StoreError::InvalidProof)?;
+        let _ = well_formed(justification)?;
+    }
+    // reason: the flag is the last byte of the encoding.
+    Ok((from, proof.last() == Some(&1)))
+}
+
 /// The verified justification in GRANDPA's wire and storage form.
 pub(crate) fn finalizes(
     proof: &[u8],
