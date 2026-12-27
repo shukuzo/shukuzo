@@ -30,7 +30,10 @@ use crate::{
     substream,
     transport::{
         common::listener::{graceful_shutdown, tcp_send_queue_unacked},
-        websocket::{stream::BufferedStream, substream::Substream},
+        websocket::{
+            stream::{self, BufferedStream},
+            substream::Substream,
+        },
         Endpoint,
     },
     types::{protocol::ProtocolName, ConnectionId, SubstreamId},
@@ -265,7 +268,7 @@ impl WebSocketConnection {
         let stream = MaybeTlsStream::Plain(stream);
 
         Self::negotiate_connection(
-            tokio_tungstenite::accept_async(stream)
+            tokio_tungstenite::accept_async_with_config(stream, Some(stream::config()))
                 .await
                 .map_err(NegotiationError::WebSocket)?,
             None,

@@ -25,7 +25,10 @@ use crate::transport::common::listener::CleanCloseState;
 use bytes::{Buf, Bytes};
 use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
+use tokio_tungstenite::{
+    tungstenite::{protocol::WebSocketConfig, Message},
+    WebSocketStream,
+};
 
 use std::{
     pin::Pin,
@@ -33,6 +36,19 @@ use std::{
 };
 
 const LOG_TARGET: &str = "litep2p::transport::websocket::stream";
+
+/// Largest message a remote may send.
+///
+/// A message is one write of the remote's Noise layer: up to 128 KiB in litep2p and smoldot, and
+/// 192 KiB in rust-libp2p.
+const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
+
+/// Configuration of every WebSocket connection.
+pub(super) fn config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE_SIZE))
+        .max_frame_size(Some(MAX_MESSAGE_SIZE))
+}
 
 /// Buffered stream which implements `AsyncRead + AsyncWrite`
 #[derive(Debug)]
@@ -239,6 +255,26 @@ mod tests {
             pin_stream.poll_read(&mut cx, &mut buffer),
             Poll::Pending
         ));
+    }
+
+    #[tokio::test]
+    async fn messages_are_as_large_as_a_write_of_the_remote() {
+        for (size, accepted) in [(196_608, true), (MAX_MESSAGE_SIZE + 1, false)] {
+            let (client, server) = tokio::io::duplex(1024);
+            let mut client = BufferedStream::new(
+                WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            );
+            let mut server = BufferedStream::new(
+                WebSocketStream::from_raw_socket(server, Role::Server, Some(config())).await,
+            );
+            tokio::spawn(async move {
+                client.write_all(&vec![1; size]).await.unwrap();
+                let _ = client.flush().await;
+            });
+
+            let mut buffer = vec![0; size];
+            assert_eq!(server.read_exact(&mut buffer).await.is_ok(), accepted);
+        }
     }
 
     #[tokio::test]

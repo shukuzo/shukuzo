@@ -232,9 +232,14 @@ impl WebSocketTransport {
 
         let connect = async {
             let stream = socket_address.connect(source, dial_addresses, nodelay).await?;
-            let (stream, _) = tokio_tungstenite::client_async_tls(url, stream)
-                .await
-                .map_err(NegotiationError::WebSocket)?;
+            let (stream, _) = tokio_tungstenite::client_async_tls_with_config(
+                url,
+                stream,
+                Some(stream::config()),
+                None,
+            )
+            .await
+            .map_err(NegotiationError::WebSocket)?;
             Ok(stream)
         };
 
