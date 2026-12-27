@@ -24,6 +24,8 @@
 //! dialed only when it lies in a network this host is attached to: anywhere else the dial goes to
 //! the network of the hosting provider, who takes it for a scan.
 
+use crate::transport::manager::address::AddressSource;
+
 use multiaddr::{Multiaddr, Protocol};
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
 
@@ -38,11 +40,17 @@ pub fn ip(address: &Multiaddr) -> Option<IpAddr> {
     }
 }
 
-/// Whether `ip`, reported by another node, may be dialed. A link-local IPv6 address names a host
-/// only together with an interface, which the report lacks.
-pub fn may_dial(ip: IpAddr) -> bool {
-    let link_local = matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local());
-    is_public(ip) || !link_local && is_attached(ip)
+/// Whether `ip`, known from `source`, may be dialed. A link-local address names a host only on the
+/// link of the node that reports it, which mDNS alone does not leave, and an IPv6 one only together
+/// with an interface, which every report lacks.
+pub fn may_dial(ip: IpAddr, source: AddressSource) -> bool {
+    let is_ambiguous = match ip {
+        IpAddr::V4(ip) => ip.is_link_local() && source != AddressSource::Mdns,
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    };
+    source == AddressSource::Operator
+        || is_public(ip)
+        || !is_ambiguous && is_attached(ip)
 }
 
 /// Whether `ip` lies in a network this host is attached to.
@@ -169,6 +177,9 @@ mod tests {
         assert!(shares(&local, "fd00:1::2"));
         assert!(!shares(&local, "fd00:2::2"));
         assert!(!shares(&local, "10.0.0.2"));
-        assert!(!may_dial("fe80::1".parse().unwrap()));
+        for ip in ["169.254.0.1", "fe80::1"] {
+            assert!(!may_dial(ip.parse().unwrap(), AddressSource::Peer));
+        }
+        assert!(!may_dial("fe80::1".parse().unwrap(), AddressSource::Mdns));
     }
 }

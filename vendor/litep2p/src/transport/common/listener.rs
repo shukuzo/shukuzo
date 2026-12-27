@@ -128,10 +128,7 @@ impl AddressType {
         nodelay: bool,
     ) -> Result<TcpStream, DialError> {
         let mut connects = stream::iter(self.resolve(source).await?)
-            .filter(|remote| {
-                let is_allowed = source == AddressSource::Operator || may_dial(remote.ip());
-                std::future::ready(is_allowed)
-            })
+            .filter(|remote| std::future::ready(may_dial(remote.ip(), source)))
             .map(|remote| connect(remote, &dial_addresses, nodelay))
             .buffer_unordered(MAX_PARALLEL_DIALS);
 
@@ -1142,11 +1139,13 @@ mod tests {
 
     #[tokio::test]
     async fn private_address_of_no_attached_network_is_not_dialed() {
-        let address = AddressType::Socket("192.0.2.1:30333".parse().unwrap());
-        assert!(matches!(
-            address.connect(AddressSource::Peer, DialAddresses::NoReuse, false).await,
-            Err(DialError::AddressError(AddressError::AddressNotAvailable)),
-        ));
+        for source in [AddressSource::Peer, AddressSource::Mdns] {
+            let address = AddressType::Socket("192.0.2.1:30333".parse().unwrap());
+            assert!(matches!(
+                address.connect(source, DialAddresses::NoReuse, false).await,
+                Err(DialError::AddressError(AddressError::AddressNotAvailable)),
+            ));
+        }
     }
 
     #[tokio::test]

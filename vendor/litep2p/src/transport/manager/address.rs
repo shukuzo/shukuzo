@@ -48,6 +48,9 @@ pub enum AddressSource {
     /// Another node.
     Peer,
 
+    /// Another node, over mDNS.
+    Mdns,
+
     /// The operator or the user of the library.
     Operator,
 }

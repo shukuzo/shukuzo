@@ -178,13 +178,18 @@ impl TransportManagerHandle {
     ///
     /// If peer doesn't exist, it will be added to known peers.
     ///
-    /// Returns the number of added addresses after non-supported transports were filtered out.
+    /// Returns the number of added addresses after non-supported transports were filtered out, or
+    /// without any `addresses` the number of those known.
     pub fn add_known_address(
         &mut self,
         peer: &PeerId,
         addresses: impl Iterator<Item = Multiaddr>,
         source: AddressSource,
     ) -> usize {
+        let mut addresses = addresses.peekable();
+        if addresses.peek().is_none() {
+            return self.peers.read().get(peer).map_or(0, |peer| peer.addresses.addresses.len());
+        }
         let mut peer_addresses = HashSet::new();
 
         for address in addresses {
@@ -232,7 +237,10 @@ impl TransportManagerHandle {
         }
 
         let mut peers = self.peers.write();
-        if !peers.contains_key(peer) && !make_room(&mut peers) && source == AddressSource::Peer {
+        if !peers.contains_key(peer)
+            && !make_room(&mut peers)
+            && source != AddressSource::Operator
+        {
             return 0;
         }
         let entry = peers.entry(*peer).or_default();
@@ -406,7 +414,25 @@ mod tests {
             add(peer, AddressSource::Operator);
         }
         assert_eq!(add(PeerId::random(), AddressSource::Peer), 0);
+        assert_eq!(add(PeerId::random(), AddressSource::Mdns), 0);
         assert_eq!(add(PeerId::random(), AddressSource::Operator), 1);
+    }
+
+    #[test]
+    fn known_addresses_are_counted_without_new_ones() {
+        let (mut handle, _rx) = make_transport_manager_handle();
+        handle.supported_transport.insert(SupportedTransport::Tcp);
+        let address = "/ip4/192.0.2.1/tcp/30333".parse().unwrap();
+        let peer = PeerId::random();
+        let source = AddressSource::Operator;
+
+        assert_eq!(handle.add_known_address(&peer, std::iter::empty(), source), 0);
+        handle.add_known_address(&peer, std::iter::once(address), AddressSource::Mdns);
+        assert_eq!(handle.add_known_address(&peer, std::iter::empty(), source), 1);
+
+        let peers = handle.peers.read();
+        let mut known = peers[&peer].addresses.addresses.values();
+        assert_eq!(known.next().unwrap().source(), AddressSource::Mdns);
     }
 
     #[tokio::test]
