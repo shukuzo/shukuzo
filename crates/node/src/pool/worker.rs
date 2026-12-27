@@ -1596,8 +1596,12 @@ impl Worker {
     async fn handle(&mut self, command: Command) -> Result<(), WorkerError> {
         match command {
             Command::Submit { at, source, transaction, watch, reply } => {
-                let answered =
-                    self.submit(&at, Submission::Checked(source), transaction, watch).await;
+                let answered = match transaction.transfer(&self.bytes) {
+                    Ok(transaction) => {
+                        self.submit(&at, Submission::Checked(source), transaction, watch).await
+                    }
+                    Err(error) => refused(forks::SdkError::from(error)),
+                };
                 // reason: a dropped receiver means the caller no longer waits for the answer.
                 reply.send(answered.result).unwrap_or(());
             }

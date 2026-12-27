@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 pub(crate) use forks::{Ready, SdkError};
 use futures::channel::mpsc::Sender;
-use parity_scale_codec::Encode as _;
+use parity_scale_codec::{Encode as _, Output};
 use parking_lot::Mutex;
 use sc_service::Role;
 use sc_transaction_pool::PoolLimit;
@@ -32,7 +32,6 @@ use shukuzo_workers::shared_page::SharedPageWriter;
 use sp_core::H256;
 use sp_core::traits::SpawnNamed;
 use sp_runtime::OpaqueExtrinsic;
-use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::transaction_validity::{TransactionSource, TransactionTag};
 use substrate_prometheus_endpoint::{Counter, PrometheusError, Registry, U64};
 use tokio::sync::{mpsc, oneshot};
@@ -171,6 +170,20 @@ pub(crate) struct Transaction {
     metadata: Charge,
 }
 
+struct Hasher(blake2b_simd::State);
+
+impl Output for Hasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let _ = self.0.update(bytes);
+    }
+}
+
+fn hash_extrinsic(data: &OpaqueExtrinsic) -> H256 {
+    let mut hasher = Hasher(blake2b_simd::Params::new().hash_length(32).to_state());
+    data.encode_to(&mut hasher);
+    H256::from_slice(hasher.0.finalize().as_bytes())
+}
+
 pub(crate) struct Incoming {
     hash: H256,
     data: OpaqueExtrinsic,
@@ -178,14 +191,28 @@ pub(crate) struct Incoming {
 }
 
 impl Incoming {
+    /// The encoded bytes of the transaction.
+    fn workspace(data: &OpaqueExtrinsic) -> usize {
+        data.encoded_size()
+    }
+
     fn try_new(data: OpaqueExtrinsic, bytes: &Arc<Budget>) -> Result<Self, Error> {
-        let size = data.encoded_size();
-        let Ok(charge) = bytes.charge(size) else { return Err(Error::ImmediatelyDropped) };
-        // reason: hash_of uses the codec's loose size hint; encode_to keeps exact capacity.
-        let Ok(_workspace) = bytes.charge(size) else { return Err(Error::ImmediatelyDropped) };
-        let mut encoded = Vec::with_capacity(size);
-        data.encode_to(&mut encoded);
-        let hash = BlakeTwo256::hash(&encoded);
+        let Ok(charge) = bytes.charge(Self::workspace(&data)) else {
+            return Err(Error::ImmediatelyDropped);
+        };
+        Ok(Self::new(data, charge))
+    }
+
+    fn new(data: OpaqueExtrinsic, bytes: Charge) -> Self {
+        Self { hash: hash_extrinsic(&data), data, bytes }
+    }
+
+    /// Moves this transaction's byte charge onto `bytes`.
+    fn transfer(self, bytes: &Arc<Budget>) -> Result<Self, Error> {
+        let Self { hash, data, bytes: submitted } = self;
+        let Ok(charge) = bytes.charge(submitted.bytes()) else {
+            return Err(Error::ImmediatelyDropped);
+        };
         Ok(Self { hash, data, bytes: charge })
     }
 }
@@ -199,11 +226,12 @@ impl Transaction {
         Self::capture(Incoming::try_new(data, bytes)?, metadata)
     }
 
+    /// Takes a transaction whose bytes are charged to the pool's budget into the pool.
     fn capture(incoming: Incoming, metadata: &Arc<Budget>) -> Result<Arc<Self>, Error> {
+        let Incoming { hash, data, bytes } = incoming;
         let Ok(charge) = metadata.charge(TRANSACTION_BYTES) else {
             return Err(Error::ImmediatelyDropped);
         };
-        let Incoming { hash, data, bytes } = incoming;
         Ok(Arc::new(Self { hash, data: Arc::new(data), bytes, metadata: charge }))
     }
 
@@ -521,7 +549,11 @@ pub struct TransactionPool {
     authors: mpsc::Sender<ReadyCommand>,
     maintenance: mpsc::Sender<Maintenance>,
     shared: Arc<Shared>,
+    /// What the pool holds and what a block or this node brings to it.
     bytes: Arc<Budget>,
+    /// What other submitters bring, as much as the queues take, until the pool's task takes it
+    /// over.
+    incoming: Arc<Budget>,
     submitted: Option<Counter<U64>>,
 }
 
@@ -558,7 +590,10 @@ impl TransactionPool {
         let submitted = metrics.as_ref().map(Metrics::submitted);
         let worker = Worker::try_new(chain, received, asked, events, Arc::clone(&shared), metrics)?;
         let bytes = Arc::clone(worker.bytes());
-        Ok((Self { hasher, commands, authors, maintenance, shared, bytes, submitted }, worker))
+        let incoming = Arc::new(Budget::try_new(bytes.limit() / 2)?);
+        let pool =
+            Self { hasher, commands, authors, maintenance, shared, bytes, incoming, submitted };
+        Ok((pool, worker))
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
@@ -579,7 +614,12 @@ impl TransactionPool {
         xt: OpaqueExtrinsic,
         watch: WatchMode,
     ) -> Result<PoolSubmitReply, Box<SdkError>> {
-        let transaction = self.incoming(xt).map_err(|error| Box::new(SdkError::from(error)))?;
+        let Ok(workspace) = self.incoming.charge_wait(Incoming::workspace(&xt)).await else {
+            return Err(Box::new(SdkError::from(Error::ImmediatelyDropped)));
+        };
+        let transaction = self
+            .unknown(Incoming::new(xt, workspace))
+            .map_err(|error| Box::new(SdkError::from(error)))?;
         let (reply, answer) = oneshot::channel();
         let command = Command::Submit { at: *at, source, transaction, watch, reply };
         if self.commands.send(command).await.is_err() {
@@ -675,11 +715,11 @@ impl TransactionPool {
         answer
     }
 
-    fn incoming(&self, data: OpaqueExtrinsic) -> Result<Incoming, Error> {
+    /// Counts a submission and passes on what the pool does not hold yet.
+    fn unknown(&self, incoming: Incoming) -> Result<Incoming, Error> {
         if let Some(submitted) = &self.submitted {
             submitted.inc();
         }
-        let incoming = Incoming::try_new(data, &self.bytes)?;
         if self.commands.is_closed() {
             return Err(Error::ImmediatelyDropped);
         }
@@ -803,7 +843,7 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
     }
 
     fn hash_of(&self, xt: &OpaqueExtrinsic) -> H256 {
-        BlakeTwo256::hash_of(xt)
+        hash_extrinsic(xt)
     }
 
     fn ready_transaction(&self, hash: &H256) -> Option<Arc<Valid>> {
@@ -848,7 +888,7 @@ impl LocalTransactionPool for TransactionPool {
     /// transaction the pool already holds or has no room for, and otherwise the hash, also of
     /// a transaction no fork admits.
     fn submit_local(&self, at: H256, xt: OpaqueExtrinsic) -> Result<H256, SdkError> {
-        let transaction = self.incoming(xt)?;
+        let transaction = self.unknown(Incoming::try_new(xt, &self.bytes)?)?;
         match self.synchronous(|reply| Command::Local { at, transaction, reply }) {
             Some(result) => result,
             None => Err(stopped()),

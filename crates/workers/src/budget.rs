@@ -31,8 +31,9 @@ const RUNTIME_BYTES: usize = 30 << 20;
 /// One history answer to each of the 8 outgoing, 32 incoming and 100 incoming light peers.
 const HISTORY_BYTES: usize = (8 + 32 + 100) * (2 << 20);
 
-/// The transaction pool's ready and future limits and its validation metadata.
-const TRANSACTIONS_BYTES: usize = 86 << 20;
+/// The transaction pool's ready and future limits, its incoming and leaving buffers, and its
+/// validation metadata.
+const TRANSACTIONS_BYTES: usize = 108 << 20;
 
 /// Two whole frames between the node and its serving process.
 pub const BOUNDARY_BYTES: usize = 64 << 20;

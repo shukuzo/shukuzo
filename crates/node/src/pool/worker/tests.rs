@@ -335,6 +335,107 @@ async fn a_block_can_supply_a_future_transaction_without_the_provider_in_the_poo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_enters_while_submissions_wait_for_room() {
+    let node = Node::new();
+    let base = node.runtime_table_with_block_validation(&[
+        (37, sdk::validity(10, &[], &[10])),
+        (38, sdk::validity(5, &[10], &[20])),
+        (39, sdk::validity(1, &[], &[30])),
+    ]);
+    let own = node.pool();
+    best(&own, base).await;
+    assert_eq!(submit(&own, base, 38).await.unwrap(), hash(38));
+    let held = own.incoming.charge(own.incoming.remaining()).unwrap();
+    let mut waiting = Box::pin(submit(&own, base, 39));
+    assert!(waiting.as_mut().now_or_never().is_none());
+    best(&own, node.block(base, vec![development::extrinsic(37)])).await;
+    assert_eq!(ready(&own), [hash(38)]);
+    drop(held);
+    assert_eq!(waiting.await.unwrap(), hash(39));
+    drop(own);
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_external_submission_up_to_ready_total_bytes_enters() {
+    let node = Node::new();
+    let base = node.runtime(Some(sdk::validity(10, &[], &[10])), 3);
+    let limits = crate::pool::Limits {
+        ready: PoolLimit { count: 4, total_bytes: 1024 },
+        future: PoolLimit { count: 0, total_bytes: 0 },
+        ban_time: Duration::from_secs(1),
+    };
+    let (own, worker) = node.pool_within(node.spawn(), limits).unwrap();
+    let worker_task = tokio::spawn(worker.run());
+    best(&own, base).await;
+    let xt = OpaqueExtrinsic::from_bytes(&vec![7_u8; 700].encode()).unwrap();
+    assert!(xt.encoded_size() > 512 && xt.encoded_size() <= 1024);
+    let expected = BlakeTwo256::hash_of(&xt);
+    assert_eq!(own.hash_of(&xt), expected);
+    let reply =
+        within(own.submit_boundary(&base, TransactionSource::External, xt, WatchMode::Unwatched))
+            .await
+            .unwrap();
+    assert_eq!(reply.hash, expected);
+    assert_eq!(ready(&own), [expected]);
+    drop(own);
+    within(worker_task).await.unwrap().unwrap();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_local_submissions_keep_their_single_byte_charge() {
+    let mut node = Node::new();
+    let base = node.runtime_table_with_block_validation(&[
+        (37, sdk::validity(1, &[], &[10])),
+        (38, sdk::validity(2, &[], &[20])),
+        (39, sdk::validity(3, &[], &[30])),
+        (40, sdk::validity(4, &[], &[40])),
+    ]);
+    let size = development::extrinsic(37).encoded_size();
+    let limits = crate::pool::Limits {
+        ready: PoolLimit { count: 4, total_bytes: 2 * size },
+        future: PoolLimit { count: 0, total_bytes: 0 },
+        ban_time: Duration::from_secs(1),
+    };
+    let (own, mut worker) = node.pool_within(node.spawn(), limits).unwrap();
+    let own = Arc::new(own);
+    let first = crate::pool::Incoming::try_new(development::extrinsic(37), worker.bytes()).unwrap();
+    let answered = worker
+        .submit(&base, crate::pool::forks::Submission::Local, first, WatchMode::Unwatched)
+        .await;
+    assert_eq!(answered.result.unwrap().hash, hash(37));
+    let queue = worker.forks.as_ref().unwrap().validator();
+    let (entered, resume) = queue.hold_validating();
+    let worker_task = tokio::spawn(worker.run());
+    let local = |id| {
+        let own = Arc::clone(&own);
+        tokio::task::spawn_blocking(move || {
+            own.submit_local(base, development::extrinsic(id)).map_err(Box::new)
+        })
+    };
+    let first_local = local(38);
+    within(entered).await.unwrap();
+    let second_local = local(39);
+    let third_local = local(40);
+    wait::eventually(
+        "queued local submissions fill self.bytes past one transaction size",
+        wait::ANSWER,
+        || format!("remaining {}", own.bytes.remaining()),
+        node.died(),
+        async || own.bytes.remaining() < size,
+    )
+    .await;
+    resume.send(()).unwrap();
+    assert_eq!(within(first_local).await.unwrap().unwrap(), hash(38));
+    assert_eq!(within(second_local).await.unwrap().unwrap(), hash(39));
+    assert_eq!(within(third_local).await.unwrap().unwrap(), hash(40));
+    drop((queue, own));
+    within(worker_task).await.unwrap().unwrap();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ready_events_retain_the_promoted_extrinsic_until_it_is_confirmed() {
     let node = Node::new();
     let base = node.runtime_table_with_block_validation(&[

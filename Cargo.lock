@@ -9552,6 +9552,7 @@ version = "0.1.4"
 dependencies = [
  "array-bytes",
  "async-channel",
+ "blake2b_simd",
  "bytes",
  "chrono",
  "either",
