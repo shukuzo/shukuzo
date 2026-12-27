@@ -157,14 +157,15 @@ pub fn fix_addresses() {
     }
 }
 
-/// How many threads a process has.
+/// How many threads a process has, or zero if it has ended.
 pub fn threads(process: Pid) -> usize {
     cfg_select! {
         target_os = "linux" => {
-            std::fs::read_dir(file(process, "task")).expect("the process still lives").count()
+            std::fs::read_dir(file(process, "task")).ok().map(Iterator::count).unwrap_or(0)
         }
         target_os = "macos" => {
-            usize::try_from(task(process).pti_threadnum).expect("a process has some threads")
+            let Some(info) = try_task(process) else { return 0 };
+            usize::try_from(info.pti_threadnum).expect("a process has some threads")
         }
     }
 }
@@ -269,7 +270,7 @@ fn status_bytes(process: Pid, key: &str) -> usize {
 }
 
 #[cfg(target_os = "macos")]
-fn task(process: Pid) -> libc::proc_taskinfo {
+fn try_task(process: Pid) -> Option<libc::proc_taskinfo> {
     let mut info = libc::proc_taskinfo::default();
     let size = i32::try_from(size_of::<libc::proc_taskinfo>()).expect("the buffer is small");
     // SAFETY: the buffer has `size` writable bytes.
@@ -282,6 +283,10 @@ fn task(process: Pid) -> libc::proc_taskinfo {
             size,
         )
     };
-    assert_eq!(filled, size, "{process:?}: {}", Error::last_os_error());
-    info
+    if filled == size { Some(info) } else { None }
+}
+
+#[cfg(target_os = "macos")]
+fn task(process: Pid) -> libc::proc_taskinfo {
+    try_task(process).expect("the process still lives")
 }

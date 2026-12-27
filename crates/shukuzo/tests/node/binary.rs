@@ -647,7 +647,7 @@ fn accept_errors_do_not_end_service() {
     );
     let flight = format!("http://{flight_address}");
     let _ = run(&["query", "--connect", &flight, "--format", "json", "SELECT 1 AS value"]);
-    let initial_children = testing::children(process.id());
+    let (serving, _) = serving_child(process.id());
     let upgrade = format!(
         "GET / HTTP/1.1\r\nHost: {rpc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
@@ -672,8 +672,8 @@ fn accept_errors_do_not_end_service() {
     );
     let current_children = testing::children(process.id());
     assert!(
-        initial_children.iter().all(|pid| current_children.contains(pid)),
-        "serving child exited during descriptor exhaustion: before={initial_children:?}, after={current_children:?}"
+        current_children.contains(&serving),
+        "serving child exited during descriptor exhaustion: serving={serving:?}, after={current_children:?}"
     );
     let output = run(&["query", "--connect", &flight, "--format", "json", "SELECT 30 AS value"]);
     let errors = String::from_utf8(output.stderr).unwrap();
@@ -970,6 +970,20 @@ fn interrupts_fail_and_recover() {
     assert!(node.stop("-INT", wait::STOP).success());
 }
 
+/// The serving process of `node` and its thread count.
+fn serving_child(node: Pid) -> (Pid, usize) {
+    let mut best = None;
+    for pid in testing::children(node) {
+        let count = testing::threads(pid);
+        if best.is_none_or(|(_, most)| count > most) {
+            best = Some((pid, count));
+        }
+    }
+    let (pid, count) = best.expect("the node has a serving process");
+    assert!(count > 1, "the serving process has worker threads");
+    (pid, count)
+}
+
 /// The BLS host functions compute on Rayon's global pool, which the serving process starts and
 /// counts with its other threads, so no call has to start it above the memory limit.
 #[test]
@@ -1013,12 +1027,10 @@ fn a_runtime_call_multiplies_points_in_the_serving_process() {
     let arguments = ["--no-prometheus", "--query-memory=1G"];
     let (node, lines) = node_with(&chain, Some(&base), &arguments, 32);
     let [address, _] = announced(&lines);
-    let threads =
-        || testing::children(node.id()).into_iter().map(testing::threads).collect::<Vec<_>>();
-    let before = threads();
+    let (serving, before) = serving_child(node.id());
     let sum = rpc(&address, "state_call", serde_json::json!(["Test_msm", "0x"]), wait::START);
     assert!(sum.as_str().unwrap().starts_with("0x00"), "{sum}");
-    assert_eq!(threads(), before);
+    assert_eq!(testing::threads(serving), before);
     assert!(node.stop("-INT", wait::STOP).success());
 }
 

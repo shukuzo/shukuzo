@@ -734,12 +734,16 @@ async fn write_reply_async<W: AsyncWrite + Unpin, T: Encode>(
 fn prepare_declaration(
     socket: Arc<DontWaitSocket>,
     store: &Arc<Store>,
-    reads: ReadGate,
+    reads: Option<ReadGate>,
 ) -> Result<Option<(Node, Frames<DontWaitSocket>)>, Failure> {
     let ss58_format = store.chain().ss58_format().map(u16::from);
     let mut frames = Frames::new(Arc::clone(&socket), DontWaitSocket::blocking);
     let forms = forms_for(store, &socket);
-    let publication = match Publication::capture(store.read_view(), None, reads) {
+    let captured = match reads {
+        Some(reads) => Publication::capture(store.read_view(), None, reads),
+        None => Ok(None),
+    };
+    let publication = match captured {
         Ok(publication) => publication,
         Err(error) => {
             drop(send_reply(&mut frames, &Err::<(), _>(error.clone())));
@@ -766,10 +770,12 @@ fn prepare_declaration(
 }
 
 /// Serves one zygote's declaration load asynchronously until it finishes and closes `socket`.
+///
+/// Without `reads` the zygote gets no declarations.
 pub async fn serve_declaration(
     socket: UnixStream,
     store: &Arc<Store>,
-    reads: ReadGate,
+    reads: Option<ReadGate>,
     blocking: tokio::runtime::Handle,
 ) -> Result<(), Failure> {
     let worker = Arc::new(DontWaitSocket::try_new(socket)?);
@@ -981,6 +987,7 @@ requests! {
     RecordBatch records(hashes: Vec<[u8; HASH_BYTES]>, metadata: bool) -> Records;
     Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Bytes>, u32)>, whole: bool, provenance: Provenance) -> (Vec<import::Answer>, Reads);
     AsOf as_of_rows(entry: Entry, block: u32, prefixes: Vec<Vec<u8>>, after: Option<Vec<u8>>, columns: import::Columns, rows: NonZeroU32) -> (import::Page, Reads);
+    StoredRows stored_rows(entry: Entry, block: u32) -> Option<u64>;
     LiveRows live_rows(entry: Entry, block: u32) -> (Option<u64>, Reads);
     StartHistory history(inputs: Vec<Requested>) -> Handle;
     StartScan scan(storage: file::Storage, blocks: BlockSet, direction: Direction, sought: Sought, wanted: Wanted, rows: NonZeroU32) -> (Blocks, Delivery);

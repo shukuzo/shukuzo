@@ -79,10 +79,12 @@ impl DeclarationLoader {
     }
 
     /// Opens a fresh declaration socket pair for a zygote and serves the node end.
-    pub fn load(&self, _key: &DeclarationKey) -> io::Result<std::os::unix::net::UnixStream> {
+    ///
+    /// The zygote of no `key` starts without the declarations, and waits for no compile.
+    pub fn load(&self, key: &DeclarationKey) -> io::Result<std::os::unix::net::UnixStream> {
         let (node, zygote) = std::os::unix::net::UnixStream::pair()?;
         let store = Arc::clone(&self.store);
-        let reads = self.reads.clone();
+        let reads = key.map(|_| self.reads.clone());
         let blocking = self.blocking.clone();
         drop(tokio::spawn(async move {
             let (Ok(()) | Err(_)) =

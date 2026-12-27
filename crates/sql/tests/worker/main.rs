@@ -1135,7 +1135,7 @@ async fn clean_worker_reuse_and_retirement() {
     let after_reuses = replaced(after_cancel).await;
 
     // Declaration key upgrade must retire warm worker and replace zygote.
-    running.pool.finalized(None);
+    running.pool.finalized(Some((u64::MAX, [None; 2])));
     let (new_zygote, new_worker) = wait_worker(|zygote, _| zygote != zygote_pid).await;
     assert_ne!(new_zygote, zygote_pid);
     assert_ne!(new_worker, after_reuses);

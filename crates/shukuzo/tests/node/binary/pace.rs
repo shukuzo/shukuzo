@@ -96,6 +96,11 @@ async fn a_client_without_a_pause_slows_nobody() {
         &[sealing.as_str(), "--no-prometheus", "--offchain-worker=never"],
     );
     let [rpc, flight] = binary::announced(&lines);
+    // The first workers start before the head's runtime compiles; wait for the declared ones so
+    // the background compile does not fall into one of the two timed windows.
+    for _ in 0..2 {
+        let _ = binary::announcements(&lines, [" Query memory: "]);
+    }
 
     let (sender, receiver) = WsTransportClientBuilder::default()
         .build(format!("ws://{rpc}").parse().unwrap())

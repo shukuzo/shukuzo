@@ -46,7 +46,7 @@ pub(crate) fn load(store: &Arc<Store>, reads: ReadGate) -> Loaded {
         rt.block_on(boundary::serve_declaration(
             decl_node,
             &store_decl,
-            reads,
+            Some(reads),
             rt.handle().clone(),
         ))
         .unwrap();

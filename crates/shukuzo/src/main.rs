@@ -1591,10 +1591,12 @@ async fn prepare_serving_pool(
         .build()?;
     let reads = reads_runtime.handle().clone();
     let reads_runtime = SqlReads(Some(reads_runtime));
-    let (pool, supervisor) = pool::channel(&limits, flight::declaration_key(store)?)?;
+    let (pool, supervisor) = pool::channel(&limits, None)?;
     let supervisor = supervisor.with_stop(stop_rx);
     let loader = flight::DeclarationLoader::new(Arc::clone(store), gate.clone(), reads.clone());
     let (started, running) = supervisor.start(|key| loader.load(key)).await?;
+    // The generation that waits for the head's runtime loads while the first one serves.
+    pool.finalized(flight::declaration_key(store)?);
     let serving_pool = pool.serving();
     Ok((
         Some(FlightWorkers { sockets, started, running, pool, gate, loader, reads_runtime, reads }),
