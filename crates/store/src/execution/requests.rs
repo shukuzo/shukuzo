@@ -15,8 +15,8 @@ use crate::{Store, StoreError};
 
 /// The most live duplicate identities the store's request ledger keeps. Every row belongs to
 /// one SDK protocol, peer and request identity; retries of the same tuple reuse its row.
-/// The cap applies across all protocols and across restarts. Block rows retire once finality
-/// passes them; state rows have no retire path in production.
+/// A block request that needs another row is refused at the cap, across restarts, until finality
+/// retires some; a state request never is, and its row stays.
 const MAX_LIVE_REQUEST_IDENTITIES: u64 = 1 << 20;
 
 /// A request's key: its protocol, its peer, then its identity. Stored in the layout of the tuple
@@ -163,7 +163,7 @@ impl Requests {
     ) -> Result<bool, StoreError> {
         let cursor = start.encode();
         let key = RequestKey { protocol: block, peer, request: &cursor };
-        self.reserve_key(&key, number, MAX_LIVE_REQUEST_IDENTITIES)
+        self.reserve_key(&key, number, u64::MAX)
     }
 
     /// Reserves a block request before transmission, including body and justification downloads.

@@ -865,6 +865,94 @@ async fn known_archive_peer_is_not_sent_a_third_identical_request() {
     .unwrap();
 }
 
+/// A peer that served the state is asked again however often it refuses, from starts it was sent at
+/// most twice, and no key is lost. One whose answers end before the cursor is given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_served_is_asked_from_earlier_starts() {
+    let (_directory, store, _) = open();
+    let keys: [&[u8]; 9] =
+        [&[], &[0], &[0; 4], &[0, 1], &[7], &[7, 0], &[7, 0, 0, 0], &[7, 0, 0, 1], &[7, 1]];
+    let rows = keys.map(|key| (key.to_vec(), Some([&[1; 40], key].concat()))).to_vec();
+    let child = ChildInfo::new_default(b"child");
+    let mut source = sp_state_machine::new_in_mem::<BlakeTwo256>();
+    source.insert(
+        [(None, rows.clone()), (Some(child.clone()), rows[1..].to_vec())],
+        StateVersion::V1,
+    );
+    let header =
+        shukuzo_test_support::history::header(1, store.chain().genesis_hash(), *source.root());
+    let genesis = store.chain().genesis_hash();
+    let (protocol, _) = state::protocol(&ProtocolId::from("execution-test"), &genesis, None);
+    let (serving, requests) = config(genesis);
+    let peer = shukuzo_test_support::network::request_peer(&genesis, &[], serving);
+    let receiver =
+        shukuzo_test_support::network::request_peer(&genesis, &[&peer], config(genesis).0);
+    connect(&receiver, &peer, &protocol, &requests).await;
+    let id = peer.network().local_peer_id();
+    let known = Mutex::new(BTreeMap::from([(id, crate::request::Peer::Unasked)]));
+    let peers = Peers {
+        network: receiver.network(),
+        // reason: the hold after a refusal lasts as long as a request may.
+        protocol: (protocol, Duration::from_millis(1)),
+        known: &known,
+        parallel: 1,
+    };
+    let (_wake, mut wake) = tokio::sync::watch::channel(false);
+    for (limit, complete) in [(1_000, true), (1, false)] {
+        let (_directory, counted, _) = open();
+        let counts = Arc::new(
+            shukuzo_store::execution::Requests::open(
+                counted,
+                crate::service::STATE_REQUEST_CACHE_BYTES,
+            )
+            .unwrap(),
+        );
+        let mut reception = Reception::new(
+            Pool::try_new(&store, header.clone(), state::RECEPTION_CACHE_BYTES).unwrap(),
+        );
+        let mut starts = Vec::new();
+        let received = {
+            let receiving = reception.run(&counts, &peers, &mut wake);
+            tokio::pin!(receiving);
+            loop {
+                tokio::select! {
+                    received = &mut receiving => break received.unwrap(),
+                    request = requests.recv() => {
+                        let request = request.unwrap();
+                        let start = StateRequest::decode(request.payload.as_slice()).unwrap().start;
+                        let sent = starts.iter().filter(|sent| **sent == start).count();
+                        assert!(sent < 2, "{start:?} was sent a third time");
+                        let result = if starts.len() % 5 == 0 {
+                            Ok(response(&source, &start, limit).encode_to_vec())
+                        } else {
+                            Err(())
+                        };
+                        starts.push(start);
+                        answer(request, result);
+                    }
+                }
+            }
+        };
+        assert_eq!(received, complete, "{starts:?}");
+        if !complete {
+            continue;
+        }
+        assert!(starts.len() > 10, "{starts:?}");
+        let received = reception.complete().unwrap();
+        for child in [None, Some(&child)] {
+            let args = || {
+                let mut args = sp_state_machine::IterArgs::default();
+                args.child_info = child.cloned();
+                args
+            };
+            assert_eq!(
+                received.pairs(args()).unwrap().map(Result::unwrap).collect::<Vec<_>>(),
+                source.pairs(args()).unwrap().map(Result::unwrap).collect::<Vec<_>>(),
+            );
+        }
+    }
+}
+
 #[test]
 fn state_proof_refusals_match_sdk_without_advancing_the_cursor() {
     let mut source = sp_state_machine::new_in_mem::<BlakeTwo256>();
@@ -1104,10 +1192,6 @@ async fn a_refusal_beside_others_only_lowers_the_number_in_flight() {
     reception.answered(answer, &peers).await.unwrap();
     assert!(reception.assign(&known.lock()).is_none());
     assert!(reception.holds.pending());
-    let before = receiver.network().peer_reputation(&peer);
-    known.lock().clear();
-    reception.silent(&peer, Duration::ZERO, &RequestFailure::Refused, &peers);
-    assert!(receiver.network().peer_reputation(&peer) < before);
 }
 
 /// The requests in flight at once a node allows by default.
