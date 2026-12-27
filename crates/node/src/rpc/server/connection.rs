@@ -7,7 +7,7 @@
 use crate::rpc::concurrency;
 use crate::rpc::server::call::{self, Calls};
 use crate::rpc::server::framing::{
-    self, Body, BodyRefusal, HeadRefusal, HostFilter, Method, Path, Pending, Version,
+    self, Body, BodyRefusal, Ended, HeadRefusal, HostFilter, Method, Path, Pending, Version,
 };
 use crate::rpc::server::input::{self, Buffer};
 use crate::rpc::server::metrics::Limiter;
@@ -360,8 +360,18 @@ enum Next {
     Close,
     /// Stalled, aborted, or peer-dropped request: close immediately without `clean_close` (`RST`).
     Abort,
-    /// The handshake succeeded: the connection is a WebSocket, holding its rate limiter.
-    Upgrade(Option<Box<Limiter>>),
+    /// The handshake succeeded: what follows the request's end is a WebSocket's, which holds the
+    /// connection's rate limiter.
+    Upgrade(
+        #[expect(dead_code, reason = "it proves that the request left the buffer")] Ended,
+        Option<Box<Limiter>>,
+    ),
+}
+
+impl Next {
+    fn after(ended: &Ended) -> Self {
+        if ended.keep_alive() { Self::Request } else { Self::Close }
+    }
 }
 
 /// A JSON-RPC answer: a response, or an invalid body.
@@ -487,7 +497,7 @@ impl Connection {
                 break;
             }
             let next = self.request(pending, &calls).await;
-            if self.read.bytes().is_empty() && !matches!(&next, Next::Upgrade(_)) {
+            if self.read.bytes().is_empty() && !matches!(&next, Next::Upgrade(_, _)) {
                 self.read = Buffer::default();
             }
             match next {
@@ -506,22 +516,24 @@ impl Connection {
                     self.read = Buffer::default();
                     return;
                 }
-                Next::Upgrade(limiter) => {
+                Next::Upgrade(_, limiter) => {
                     drop(calls);
-                    if !self.admitted(self.read.upgrade_credit()).await {
-                        break;
-                    }
-                    // reason: the session is a task of its own, so an idle WebSocket holds no
-                    // HTTP connection's task beside its own.
-                    drop(tokio::task::spawn_local(crate::rpc::server::websocket::serve(
-                        self, id, limiter,
-                    )));
-                    return;
+                    return self.serve_websocket(id, limiter).await;
                 }
             }
         }
         if clean {
             self.finish_clean().await;
+        }
+    }
+
+    /// Serves the WebSocket of an answered handshake.
+    async fn serve_websocket(mut self, id: ConnectionId, limiter: Option<Box<Limiter>>) {
+        if self.admitted(self.read.upgrade_credit()).await {
+            // reason: the session is a task of its own, so an idle WebSocket holds no HTTP
+            // connection's task beside its own.
+            let session = crate::rpc::server::websocket::serve(self, id, limiter);
+            drop(tokio::task::spawn_local(session));
         }
     }
 
@@ -644,7 +656,7 @@ impl Connection {
             return self.health(pending, calls, limiter.as_ref()).await;
         }
         if pending.head.method == Some(Method::Options) {
-            let next = self.skip(&mut pending);
+            let next = Next::after(&self.skip(&mut pending));
             let output = self.output.bytes();
             framing::status(output, http::StatusCode::OK, pending.head.version);
             endpoint.cors(&pending.head, output, CorsHeaders::Preflight);
@@ -702,7 +714,7 @@ impl Connection {
         // reason: hyper names no connection state answering an upgrade request it does
         // not switch (rig, `WebSocket upgrade from a refused Host`).
         let upgrade = pending.upgrade.is_some();
-        let next = self.skip(pending);
+        let next = Next::after(&self.skip(pending));
         let connection = if upgrade { None } else { connection(&pending.head, &next) };
         let output = self.output.bytes();
         framing::status(output, status, pending.head.version);
@@ -714,7 +726,7 @@ impl Connection {
 
     /// The answer to an upgrade request whose Origin the endpoint refuses.
     fn origin_refusal(&mut self, pending: &mut Pending) -> Next {
-        let next = self.skip(pending);
+        let next = Next::after(&self.skip(pending));
         let body = b"Provided Origin is not allowed.\n";
         let output = self.output.bytes();
         framing::status(output, http::StatusCode::FORBIDDEN, pending.head.version);
@@ -737,7 +749,7 @@ impl Connection {
                 b"Used HTTP Method is not allowed. POST is required\n",
             ),
         };
-        let next = self.skip(pending);
+        let next = Next::after(&self.skip(pending));
         Some(self.plain(pending, status, body, next))
     }
 
@@ -794,7 +806,7 @@ impl Connection {
         };
         match inline {
             None => {
-                consume(&mut self.read, body.buffered());
+                body.leave(self.read.bytes_mut());
                 InFlight::Answered(Answer::Invalid)
             }
             Some((offset, call::Inline::Deferred(shape))) => {
@@ -832,7 +844,7 @@ impl Connection {
                 InFlight::Answered(Answer::Response(answer))
             }
             Some((_, call::Inline::Answered(answer))) => {
-                consume(&mut self.read, body.buffered());
+                body.leave(self.read.bytes_mut());
                 InFlight::Answered(Answer::Response(answer))
             }
         }
@@ -845,7 +857,7 @@ impl Connection {
         calls: &Calls,
         limiter: Option<&Limiter>,
     ) -> Next {
-        let next = self.skip(&mut pending);
+        let next = Next::after(&self.skip(&mut pending));
         pending.input = Some(self.read.workspace(2 * pending.header_bytes + input::OWNED_BYTES));
         let tail = self.read.bytes().len();
         self.read.seal(tail);
@@ -913,7 +925,7 @@ impl Connection {
         request: &http::Request<()>,
         limiter: Option<Limiter>,
     ) -> Next {
-        let next = self.skip(pending);
+        let ended = self.skip(pending);
         let mut handshake = soketto::handshake::http::Server::new();
         match handshake.receive_request(request) {
             Ok(response) => {
@@ -924,9 +936,10 @@ impl Connection {
                 }
                 self.endpoint.cors(&pending.head, output, CorsHeaders::Appended);
                 framing::end(output, None, None);
-                Next::Upgrade(limiter.map(Box::new))
+                Next::Upgrade(ended, limiter.map(Box::new))
             }
             Err(error) => {
+                let next = Next::after(&ended);
                 let body = format!("Could not upgrade connection: {error}").into_bytes();
                 let output = self.output.bytes();
                 framing::status(output, http::StatusCode::OK, pending.head.version);
@@ -1044,44 +1057,21 @@ impl Connection {
 
     /// Reads past the body of a request answered without it, as hyper drains one its service
     /// dropped (`Conn::poll_drain_or_close_read`): from what has arrived and one read that does
-    /// not wait, else `Close`. A client withholding the body until a `100 Continue` that is not
-    /// sent is closed unread.
-    fn skip(&mut self, pending: &mut Pending) -> Next {
-        if pending.continue_owed {
-            return Next::Close;
+    /// not wait. A client withholding the body until a `100 Continue` that is not sent is not read.
+    fn skip(&mut self, pending: &mut Pending) -> Ended {
+        let mut body = pending.body(self.read.bytes_mut(), self.endpoint.max_body);
+        if matches!(body, Ok(None))
+            && !pending.continue_owed
+            && matches!(
+                self.read.try_receive(&self.stream, self.endpoint.input_limit(), &mut []),
+                Ok(1..)
+            )
+        {
+            body = pending.body(self.read.bytes_mut(), self.endpoint.max_body);
         }
-        let mut read = false;
-        // Bound: check buffered input, then check again after at most one read.
-        loop {
-            match pending.body(self.read.bytes_mut(), self.endpoint.max_body) {
-                Ok(Some(body)) => {
-                    consume(&mut self.read, body.buffered());
-                    self.socket.requested();
-                    return if pending.head.keep_alive { Next::Request } else { Next::Close };
-                }
-                Ok(None) if !read => {
-                    read = true;
-                    if !matches!(
-                        self.read.try_receive(&self.stream, self.endpoint.input_limit(), &mut []),
-                        Ok(1..)
-                    ) {
-                        return Next::Close;
-                    }
-                }
-                Ok(None) | Err(_) => return Next::Close,
-            }
-        }
+        self.socket.requested();
+        pending.end(self.read.bytes_mut(), &body)
     }
-}
-
-/// Removes the first `length` bytes of `read`, a body that has been read from it.
-fn consume(read: &mut Buffer, length: usize) {
-    assert!(length <= read.bytes().len());
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the assertion above bounds the range by the buffer's length"
-    )]
-    let _ = read.bytes_mut().drain(..length);
 }
 
 /// The request's authority as jsonrpsee's host filter reads it

@@ -648,6 +648,40 @@ async fn queued_upgrade_preserves_large_websocket_messages_after_the_pending_ans
         .await;
 }
 
+/// What has arrived of an upgrade request's body belongs to the request, whole or not: the first
+/// frame is the one the client sends after the handshake's answer.
+#[tokio::test]
+async fn a_websocket_starts_after_the_body_of_its_upgrade_request() {
+    for (declared, sent) in [(10_000, 10_000), (20_000, 12_000)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let (mut connection, _stop) =
+            crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
+        let mut module = RpcModule::new(());
+        let _ = module.register_method("held", |_, _, _| "ok").unwrap();
+        connection.methods = Arc::new(Methods::from(module));
+        let (mut head, _) = sized_request(1, Transport::WebSocket, 64);
+        let end = head.array_windows::<4>().position(|bytes| bytes == b"\r\n\r\n").unwrap() + 2;
+        let frames = head.split_off(end + 2);
+        head.truncate(end);
+        head.extend_from_slice(format!("content-length: {declared}\r\n\r\n").as_bytes());
+        head.resize(head.len() + sent, b' ');
+        client.write_all(&head).await.unwrap();
+        let local = tokio::task::LocalSet::new();
+        let served = local.spawn_local(connection.serve());
+        local
+            .run_until(wait::completed("a WebSocket after a request body", async {
+                upgrade(&mut client).await;
+                client.write_all(&frames).await.unwrap();
+                assert_eq!(websocket_value(&mut client).await["result"], "ok");
+                drop(client);
+                served.await.unwrap();
+            }))
+            .await;
+    }
+}
+
 async fn acknowledge_and_probe(client: &mut TcpStream) {
     client
         .write_all(&[0x8A, 0x80, 0, 0, 0, 0, 0x89, 0x85, 0, 0, 0, 0, b'p', b'r', b'o', b'b', b'e'])
