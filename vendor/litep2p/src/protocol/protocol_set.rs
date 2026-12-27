@@ -168,7 +168,7 @@ impl From<InnerTransportEvent> for TransportEvent {
 }
 
 /// Events emitted by the installed protocols to transport.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum ProtocolCommand {
     /// Open substream.
     OpenSubstream {

@@ -26,7 +26,13 @@ use crate::{
     types::{protocol::ProtocolName, ConnectionId, SubstreamId},
 };
 
+use parking_lot::Mutex;
 use tokio::sync::mpsc::{error::TrySendError, Sender, WeakSender};
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// Connection type, from the point of view of the protocol.
 #[derive(Debug, Clone)]
@@ -49,6 +55,9 @@ pub struct ConnectionHandle {
 
     /// Connection ID.
     connection_id: ConnectionId,
+
+    /// Use of the connection.
+    usage: Usage,
 }
 
 impl ConnectionHandle {
@@ -60,6 +69,10 @@ impl ConnectionHandle {
         Self {
             connection_id,
             connection: ConnectionType::Active(connection),
+            usage: Usage(Arc::new(Mutex::new(Permits {
+                permits: 0,
+                last: Instant::now(),
+            }))),
         }
     }
 
@@ -71,10 +84,13 @@ impl ConnectionHandle {
     pub fn downgrade(&mut self) -> Self {
         match &self.connection {
             ConnectionType::Active(connection) => {
-                let handle = Self::new(self.connection_id, connection.clone());
-                self.connection = ConnectionType::Inactive(connection.downgrade());
+                let inactive = ConnectionType::Inactive(connection.downgrade());
 
-                handle
+                Self {
+                    connection: std::mem::replace(&mut self.connection, inactive),
+                    connection_id: self.connection_id,
+                    usage: self.usage.clone(),
+                }
             }
             ConnectionType::Inactive(_) => {
                 panic!("state mismatch: tried to downgrade an inactive connection")
@@ -105,10 +121,21 @@ impl ConnectionHandle {
 
     /// Attempt to acquire permit which will keep the connection open for indefinite time.
     pub fn try_get_permit(&self) -> Option<Permit> {
-        match &self.connection {
-            ConnectionType::Active(active) => Some(Permit::new(active.clone())),
-            ConnectionType::Inactive(inactive) => Some(Permit::new(inactive.upgrade()?)),
-        }
+        let _connection = match &self.connection {
+            ConnectionType::Active(active) => active.clone(),
+            ConnectionType::Inactive(inactive) => inactive.upgrade()?,
+        };
+
+        self.usage.0.lock().permits += 1;
+        Some(Permit {
+            _connection,
+            usage: self.usage.clone(),
+        })
+    }
+
+    /// Get the use of the connection.
+    pub(crate) fn usage(&self) -> Usage {
+        self.usage.clone()
     }
 
     /// Open substream to remote peer over `protocol` and send the acquired permit to the
@@ -159,16 +186,51 @@ impl ConnectionHandle {
 }
 
 /// Type which allows the connection to be kept open.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Permit {
     /// Active connection.
     _connection: Sender<ProtocolCommand>,
+
+    /// Use of the connection.
+    usage: Usage,
 }
 
+#[cfg(test)]
 impl Permit {
-    /// Create new [`Permit`] which allows the connection to be kept open.
-    pub fn new(_connection: Sender<ProtocolCommand>) -> Self {
-        Self { _connection }
+    pub(crate) fn new(connection: Sender<ProtocolCommand>) -> Self {
+        ConnectionHandle::new(ConnectionId::new(), connection).try_get_permit().unwrap()
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut usage = self.usage.0.lock();
+        usage.permits -= 1;
+        usage.last = Instant::now();
+    }
+}
+
+/// Use of a connection, shared by its handles and permits.
+#[derive(Debug, Clone)]
+pub(crate) struct Usage(Arc<Mutex<Permits>>);
+
+/// Permits of a connection.
+#[derive(Debug)]
+struct Permits {
+    /// Number of permits held.
+    permits: usize,
+
+    /// When the last permit was dropped, or the connection established.
+    last: Instant,
+}
+
+impl Usage {
+    /// Get how long no permit has been held.
+    pub(crate) fn unused_for(&self) -> Duration {
+        match &*self.0.lock() {
+            Permits { permits: 0, last } => last.elapsed(),
+            _ => Duration::ZERO,
+        }
     }
 }
 
