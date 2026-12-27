@@ -287,6 +287,13 @@ impl Forms {
         }
     }
 
+    /// The form of `hash`, unless it is to be compiled again.
+    pub(crate) fn get(&self, hash: &[u8; HASH_BYTES]) -> Option<PendingForm> {
+        self.codes.get(hash)?.clone().filter(|form| {
+            !matches!(*form.0.state.lock(), Status::Complete(Err(FormError::MissingForm(_))))
+        })
+    }
+
     pub(crate) fn announce(&mut self, hash: &[u8; HASH_BYTES]) -> bool {
         if let Entry::Vacant(entry) = self.codes.entry(*hash) {
             let _ = entry.insert(None);
@@ -301,11 +308,8 @@ impl Forms {
         hash: &[u8; HASH_BYTES],
         load: F,
     ) -> Result<PendingForm, WasmError> {
-        let existing = self.codes.get(hash);
-        if let Some(Some(form)) = existing
-            && !matches!(*form.0.state.lock(), Status::Complete(Err(FormError::MissingForm(_))))
-        {
-            return Ok(form.clone());
+        if let Some(form) = self.get(hash) {
+            return Ok(form);
         }
         let compiler = match &self.compiler {
             Some(compiler) => compiler,
@@ -327,8 +331,11 @@ impl Forms {
             }),
         });
         if !present {
-            let job =
-                Job { announce: existing.is_none(), form: Arc::clone(&form), load: Box::new(load) };
+            let job = Job {
+                announce: !self.codes.contains_key(hash),
+                form: Arc::clone(&form),
+                load: Box::new(load),
+            };
             // reason: only dropping the compiler closes the queue.
             compiler.queue.jobs.lock().as_mut().expect("the queue is open").push_back(job);
             let _ = compiler.queue.ready.notify_one();

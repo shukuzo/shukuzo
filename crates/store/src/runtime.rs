@@ -908,12 +908,14 @@ impl Cache {
         facts
     }
 
-    #[expect(
-        clippy::disallowed_types,
-        reason = "a queued read by hash does not keep its store alive"
-    )]
     fn worker_form(&self, hash: &[u8; DIGEST_BYTES]) -> Result<PendingForm, WasmError> {
-        let store = Weak::clone(&self.store);
+        if let Some(form) = self.executor.form(hash) {
+            return Ok(form);
+        }
+        let store = self.store.upgrade().ok_or(WasmError::CodeNotFound)?;
+        let _ = crate::code::history::find(&store, hash)
+            .map_err(|error| WasmError::Other(format!("cannot read runtime: {error}")))?;
+        let store = Arc::downgrade(&store);
         let identity = *hash;
         self.executor.worker_form(hash, move || {
             let store = store.upgrade().ok_or(WasmError::CodeNotFound)?;

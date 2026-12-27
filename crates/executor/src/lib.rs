@@ -637,6 +637,11 @@ impl Executor {
         self.pages(heap_pages) <= self.shared.heap_pages
     }
 
+    /// The form of `hash` that waits, was compiled or was refused.
+    pub fn form(&self, hash: &[u8; form::HASH_BYTES]) -> Option<PendingForm> {
+        self.shared.forms.lock().get(hash)
+    }
+
     /// Queues an authenticated runtime once, leaving the caller free to release its read permit.
     pub fn worker_form<F: FnOnce() -> Result<Arc<[u8]>, WasmError> + Send + 'static>(
         &self,

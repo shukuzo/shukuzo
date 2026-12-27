@@ -1,6 +1,7 @@
 use core::ops::RangeInclusive;
 use std::sync::Arc;
 
+use either::Either;
 use redb::{ReadableTable, ReadableTableMetadata as _, TableDefinition};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -290,10 +291,13 @@ pub(crate) fn retain(
     Ok(())
 }
 
-/// Fetches one authenticated blob without preparing or executing the runtime.
-pub(crate) fn content(store: &Store, hash: &[u8; HASH_BYTES]) -> Result<Content, StoreError> {
+/// The code `hash` names where it is in memory, otherwise the last block whose state has it.
+pub(crate) fn find(
+    store: &Store,
+    hash: &[u8; HASH_BYTES],
+) -> Result<Either<Arc<Code>, u32>, StoreError> {
     if let Some(code) = store.runtimes().cached(hash) {
-        return Ok(Content::Code(code));
+        return Ok(Either::Left(code));
     }
     let substitute = store
         .chain()
@@ -302,7 +306,7 @@ pub(crate) fn content(store: &Store, hash: &[u8; HASH_BYTES]) -> Result<Content,
         .map(|(_, code)| code)
         .find(|code| code.hash() == *hash);
     if let Some(code) = substitute {
-        return Ok(Content::Code(store.runtimes().attach(code)));
+        return Ok(Either::Left(store.runtimes().attach(code)));
     }
     let Some(head) = store.head() else { return Err(StoreError::MissingCode { block: 0 }) };
     let head = head.0;
@@ -312,9 +316,18 @@ pub(crate) fn content(store: &Store, hash: &[u8; HASH_BYTES]) -> Result<Content,
     else {
         return Err(StoreError::UnknownCode { hash: H256::from(*hash) });
     };
-    let point = match identities.get(at + 1) {
+    Ok(Either::Right(match identities.get(at + 1) {
         Some((number, _)) => number - 1,
         None => head,
+    }))
+}
+
+/// Fetches one authenticated blob without preparing or executing the runtime.
+pub(crate) fn content(store: &Store, hash: &[u8; HASH_BYTES]) -> Result<Content, StoreError> {
+    let found = find(store, hash)?;
+    let point = match found {
+        Either::Left(code) => return Ok(Content::Code(code)),
+        Either::Right(point) => point,
     };
     let _lease_guard = store.core().lease(point);
     let current = store.core().published.load_full();
@@ -404,7 +417,7 @@ impl Content {
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
             Self::Code(code) => code.blob(),
-            Self::Blob(blob) => blob.bytes(),
+            Self::Blob(bytes) => bytes,
         }
     }
 

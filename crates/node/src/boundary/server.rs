@@ -2639,6 +2639,16 @@ mod tests {
             };
             drop(form_fd);
 
+            // A code the store does not hold is answered at once.
+            for _ in 0..2 {
+                let unknown = client.state_form(&[7; wire::CODE_HASH_BYTES]).unwrap_err();
+                assert!(
+                    matches!(&unknown, BoundaryError::Remote(WireError::InvalidForm(reason)) if reason.contains("is not kept")),
+                    "{unknown:?}"
+                );
+            }
+            assert!(store_for_check.chain().executor().form(&[7; wire::CODE_HASH_BYTES]).is_none());
+
             let invalid_wasm = b"not-a-valid-wasm-module";
             let invalid_hash = sp_runtime::traits::BlakeTwo256::hash(invalid_wasm).0;
             let invalid_pending = store_for_check
