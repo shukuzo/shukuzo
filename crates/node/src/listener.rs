@@ -1,17 +1,19 @@
 //! TCP listeners of the node's servers.
 
+use core::convert::Infallible;
 use core::net::SocketAddr;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::io;
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketType, sockopt};
 use sc_network::Multiaddr;
 use sc_network::multiaddr::Protocol;
-use tokio::io::{AsyncRead as _, AsyncWrite as _, ReadBuf};
+use shukuzo_core::memory::{Budget, Charge};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Finite listen backlog passed to `listen(2)`, bounding unaccepted socket memory.
@@ -29,6 +31,13 @@ pub const UNLOCKED_RECV_BUFFER_BYTES: usize = 3 << 20;
 /// The wait before accepting again after a failure of the listener itself, such as descriptor
 /// exhaustion, as axum's server waits.
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
+
+/// What the memory plan holds of every connection's answers, the kernel's double of
+/// `SOCKET_BUFFER_BYTES`.
+const PLANNED_SEND_BYTES: usize = 2 * SOCKET_BUFFER_BYTES;
+
+/// Poll interval while a peer has more than `PLANNED_SEND_BYTES` to acknowledge.
+const SENT_POLL: Duration = Duration::from_secs(1);
 
 /// Maximum trailing bytes discarded while waiting for peer EOF during a clean close.
 const CLEAN_CLOSE_DRAIN_CAP: usize = SOCKET_BUFFER_BYTES;
@@ -247,6 +256,73 @@ fn apply_send_cap(stream: &TcpStream, send: SendCap) -> io::Result<()> {
     }
 }
 
+/// What the kernel keeps of a connection's answers until the peer acknowledges them.
+///
+/// The memory plan holds `PLANNED_SEND_BYTES` of it for every connection. The rest, which a fast
+/// line to a peer far away needs, is charged to the budget of the answers. Where that has no room
+/// the socket keeps to its planned part until it has.
+#[derive(Default)]
+pub struct Sent {
+    charge: Charge,
+    /// Bytes written since the kernel was last asked.
+    written: usize,
+    /// Whether the socket keeps to its planned part.
+    pinned: bool,
+    poll: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl Sent {
+    /// Nothing sent yet on a connection whose answers `budget` holds.
+    pub fn new(budget: &Arc<Budget>) -> Self {
+        let charge = budget.charge(0).expect("a budget always holds no bytes");
+        Self { charge, ..Self::default() }
+    }
+
+    /// Notes that `stream` took `bytes` more.
+    pub fn wrote(&mut self, stream: &TcpStream, bytes: usize) {
+        self.written += bytes;
+        if self.written >= PLANNED_SEND_BYTES {
+            self.settle(stream);
+        }
+    }
+
+    /// Follows the acknowledgements of `stream` while the peer owes more than its planned part.
+    pub fn poll_settled(
+        &mut self,
+        stream: &TcpStream,
+        context: &mut Context<'_>,
+    ) -> Poll<Infallible> {
+        // Bound: each pass waits for the interval, until the peer owes no more than that part.
+        while let Some(poll) = &mut self.poll {
+            std::task::ready!(poll.as_mut().poll(context));
+            self.settle(stream);
+        }
+        Poll::Pending
+    }
+
+    fn settle(&mut self, stream: &TcpStream) {
+        let Some(budget) = self.charge.budget() else { return };
+        self.written = 0;
+        // reason: a socket that cannot say has failed, and its connection ends at the next write.
+        let kept = shukuzo_platform::socket::unacknowledged_bytes(stream).unwrap_or(0);
+        let beyond = kept.saturating_sub(PLANNED_SEND_BYTES);
+        let charged = self.charge.bytes();
+        if beyond <= charged {
+            self.charge.shrink(charged - beyond);
+        } else if let Some(more) = budget.charge_spare(beyond - charged) {
+            self.charge.absorb(more);
+        } else {
+            self.pinned = sockopt::set_socket_send_buffer_size(stream, SOCKET_BUFFER_BYTES).is_ok();
+        }
+        if beyond == 0 && self.pinned {
+            // reason: on kernels without `SO_BUF_LOCK` the socket stays pinned for its life.
+            shukuzo_platform::socket::free_send_buffer(stream).unwrap_or(());
+            self.pinned = false;
+        }
+        self.poll = if beyond > 0 { Some(Box::pin(tokio::time::sleep(SENT_POLL))) } else { None };
+    }
+}
+
 /// Pollable state machine driving a clean TCP half-close (`SHUT_WR`) followed by peer EOF and
 /// send-queue drain wait.
 ///
@@ -266,7 +342,7 @@ impl CleanClose {
     /// `Poll::Ready`.
     pub fn poll(
         &mut self,
-        stream: &mut TcpStream,
+        stream: &TcpStream,
         timeout: Duration,
         context: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
@@ -274,7 +350,7 @@ impl CleanClose {
             Some(deadline) => deadline,
             None => {
                 // reason: macOS refuses to shut down a socket again that HTTP/2 has shut down.
-                std::task::ready!(Pin::new(&mut *stream).poll_shutdown(context)).unwrap_or(());
+                rustix::net::shutdown(stream, rustix::net::Shutdown::Write).unwrap_or(());
                 self.deadline.insert(Box::pin(tokio::time::sleep(timeout)))
             }
         };
@@ -284,23 +360,26 @@ impl CleanClose {
         let mut scratch = [0_u8; CLEAN_CLOSE_SCRATCH_BYTES];
         // Bound: exits on peer EOF, error, `CLEAN_CLOSE_DRAIN_CAP`, or pending read.
         while !self.peer_eof {
-            let mut buffer = ReadBuf::new(&mut scratch);
-            let Ok(()) = std::task::ready!(Pin::new(&mut *stream).poll_read(context, &mut buffer))
-            else {
+            let Ok(()) = std::task::ready!(stream.poll_read_ready(context)) else {
                 return Poll::Ready(Ok(()));
             };
-            let read = buffer.filled().len();
-            if read == 0 {
-                self.peer_eof = true;
-                break;
-            }
-            self.drained = self.drained.saturating_add(read);
-            if self.drained >= CLEAN_CLOSE_DRAIN_CAP {
-                return Poll::Ready(Ok(()));
+            match stream.try_read(&mut scratch) {
+                Ok(0) => {
+                    self.peer_eof = true;
+                    break;
+                }
+                Ok(read) => {
+                    self.drained = self.drained.saturating_add(read);
+                    if self.drained >= CLEAN_CLOSE_DRAIN_CAP {
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return Poll::Ready(Ok(())),
             }
         }
         // Bound: polls until the peer ACKs our reply+FIN or `deadline` expires.
-        while shukuzo_platform::socket::unacknowledged(&*stream) {
+        while shukuzo_platform::socket::unacknowledged(stream) {
             let wait = self
                 .drain_wait
                 .get_or_insert_with(|| Box::pin(tokio::time::sleep(CLEAN_CLOSE_DRAIN_POLL)));
@@ -318,7 +397,7 @@ impl CleanClose {
 ///
 /// Callers must hold their connection permit across this call. Stalled or crashed drops skip this
 /// function so `SO_LINGER { 1, 0 }` resets the socket immediately with zero orphans.
-pub async fn clean_close(stream: &mut TcpStream, timeout: Duration) {
+pub async fn clean_close(stream: &TcpStream, timeout: Duration) {
     let mut state = CleanClose::default();
     // reason: clean close is best-effort before dropping the socket.
     core::future::poll_fn(|context| state.poll(stream, timeout, context)).await.unwrap_or(());

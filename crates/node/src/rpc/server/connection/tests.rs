@@ -730,3 +730,89 @@ async fn request_target_length_refuses_only_beyond_the_limit_with_http_414() {
         connection.output.bytes().clear();
     }
 }
+
+/// Fills `connection.output` until `Sent` charges `budget` by more than `at_least`, returning the
+/// bytes written to the kernel.
+async fn fill_send_charge(
+    connection: &mut Connection,
+    budget: &Arc<Budget>,
+    total: usize,
+    at_least: usize,
+) -> usize {
+    let chunk = vec![0_u8; crate::listener::SOCKET_BUFFER_BYTES];
+    let mut wrote = 0;
+    for _ in 0..20 {
+        while total - budget.remaining() <= at_least {
+            connection.output.push(Chunk::Bytes(chunk.clone()));
+            let pending = connection.output.pending();
+            connection.output.write(&connection.stream).unwrap();
+            let sent = pending - connection.output.pending();
+            wrote += sent;
+            if sent == 0 {
+                break;
+            }
+        }
+        if total - budget.remaining() > at_least {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    connection.output.abandon();
+    assert!(
+        total - budget.remaining() > at_least,
+        "expected a send-buffer charge above {at_least}"
+    );
+    wrote
+}
+
+#[tokio::test]
+async fn http_in_flight_and_admitted_settle_acknowledged_send_charges() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (stream, peer) = listener.accept().await.unwrap();
+    sockopt::set_socket_send_buffer_size(&stream, 1 << 20).unwrap();
+    let (mut connection, _owner) = connection(stream, peer, sockets::FIRST_REQUEST);
+    let root = Arc::clone(&connection.shared.budget.root);
+    let start_remaining = root.remaining();
+    connection.output = Output::new(&root);
+
+    // 1. An acknowledged send charge settles while a deferred call runs in `in_flight`.
+    let wrote = fill_send_charge(&mut connection, &root, start_remaining, 0).await;
+    let mut received = vec![0_u8; wrote];
+    let _ = client.read_exact(&mut received).await.unwrap();
+    let settle_in_flight = async {
+        while root.remaining() < start_remaining {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        connection::in_flight(
+            &connection.stream,
+            &mut connection.stop,
+            connection.endpoint.input_limit(),
+            &connection.shared.budget,
+            settle_in_flight,
+            &mut connection.read,
+            &mut connection.output,
+        ),
+    )
+    .await
+    .expect("in_flight must settle acknowledged send charges");
+    assert!(matches!(outcome, connection::InFlight::Answered(())));
+    assert_eq!(root.remaining(), start_remaining);
+
+    // 2. `admitted` settles an acknowledged send charge instead of deadlocking on `budget.root`.
+    let allowance = ADMISSION_MAXIMUM + 1;
+    let wrote = fill_send_charge(&mut connection, &root, start_remaining, allowance).await;
+    let large_free = root.remaining().saturating_sub(shukuzo_workers::budget::SMALL_RESERVE_BYTES);
+    let _hold = root.charge(large_free).unwrap();
+    let mut received = vec![0_u8; wrote];
+    let _ = client.read_exact(&mut received).await.unwrap();
+    let mut admitting = core::pin::pin!(connection.admitted(allowance));
+    assert!(futures::poll!(admitting.as_mut()).is_pending());
+    let admitted = tokio::time::timeout(Duration::from_secs(3), admitting)
+        .await
+        .expect("admitted must settle acknowledged send charges on root");
+    assert!(admitted);
+}

@@ -981,7 +981,7 @@ fn serve(
             drop(tokio::task::spawn_local(
                 connection::Connection {
                     read: input::Buffer::default(),
-                    output: connection::Output::default(),
+                    output: connection::Output::new(&shared.budget.root),
                     endpoint: accepted.endpoint,
                     shared: Arc::clone(shared),
                     methods: accepted.methods,

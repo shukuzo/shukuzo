@@ -163,9 +163,7 @@ async fn drive(
             // reason: the timers come before the socket and the calls, which a busy client keeps
             // ready, so its pings and their deadlines are never starved.
             () = core::future::poll_fn(|context| {
-                if pacing.paused.get() {
-                    pacing.was_paused = true;
-                }
+                pacing.was_paused |= pacing.paused.get();
                 poll_input_deadline(
                     &pacing.data,
                     &pacing.paused,
@@ -188,6 +186,7 @@ async fn drive(
             Some(message) = core::future::poll_fn(|context| subscriptions.poll_message(context, endpoint.max_response)), if !full => {
                 if let Some(end) = streamed(message, &mut connection.output) { break end; }
             }
+            never = connection.output.settled(&connection.stream) => match never {},
             ready = writable(&connection.stream, &mut pacing.output), if writing => {
                 if let Err(end) = ready { break end; }
                 if let Err(end) = pacing.write(&mut connection.output, &connection.stream) { break end; }
@@ -524,8 +523,9 @@ async fn finish(connection: &mut Connection, end: End, opened: Option<std::time:
             tokio::select! {
                 biased;
                 _ = connection.stop.wait_for(|stopped| *stopped) => {}
+                never = connection.output.settled(&connection.stream) => match never {},
                 () = crate::listener::clean_close(
-                    &mut connection.stream,
+                    &connection.stream,
                     crate::sockets::KEEPALIVE_TIMEOUT,
                 ) => {}
             }

@@ -4,7 +4,9 @@ use core::future;
 use core::marker::PhantomData;
 use core::ops::ControlFlow;
 use core::pin::{Pin, pin};
+use core::task::{Context, Poll};
 use core::time::Duration;
+use std::io::{self, IoSlice};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -22,7 +24,7 @@ use shukuzo_node::boundary::flight::{FlightLanes, FlightLease, FlightOutcome};
 use shukuzo_node::boundary::wire::{
     FlightEnding, FlightExecRequest, FlightExit, WireBlockchainError, WireError, WireRefusal,
 };
-use shukuzo_node::listener::{self, SendCap};
+use shukuzo_node::listener::{self, SendCap, Sent};
 use shukuzo_node::service::{self, AdmittedFlight, FlightAdmitter};
 use shukuzo_node::sockets::{self, Sockets};
 use shukuzo_sql::boundary::{
@@ -34,6 +36,7 @@ use shukuzo_sql::flight::{
 };
 use shukuzo_store::Store;
 use shukuzo_workers::pool::{self, Pool};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
@@ -468,6 +471,61 @@ async fn accept(
         tracing::debug!(limit = places.limit(), "connection limit reached, connection dropped");
     }
     None
+}
+
+/// A client's socket as HTTP/2 uses it, with its part of what the kernel keeps charged.
+struct Client<'io> {
+    io: &'io mut TcpStream,
+    sent: &'io mut Sent,
+}
+
+impl AsyncRead for Client<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let Self { io, sent } = &mut *self;
+        // HTTP/2 always waits for the client's next frame, and so for its acknowledgements.
+        let Poll::Pending = sent.poll_settled(io, cx);
+        Pin::new(&mut **io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Client<'_> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write_vectored(cx, &[IoSlice::new(buf)])
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let Self { io, sent } = &mut *self;
+        let wrote = std::task::ready!(Pin::new(&mut **io).poll_write_vectored(cx, bufs))?;
+        sent.wrote(io, wrote);
+        let Poll::Pending = sent.poll_settled(io, cx);
+        Poll::Ready(Ok(wrote))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Self { io, sent } = &mut *self;
+        let Poll::Pending = sent.poll_settled(io, cx);
+        Pin::new(&mut **io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.io).poll_shutdown(cx)
+    }
 }
 
 #[derive(Clone)]
@@ -924,6 +982,7 @@ impl Requests {
 
     /// Serves one connection. `io` closes before `place` is free.
     async fn connection(self, mut place: sockets::Socket, mut io: TcpStream) {
+        let mut sent = Sent::new(&self.budget);
         let streams = u32::try_from(STREAMS).expect("the HTTP/2 stream limit fits in u32");
         let window = u32::try_from(WINDOW).expect("the HTTP/2 window fits in u32");
         let headers = u32::try_from(HEADER_LIST).expect("the header list limit fits in u32");
@@ -933,7 +992,7 @@ impl Requests {
             .initial_connection_window_size(window)
             .initial_window_size(window)
             .max_header_list_size(headers)
-            .handshake(&mut io);
+            .handshake(Client { io: &mut io, sent: &mut sent });
         let mut connection = tokio::select! {
             opened = handshake => match opened {
                 Ok(connection) => connection,
@@ -957,7 +1016,7 @@ impl Requests {
             }
         }
         drop(connection);
-        listener::clean_close(&mut io, sockets::KEEPALIVE_TIMEOUT).await;
+        listener::clean_close(&io, sockets::KEEPALIVE_TIMEOUT).await;
     }
 }
 
@@ -1040,10 +1099,12 @@ pub fn loopback_server(
 mod tests {
     use core::cell::Cell;
     use core::marker::PhantomData;
+    use core::pin::Pin;
     use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+    use core::task::Poll;
     use core::time::Duration;
     use std::alloc::System;
-    use std::io::{ErrorKind, Read as _};
+    use std::io::{ErrorKind, IoSlice, Read as _};
     use std::os::fd::AsFd as _;
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
@@ -1068,6 +1129,7 @@ mod tests {
         self, FlightEnding, FlightExecReply, FlightExit, WireError, WireRefusal,
     };
     use shukuzo_node::boundary::{self, BoundaryError};
+    use shukuzo_node::listener::{self, Sent};
     use shukuzo_node::sockets::{self, Sockets};
     use shukuzo_sql::boundary::{AnswerFrame, FlightFrame, QueryPayload, Task, Terminal};
     use shukuzo_sql::flight::{
@@ -1076,12 +1138,12 @@ mod tests {
     use shukuzo_store::frame::{self, FrameError, Frames, Wire};
     use shukuzo_test_utils::allocations::{self, Counting, Hooked, Hooks};
     use substrate_prometheus_endpoint::Registry;
-    use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+    use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
     use tonic::body::Body;
     use tonic::codegen::Service as _;
     use tonic::{Code, Request};
 
-    use crate::flight::{Answer, Exact, Part, Requests, remote_server};
+    use crate::flight::{Answer, Client, Exact, Part, Requests, remote_server};
 
     #[global_allocator]
     static ALLOCATOR: Hooked<System, Serving> = Hooked(Counting(System), Serving);
@@ -2462,5 +2524,77 @@ mod tests {
         until("the call triggers the background grower", grown).await;
         until("its message triggers the background grower", grown).await;
         assert!(!answer.await.unwrap().headers().contains_key("grpc-status"));
+    }
+
+    #[tokio::test]
+    async fn an_idle_connection_releases_its_send_charge_after_acknowledgement() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(1 << 20).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(8).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (peer, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
+        let (mut peer, (mut io, _)) = (peer.unwrap(), accepted.unwrap());
+        let total = 16 << 20;
+        let budget = budget(total);
+        let mut sent = Sent::new(&budget);
+        let chunk = vec![0_u8; listener::SOCKET_BUFFER_BYTES];
+        let wrote = Cell::new(0_usize);
+        let mut charged = false;
+        let mut scratch = [0_u8; 64];
+
+        // Fill past the planned send buffer in HTTP/2's order: poll_read, then write and flush.
+        while !charged {
+            let step = core::future::poll_fn(|context| {
+                let mut client = Client { io: &mut io, sent: &mut sent };
+                let mut buffer = ReadBuf::new(&mut scratch);
+                let _ = Pin::new(&mut client).poll_read(context, &mut buffer);
+                let slices = [IoSlice::new(&chunk)];
+                match Pin::new(&mut client).poll_write_vectored(context, &slices) {
+                    Poll::Ready(Ok(bytes)) => {
+                        wrote.set(wrote.get() + bytes);
+                        let _ = Pin::new(&mut client).poll_flush(context);
+                        Poll::Ready(true)
+                    }
+                    Poll::Pending => Poll::Ready(false),
+                    Poll::Ready(Err(error)) => panic!("{error}"),
+                }
+            })
+            .await;
+            if !step {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            charged = budget.remaining() < total;
+        }
+
+        // One last write/flush arms the timer without polling poll_read afterward; the peer drains
+        // and stays quiet, so only the timer armed during write/flush can wake this task.
+        let mut armed = false;
+        let settled = core::future::poll_fn(|context| {
+            let mut client = Client { io: &mut io, sent: &mut sent };
+            if !armed {
+                let slices = [IoSlice::new(&chunk)];
+                if let Poll::Ready(Ok(bytes)) =
+                    Pin::new(&mut client).poll_write_vectored(context, &slices)
+                {
+                    wrote.set(wrote.get() + bytes);
+                }
+                let _ = Pin::new(&mut client).poll_flush(context);
+                armed = true;
+                return Poll::Pending;
+            }
+            let mut buffer = ReadBuf::new(&mut scratch);
+            let _ = Pin::new(&mut client).poll_read(context, &mut buffer);
+            if budget.remaining() == total { Poll::Ready(()) } else { Poll::Pending }
+        });
+        tokio::pin!(settled);
+        assert!(futures::poll!(settled.as_mut()).is_pending());
+        let mut received = vec![0_u8; wrote.get()];
+        let _ = peer.read_exact(&mut received).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), settled).await.expect(
+            "the write/flush timer must wake an idle connection to release its send charge",
+        );
+        drop(peer);
     }
 }

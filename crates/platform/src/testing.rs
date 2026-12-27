@@ -1,5 +1,7 @@
 //! What tests read of processes and sockets.
 
+#[cfg(target_os = "macos")]
+use std::ffi::{CString, OsString};
 #[cfg(target_os = "linux")]
 use std::io::Read as _;
 use std::io::{self, Error};
@@ -240,6 +242,12 @@ pub fn unsent_limit<S: AsFd>(socket: S) -> io::Result<u32> {
         )
     };
     if status == 0_i32 { Ok(bytes) } else { Err(Error::last_os_error()) }
+}
+
+/// Which socket buffer sizes are held to values set by hand (`SO_BUF_LOCK`).
+#[cfg(target_os = "linux")]
+pub fn buffer_locks<S: AsFd>(socket: S) -> io::Result<u32> {
+    crate::socket::get(socket.as_fd(), libc::SOL_SOCKET, crate::socket::SO_BUF_LOCK)
 }
 
 #[cfg(target_os = "linux")]

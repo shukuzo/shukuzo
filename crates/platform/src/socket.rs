@@ -21,6 +21,14 @@ pub const RIGHTS: usize = 8;
 #[cfg(target_os = "macos")]
 const BUFFER_BYTES: usize = 212_992;
 
+/// The option of `asm-generic/socket.h` that says which buffers keep a size set by hand.
+#[cfg(target_os = "linux")]
+pub(crate) const SO_BUF_LOCK: i32 = 72;
+
+/// The bit of `SO_BUF_LOCK` (`include/net/sock.h`) that keeps the send buffer at its set size.
+#[cfg(target_os = "linux")]
+const SOCK_SNDBUF_LOCK: u32 = 1;
+
 /// The option that [`limit_unsent`] sets.
 #[cfg(target_os = "linux")]
 pub(crate) const TCP_NOTSENT_LOWAT: i32 = libc::TCP_NOTSENT_LOWAT;
@@ -141,18 +149,77 @@ fn receive_message(
 /// Lets a TCP socket take no more once about `bytes` wait in it to be sent. What is under way to
 /// the peer does not count.
 pub fn limit_unsent<S: AsFd>(socket: S, bytes: u32) -> io::Result<()> {
-    let size = libc::socklen_t::try_from(size_of::<u32>()).map_err(Error::other)?;
-    // SAFETY: the option is a number of `size` bytes, which `bytes` holds.
+    set(socket.as_fd(), libc::IPPROTO_TCP, TCP_NOTSENT_LOWAT, bytes)
+}
+
+/// Gives the size of a socket's send buffer back to the kernel after it was set by hand,
+/// leaving any pinned receive buffer in place. Linux does so from 5.15, macOS never.
+pub fn free_send_buffer<S: AsFd>(socket: S) -> io::Result<()> {
+    cfg_select! {
+        target_os = "linux" => {
+            let mask = get(socket.as_fd(), libc::SOL_SOCKET, SO_BUF_LOCK)?;
+            set(socket.as_fd(), libc::SOL_SOCKET, SO_BUF_LOCK, mask & !SOCK_SNDBUF_LOCK)
+        }
+        target_os = "macos" => {
+            let _ = socket;
+            Err(Error::from(ErrorKind::Unsupported))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn get(socket: BorrowedFd<'_>, level: i32, option: i32) -> io::Result<u32> {
+    let mut value: u32 = 0;
+    let mut size = libc::socklen_t::try_from(size_of::<u32>()).map_err(Error::other)?;
+    // SAFETY: the kernel writes one number of `size` bytes, which `value` holds.
     let status = unsafe {
-        libc::setsockopt(
-            socket.as_fd().as_raw_fd(),
-            libc::IPPROTO_TCP,
-            TCP_NOTSENT_LOWAT,
-            (&raw const bytes).cast(),
-            size,
-        )
+        libc::getsockopt(socket.as_raw_fd(), level, option, (&raw mut value).cast(), &raw mut size)
+    };
+    if status == 0_i32 { Ok(value) } else { Err(Error::last_os_error()) }
+}
+
+fn set(socket: BorrowedFd<'_>, level: i32, option: i32, value: u32) -> io::Result<()> {
+    let size = libc::socklen_t::try_from(size_of::<u32>()).map_err(Error::other)?;
+    // SAFETY: the option is a number of `size` bytes, which `value` holds.
+    let status = unsafe {
+        libc::setsockopt(socket.as_raw_fd(), level, option, (&raw const value).cast(), size)
     };
     if status == 0_i32 { Ok(()) } else { Err(Error::last_os_error()) }
+}
+
+/// Bytes a TCP socket keeps until its peer acknowledges them.
+pub fn unacknowledged_bytes<S: AsFd>(socket: S) -> io::Result<usize> {
+    cfg_select! {
+        target_os = "linux" => {
+            let mut bytes: libc::c_int = 0;
+            // SAFETY: the kernel writes one number, which `bytes` holds.
+            let status =
+                unsafe { libc::ioctl(socket.as_fd().as_raw_fd(), libc::TIOCOUTQ, &raw mut bytes) };
+            if status != 0_i32 {
+                return Err(Error::last_os_error());
+            }
+            usize::try_from(bytes).map_err(Error::other)
+        }
+        target_os = "macos" => {
+            let mut bytes: libc::c_int = 0;
+            let mut size =
+                libc::socklen_t::try_from(size_of_val(&bytes)).map_err(Error::other)?;
+            // SAFETY: the kernel writes one number of `size` bytes, which `bytes` holds.
+            let status = unsafe {
+                libc::getsockopt(
+                    socket.as_fd().as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_NWRITE,
+                    (&raw mut bytes).cast(),
+                    &raw mut size,
+                )
+            };
+            if status != 0_i32 {
+                return Err(Error::last_os_error());
+            }
+            usize::try_from(bytes).map_err(Error::other)
+        }
+    }
 }
 
 /// Whether the peer of a TCP socket that both sides closed for writing still has to acknowledge

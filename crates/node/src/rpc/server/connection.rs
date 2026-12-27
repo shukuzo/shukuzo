@@ -18,6 +18,7 @@ use crate::sockets::idle::Parking;
     reason = "`Calls` keeps its extensions in a `RefCell`, which is built here"
 )]
 use core::cell::RefCell;
+use core::convert::Infallible;
 use core::net::SocketAddr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::VecDeque;
@@ -161,9 +162,15 @@ pub(crate) struct Output {
     /// The first chunk continues a frame whose header is written.
     continues: bool,
     queued: usize,
+    sent: crate::listener::Sent,
 }
 
 impl Output {
+    /// Nothing queued on a connection whose answers `budget` holds.
+    pub(crate) fn new(budget: &Arc<Budget>) -> Self {
+        Self { sent: crate::listener::Sent::new(budget), ..Self::default() }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.chunks.is_empty() && self.open.is_empty()
     }
@@ -228,6 +235,7 @@ impl Output {
                 Err(error) => return Err(error),
             };
             self.queued -= wrote;
+            self.sent.wrote(stream, wrote);
             // Bound: each pass removes a written chunk or ends at a partial write.
             while wrote > 0 {
                 // reason: the kernel wrote no more than the slices held.
@@ -250,6 +258,20 @@ impl Output {
             self.chunks = VecDeque::new();
         }
         Ok(0)
+    }
+
+    /// Follows what the kernel keeps of the answers while nothing is written.
+    pub(crate) async fn settled(&mut self, stream: &TcpStream) -> Infallible {
+        core::future::poll_fn(|context| self.sent.poll_settled(stream, context)).await
+    }
+
+    /// Writes everything queued, then follows what the kernel keeps of the answers.
+    pub(crate) async fn flush_then_settle(
+        &mut self,
+        stream: &TcpStream,
+    ) -> std::io::Result<Infallible> {
+        self.flush(stream).await?;
+        match self.settled(stream).await {}
     }
 
     /// Drops what is queued but the chunk whose writing has begun: one frame, or the whole
@@ -549,8 +571,9 @@ impl Connection {
         tokio::select! {
             biased;
             _ = self.stop.wait_for(|stopped| *stopped) => {}
+            never = self.output.settled(&self.stream) => match never {},
             () = crate::listener::clean_close(
-                &mut self.stream,
+                &self.stream,
                 crate::sockets::KEEPALIVE_TIMEOUT,
             ) => {}
         }
@@ -596,6 +619,7 @@ impl Connection {
             biased;
             _ = self.stop.wait_for(|stopped| *stopped) => Filled::Aborted,
             () = self.socket.expired() => Filled::Aborted,
+            never = self.output.settled(&self.stream) => match never {},
             read = received => match read {
                 Ok(1..) => Filled::More,
                 Ok(0) if self.read.bytes().is_empty() && !self.parking.evicted() => Filled::Closed,
@@ -631,6 +655,7 @@ impl Connection {
             biased;
             _ = self.stop.wait_for(|stopped| *stopped) => false,
             () = self.socket.expired() => false,
+            never = self.output.settled(&self.stream) => match never {},
             admitted = self.read.admit(&self.shared.budget,
                 allowance, &paused) => admitted.is_ok(),
         }
@@ -1114,8 +1139,7 @@ async fn in_flight<F: Future>(
     if queued.bytes().is_empty() {
         *queued = Buffer::default();
     }
-    let mut writing = !output.is_empty();
-    let written = output.flush(stream);
+    let written = output.flush_then_settle(stream);
     tokio::pin!(call, written);
     let mut disconnected = std::pin::pin!(input::closed(stream));
     let paused = core::cell::Cell::new(false);
@@ -1133,10 +1157,10 @@ async fn in_flight<F: Future>(
             biased;
             answer = &mut call => return InFlight::Answered(answer),
             _ = stop.wait_for(|stopped| *stopped) => return InFlight::Aborted,
-            result = &mut written, if writing => {
-                if result.is_err() { return InFlight::Aborted; }
-                writing = false;
-            }
+            result = &mut written => match result {
+                Ok(never) => match never {},
+                Err(_) => return InFlight::Aborted,
+            },
             _ = &mut disconnected => return InFlight::PeerClosed,
             received = queued.receive(stream, room, &mut [], budgets, &paused,
                 |cx| input::ready(stream, cx)), if !complete =>

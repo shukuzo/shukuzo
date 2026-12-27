@@ -425,6 +425,6 @@ impl AsyncWrite for Socket {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
-        this.closing.poll(&mut this.io, crate::sockets::KEEPALIVE_TIMEOUT, cx)
+        this.closing.poll(&this.io, crate::sockets::KEEPALIVE_TIMEOUT, cx)
     }
 }

@@ -2,10 +2,11 @@ use core::time::Duration;
 use std::io;
 use std::sync::Arc;
 
+use shukuzo_core::memory::Budget;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::listener::{self, Presence, SendCap};
+use crate::listener::{self, Presence, SendCap, Sent};
 use crate::sockets::Sockets;
 
 /// Descriptor exhaustion and every other failure of the listener are not skipped as queued
@@ -149,7 +150,7 @@ async fn clean_close_holds_permit_until_eof_and_drop_resets_immediately() {
     let sockets_check = Arc::clone(&sockets);
     let closing = tokio::spawn(async move {
         let _permit_guard = permit;
-        listener::clean_close(&mut server, Duration::from_secs(2)).await;
+        listener::clean_close(&server, Duration::from_secs(2)).await;
     });
     let mut received = [0_u8; 5];
     let _ = client.read_exact(&mut received).await.unwrap();
@@ -190,7 +191,7 @@ async fn clean_close_delivers_reply_when_peer_half_closed_early() {
     let expected = payload.clone();
     let server_task = tokio::spawn(async move {
         server.write_all(&payload).await.unwrap();
-        listener::clean_close(&mut server, Duration::from_secs(2)).await;
+        listener::clean_close(&server, Duration::from_secs(2)).await;
     });
 
     // Brief pause so server reaches `clean_close` while reply bytes remain in the kernel queue.
@@ -203,4 +204,113 @@ async fn clean_close_delivers_reply_when_peer_half_closed_early() {
     assert_eq!(received.len(), expected.len());
     assert_eq!(received, expected);
     tokio::time::timeout(Duration::from_secs(2), server_task).await.unwrap().unwrap();
+}
+
+/// Writes `total` bytes, or until the kernel takes no more, and returns how many it took.
+fn fill(stream: &TcpStream, sent: &mut Sent, total: usize) -> usize {
+    let chunk = [0; listener::SOCKET_BUFFER_BYTES];
+    let mut wrote = 0;
+    while wrote < total {
+        match stream.try_write(&chunk) {
+            Ok(bytes) => {
+                sent.wrote(stream, bytes);
+                wrote += bytes;
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    wrote
+}
+
+/// The answers of one connection.
+const TOTAL: usize = 16 << 20;
+
+#[tokio::test]
+async fn answers_a_peer_has_not_acknowledged_are_charged_beyond_the_plan() {
+    let most = listener::PLANNED_SEND_BYTES + 2 * listener::SOCKET_BUFFER_BYTES;
+    for room in [TOTAL, listener::SOCKET_BUFFER_BYTES] {
+        let (address, listener) = bind_test_listener();
+        let (client, server) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let (mut client, (server, _)) = (client.unwrap(), server.unwrap());
+        // Large enough for the kernel to take what the budget has no room for.
+        rustix::net::sockopt::set_socket_send_buffer_size(&server, 1 << 20).unwrap();
+        let budget = Arc::new(Budget::try_new(room).unwrap());
+        let mut sent = Sent::new(&budget);
+
+        let mut wrote = 0;
+        // The kernel moves what the client's own buffer takes meanwhile.
+        for _ in 0..20 {
+            wrote += fill(&server, &mut sent, TOTAL - wrote);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sent.settle(&server);
+        let kept = shukuzo_platform::socket::unacknowledged_bytes(&server).unwrap();
+        let charged = room - budget.remaining();
+        if room == TOTAL {
+            assert!(charged > 0);
+            assert_eq!(charged + listener::PLANNED_SEND_BYTES, kept);
+        } else {
+            assert!(kept <= most, "{kept}");
+        }
+
+        let reading = async {
+            let mut bytes = vec![0; TOTAL];
+            let _ = client.read_exact(&mut bytes).await.unwrap();
+        };
+        let writing = async {
+            while wrote < TOTAL {
+                server.writable().await.unwrap();
+                wrote += fill(&server, &mut sent, TOTAL - wrote);
+            }
+        };
+        let _ = tokio::join!(reading, writing);
+        let settled = core::future::poll_fn(|context| sent.poll_settled(&server, context));
+        let _ = tokio::time::timeout(2 * listener::SENT_POLL, settled).await.unwrap_err();
+        assert_eq!(budget.remaining(), room);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn freeing_the_send_buffer_keeps_the_receive_buffer_pinned() {
+    let (address, listener) = bind_test_listener();
+    let (client, server) = tokio::join!(TcpStream::connect(address), listener.accept());
+    let (mut client, (server, _)) = (client.unwrap(), server.unwrap());
+    listener::configure_accepted(&server, SendCap::Lowat(listener::SOCKET_BUFFER_BYTES)).unwrap();
+    let before = match shukuzo_platform::testing::buffer_locks(&server) {
+        Ok(locks) => locks,
+        Err(error)
+            if rustix::io::Errno::from_io_error(&error) == Some(rustix::io::Errno::NOPROTOOPT) =>
+        {
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    assert_ne!(before, 0, "configure_accepted pins the receive buffer");
+    assert_eq!(before & 1, 0, "configure_accepted leaves the send buffer unlocked");
+
+    // Cap the peer's receive buffer so unacknowledged bytes pile up in the server's send buffer.
+    rustix::net::sockopt::set_socket_recv_buffer_size(&client, listener::SOCKET_BUFFER_BYTES)
+        .unwrap();
+    let room = 1;
+    let budget = Arc::new(Budget::try_new(room).unwrap());
+    let mut sent = Sent::new(&budget);
+    let mut wrote = 0;
+    for _ in 0..20 {
+        wrote += fill(&server, &mut sent, TOTAL - wrote);
+        sent.settle(&server);
+        if shukuzo_platform::testing::buffer_locks(&server).unwrap() == before | 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(shukuzo_platform::testing::buffer_locks(&server).unwrap(), before | 1);
+
+    let mut received = vec![0; wrote];
+    let _ = client.read_exact(&mut received).await.unwrap();
+    let settled = core::future::poll_fn(|context| sent.poll_settled(&server, context));
+    let _ = tokio::time::timeout(2 * listener::SENT_POLL, settled).await.unwrap_err();
+    assert_eq!(budget.remaining(), room);
+    assert_eq!(shukuzo_platform::testing::buffer_locks(&server).unwrap(), before);
 }
