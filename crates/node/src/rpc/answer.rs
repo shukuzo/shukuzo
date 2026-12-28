@@ -12,7 +12,7 @@ use jsonrpsee::{Extensions, RpcModule};
 use parking_lot::Mutex;
 use shukuzo_core::memory::{Budget, Charge};
 
-use crate::rpc::concurrency::{self, Connection, Permits};
+use crate::rpc::concurrency::{self, Connection, Permits, Pool};
 use crate::rpc::server::input::Receipt;
 use crate::rpc::{RpcError, memo};
 
@@ -23,6 +23,7 @@ pub(crate) fn call_error<F: FnOnce(Arc<sp_blockchain::Error>) -> RpcError>(
     match failure {
         memo::Failure::Execution(source) => execution(source),
         other @ (memo::Failure::Busy
+        | memo::Failure::Stopped
         | memo::Failure::Exceeded { maximum: _ }
         | memo::Failure::Join(_)) => RpcError::Call(other),
     }
@@ -268,7 +269,8 @@ pub(crate) const PREFIX: &str = r#"{"jsonrpc":"2.0","id":"#;
 /// A success answer's bytes besides its id and result.
 const ENVELOPE: usize = r#"{"jsonrpc":"2.0","result":,"id":}"#.len();
 
-pub(crate) const SMALL_BYTES: usize = budget::SMALL_BYTES;
+/// What an answer holds before it grows: its bookkeeping and at least 512 bytes of storage.
+pub(crate) const SMALL_BYTES: usize = 1024;
 const _: () = assert!(
     Account::metadata() + Writer::metadata() + NativeId::metadata() <= SMALL_BYTES / 2,
     "the initial answer credit includes 512 serialized bytes"
@@ -1185,7 +1187,7 @@ struct NativeBody {
 struct Native {
     producer: Arc<Producer>,
     root: Arc<Budget>,
-    serving: Arc<tokio::sync::Semaphore>,
+    serving: Arc<Pool>,
 }
 
 impl Native {
@@ -1269,7 +1271,7 @@ async fn run_native_method(
 pub(crate) fn native_module(
     entries: &[(&'static str, crate::rpc::server::Entry)],
     root: &Arc<Budget>,
-    serving: &Arc<tokio::sync::Semaphore>,
+    serving: &Arc<Pool>,
 ) -> Result<RpcModule<()>, jsonrpsee::core::RegisterMethodError> {
     let mut module = RpcModule::new(());
     for (name, entry) in entries {
@@ -1597,8 +1599,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn response(maximum: usize, id: &Id<'_>) -> Response {
-        Response::new(maximum, id, Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1))
-            .unwrap()
+        Response::new(maximum, id, Connection::new(Arc::new(Pool::new(1, None)), 1)).unwrap()
     }
 
     fn argument(params: Params<'_>) -> Result<serde_json::Value, RpcError> {
@@ -1624,7 +1625,7 @@ pub(crate) mod tests {
     ) -> RpcModule<()> {
         let entries: Vec<_> = entries.into_iter().collect();
         let root = Arc::new(Budget::try_new(1 << 20).unwrap());
-        let serving = Arc::new(tokio::sync::Semaphore::new(1));
+        let serving = Arc::new(Pool::new(1, None));
         native_module(&entries, &root, &serving).unwrap()
     }
 
@@ -2029,7 +2030,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn batch_growth_succeeds_when_credit_is_released_during_wait() {
         let root = Arc::new(Budget::try_new(256 << 10).unwrap());
-        let connection = Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1);
+        let connection = Connection::new(Arc::new(Pool::new(1, None)), 1);
         let request = Request::admitted(128 << 10, 64, connection, &root).await.unwrap();
         // Completing one element via `try_answer` sets `credit.returned = true`.
         let first = request.try_answer(1024, |output| output.resize(1024, b'a')).unwrap();
@@ -2053,7 +2054,7 @@ pub(crate) mod tests {
         let maximum = 64 << 10;
         let allowance = Request::allowance(maximum, 0, Rendering::Native);
         let root = Arc::new(Budget::try_new(SMALL_BYTES + allowance).unwrap());
-        let connection = Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1);
+        let connection = Connection::new(Arc::new(Pool::new(1, None)), 1);
         let request = Request::admitted(maximum, 0, connection, &root).await.unwrap();
         let half = maximum / 2;
         let first =
@@ -2068,7 +2069,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn memory_refusal_and_cancellation_report_busy_never_exceeded() {
         let root = Arc::new(Budget::try_new(SMALL_BYTES + 2 * TEST_MAXIMUM).unwrap());
-        let connection = Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1);
+        let connection = Connection::new(Arc::new(Pool::new(1, None)), 1);
         let request = Request::admitted(TEST_MAXIMUM, 0, connection.clone(), &root).await.unwrap();
         let mut ext = Extensions::new();
         let _ = ext.insert(request.response(&Id::Number(1)).unwrap());
@@ -2106,7 +2107,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn listed_allocation_lifts_ceiling_and_releases_excess_on_drop() {
         let root = Arc::new(Budget::try_new(SMALL_BYTES + 16 * TEST_MAXIMUM).unwrap());
-        let connection = Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1);
+        let connection = Connection::new(Arc::new(Pool::new(1, None)), 1);
         let request = Request::admitted(TEST_MAXIMUM, 0, connection, &root).await.unwrap();
         let mut ext = Extensions::new();
         let _ = ext.insert(request.response(&Id::Number(1)).unwrap());

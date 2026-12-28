@@ -122,7 +122,7 @@ async fn local_endpoint(first_request: Duration) -> (SocketAddr, JoinSet<()>) {
             boundary,
             tests::input().unwrap(),
             first_request,
-            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            std::sync::Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
         )
         .await
         .unwrap();
@@ -536,7 +536,7 @@ async fn serve_remote_appends_local_metrics_to_node_metrics() {
             boundary,
             tests::input().unwrap(),
             crate::sockets::FIRST_REQUEST,
-            std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            std::sync::Arc::new(crate::rpc::concurrency::Pool::new(2, None)),
         )
         .await
         .unwrap();

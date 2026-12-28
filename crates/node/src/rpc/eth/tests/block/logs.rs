@@ -381,7 +381,7 @@ async fn a_syncing_subscription_admits_the_status_request_and_samples_the_best_b
     let mut node = tests::native();
     let height = installed(&node, 11, Some(receipts(11)));
     let _tasks = subscriptions(&mut node);
-    let held = node.pool.try_acquire().unwrap();
+    let held = node.pool.calls().try_acquire().unwrap();
     let mut subscription = node.module.subscribe("eth_subscribe", ["syncing"], 2).await.unwrap();
     let idle = next_json("initial syncing=false", &mut subscription).await;
     assert_eq!(idle, false);
@@ -410,7 +410,7 @@ async fn a_syncing_subscription_admits_the_status_request_and_samples_the_best_b
             "startingBlock": height, "currentBlock": height, "highestBlock": 42
         })
     );
-    assert_eq!(node.pool.available_permits(), 1);
+    assert_eq!(node.pool.calls().available_permits(), 1);
 }
 
 #[tokio::test]
@@ -452,7 +452,7 @@ fn gated() -> std::time::Instant {
 async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
     let node = tests::native();
     let number = installed(&node, 11, Some(receipts(11)));
-    let pool = Arc::new(Semaphore::new(2));
+    let pool = Arc::new(crate::rpc::concurrency::Pool::new(2, None));
     let mut module = RpcModule::new(());
     let _ = module.register_method("ping", |_, _, _| true).unwrap();
     let runtime = tokio::runtime::Handle::current();
@@ -477,7 +477,7 @@ async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
     let block = format!("{number:#x}");
     let logs = tokio::spawn(post(METHOD, json!([{"fromBlock":block,"toBlock":block}])));
     tokio::time::timeout(tests::ANSWER, ENTERED.notified()).await.unwrap();
-    assert_eq!(pool.available_permits(), 1);
+    assert_eq!(pool.calls().available_permits(), 1);
     let ping = tokio::time::timeout(tests::ANSWER, post("ping", json!([]))).await.unwrap();
     let ping: Value = serde_json::from_slice(ping.body()).unwrap();
     assert_eq!(ping["result"], true, "{ping}");
@@ -497,7 +497,7 @@ fn subscription_server(
     let mut config = crate::rpc::server::tests::configuration();
     config.max_subs_per_conn = 7;
     config.message_buffer_capacity = 3;
-    node.pool.add_permits(permits - 1);
+    node.pool.calls().add_permits(permits - 1);
     crate::rpc::tests::start_test_server(
         crate::rpc::server::bind(&config, core::num::NonZero::<usize>::MIN).unwrap(),
         &runtime,
@@ -591,7 +591,7 @@ async fn an_in_process_subscription_waits_while_the_serving_pool_is_busy() {
     let answer: Value = serde_json::from_str(&answer).unwrap();
     assert!(answer.get("result").is_some(), "{answer}");
 
-    let held = node.pool.try_acquire().unwrap();
+    let held = node.pool.calls().try_acquire().unwrap();
     let _ = installed(&node, 12, Some(receipts(12)));
     let _ =
         tokio::time::timeout(2 * crate::rpc::concurrency::TARGET, events.recv()).await.unwrap_err();
@@ -690,7 +690,7 @@ async fn one_log_update_counts_work_across_its_blocks_but_excludes_admission() {
     let answer: Value = serde_json::from_str(&answer).unwrap();
     assert!(answer.get("result").is_some(), "{answer}");
 
-    let held = node.pool.try_acquire().unwrap();
+    let held = node.pool.calls().try_acquire().unwrap();
     let _ = tests::read::import_storage_at(&node, &side, code(23, Some(receipts(23))), Vec::new());
     let wait = crate::rpc::eth::logs::TIMEOUT + Duration::from_secs(1);
     let _ = tokio::time::timeout(wait, events.recv()).await.unwrap_err();
@@ -746,7 +746,7 @@ async fn closing_a_socket_releases_an_accepted_subscription_waiting_to_read() {
             let _ = subscribe(&mut ws, 1, "eth_subscribe", json!(["newHeads"])).await;
             wait_slots(&connection, 3).await;
         }
-        let held = connection.pool().try_acquire().unwrap();
+        let held = connection.pool().calls().try_acquire().unwrap();
         if accepted {
             let _ = installed(&node, 12, Some(receipts(12)));
         } else {
@@ -770,9 +770,9 @@ async fn closing_a_socket_releases_an_accepted_subscription_waiting_to_read() {
             },
         )
         .await;
-        assert_eq!(connection.pool().available_permits(), 0);
+        assert_eq!(connection.pool().calls().available_permits(), 0);
         drop(held);
-        assert_eq!(connection.pool().available_permits(), 1);
+        assert_eq!(connection.pool().calls().available_permits(), 1);
     }
 }
 
@@ -939,24 +939,24 @@ async fn pool_exempt_reads_wait_for_serving_pool_permits() {
     let _ = tests::read::import_storage(&node, tests::block::code(10, None));
 
     // `eth_getBlockReceipts` on a block with no Ethereum block runs only `RuntimeCalls::read`.
-    let held = node.pool.try_acquire().unwrap();
+    let held = node.pool.calls().try_acquire().unwrap();
     let mut receipts_call =
         Box::pin(tests::result(&node.module, "eth_getBlockReceipts", json!(["latest"])));
     let _ = tokio::time::timeout(Duration::from_millis(50), &mut receipts_call).await.unwrap_err();
     drop(held);
     assert_eq!(receipts_call.await, Value::Null);
-    assert_eq!(node.pool.available_permits(), 1);
+    assert_eq!(node.pool.calls().available_permits(), 1);
 
     // `eth_getFilterChanges` on a log filter runs both `RuntimeCalls::read` and `concurrency::read`.
     let _ = installed(&node, 11, Some(receipts(11)));
     let id = tests::result(&node.module, "eth_newFilter", json!([{}])).await;
-    let held = node.pool.try_acquire().unwrap();
+    let held = node.pool.calls().try_acquire().unwrap();
     let mut filter_call =
         Box::pin(tests::result(&node.module, "eth_getFilterChanges", json!([id])));
     let _ = tokio::time::timeout(Duration::from_millis(50), &mut filter_call).await.unwrap_err();
     drop(held);
     assert_eq!(filter_call.await.as_array().unwrap().len(), 4);
-    assert_eq!(node.pool.available_permits(), 1);
+    assert_eq!(node.pool.calls().available_permits(), 1);
 }
 
 #[tokio::test]
@@ -972,7 +972,7 @@ async fn log_subscription_with_symbolic_from_block_keeps_burst_blocks() {
 
     // Hold the serving permit while importing blocks 12 and 13 so best_number is already 13
     // before the subscriber processes block 12.
-    let held = node.pool.try_acquire().unwrap();
+    let held = node.pool.calls().try_acquire().unwrap();
     let _ = installed(&node, 12, Some(receipts(12)));
     let _ = installed(&node, 13, Some(receipts(13)));
     drop(held);
@@ -1055,7 +1055,7 @@ impl BoundaryTransport for CountingEthTransport {
 struct EthHarness {
     client: Arc<RemoteClient>,
     system: Arc<RemoteSystem>,
-    serving: Arc<Semaphore>,
+    serving: Arc<crate::rpc::concurrency::Pool>,
     rpc: RpcModule<()>,
     state: Arc<Mutex<MockEthChain>>,
     counters: Arc<EthCounters>,
@@ -1136,7 +1136,7 @@ fn eth_harness() -> EthHarness {
     let pool =
         Arc::new(RemotePool::new(&remote::tests::memory(), boundary.clone(), Arc::clone(&reader)));
     let system = Arc::new(RemoteSystem::new(boundary, reader));
-    let serving = Arc::new(Semaphore::new(8));
+    let serving = Arc::new(crate::rpc::concurrency::Pool::new(8, None));
     let memo = Arc::new(memo::Memo::new(
         1 << 20,
         Arc::clone(&serving),
@@ -1418,7 +1418,7 @@ fn stored_rollback_releases_room_held_for_earlier_steps() {
     let client = Arc::new(RemoteClient::new(backend, executor, reader));
     let memo = Arc::new(memo::Memo::new(
         1 << 20,
-        Arc::new(Semaphore::new(1)),
+        Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
         Arc::new(Semaphore::new(1)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));

@@ -56,7 +56,7 @@ pub struct Endpoint<'startup> {
     pub tasks: &'startup TaskManager,
     pub methods: &'startup [&'static str],
     pub control_permits: usize,
-    pub serving: Arc<Semaphore>,
+    pub serving: Arc<rpc::concurrency::Pool>,
     pub runtime_slots: Arc<Semaphore>,
     pub chain_spec: Box<dyn ChainSpec>,
     pub config: server::ServingConfiguration,

@@ -689,7 +689,7 @@ mod tests {
     #[tokio::test]
     async fn cancelled_leader_keeps_admission_until_fetch_returns() {
         let cache = ReadCache::new(&memory(), 4096, SeedableRandomState::fixed());
-        let pool = Arc::new(tokio::sync::Semaphore::new(2));
+        let pool = Arc::new(crate::rpc::concurrency::Pool::new(2, None));
         let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 2);
         let (start, started) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
@@ -710,12 +710,12 @@ mod tests {
             |_| panic!("duplicate fetch"),
         ));
         assert!(futures::poll!(&mut waiter).is_pending());
-        assert_eq!(pool.available_permits(), 0);
+        assert_eq!(pool.calls().available_permits(), 0);
         drop(waiter);
         drop(leader);
-        assert_eq!(pool.available_permits(), 1);
+        assert_eq!(pool.calls().available_permits(), 1);
         release.send(()).unwrap();
-        let _both = pool.acquire_many(2).await.unwrap();
+        let _both = pool.calls().acquire_many(2).await.unwrap();
     }
 
     #[test]

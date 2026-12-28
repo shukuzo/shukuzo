@@ -44,7 +44,7 @@ use crate::boundary::wire::{
     BlockChangesReply, BlockImportRecord, BranchReply, ChainEventKind, ChainEventRecord,
     ChainEventsReply, PoolReadyReply, PoolSnapshotReply, PoolStatusesReply, PoolSubmitReply,
     PooledTransaction, ReadAt, ReadyPromotion, Request, StateAvailability, StateCodeReply,
-    StatePageReply, StorageChangesReply, TxStatus, TxStatusOutcome, TxStatusRecord,
+    StatePageReply, StorageChangesReply, StorageWrite, TxStatus, TxStatusOutcome, TxStatusRecord,
     WireBlockOrigin, WireError,
 };
 use crate::boundary::{BoundaryClient, BoundaryError, BoundaryTransport, CallLane};
@@ -2224,8 +2224,10 @@ async fn a_batch_reads_its_entries_together() {
         MAX_BATCH_BYTES,
     );
     calls.width = 3;
-    calls.connection =
-        crate::rpc::concurrency::Connection::new(Arc::new(tokio::sync::Semaphore::new(3)), 3);
+    calls.connection = crate::rpc::concurrency::Connection::new(
+        Arc::new(crate::rpc::concurrency::Pool::new(3, None)),
+        3,
+    );
     let body = br#"[{"jsonrpc":"2.0","id":1,"method":"state_getStorage","params":["0x01"]},
         {"jsonrpc":"2.0","id":2,"method":"state_getStorage","params":["0x02"]},
         {"jsonrpc":"2.0","id":3,"method":"state_getStorage","params":["0x03"]},1]"#;
@@ -2306,8 +2308,10 @@ async fn storage_query_counts_the_json_it_answers() {
     assert!(matches!(refused, RpcError::Exceeded { maximum } if maximum == answer.len() - 1));
 
     let root = Arc::new(Budget::try_new(answer::SMALL_BYTES + 256).unwrap());
-    let connection =
-        crate::rpc::concurrency::Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1);
+    let connection = crate::rpc::concurrency::Connection::new(
+        Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
+        1,
+    );
     let request = answer::Request::admitted(4096, 0, connection, &root).await.unwrap();
     let mut tight = jsonrpsee::Extensions::new();
     let _ = tight.insert(request.response(&Id::Null).unwrap());

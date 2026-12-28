@@ -24,10 +24,11 @@ use shukuzo_store::StoreError;
 use shukuzo_workers::budget::{self, Serving};
 use substrate_prometheus_endpoint::Registry;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 
 use crate::cast;
 use crate::listener::{self, Presence};
+use crate::rpc::concurrency::Pool;
 use crate::rpc::remote::client::RemoteClient;
 use crate::rpc::subscriptions::Feed;
 
@@ -35,7 +36,7 @@ pub(crate) mod call;
 mod connection;
 mod envelope;
 mod framing;
-mod input;
+pub(crate) mod input;
 pub(crate) mod metrics;
 pub(crate) mod outlet;
 pub mod prometheus;
@@ -152,7 +153,7 @@ enum ProxyHeader {
 pub(crate) struct Shared {
     /// The permits of `pool`, held or free.
     width: usize,
-    pool: Arc<Semaphore>,
+    pool: Arc<Pool>,
     /// Single root budget shared by request input, responses, and notification queues.
     budget: Budgets,
     /// Dedicated bounded budget for Ethereum filters and `eth_subscribe("logs")`, backed by `budget`.
@@ -709,7 +710,7 @@ pub fn prepare_serving(
     runtime: &tokio::runtime::Handle,
     rpc: crate::rpc::RemoteRpc,
     id_provider: Option<Box<dyn SubscriptionIdProvider>>,
-    serving: Arc<Semaphore>,
+    serving: Arc<Pool>,
     first_request: Duration,
 ) -> Result<PreparedServer, BoxError> {
     let Bound { width, addresses, listeners, config, budget, inputs, sockets } = bound;
@@ -737,11 +738,10 @@ pub fn prepare_serving(
         None => crate::sockets::Sockets::shared_seeded(maximum_connections, first_request, hasher),
     };
     let eth_filters = filter_budget(&budget)?;
-    let inputs = root_budget(inputs.max(largest.saturating_add(budget::SMALL_RESERVE_BYTES)))?;
     #[expect(clippy::disallowed_types, reason = "the counter that `Shared::connections` declares")]
     let connections = AtomicUsize::new(0);
     let shared = Arc::new(Shared {
-        width: serving.available_permits(),
+        width: serving.calls().available_permits(),
         pool: serving,
         budget: Budgets { root: budget, inputs },
         eth_filters,

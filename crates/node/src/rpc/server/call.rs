@@ -27,7 +27,7 @@ use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::rpc::answer::{Answer, PoolExempt, Producer, Request, Response, Serialization, Writer};
-use crate::rpc::point::{Found, PointStart, Prepared, Read};
+use crate::rpc::point::Prepared;
 use crate::rpc::remote::client::RemoteClient;
 use crate::rpc::server::connection::Chunk;
 use crate::rpc::server::envelope::{self, CallKind, Envelope};
@@ -43,8 +43,6 @@ const SHAPE_BYTES: usize = 128;
 
 /// Minimum retained capacity before shrinking per-connection reply tracking maps.
 const MIN_MAP_CAPACITY: usize = 16;
-/// What the task of a subscription holds.
-pub(crate) const SUBSCRIPTION_BYTES: usize = 8 << 10;
 
 /// What the task of a subscription holds beside what it reads from its parameters.
 pub(crate) const SUBSCRIPTION_BYTES: usize = 8 << 10;
@@ -894,7 +892,7 @@ impl Calls {
         request: &Request,
         batch: Entries,
         limiter: Option<&Limiter>,
-        input: Option<&Arc<Charge>>,
+        input: Option<&Arc<Receipt>>,
     ) -> Result<Option<Writer<[Extensions; 0]>>, RpcError> {
         let mut answers = None;
         let mut points = FuturesOrdered::new();
@@ -1736,7 +1734,7 @@ pub(crate) mod tests {
             methods: Arc::new(Methods::from(module)),
             entries: Arc::new(entries),
             extensions: RefCell::new(Extensions::new()),
-            connection: concurrency::Connection::new(Arc::new(Semaphore::new(1)), 1),
+            connection: concurrency::Connection::new(Arc::new(concurrency::Pool::new(1, None)), 1),
             width: 1,
             answers: crate::rpc::server::tests::input().unwrap(),
             id: ConnectionId(0),
@@ -2040,7 +2038,7 @@ pub(crate) mod tests {
             assert!(reply.is_success(), "{params}");
             assert_eq!(reply.into_bytes().as_ref(), br#"{"jsonrpc":"2.0","id":1,"result":1}"#);
             assert_eq!(received.try_recv().unwrap() != here, blocking, "{params}");
-            assert_eq!(calls.connection.pool().available_permits(), 1);
+            assert_eq!(calls.connection.pool().calls().available_permits(), 1);
             assert_eq!(calls.answers.remaining(), calls.answers.limit());
         }
     }
@@ -2061,7 +2059,7 @@ pub(crate) mod tests {
         assert!(futures::poll!(&mut first).is_pending());
         started.recv().await.unwrap();
         drop(first);
-        assert_eq!(calls.connection.pool().available_permits(), 0);
+        assert_eq!(calls.connection.pool().calls().available_permits(), 0);
         release.send(()).unwrap();
         release.send(()).unwrap();
         let reply = calls.answer(Shape::Single, body, None, None).await.unwrap();
@@ -2131,7 +2129,7 @@ pub(crate) mod tests {
         .unwrap();
         let grant = Request::allowance(SMALL_MAXIMUM, batch_body.len(), Rendering::Native);
         let root = Arc::new(Budget::try_new(2 * crate::rpc::answer::SMALL_BYTES + grant).unwrap());
-        let pool = Arc::new(Semaphore::new(1));
+        let pool = Arc::new(concurrency::Pool::new(1, None));
         let (open, gate) = futures::channel::oneshot::channel::<()>();
         let gate = gate.map(|_| ()).shared();
         let batch_native = native(Arc::new(move |params, _, writer| {
@@ -2154,7 +2152,7 @@ pub(crate) mod tests {
 
         let mut batched = Box::pin(batch.answer(Shape::Batch, &batch_body, None, None));
         assert!(futures::poll!(batched.as_mut()).is_pending());
-        assert_eq!(pool.available_permits(), 0);
+        assert_eq!(pool.calls().available_permits(), 0);
         let mut called = Box::pin(single.answer(Shape::Single, &single_body, None, None));
         assert!(futures::poll!(called.as_mut()).is_pending());
         assert_eq!(single.connection.calls().available_permits(), 0);
@@ -2210,7 +2208,7 @@ pub(crate) mod tests {
         );
         drop((single_reply, batch_reply));
         assert_eq!(root.remaining(), root.limit());
-        assert_eq!(pool.available_permits(), 1);
+        assert_eq!(pool.calls().available_permits(), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2320,7 +2318,7 @@ pub(crate) mod tests {
         let small = crate::rpc::answer::SMALL_BYTES;
         let grant = Request::allowance(LARGE_MAXIMUM, 0, Rendering::Native);
         let root = Arc::new(Budget::try_new(2 * (small + grant)).unwrap());
-        let pool = Arc::new(Semaphore::new(2));
+        let pool = Arc::new(concurrency::Pool::new(2, None));
         let entered = Arc::new(tokio::sync::Barrier::new(3));
         let (open, gate) = watch::channel(false);
         let payload = "a".repeat(2 * small);
@@ -2353,7 +2351,7 @@ pub(crate) mod tests {
         let right = second.answer(Shape::Batch, body, None, None);
         let check = async {
             let _ = entered.wait().await;
-            assert_eq!(pool.available_permits(), 0);
+            assert_eq!(pool.calls().available_permits(), 0);
             assert_eq!(root.remaining(), 0);
             let _ = open.send_replace(true);
         };
@@ -2370,7 +2368,7 @@ pub(crate) mod tests {
         assert_eq!(left.unwrap().into_bytes().as_ref(), expected.as_bytes());
         assert_eq!(right.unwrap().into_bytes().as_ref(), expected.as_bytes());
         assert_eq!(root.remaining(), root.limit());
-        assert_eq!(pool.available_permits(), 2);
+        assert_eq!(pool.calls().available_permits(), 2);
     }
 
     #[tokio::test]
@@ -3081,7 +3079,7 @@ pub(crate) mod tests {
                 })
             ));
         }
-        let held = Arc::clone(calls.connection.pool()).acquire_owned().await.unwrap();
+        let held = Arc::clone(calls.connection.pool().calls()).acquire_owned().await.unwrap();
         for method in ["native", "alias", "inherited"] {
             let request = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":method, "params":[{"Ok":"kept"}]}).to_string();
             let answer = tokio::time::timeout(
@@ -3148,7 +3146,7 @@ pub(crate) mod tests {
             methods: Arc::new(Methods::from(module)),
             entries: Arc::new(Vec::new()),
             extensions: RefCell::new(Extensions::new()),
-            connection: concurrency::Connection::new(Arc::new(Semaphore::new(1)), 1),
+            connection: concurrency::Connection::new(Arc::new(concurrency::Pool::new(1, None)), 1),
             width: 1,
             answers: crate::rpc::server::tests::input().unwrap(),
             pool_exempt: Arc::default(),
@@ -3337,7 +3335,7 @@ pub(crate) mod tests {
             Ok(())
         });
         let calls = calls(module, vec![("point", point)], LARGE_MAXIMUM);
-        let held = Arc::clone(calls.connection.pool()).acquire_owned().await.unwrap();
+        let held = Arc::clone(calls.connection.pool().calls()).acquire_owned().await.unwrap();
         // Exceed tokio's per-task coop budget (128) so a sibling task on the same current-thread
         // runtime must be scheduled before the batch finishes.
         let mut body = Vec::from(&b"["[..]);

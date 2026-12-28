@@ -12,10 +12,11 @@ use substrate_prometheus_endpoint::prometheus::core::{Collector, Desc};
 use substrate_prometheus_endpoint::prometheus::proto::MetricFamily;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 
 use crate::listener::CleanClose;
+use crate::rpc::concurrency::Pool;
 use crate::rpc::server::prometheus::{self, Progress, Route, Scrape, Socket};
 use crate::rpc::server::tests;
 
@@ -42,13 +43,13 @@ impl Collector for Counted {
     }
 }
 
-fn counted(slots: usize, pause: Option<Pause>) -> (Scrape, Arc<AtomicUsize>, Arc<Semaphore>) {
+fn counted(slots: usize, pause: Option<Pause>) -> (Scrape, Arc<AtomicUsize>, Arc<Pool>) {
     let registry = Registry::new();
     let metric = IntCounter::new("collections", "Completed collections").unwrap();
     metric.inc_by(7);
     let calls = Arc::new(AtomicUsize::new(0));
     registry.register(Box::new(Counted { metric, calls: Arc::clone(&calls), pause })).unwrap();
-    let serving = Arc::new(Semaphore::new(slots));
+    let serving = Arc::new(Pool::new(slots, None));
     let (boundary, root) = (tests::prometheus::boundary(&[]), tests::input().unwrap());
     (Scrape::new(registry, boundary, root, Arc::clone(&serving)), calls, serving)
 }
@@ -100,14 +101,14 @@ async fn collection_panics_return_capacity() {
     registry
         .register(Box::new(Panics(IntCounter::new("collections", "Collections").unwrap())))
         .unwrap();
-    let serving = Arc::new(Semaphore::new(1));
+    let serving = Arc::new(Pool::new(1, None));
     let (boundary, root) = (tests::prometheus::boundary(&[]), tests::input().unwrap());
     let scrape = Scrape::new(registry, boundary, root, Arc::clone(&serving));
     let collecting = Arc::clone(&scrape.collecting);
     let work = tokio::spawn(async move { scrape.bytes(Route::Metrics).await });
     let error = tokio::time::timeout(Duration::from_secs(3), work).await.unwrap().unwrap_err();
     assert!(error.is_panic());
-    assert_eq!(serving.available_permits(), 1);
+    assert_eq!(serving.calls().available_permits(), 1);
     assert_eq!(collecting.available_permits(), 1);
 }
 
@@ -139,7 +140,7 @@ async fn requests_share_the_snapshot_that_is_collected_while_they_ask() {
 #[tokio::test]
 async fn gathering_waits_for_serving_capacity() {
     let (scrape, calls, serving) = counted(1, None);
-    let occupied = serving.try_acquire().unwrap();
+    let occupied = serving.calls().try_acquire().unwrap();
     let bytes = scrape.bytes(Route::Metrics);
     tokio::pin!(bytes);
     assert!(futures::poll!(bytes.as_mut()).is_pending());
@@ -197,7 +198,7 @@ async fn collecting_releases_immediately_while_slow_client_reads() {
     );
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert_eq!(scrape.collecting.available_permits(), 1);
-    assert_eq!(serving.available_permits(), 2);
+    assert_eq!(serving.calls().available_permits(), 2);
 
     // Second scrape succeeds immediately without waiting for the slow first reader to drain.
     let second = tokio::time::timeout(Duration::from_secs(3), sender.send_request(request()))
@@ -220,7 +221,7 @@ async fn collecting_releases_immediately_while_slow_client_reads() {
         .to_bytes();
     assert_eq!(first, second);
     assert!(core::str::from_utf8(&first).unwrap().contains("\ncollections 7\n"));
-    assert_eq!(serving.available_permits(), 2);
+    assert_eq!(serving.calls().available_permits(), 2);
     drop(sender);
     tasks.abort_all();
     while let Some(ended) = tasks.join_next().await {
@@ -233,7 +234,7 @@ async fn collecting_releases_immediately_while_slow_client_reads() {
 #[tokio::test]
 async fn not_found_returns_before_acquiring_serving_permit() {
     let (scrape, calls, serving) = counted(1, None);
-    let occupied = serving.try_acquire().unwrap();
+    let occupied = serving.calls().try_acquire().unwrap();
     let bytes = scrape.bytes(Route::Missing);
     tokio::pin!(bytes);
     let first = futures::poll!(bytes.as_mut());
@@ -243,9 +244,9 @@ async fn not_found_returns_before_acquiring_serving_permit() {
     let bytes = result.unwrap();
     assert_eq!(bytes.as_ref(), b"Not found.");
     assert_eq!(calls.load(Ordering::Relaxed), 0);
-    assert_eq!(serving.available_permits(), 0);
+    assert_eq!(serving.calls().available_permits(), 0);
     drop(occupied);
-    assert_eq!(serving.available_permits(), 1);
+    assert_eq!(serving.calls().available_permits(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -259,13 +260,12 @@ async fn cancelled_scrapes_keep_capacity_until_collection_ends() {
     work.abort();
     let ended = tokio::time::timeout(Duration::from_secs(3), &mut work).await;
     let cancelled = matches!(&ended, Ok(Err(error)) if error.is_cancelled());
-    let during = (serving.available_permits(), collecting.available_permits());
+    let during = (serving.calls().available_permits(), collecting.available_permits());
     drop(release);
     if ended.is_err() {
         let _ended = tokio::time::timeout(Duration::from_secs(3), work).await.unwrap();
     }
-    let returned =
-        tokio::time::timeout(Duration::from_secs(3), serving.acquire()).await.unwrap().unwrap();
+    let returned = tokio::time::timeout(Duration::from_secs(3), serving.acquire()).await.unwrap();
     drop(returned);
     let returned =
         tokio::time::timeout(Duration::from_secs(3), collecting.acquire()).await.unwrap().unwrap();

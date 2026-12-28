@@ -13,7 +13,7 @@ use std::{fs, io, thread};
 use parity_scale_codec::{Decode as _, Encode as _};
 use parking_lot::{Condvar, Mutex};
 use rayon::{ThreadPool, ThreadPoolBuilder};
-use rustix::event::{self, PollFd, PollFlags};
+use rustix::event::{self, PollFd, PollFlags, Timespec};
 use sc_executor::error::WasmError;
 use shukuzo_wasm_form::{Directory, FormFile, PeerWeight};
 use shukuzo_wasm_memory::{Bound, Growing};
@@ -201,6 +201,38 @@ fn failed(error: WasmError) -> Outcome {
     Outcome::MissingForm(Arc::new(error))
 }
 
+/// Whether a compilation wait honors the surrounding call stop.
+#[derive(Clone, Copy)]
+enum WaitMode {
+    Unbounded,
+    StopAware,
+}
+
+fn poll_completion(events: &mut [PollFd<'_>], mode: WaitMode) -> Option<Result<(), Outcome>> {
+    if matches!(mode, WaitMode::StopAware) && crate::STOP.try_with(|_| ()).is_ok() {
+        let timeout = Timespec { tv_sec: 0, tv_nsec: 20_000_000 };
+        // Bound: stops once compilation finishes or the surrounding call is stopped.
+        loop {
+            if crate::is_stopped() {
+                return None;
+            }
+            if let Err(error) = rustix::io::retry_on_intr(|| event::poll(events, Some(&timeout))) {
+                return Some(Err(failed(access(error))));
+            }
+            if !events.first().expect("always polls the completion socket").revents().is_empty() {
+                return Some(Ok(()));
+            }
+        }
+    }
+    if let Err(error) = rustix::io::retry_on_intr(|| event::poll(events, None)) {
+        return Some(Err(failed(access(error))));
+    }
+    if events.first().expect("always polls the completion socket").revents().is_empty() {
+        return Some(Err(failed(access(io::ErrorKind::BrokenPipe))));
+    }
+    Some(Ok(()))
+}
+
 impl PendingForm {
     /// Returns the compiled form if ready, `Some(Err(..))` if compilation failed or was refused,
     /// or `None` if compilation is still running on the background thread.
@@ -230,12 +262,17 @@ impl PendingForm {
 
     /// Wait for compilation or the end of the requesting connection.
     pub fn wait(&self, peer: Option<&UnixStream>) -> Result<FormFile, FormError> {
-        self.wait_outcome(peer).map_err(Outcome::form_error)
+        self.wait_outcome(peer, WaitMode::Unbounded)
+            .expect("a non-stop wait never returns stopped")
+            .map_err(Outcome::form_error)
     }
 
     /// Waits for compilation, preserving [`crate::CallError::Unpreparable`] for missing imports.
     pub(crate) fn wait_call(&self) -> Result<FormFile, crate::CallError> {
-        self.wait_outcome(None).map_err(Outcome::call_error)
+        match self.wait_outcome(None, WaitMode::StopAware) {
+            Some(result) => result.map_err(Outcome::call_error),
+            None => Err(crate::stopped_trap()),
+        }
     }
 
     fn try_outcome(&self) -> Option<Result<FormFile, Outcome>> {
@@ -247,15 +284,21 @@ impl PendingForm {
         Some(self.open_outcome(outcome))
     }
 
-    fn wait_outcome(&self, peer: Option<&UnixStream>) -> Result<FormFile, Outcome> {
+    fn wait_outcome(
+        &self,
+        peer: Option<&UnixStream>,
+        mode: WaitMode,
+    ) -> Option<Result<FormFile, Outcome>> {
         let mut state = self.0.state.lock();
         if let Status::Pending { signal, notifiers: _ } = &mut *state {
             // Publishing the result closes the writer and wakes every waiter.
             let ready = match signal {
                 Some((reader, _)) => Arc::clone(reader),
                 None => {
-                    let (reader, writer) =
-                        UnixStream::pair().map_err(|error| failed(access(error)))?;
+                    let (reader, writer) = match UnixStream::pair() {
+                        Ok(pair) => pair,
+                        Err(error) => return Some(Err(failed(access(error)))),
+                    };
                     let reader = Arc::new(reader);
                     *signal = Some((Arc::clone(&reader), writer));
                     reader
@@ -270,15 +313,14 @@ impl PendingForm {
             } else {
                 core::slice::from_mut(&mut completion)
             };
-            let _ = rustix::io::retry_on_intr(|| event::poll(events, None))
-                .map_err(|error| failed(access(error)))?;
-            if events.first().expect("always polls the completion socket").revents().is_empty() {
-                return Err(failed(access(io::ErrorKind::BrokenPipe)));
+            match poll_completion(events, mode)? {
+                Ok(()) => {}
+                Err(error) => return Some(Err(error)),
             }
         } else {
             drop(state);
         }
-        self.try_outcome().expect("publication closes the completion socket")
+        Some(self.try_outcome().expect("publication closes the completion socket"))
     }
 
     fn open_outcome(&self, outcome: Result<(), Outcome>) -> Result<FormFile, Outcome> {

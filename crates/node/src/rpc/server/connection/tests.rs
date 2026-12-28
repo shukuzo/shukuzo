@@ -14,7 +14,7 @@ use shukuzo_core::memory::Budget;
 use shukuzo_test_utils::wait;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 
 use crate::rpc::server::connection::{self, Chunk, Connection, Open, Output};
 use crate::rpc::server::input::Buffer;
@@ -84,7 +84,7 @@ pub(crate) fn shared_with(sockets: Arc<Sockets>) -> Arc<Shared> {
             .expect("positive filter cap"),
     );
     Arc::new(Shared {
-        pool: Arc::new(Semaphore::new(4)),
+        pool: Arc::new(crate::rpc::concurrency::Pool::new(4, None)),
         width: 4,
         budget: crate::rpc::server::tests::budgets(root),
         eth_filters,

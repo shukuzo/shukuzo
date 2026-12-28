@@ -412,6 +412,18 @@ pub fn stopped_by<T, F: FnOnce() -> T>(stop: Arc<Stop>, work: F) -> T {
     STOP.sync_scope(stop, work)
 }
 
+/// Whether the surrounding [`stopped_by`] scope has been asked to stop.
+#[must_use]
+pub fn is_stopped() -> bool {
+    STOP.try_with(|stop| stop.is_stopped()).unwrap_or(false)
+}
+
+/// Marks the surrounding [`stopped_by`] scope as running if no start time has been recorded yet.
+pub fn mark_began() {
+    // reason: calls outside a stopped_by scope have no preemption clock to start.
+    STOP.try_with(|stop| stop.begin()).unwrap_or(());
+}
+
 /// The engine's pooling slots (`runtime.rs:109-131`). A lone slot is shared. In larger pools
 /// the last slot is reserved for on-chain calls and block import.
 struct Instances {

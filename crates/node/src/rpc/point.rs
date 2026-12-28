@@ -634,8 +634,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_value_without_room_takes_none() {
         let root = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 10).unwrap());
-        let connection =
-            crate::rpc::concurrency::Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 4);
+        let connection = crate::rpc::concurrency::Connection::new(
+            Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
+            4,
+        );
         let request = Request::admitted(MAX_ANSWER_BYTES, 1024, connection, &root).await.unwrap();
         let remaining = root.remaining();
         let answer = |length| {

@@ -9623,6 +9623,7 @@ dependencies = [
  "shukuzo-test-support",
  "shukuzo-test-utils",
  "shukuzo-wasm-form",
+ "shukuzo-wasm-memory",
  "shukuzo-workers",
  "signal-hook",
  "smallvec",

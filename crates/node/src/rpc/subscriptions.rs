@@ -1338,8 +1338,8 @@ mod tests {
         let genesis_hash = test.genesis.hash();
         let _ = test.state.lock().storage.insert((genesis_hash, vec![0x01]), vec![0xAB]);
 
-        let pool = Arc::new(tokio::sync::Semaphore::new(1));
-        let held = Arc::clone(&pool).acquire_owned().await.unwrap();
+        let pool = Arc::new(concurrency::Pool::new(1, None));
+        let held = Arc::clone(pool.calls()).acquire_owned().await.unwrap();
         let _ = test.module.extensions_mut().insert(Connection::new(Arc::clone(&pool), 2));
 
         let rpc = test.module.clone();
@@ -1357,7 +1357,7 @@ mod tests {
             next_json("admitted snapshot", &mut sub).await,
             json!({"block": genesis_hash, "changes": [["0x01", "0xab"]]})
         );
-        assert_eq!(pool.available_permits(), 1);
+        assert_eq!(pool.calls().available_permits(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1471,7 +1471,7 @@ mod tests {
 
         // A subscriber that has left ends the reads of its snapshot.
         let (output, paused) = tokio::sync::watch::channel(false);
-        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let pool = Arc::new(concurrency::Pool::new(1, None));
         let connection = Connection::new(pool, 1).with_pause(Some(paused));
         let _ = rpc.extensions_mut().insert(connection);
         drop(output);

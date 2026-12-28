@@ -53,7 +53,7 @@ impl<'calls> Execution<'calls> {
     }
 
     pub(crate) fn is_awaited(&self) -> bool {
-        self.response.as_ref().is_none_or(Response::is_awaited)
+        !shukuzo_executor::is_stopped() && self.response.as_ref().is_none_or(Response::is_awaited)
     }
 
     pub(crate) fn check_awaited(&self) -> Result<(), RpcError> {

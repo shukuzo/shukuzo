@@ -101,7 +101,7 @@ pub(crate) async fn speculative(
     extensions: &Extensions,
     detail: Transactions,
 ) -> Result<Option<Box<RawValue>>, RpcError> {
-    let permits = concurrency::admit_runtime(
+    let place = concurrency::admit_runtime(
         extensions,
         &simulation.serving,
         simulation.calls.memo.runtime_slots(),
@@ -110,17 +110,16 @@ pub(crate) async fn speculative(
     let calls = simulation.calls.clone();
     let pool = Arc::clone(&simulation.pool);
     let response = extensions.get::<crate::rpc::answer::Response>().cloned();
-    crate::blocking::run(move || {
-        let _permits_guard = permits;
-        if response.as_ref().is_some_and(|response| !response.is_awaited()) {
-            return Err(RpcError::Busy);
-        }
-        let best = calls.client.info().best_hash;
-        let inventory = pool.inventory().map_err(crate::rpc::pool_boundary_error)?;
-        pending_at(&calls, &best, &inventory, detail, response)
-    })
-    .await
-    .map_err(RpcError::Task)?
+    place
+        .answer(move || {
+            if response.as_ref().is_some_and(|response| !response.is_awaited()) {
+                return Err(RpcError::Busy);
+            }
+            let best = calls.client.info().best_hash;
+            let inventory = pool.inventory().map_err(crate::rpc::pool_boundary_error)?;
+            pending_at(&calls, &best, &inventory, detail, response)
+        })
+        .await
 }
 
 const PENDING_BLOCK: &str = "EthereumRuntimeRPCApi_pending_block";

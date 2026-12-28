@@ -36,7 +36,7 @@ async fn changes_no_answer() {
         &tokio::runtime::Handle::current(),
         crate::rpc::RemoteRpc::from_parts(module, Vec::new()),
         None,
-        Arc::new(tokio::sync::Semaphore::new(4)),
+        Arc::new(crate::rpc::concurrency::Pool::new(4, None)),
         crate::sockets::FIRST_REQUEST,
     )
     .unwrap()

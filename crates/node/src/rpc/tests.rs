@@ -455,7 +455,7 @@ pub(crate) fn start_test_server(
     runtime: &tokio::runtime::Handle,
     module: RpcModule<()>,
     entries: crate::rpc::server::Entries,
-    serving: Arc<tokio::sync::Semaphore>,
+    serving: Arc<crate::rpc::concurrency::Pool>,
 ) -> (crate::rpc::server::Server, Arc<jsonrpsee::Methods>) {
     let (server, _failed) = crate::rpc::server::prepare_serving(
         bound,
@@ -649,7 +649,7 @@ fn memo_hits_refuse_oversized_answers_without_copying() {
             .block_on(async {
                 let (_directory, store, client) = runtime_client();
                 let block = store.chain().genesis_hash();
-                let pool = Arc::new(tokio::sync::Semaphore::new(1));
+                let pool = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
                 let memo = Arc::new(crate::rpc::memo::Memo::new(
                     crate::rpc::memo::tests::CALL_MEMO_BYTES,
                     Arc::clone(&pool),
@@ -706,7 +706,7 @@ fn memo_hits_refuse_oversized_answers_without_copying() {
                     .await
                     .unwrap()
                 };
-                let held = Arc::clone(&pool).acquire_owned().await.unwrap();
+                let held = Arc::clone(pool.calls()).acquire_owned().await.unwrap();
                 let first = read().await;
                 let first: serde_json::Value = serde_json::from_slice(first.body()).unwrap();
                 assert_eq!(
@@ -741,7 +741,7 @@ pub(crate) fn clock() -> std::time::Instant {
 pub(crate) fn simulation(
     calls: crate::rpc::RuntimeCalls,
     remote_pool: Arc<RemotePool>,
-    serving: Arc<tokio::sync::Semaphore>,
+    serving: Arc<crate::rpc::concurrency::Pool>,
     input: Arc<shukuzo_core::memory::Budget>,
 ) -> Arc<crate::rpc::eth::simulation::Simulation> {
     Arc::new(crate::rpc::eth::simulation::Simulation {
@@ -760,7 +760,7 @@ pub(crate) fn simulation(
 async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
     let (_directory, store, client) = runtime_client();
     let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
-    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let pool = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         MAX_RESPONSE_BYTES,
         Arc::clone(&pool),
@@ -840,7 +840,7 @@ async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
 async fn memo_cross_rpc_single_flight() {
     let (_directory, store, client) = runtime_client();
     assert!(shukuzo_store::testing::archive_history_complete(&store).unwrap());
-    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let pool = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         64 << 20,
         Arc::clone(&pool),
@@ -869,10 +869,12 @@ async fn memo_cross_rpc_single_flight() {
     let hash = store.chain().genesis_hash();
     let state = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"state_call", "params":["Core_version", "0x", hash]}).to_string();
     let archive = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"archive_v1_call", "params":[hash,"Core_version","0x"]}).to_string();
-    let held =
-        wait::completed("the query acquires its pool permit", Arc::clone(&pool).acquire_owned())
-            .await
-            .unwrap();
+    let held = wait::completed(
+        "the query acquires its pool permit",
+        Arc::clone(pool.calls()).acquire_owned(),
+    )
+    .await
+    .unwrap();
     let mut state_miss = Box::pin(served.raw_json_request(&state, 1));
     let mut archive_miss = Box::pin(served.raw_json_request(&archive, 1));
     assert!(futures::poll!(state_miss.as_mut()).is_pending());
@@ -889,10 +891,12 @@ async fn memo_cross_rpc_single_flight() {
     assert_eq!(archive["result"]["value"], state["result"]);
     assert_eq!(memo.executions(), 1, "concurrent cross-RPC misses must execute once");
     assert!(state.get("result").is_some(), "{state}");
-    let held =
-        wait::completed("the query acquires its pool permit", Arc::clone(&pool).acquire_owned())
-            .await
-            .unwrap();
+    let held = wait::completed(
+        "the query acquires its pool permit",
+        Arc::clone(pool.calls()).acquire_owned(),
+    )
+    .await
+    .unwrap();
     for params in [
         serde_json::json!([hash, "Core_version", ""]),
         serde_json::json!({"hash":hash,"function":"Core_version","call_parameters":""}),
@@ -951,7 +955,7 @@ async fn memo_cross_rpc_single_flight() {
 #[tokio::test(start_paused = true)]
 async fn metadata_and_version_state_calls_respect_permits() {
     let (_directory, store, client) = runtime_client();
-    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let pool = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
     let runtime = Arc::new(tokio::sync::Semaphore::new(1));
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         64 << 20,
@@ -975,7 +979,7 @@ async fn metadata_and_version_state_calls_respect_permits() {
         })
         .to_string()
     });
-    for semaphore in [&runtime, &pool] {
+    for semaphore in [&runtime, pool.calls()] {
         let held =
             wait::completed("the test holds the permit", Arc::clone(semaphore).acquire_owned())
                 .await
@@ -1047,7 +1051,7 @@ async fn storage_diff_resumes_and_sends_every_sdk_event() {
         parent = header;
     }
     let hash = parent.hash();
-    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let pool = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
     let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
     let control = connection.clone();
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
@@ -1106,7 +1110,7 @@ async fn storage_diff_resumes_and_sends_every_sdk_event() {
         // competing admitted work so it owns the slot before the first event is consumed.
         let call = tokio::time::timeout(Duration::from_secs(3), control.acquire()).await.unwrap();
         assert_eq!(control.calls().available_permits(), 0);
-        assert_eq!(pool.available_permits(), 0);
+        assert_eq!(pool.calls().available_permits(), 0);
         let first =
             tokio::time::timeout(Duration::from_secs(3), events.recv()).await.unwrap().unwrap();
         drop(call);
@@ -1151,7 +1155,7 @@ async fn storage_diff_ends_with_its_subscriber_while_it_waits_for_a_slot() {
     let (_directory, store, client) = runtime_client();
     let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let hash = store.chain().genesis_hash();
-    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let pool = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
     let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
     let call = connection.acquire().await;
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
@@ -1178,7 +1182,7 @@ async fn storage_diff_ends_with_its_subscriber_while_it_waits_for_a_slot() {
     .await;
     drop(call);
     assert_eq!(connection.calls().available_permits(), 1);
-    assert_eq!(pool.available_permits(), 1);
+    assert_eq!(pool.calls().available_permits(), 1);
 }
 
 /// The archive envelope writes the memo's answer to the same call as `state_call` writes it.
@@ -1188,7 +1192,7 @@ async fn archive_call_writes_the_memo_answer() {
     let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         64 << 20,
-        Arc::new(tokio::sync::Semaphore::new(1)),
+        Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
         Arc::new(tokio::sync::Semaphore::new(7)),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
@@ -1457,7 +1461,7 @@ async fn runtime_version_answers_the_declared_version() {
         &runtime,
         module,
         entries,
-        Arc::new(tokio::sync::Semaphore::new(2)),
+        Arc::new(crate::rpc::concurrency::Pool::new(2, None)),
     );
     let expected =
         MethodResponse::response(Id::Number(1), ResponsePayload::success(declared), 1 << 20)
@@ -1519,7 +1523,7 @@ async fn runtime_version_answers_the_declared_version() {
 #[tokio::test(start_paused = true)]
 async fn replaced_methods_take_their_sdk_aliases() {
     let (_directory, store, client) = runtime_client();
-    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let pool = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         64 << 20,
         Arc::clone(&pool),
@@ -1581,10 +1585,12 @@ async fn replaced_methods_take_their_sdk_aliases() {
             .to_string()
     };
     let answer = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap();
-    let held =
-        wait::completed("the query acquires its pool permit", Arc::clone(&pool).acquire_owned())
-            .await
-            .unwrap();
+    let held = wait::completed(
+        "the query acquires its pool permit",
+        Arc::clone(pool.calls()).acquire_owned(),
+    )
+    .await
+    .unwrap();
     for method in ["state_call", "state_callAt"] {
         let refused = answer(
             wait::completed(
@@ -1634,7 +1640,7 @@ async fn replaced_methods_take_their_sdk_aliases() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn state_call_alias_is_admitted_by_the_memo_handler() {
     let (_directory, store, client) = runtime_client();
-    let pool = Arc::new(tokio::sync::Semaphore::new(POOL_PERMITS));
+    let pool = Arc::new(crate::rpc::concurrency::Pool::new(POOL_PERMITS, None));
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         64 << 20,
         Arc::clone(&pool),
@@ -1684,17 +1690,21 @@ async fn state_call_alias_is_admitted_by_the_memo_handler() {
             serde_json::from_slice::<serde_json::Value>(answer.body()).unwrap()
         }
     };
-    let one =
-        wait::completed("the query acquires its pool permit", Arc::clone(&pool).acquire_owned())
-            .await
-            .unwrap();
+    let one = wait::completed(
+        "the query acquires its pool permit",
+        Arc::clone(pool.calls()).acquire_owned(),
+    )
+    .await
+    .unwrap();
     let cold = call("state_callAt").await;
     assert!(cold.get("result").is_some(), "{cold}");
     assert_eq!(memo.executions(), 1);
-    let every =
-        wait::completed("the query acquires its pool permit", Arc::clone(&pool).acquire_owned())
-            .await
-            .unwrap();
+    let every = wait::completed(
+        "the query acquires its pool permit",
+        Arc::clone(pool.calls()).acquire_owned(),
+    )
+    .await
+    .unwrap();
     for method in ["state_callAt", "state_call"] {
         let hit = call(method).await;
         assert_eq!(hit["result"], cold["result"], "{method}: {hit}");
@@ -1720,7 +1730,7 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
     .into_rpc()
     .remove_context();
     let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
-    let pool = Arc::new(tokio::sync::Semaphore::new(POOL as usize));
+    let pool = Arc::new(crate::rpc::concurrency::Pool::new(POOL as usize, None));
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         1 << 20,
         Arc::clone(&pool),
@@ -1765,7 +1775,7 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
         assert!(expected.insert(id, answer).is_none());
         requests.push(request);
     }
-    let blocked = Arc::clone(&pool).acquire_many_owned(POOL).await.unwrap();
+    let blocked = Arc::clone(pool.calls()).acquire_many_owned(POOL).await.unwrap();
     let (mut sender, mut receiver) =
         jsonrpsee::client_transport::ws::WsTransportClientBuilder::default()
             .build(format!("ws://{}", server.listen_addrs()[0]).parse().unwrap())
@@ -1836,7 +1846,7 @@ async fn queued_paged_read(cancelled: bool) {
             let _ = counted.fetch_add(1, Ordering::Relaxed);
             keys.write(crate::rpc::keys::Method::KeysPaged, &params, extensions, writer)
         });
-    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let pool = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
     let first = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
     let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
     let held = first.acquire().await;
@@ -1867,7 +1877,7 @@ async fn queued_paged_read(cancelled: bool) {
         assert_eq!(connection.calls().available_permits(), 1);
         drop(held);
         assert_eq!(starts.load(Ordering::Relaxed), 0);
-        assert_eq!(pool.available_permits(), 1);
+        assert_eq!(pool.calls().available_permits(), 1);
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(3), read()).await.unwrap().unwrap(),
             expected
@@ -1881,7 +1891,7 @@ async fn queued_paged_read(cancelled: bool) {
     }
     assert_eq!(starts.load(Ordering::Relaxed), 1);
     assert_eq!(connection.calls().available_permits(), 1);
-    assert_eq!(pool.available_permits(), 1);
+    assert_eq!(pool.calls().available_permits(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2445,7 +2455,7 @@ fn a_json_rpc_listener_that_cannot_register_reports_failure() {
         serving.handle(),
         crate::rpc::RemoteRpc::from_parts(RpcModule::new(()), Vec::new()),
         None,
-        Arc::new(tokio::sync::Semaphore::new(1)),
+        Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
         crate::sockets::FIRST_REQUEST,
     )
     .unwrap()
@@ -2931,7 +2941,7 @@ async fn remote_rpc_builds_complete_surface_with_bittensor_payment_eth_and_safet
         service_methods: &remote.service_methods,
         control_permits: Arc::new(tokio::sync::Semaphore::new(2)),
         spawner,
-        serving: Arc::new(tokio::sync::Semaphore::new(2)),
+        serving: Arc::new(crate::rpc::concurrency::Pool::new(2, None)),
         runtime_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         budget: crate::rpc::server::tests::input().unwrap(),
         chain_spec,
@@ -3059,8 +3069,10 @@ async fn point_result(
     params: &str,
 ) -> (Vec<u8>, Result<(), crate::rpc::RpcError>) {
     let root = crate::rpc::server::tests::input().unwrap();
-    let connection =
-        crate::rpc::concurrency::Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1);
+    let connection = crate::rpc::concurrency::Connection::new(
+        Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
+        1,
+    );
     let request = crate::rpc::answer::Request::admitted(16 << 20, params.len(), connection, &root)
         .await
         .unwrap();
@@ -3082,9 +3094,12 @@ async fn point_result(
 }
 
 pub(crate) async fn point_permits() -> crate::rpc::concurrency::Permits {
-    crate::rpc::concurrency::Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1)
-        .acquire()
-        .await
+    crate::rpc::concurrency::Connection::new(
+        Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
+        1,
+    )
+    .acquire()
+    .await
 }
 
 #[tokio::test]
@@ -3104,7 +3119,7 @@ async fn author_pool_methods_return_busy_on_boundary_limit() {
             reader,
         ));
         let client = crate::rpc::remote::client::RemoteClient::point_client();
-        let serving = Arc::new(tokio::sync::Semaphore::new(1));
+        let serving = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
         let runtime = Arc::new(tokio::sync::Semaphore::new(1));
         let pending = crate::rpc::pending_extrinsics(Arc::clone(&pool));
         let mut module =

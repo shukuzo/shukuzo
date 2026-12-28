@@ -41,6 +41,7 @@ shukuzo-executor.workspace = true
 shukuzo-kernel.workspace = true
 shukuzo-platform.workspace = true
 shukuzo-wasm-form.workspace = true
+shukuzo-wasm-memory.workspace = true
 shukuzo-workers.workspace = true
 sc-executor-common.workspace = true
 futures = { workspace = true, features = ["std", "executor"] }

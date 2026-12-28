@@ -453,7 +453,7 @@ async fn reads_admit_digest_and_runtime_reads_with_one_serving_permit() {
             let answer: Value = serde_json::from_slice(answer.body()).unwrap();
             assert_eq!(&answer["result"], expected, "{answer}");
             assert_eq!(node.memo.executions(), 0);
-            assert_eq!(node.pool.available_permits(), 1);
+            assert_eq!(node.pool.calls().available_permits(), 1);
         };
         check(&request, &expected).await;
         if let Some(runtime) = digest {
@@ -462,7 +462,7 @@ async fn reads_admit_digest_and_runtime_reads_with_one_serving_permit() {
                 .await;
         }
         if method != "eth_coinbase" {
-            let held = Arc::clone(&node.pool).try_acquire_owned().unwrap();
+            let held = Arc::clone(node.pool.calls()).try_acquire_owned().unwrap();
             let started = || {
                 registry
                     .gather()
@@ -503,7 +503,7 @@ async fn reads_admit_digest_and_runtime_reads_with_one_serving_permit() {
             let answer: Value = serde_json::from_slice(answer.body()).unwrap();
             assert_eq!(answer["result"], expected, "{answer}");
             assert_eq!(node.memo.executions(), 0);
-            assert_eq!(node.pool.available_permits(), 1);
+            assert_eq!(node.pool.calls().available_permits(), 1);
         }
         drop((server, methods));
     }

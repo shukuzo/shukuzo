@@ -1,5 +1,4 @@
 use core::hash::BuildHasher as _;
-use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -12,11 +11,11 @@ use sp_core::H256;
 use substrate_prometheus_endpoint::prometheus::core::{Collector, Desc};
 use substrate_prometheus_endpoint::prometheus::proto::MetricFamily;
 use substrate_prometheus_endpoint::{Gauge, PrometheusError, Registry, U64};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 
 use crate::rpc::answer::Response;
-use crate::rpc::concurrency::{self, Permits, Subscription};
+use crate::rpc::concurrency::{self, Pool, Subscription};
 use crate::rpc::remote::cache::{self, Leased, ReadCache};
 
 mod pending;
@@ -24,10 +23,6 @@ pub(crate) use pending::{PendingKey, PendingPrefix};
 
 /// The most calls whose callers share one execution. Past it a call runs for its own caller.
 const RUNNING_KEYS: usize = 1024;
-
-const QUEUED: u8 = 0;
-const STARTED: u8 = 1;
-const ABANDONED: u8 = 2;
 
 #[derive(PartialEq, Eq, Hash)]
 #[expect(
@@ -149,14 +144,15 @@ pub(crate) struct Memo {
     memory: Arc<Budget>,
     /// Locked before `answers`, so that a call finds either the producer or its answer.
     running: Mutex<Producers>,
-    pool: Arc<Semaphore>,
+    pool: Arc<Pool>,
     runtime: Arc<Semaphore>,
     pending: pending::Prefix,
     /// The executions the memo ran, which the tests read to prove a kept answer runs nothing.
     counts: crate::Counted,
 }
 
-type Producers = HashMap<Arc<Key>, watch::Receiver<Publication>, SeedableRandomState>;
+/// Only the callers of an execution hold its receivers.
+type Producers = HashMap<Arc<Key>, watch::Sender<Publication>, SeedableRandomState>;
 
 #[derive(Clone)]
 enum Outcome {
@@ -201,28 +197,20 @@ impl Running {
             false
         });
     }
-}
 
-/// Tokio can abort a blocking job only before its closure starts.
-#[clippy::has_significant_drop]
-struct Queued {
-    abort: tokio::task::AbortHandle,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the caller and the blocking task race to move the phase from queued"
-    )]
-    phase: Arc<AtomicU8>,
-}
-
-impl Drop for Queued {
-    fn drop(&mut self) {
-        // reason: the winner of the exchange owns the job's start or abort; the failed load needs no other memory.
-        if self
-            .phase
-            .compare_exchange(QUEUED, ABANDONED, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.abort.abort();
+    /// Waits until no caller is left. None finds the execution afterwards.
+    async fn forsaken(&mut self) {
+        // Bound: a caller that comes after the last one left begins another wait.
+        loop {
+            self.sender.closed().await;
+            let mut running = self.memo.running.lock();
+            if self.sender.receiver_count() == 0 {
+                if self.shared {
+                    let _ = running.remove(&self.key);
+                    self.shared = false;
+                }
+                return;
+            }
         }
     }
 }
@@ -281,7 +269,7 @@ impl Memo {
     pub(crate) fn within(
         memory: &Arc<Budget>,
         capacity: usize,
-        pool: Arc<Semaphore>,
+        pool: Arc<Pool>,
         runtime: Arc<Semaphore>,
         hasher: SeedableRandomState,
     ) -> Self {
@@ -338,7 +326,7 @@ impl Memo {
         Either::Right(self.answer_waiting(key, entry, response, verify, prepare))
     }
 
-    pub(crate) fn serving(&self) -> &Arc<Semaphore> {
+    pub(crate) fn serving(&self) -> &Arc<Pool> {
         &self.pool
     }
 
@@ -376,8 +364,8 @@ impl Memo {
                 }
                 Entry::Waiting { receiver, producer } => (receiver, producer),
             };
-            let queued = self.produce(producer, response, &mut prepare).await;
-            let retry_refused = match wait(receiver, queued, response).await? {
+            self.produce(producer, response, &mut prepare).await;
+            let retry_refused = match wait(receiver, response).await? {
                 Wait::Answer(answer) => {
                     if let Some(connection) = response.connection() {
                         connection.ready().await;
@@ -427,14 +415,14 @@ impl Memo {
 
     /// Finds or elects a producer while still holding the lock from the cache lookup.
     fn waiting(self: &Arc<Self>, running: &mut Producers, key: &Arc<Key>) -> Entry {
-        if let Some(receiver) = running.get(key) {
-            return Entry::Waiting { receiver: receiver.clone(), producer: None };
+        if let Some(sender) = running.get(key) {
+            return Entry::Waiting { receiver: sender.subscribe(), producer: None };
         }
         let (sender, receiver) =
             watch::channel(Publication { outcome: Outcome::Pending, admission_ended: None });
         let shared = running.len() < RUNNING_KEYS;
         if shared {
-            let _ = running.insert(Arc::clone(key), receiver.clone());
+            let _ = running.insert(Arc::clone(key), sender.clone());
         }
         let producer =
             Running { memo: Arc::clone(self), key: Arc::clone(key), sender, shared, active: true };
@@ -450,79 +438,57 @@ impl Memo {
         producer: Option<Running>,
         response: Output<'_>,
         prepare: &mut Option<Prepare>,
-    ) -> Option<Queued> {
-        let mut running = producer?;
-        let permits = match response {
+    ) {
+        let Some(mut running) = producer else { return };
+        let place = match response {
             Output::Json(response) | Output::Scale(response) => {
-                response.connection().acquire_runtime_unpaused(&self.runtime).await?
+                let connection = response.connection();
+                let Some(place) = connection.acquire_runtime_unpaused(&self.runtime).await else {
+                    return;
+                };
+                place
             }
             Output::Subscription(subscription) => {
                 let since = Instant::now();
-                let permits = self.acquire().await;
+                let place = self.pool.place(&self.runtime).await;
                 subscription.exclude_wait(since.elapsed());
-                permits
+                place
             }
-            Output::Direct => match tokio::time::timeout(concurrency::TARGET, self.acquire()).await
-            {
-                Ok(permits) => permits,
-                Err(_) => {
-                    running.finish(Outcome::Refused);
-                    return None;
-                }
-            },
+            Output::Direct => {
+                let place = self.pool.place(&self.runtime);
+                let Ok(place) = tokio::time::timeout(concurrency::TARGET, place).await else {
+                    return running.finish(Outcome::Refused);
+                };
+                place
+            }
         };
         running.admitted();
         // reason: a kept answer never moves captured state into a blocking task.
         let prepare = prepare.take().expect("a call prepares its execution once");
         let execute = prepare();
         let key = Arc::clone(&running.key);
-        #[expect(clippy::disallowed_types, reason = "the phase that `Queued::phase` declares")]
-        let phase = Arc::new(AtomicU8::new(QUEUED));
-        let entering = Arc::clone(&phase);
-        let work = tokio::task::spawn_blocking(move || {
-            // reason: the winner of the exchange owns the job's start or abort; the failed load needs no other memory.
-            if entering
-                .compare_exchange(QUEUED, STARTED, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                return None;
-            }
-            let _permits_guard = permits;
-            Some(execute(&key))
-        });
-        let queued = Queued { abort: work.abort_handle(), phase: Arc::clone(&phase) };
         drop(tokio::spawn(async move {
-            // reason: the abort that cancelled the job was made after the phase became abandoned.
-            let outcome = match work.await {
-                Ok(Some(executed)) => {
-                    if counts_as_execution(&executed) {
-                        running.memo.count(crate::probe::Site::Executed, 1);
+            let memo = Arc::clone(&running.memo);
+            let retain_key = Arc::clone(&running.key);
+            let answer = tokio::select! {
+                answer = async {
+                    let executed = place.run(move || execute(&key)).await;
+                    if let Ok(Some(executed)) = &executed
+                        && counts_as_execution(executed)
+                    {
+                        memo.count(crate::probe::Site::Executed, 1);
                     }
                     match executed {
-                        Ok(answer) => {
-                            let kept = Arc::clone(&running.key);
-                            Outcome::Answer(running.memo.retain(kept, answer).await)
-                        }
-                        Err(error) => Outcome::Answer(Err(Failure::Execution(Arc::from(error)))),
+                        Ok(Some(Ok(answer))) => memo.retain(retain_key, answer).await,
+                        Ok(Some(Err(error))) => Err(Failure::Execution(Arc::from(error))),
+                        Ok(None) => Err(Failure::Stopped),
+                        Err(error) => Err(Failure::Join(Arc::new(error))),
                     }
-                }
-                Ok(None) => Outcome::Abandoned,
-                Err(error)
-                    if error.is_cancelled() && phase.load(Ordering::Acquire) == ABANDONED =>
-                {
-                    Outcome::Abandoned
-                }
-                Err(error) => Outcome::Answer(Err(Failure::Join(Arc::new(error)))),
+                } => answer,
+                () = running.forsaken() => return,
             };
-            running.finish(outcome);
+            running.finish(Outcome::Answer(answer));
         }));
-        Some(queued)
-    }
-
-    async fn acquire(&self) -> (OwnedSemaphorePermit, Permits) {
-        let runtime = concurrency::owned_permit(&self.runtime).await;
-        let permit = concurrency::owned_permit(&self.pool).await;
-        (runtime, Arc::new((None, permit)))
     }
 }
 
@@ -552,7 +518,6 @@ enum Wait {
 )]
 async fn wait(
     mut receiver: watch::Receiver<Publication>,
-    queued: Option<Queued>,
     response: Output<'_>,
 ) -> Result<Wait, Failure> {
     let since = matches!(response, Output::Subscription(_)).then(Instant::now);
@@ -573,12 +538,8 @@ async fn wait(
                 // reason: the producer's drop always sends an outcome before closing the sender.
                 receiver.changed().await.expect("the producer's drop sends an outcome first");
             }
-            Outcome::Abandoned => {
-                drop(queued);
-                return Ok(Wait::Abandoned);
-            }
+            Outcome::Abandoned => return Ok(Wait::Abandoned),
             Outcome::Refused => {
-                drop(queued);
                 if matches!(response, Output::Subscription(_)) {
                     return Ok(Wait::Retry);
                 }
@@ -588,7 +549,6 @@ async fn wait(
                 std::panic::resume_unwind(Box::new(error));
             }
             Outcome::Answer(answer) => {
-                drop(queued);
                 let answer = answer?;
                 response.admit(&answer)?;
                 return Ok(Wait::Answer(answer));
@@ -605,6 +565,8 @@ pub(crate) enum Failure {
     Exceeded {
         maximum: usize,
     },
+    /// The call ran for longer than a block and another waited for its place.
+    Stopped,
     Join(Arc<tokio::task::JoinError>),
 }
 
@@ -631,7 +593,7 @@ pub(crate) mod tests {
     impl Memo {
         pub(crate) fn new(
             capacity: usize,
-            pool: Arc<tokio::sync::Semaphore>,
+            pool: Arc<crate::rpc::concurrency::Pool>,
             runtime: Arc<tokio::sync::Semaphore>,
             hasher: shukuzo_store::SeedableRandomState,
         ) -> Self {
@@ -680,7 +642,7 @@ pub(crate) mod tests {
     async fn memo_publishes_the_worker_panic_to_every_waiter() {
         let memo = Arc::new(Memo::new(
             CALL_MEMO_BYTES,
-            Arc::new(tokio::sync::Semaphore::new(1)),
+            Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
@@ -720,12 +682,12 @@ pub(crate) mod tests {
     async fn a_subscription_produces_its_answer_when_the_shared_call_is_refused() {
         let memo = Arc::new(Memo::new(
             CALL_MEMO_BYTES,
-            Arc::new(tokio::sync::Semaphore::new(1)),
+            Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
         let key = || key("read");
-        let held = Arc::clone(memo.serving()).try_acquire_owned().unwrap();
+        let held = Arc::clone(memo.serving().calls()).try_acquire_owned().unwrap();
         let call = response(1 << 20, &Id::Number(1));
         let refused = memo.answer(key(), Output::Direct, async { Ok(()) }, || {
             |_| panic!("a refused call must never execute")
@@ -757,7 +719,7 @@ pub(crate) mod tests {
         let memo = Arc::new(Memo::within(
             &memory,
             512,
-            Arc::new(tokio::sync::Semaphore::new(1)),
+            Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
@@ -778,7 +740,7 @@ pub(crate) mod tests {
             let response = response(1 << 20, &Id::Number(1));
             let memo = Arc::new(Memo::new(
                 CALL_MEMO_BYTES,
-                Arc::new(tokio::sync::Semaphore::new(1)),
+                Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
                 Arc::new(tokio::sync::Semaphore::new(1)),
                 shukuzo_store::SeedableRandomState::fixed(),
             ));
@@ -822,7 +784,7 @@ pub(crate) mod tests {
         let response = response(MAX_RESPONSE_BYTES, &id);
         let memo = Arc::new(Memo::new(
             MAX_RESPONSE_BYTES,
-            Arc::new(tokio::sync::Semaphore::new(1)),
+            Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
@@ -875,7 +837,7 @@ pub(crate) mod tests {
                 .block_on(async {
                     let memo = Arc::new(Memo::new(
                         CALL_MEMO_BYTES,
-                        Arc::new(tokio::sync::Semaphore::new(1)),
+                        Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
                         Arc::new(tokio::sync::Semaphore::new(1)),
                         shukuzo_store::SeedableRandomState::fixed(),
                     ));
@@ -908,9 +870,10 @@ pub(crate) mod tests {
     #[test]
     fn memo_residency_follows_borrowers_after_eviction_and_drop() {
         let memory = Arc::new(Budget::try_new(8192).unwrap());
-        let permit = || Arc::new(tokio::sync::Semaphore::new(1));
+        let pool = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
+        let runtime = Arc::new(tokio::sync::Semaphore::new(1));
         let hasher = shukuzo_store::SeedableRandomState::fixed();
-        let memo = Memo::within(&memory, 8192, permit(), permit(), hasher);
+        let memo = Memo::within(&memory, 8192, pool, runtime, hasher);
         let used = || memory.limit() - memory.remaining();
         let retain = |method, length| {
             let answer = memo.retain(Arc::new(key(method)), vec![7; length].into());
@@ -945,7 +908,7 @@ pub(crate) mod tests {
         let length = 8 << 20;
         let memo = Arc::new(Memo::new(
             CALL_MEMO_BYTES,
-            Arc::new(tokio::sync::Semaphore::new(1)),
+            Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
@@ -979,7 +942,7 @@ pub(crate) mod tests {
     pub(crate) fn memo(bytes: usize) -> Arc<Memo> {
         Arc::new(Memo::new(
             bytes,
-            Arc::new(tokio::sync::Semaphore::new(4)),
+            Arc::new(crate::rpc::concurrency::Pool::new(4, None)),
             Arc::new(tokio::sync::Semaphore::new(7)),
             shukuzo_store::SeedableRandomState::fixed(),
         ))
@@ -1016,10 +979,10 @@ pub(crate) mod tests {
     /// Dropping a producer queued before work lets one waiter take over with no leaked permit.
     #[tokio::test]
     async fn memo_abandoned_before_start_retries_once() {
-        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let pool = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
         let occupied = wait::completed(
             "the query acquires its pool permit",
-            Arc::clone(&pool).acquire_owned(),
+            Arc::clone(pool.calls()).acquire_owned(),
         )
         .await
         .unwrap();
@@ -1042,7 +1005,7 @@ pub(crate) mod tests {
             rendered(&wait::completed("the second memo caller returns", second).await.unwrap()),
             "\"0x01\""
         );
-        assert_eq!(pool.available_permits(), 1);
+        assert_eq!(pool.calls().available_permits(), 1);
     }
 
     /// The memo's gauge reads what its eviction counts at each gather, through insertion and the
@@ -1089,9 +1052,9 @@ pub(crate) mod tests {
         assert_eq!(registry.gather(), []);
     }
 
-    /// A dropped producer still queued in Tokio's blocking pool is replaced before execution starts.
+    /// A call still queued in Tokio's blocking pool runs for the caller that is left.
     #[test]
-    fn memo_abandoned_in_blocking_queue_retries_once() {
+    fn a_queued_memo_call_outlives_its_first_caller() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(1)
@@ -1106,19 +1069,19 @@ pub(crate) mod tests {
                 wait::receive("the runtime call is released", &held).unwrap();
             });
             wait::completed("the runtime call starts", ready).await.unwrap();
-            let pool = Arc::new(tokio::sync::Semaphore::new(1));
+            let pool = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
             let memo = Arc::new(Memo::new(
                 8192,
                 Arc::clone(&pool),
                 Arc::new(tokio::sync::Semaphore::new(7)),
                 shukuzo_store::SeedableRandomState::fixed(),
             ));
-            let mut first = Box::pin(memo.call(key("queued"), Output::Direct, |_| {
-                panic!("abandoned queued producer executed")
-            }));
+            let mut first = Box::pin(
+                memo.call(key("queued"), Output::Direct, |_| Ok(bytes::Bytes::from_static(&[7]))),
+            );
             assert!(futures::poll!(first.as_mut()).is_pending());
             let mut second = Box::pin(
-                memo.call(key("queued"), Output::Direct, |_| Ok(bytes::Bytes::from_static(&[7]))),
+                memo.call(key("queued"), Output::Direct, |_| panic!("queued work ran twice")),
             );
             assert!(futures::poll!(second.as_mut()).is_pending());
             drop(first);
@@ -1128,7 +1091,7 @@ pub(crate) mod tests {
                 rendered(&wait::completed("the second memo caller returns", second).await.unwrap()),
                 "\"0x07\""
             );
-            assert_eq!(pool.available_permits(), 1);
+            assert_eq!(pool.calls().available_permits(), 1);
         });
     }
 
@@ -1171,6 +1134,33 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_memo_call_ends_with_its_last_caller() {
+        let pool = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
+        let runtime = Arc::new(tokio::sync::Semaphore::new(1));
+        let hasher = shukuzo_store::SeedableRandomState::fixed();
+        let memo = Arc::new(Memo::new(8192, Arc::clone(&pool), runtime, hasher));
+        let spin = crate::rpc::concurrency::tests::spinning();
+        let mut callers = [(); 2].map(|()| {
+            let spin = spin.clone();
+            Box::pin(memo.call(key("spin"), Output::Direct, move |_| {
+                spin();
+                Ok(bytes::Bytes::new())
+            }))
+        });
+        for caller in &mut callers {
+            assert!(futures::poll!(caller.as_mut()).is_pending());
+        }
+        pool.begun(1).await;
+        for caller in callers {
+            assert_eq!(pool.calls().available_permits(), 0);
+            drop(caller);
+        }
+        drop(wait::completed("the call gives its place back", pool.acquire()).await);
+        let again = memo.call(key("spin"), Output::Direct, |_| Ok(bytes::Bytes::from_static(&[1])));
+        assert_eq!(wait::completed("a later call runs anew", again).await.unwrap().as_ref(), [1]);
+    }
+
     #[tokio::test]
     async fn memo_join_failure_is_an_outer_error() {
         let task = tokio::spawn(core::future::pending::<()>());
@@ -1185,7 +1175,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn memo_waiters_do_not_take_permits() {
-        let pool = Arc::new(tokio::sync::Semaphore::new(2));
+        let pool = Arc::new(crate::rpc::concurrency::Pool::new(2, None));
         let memo = Arc::new(Memo::new(
             64 << 20,
             Arc::clone(&pool),
@@ -1220,7 +1210,7 @@ pub(crate) mod tests {
         );
         assert!(futures::poll!(second.as_mut()).is_pending());
         assert_eq!(waiter.calls().available_permits(), 1);
-        assert_eq!(pool.available_permits(), 1);
+        assert_eq!(pool.calls().available_permits(), 1);
         release.send(()).unwrap();
         assert_eq!(
             rendered(&wait::completed("the first memo caller returns", first).await.unwrap()),
@@ -1230,7 +1220,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn memo_waiters_apply_their_own_response_allowances() {
-        let pool = Arc::new(tokio::sync::Semaphore::new(2));
+        let pool = Arc::new(crate::rpc::concurrency::Pool::new(2, None));
         let memo = Arc::new(Memo::new(
             1 << 20,
             Arc::clone(&pool),
@@ -1294,5 +1284,56 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(rendered(&hit), rendered(&answer));
         assert_eq!(memo.executions(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abandoning_callers_during_retain_drops_the_running_entry() {
+        let pool = Arc::new(crate::rpc::concurrency::Pool::new(2, None));
+        let budget = Arc::new(
+            Budget::with_account(
+                64 << 10,
+                |bytes| {
+                    if bytes == 0 {
+                        Ok(())
+                    } else {
+                        Err(shukuzo_core::memory::MemoryError::Exhausted)
+                    }
+                },
+                |_| {},
+            )
+            .unwrap()
+            .with_grower(),
+        );
+        let memo = Arc::new(Memo::within(
+            &budget,
+            0,
+            Arc::clone(&pool),
+            Arc::new(tokio::sync::Semaphore::new(2)),
+            shukuzo_store::SeedableRandomState::fixed(),
+        ));
+        let (started, ready) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::sync_channel(1);
+        let mut caller = Box::pin(memo.call(key("retain"), Output::Direct, move |_| {
+            started.send(()).unwrap();
+            blocked.recv().unwrap();
+            Ok(vec![9; 4096].into())
+        }));
+        assert!(futures::poll!(caller.as_mut()).is_pending());
+        wait::completed("the call starts", ready).await.unwrap();
+        release.send(()).unwrap();
+        wait::completed("the call finishes execution and enters retain", async {
+            while memo.executions() == 0 {
+                tokio::time::sleep(core::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(futures::poll!(caller.as_mut()).is_pending(), "retain waits on budget grower");
+        drop(caller);
+        wait::completed("the abandoned retain removes its running entry", async {
+            while !memo.running.lock().is_empty() {
+                tokio::time::sleep(core::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
     }
 }

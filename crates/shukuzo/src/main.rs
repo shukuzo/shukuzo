@@ -524,7 +524,7 @@ struct ServingChild {
     task_manager: sc_service::TaskManager,
     wakeup: Option<shukuzo_node::rpc::remote::client::WakeupThread>,
     services: serving::Services,
-    serving: Arc<tokio::sync::Semaphore>,
+    serving: Arc<shukuzo_node::rpc::concurrency::Pool>,
     registry: substrate_prometheus_endpoint::Registry,
     boundary: shukuzo_node::boundary::BoundaryClient,
     sockets: Arc<shukuzo_node::sockets::Sockets>,
@@ -849,7 +849,8 @@ fn build_serving_child(
     // reason: the serving child registers no task metrics so its registry stays disjoint from the node's `substrate_tasks_*`.
     let task_manager = sc_service::TaskManager::new(runtime.handle().clone(), None)
         .map_err(|error| ServingError::Server(Box::new(error)))?;
-    let serving = Arc::new(tokio::sync::Semaphore::new(budget.lanes.control.get()));
+    let serving =
+        shukuzo_node::rpc::concurrency::Pool::new(budget.lanes.control.get(), config.block_time);
     let services = serving::Services::try_new(
         &memory,
         &boundary,
@@ -876,7 +877,7 @@ fn build_serving_child(
         task_manager,
         wakeup: None,
         services,
-        serving,
+        serving: Arc::new(serving),
         registry,
         boundary,
         sockets,

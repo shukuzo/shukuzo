@@ -26,7 +26,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use crate::boundary::BoundaryClient;
 use crate::boundary::wire::MetricsGatherRequest;
 use crate::listener::{self, CleanClose, SendCap};
-use crate::rpc::concurrency;
+use crate::rpc::concurrency::{self, Pool};
 use crate::rpc::server::connection::ChargedChunk;
 
 /// Scrapers hold their places between requests; excess sockets close before HTTP parsing.
@@ -51,7 +51,7 @@ struct Scrape {
     registry: Registry,
     boundary: BoundaryClient,
     root: Arc<Budget>,
-    serving: Arc<Semaphore>,
+    serving: Arc<Pool>,
     collecting: Arc<Semaphore>,
     /// The latest snapshot, while a request waits for it.
     snapshot: Mutex<Option<WeakShared<Collecting>>>,
@@ -68,7 +68,7 @@ impl Scrape {
         registry: Registry,
         boundary: BoundaryClient,
         root: Arc<Budget>,
-        serving: Arc<Semaphore>,
+        serving: Arc<Pool>,
     ) -> Self {
         let collecting = Arc::new(Semaphore::new(1));
         Self { registry, boundary, root, serving, collecting, snapshot: Mutex::new(None) }
@@ -106,7 +106,7 @@ async fn collect(
     registry: Registry,
     boundary: BoundaryClient,
     root: Arc<Budget>,
-    serving: Arc<Semaphore>,
+    serving: Arc<Pool>,
     collecting: Arc<Semaphore>,
 ) -> Result<Bytes, BoxError> {
     let collecting = concurrency::owned_permit(&collecting).await;
@@ -192,7 +192,7 @@ pub async fn serve_remote(
     boundary: BoundaryClient,
     root: Arc<Budget>,
     first_request: Duration,
-    serving: Arc<Semaphore>,
+    serving: Arc<Pool>,
 ) -> Result<(), BoxError> {
     let listener = TcpListener::from_std(listener)?;
     let scrape = Arc::new(Scrape::new(registry, boundary, root, serving));

@@ -237,6 +237,7 @@ fn clear_storage(
         return Err(RpcError::from(EthError::Internal("invalid EVM account storage key")));
     }
     let _ = state.changes().clear_prefix(prefix);
+    shukuzo_executor::mark_began();
     let (base, changes, response) = state.override_state();
     let tombstone = overlay_row_bytes(changes.changes()) + STORAGE_KEY_BYTES;
     let per_key = WIRE_KEY_BYTES + PAGE_ENTRY_BYTES;
@@ -244,7 +245,8 @@ fn clear_storage(
     let mut cleared: usize = 0;
     // Bound: each page advances `cursor` strictly past its last key until `has_more` is false.
     loop {
-        if response.is_some_and(|response| !response.is_awaited()) {
+        if shukuzo_executor::is_stopped() || response.is_some_and(|response| !response.is_awaited())
+        {
             return Err(RpcError::Busy);
         }
         let count = (cleared / 2).clamp(1, crate::boundary::PAGE);
@@ -272,7 +274,9 @@ fn clear_storage(
             .resize(vec_bytes.saturating_add(keys_bytes))
             .map_err(EthError::OverrideMemory)?;
         for (key, _) in page.entries {
-            if response.is_some_and(|response| !response.is_awaited()) {
+            if shukuzo_executor::is_stopped()
+                || response.is_some_and(|response| !response.is_awaited())
+            {
                 return Err(RpcError::Busy);
             }
             let key_bytes = key.capacity();

@@ -299,7 +299,7 @@ async fn large_subscription_ids_wait_for_four_buffer_credit_before_serving() {
     connection.methods = Arc::new(Methods::from(module));
     let sockets = connection.shared.sockets.permits();
     let serving = Arc::clone(&connection.shared.pool);
-    let busy = Arc::clone(&serving).acquire_many_owned(4).await.unwrap();
+    let busy = Arc::clone(serving.calls()).acquire_many_owned(4).await.unwrap();
     let mut body = Vec::from(br#"{"jsonrpc":"2.0","id":""#);
     body.resize(body.len() + LARGE_ID_BYTES - 1, b'x');
     body.extend_from_slice(br#"\u0061","method":"chain_subscribeNewHeads","params":[]}"#);
@@ -330,7 +330,7 @@ async fn large_subscription_ids_wait_for_four_buffer_credit_before_serving() {
                     sending, reader, served, &sockets, &pending, &root, charged,
                 )
                 .await;
-                assert_eq!(serving.available_permits(), 4);
+                assert_eq!(serving.calls().available_permits(), 4);
             },
         ))
         .await;
@@ -1037,7 +1037,7 @@ async fn every_socket_shares_one_input_byte_ceiling_across_both_listeners() {
             Vec::new(),
         ),
         None,
-        Arc::new(Semaphore::new(2)),
+        Arc::new(crate::rpc::concurrency::Pool::new(2, None)),
         crate::sockets::FIRST_REQUEST,
     )
     .unwrap()

@@ -10,7 +10,7 @@
 
 pub(crate) mod answer;
 pub(crate) mod babe;
-pub(crate) mod concurrency;
+pub mod concurrency;
 pub mod eth;
 pub(crate) mod keys;
 pub(crate) mod memo;
@@ -68,6 +68,7 @@ use crate::boundary::wire::{
 };
 use crate::boundary::{self, BoundaryClient, BoundaryError};
 use crate::rpc::answer::{Allocation, Producer};
+use crate::rpc::concurrency::Pool;
 use crate::rpc::remote::archive::{Page, Reader, Reads};
 use crate::rpc::remote::backend::{RemoteStorageIter, RemoteTrie};
 use crate::rpc::remote::client::RemoteClient;
@@ -175,7 +176,7 @@ impl From<RpcError> for ErrorObjectOwned {
 fn call_object(failure: memo::Failure) -> ErrorObjectOwned {
     match failure {
         memo::Failure::Execution(source) => ErrorObjectOwned::from(Error::Client(Box::new(source))),
-        memo::Failure::Busy => ErrorObjectOwned::from(RpcError::Busy),
+        memo::Failure::Busy | memo::Failure::Stopped => ErrorObjectOwned::from(RpcError::Busy),
         memo::Failure::Exceeded { maximum } => {
             ErrorObjectOwned::from(RpcError::Exceeded { maximum })
         }
@@ -359,8 +360,8 @@ pub struct RemoteRpcParams<'registry, 'methods> {
     pub control_permits: Arc<tokio::sync::Semaphore>,
     /// Task spawner for RPC subscriptions and background filter expiration.
     pub spawner: SpawnTaskHandle,
-    /// Serving-pool concurrency semaphore shared with the HTTP/WS server.
-    pub serving: Arc<tokio::sync::Semaphore>,
+    /// Serving pool shared with the HTTP/WS server.
+    pub serving: Arc<Pool>,
     /// Off-chain runtime-call concurrency semaphore.
     pub runtime_slots: Arc<tokio::sync::Semaphore>,
     /// Root memory budget shared by the server, responses, and Ethereum override/filter state.
@@ -777,17 +778,11 @@ struct RemoveExtrinsicParams {
 /// permit.
 async fn admitted<T: Send + 'static, F: FnOnce() -> Result<T, RpcError> + Send + 'static>(
     ext: &Extensions,
-    serving: &Arc<tokio::sync::Semaphore>,
+    serving: &Arc<Pool>,
     runtime: &Arc<tokio::sync::Semaphore>,
     work: F,
 ) -> Result<T, RpcError> {
-    let permits = concurrency::admit_runtime(ext, serving, runtime).await;
-    crate::blocking::run(move || {
-        let _permits_guard = permits;
-        work()
-    })
-    .await
-    .map_err(RpcError::Task)?
+    concurrency::admit_runtime(ext, serving, runtime).await.answer(work).await
 }
 
 pub(crate) const fn is_busy_boundary(error: &BoundaryError) -> bool {
@@ -808,7 +803,7 @@ struct BlockingRuntime {
     client: Arc<RemoteClient>,
     system: substrate_frame_rpc_system::System<RemotePool, RemoteClient, Block>,
     pool: Arc<RemotePool>,
-    serving: Arc<tokio::sync::Semaphore>,
+    serving: Arc<Pool>,
     runtime: Arc<tokio::sync::Semaphore>,
 }
 
@@ -940,7 +935,7 @@ fn pending_extrinsics(pool: Arc<RemotePool>) -> (&'static str, Entry) {
 fn blocking_runtime_methods(
     client: Arc<RemoteClient>,
     pool: Arc<RemotePool>,
-    serving: Arc<tokio::sync::Semaphore>,
+    serving: Arc<Pool>,
     runtime: Arc<tokio::sync::Semaphore>,
 ) -> Result<RpcModule<()>, RegisterMethodError> {
     let system = substrate_frame_rpc_system::System::new(Arc::clone(&client), Arc::clone(&pool));

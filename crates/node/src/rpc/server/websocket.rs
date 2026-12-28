@@ -1620,7 +1620,7 @@ mod tests {
         endpoint.message_buffer = 4;
         endpoint.max_subscriptions = 4;
         let shared = Arc::get_mut(&mut connection.shared).unwrap();
-        shared.pool = Arc::new(tokio::sync::Semaphore::new(1));
+        shared.pool = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
         shared.budget = crate::rpc::server::tests::budgets(answers);
         shared.entries = Arc::new(entries);
         shared.pool_exempt =
@@ -1701,7 +1701,7 @@ mod tests {
                     .await
                     .unwrap();
                 wait::completed("the native worker holds its allowance", entered.notified()).await;
-                assert_eq!(pool.available_permits(), 0);
+                assert_eq!(pool.calls().available_permits(), 0);
                 let _ = answers.charge(allowance).unwrap_err();
                 client
                     .write_all(&text_frame(br#"{"jsonrpc":"2.0","id":99,"method":"fill"}"#))
@@ -1715,7 +1715,7 @@ mod tests {
                     || {
                         format!(
                             "permits={}, remaining={}",
-                            pool.available_permits(),
+                            pool.calls().available_permits(),
                             answers.remaining()
                         )
                     },
@@ -1723,7 +1723,9 @@ mod tests {
                         let _ = (&mut served).await;
                         "serve exited".to_owned()
                     },
-                    async || pool.available_permits() == 1 && answers.charge(allowance).is_ok(),
+                    async || {
+                        pool.calls().available_permits() == 1 && answers.charge(allowance).is_ok()
+                    },
                 )
                 .await;
                 assert!(answers.remaining() < answers.limit());
@@ -1788,7 +1790,7 @@ mod tests {
                 let (mut client, owner, mut connection, filled, _) =
                     stalled_connection(module, Vec::new(), Arc::clone(&answers), &[]).await;
                 Arc::get_mut(&mut connection.endpoint).unwrap().message_buffer = 1;
-                let pool = Arc::new(tokio::sync::Semaphore::new(2));
+                let pool = Arc::new(crate::rpc::concurrency::Pool::new(2, None));
                 Arc::get_mut(&mut connection.shared).unwrap().pool = Arc::clone(&pool);
                 let served = local.spawn_local(crate::rpc::server::websocket::serve(
                     connection,
@@ -1836,7 +1838,7 @@ mod tests {
                     reply.into_bytes().as_ref(),
                     br#"{"jsonrpc":"2.0","id":7,"result":"ok"}"#
                 );
-                assert_eq!(pool.available_permits(), 2);
+                assert_eq!(pool.calls().available_permits(), 2);
                 drop(answers.charge(allowance).unwrap());
 
                 owner.stop();
@@ -1918,7 +1920,7 @@ mod tests {
                     .unwrap();
                 wait::completed("the batch element holds its allowance and permit", entered.notified())
                     .await;
-                assert_eq!(pool.available_permits(), 0);
+                assert_eq!(pool.calls().available_permits(), 0);
                 let _ = answers.charge(allowance).unwrap_err();
                 client
                     .write_all(&text_frame(br#"{"jsonrpc":"2.0","id":99,"method":"fill"}"#))
@@ -1929,12 +1931,12 @@ mod tests {
                 wait::eventually(
                     "batch trims allowance and releases permit between elements",
                     RELEASE_WAIT,
-                    || format!("permits={}, remaining={}", pool.available_permits(), answers.remaining()),
+                    || format!("permits={}, remaining={}", pool.calls().available_permits(), answers.remaining()),
                     async {
                         let _ = (&mut served).await;
                         "serve exited".to_owned()
                     },
-                    async || pool.available_permits() == 1 && answers.charge(allowance).is_ok(),
+                    async || pool.calls().available_permits() == 1 && answers.charge(allowance).is_ok(),
                 )
                 .await;
                 let input_before = input.remaining();
@@ -1953,7 +1955,7 @@ mod tests {
                     async || input.remaining() < input_before,
                 )
                 .await;
-                assert_eq!(pool.available_permits(), 1);
+                assert_eq!(pool.calls().available_permits(), 1);
                 assert_eq!(after_started.available_permits(), 0);
                 assert!(answers.remaining() < answers.limit());
                 drop(answers.charge(allowance).unwrap());
@@ -2008,7 +2010,7 @@ mod tests {
                     ConnectionId(0),
                     None,
                 ));
-                let held = Arc::clone(&pool).acquire_owned().await.unwrap();
+                let held = Arc::clone(pool.calls()).acquire_owned().await.unwrap();
                 client
                     .write_all(&text_frame(br#"{"jsonrpc":"2.0","id":1,"method":"waiting"}"#))
                     .await
@@ -2033,12 +2035,12 @@ mod tests {
                 wait::eventually(
                     "pool permit is free behind full output",
                     RELEASE_WAIT,
-                    || format!("permits={}", pool.available_permits()),
+                    || format!("permits={}", pool.calls().available_permits()),
                     async {
                         let _ = (&mut served).await;
                         "serve exited".to_owned()
                     },
-                    async || pool.available_permits() == 1,
+                    async || pool.calls().available_permits() == 1,
                 )
                 .await;
                 assert_eq!(started.available_permits(), 0);
@@ -2121,12 +2123,12 @@ mod tests {
                 wait::eventually(
                     "running call releases the pool permit",
                     RELEASE_WAIT,
-                    || format!("permits={}", pool.available_permits()),
+                    || format!("permits={}", pool.calls().available_permits()),
                     async {
                         let _ = (&mut served).await;
                         "serve exited".to_owned()
                     },
-                    async || pool.available_permits() == 1,
+                    async || pool.calls().available_permits() == 1,
                 )
                 .await;
                 let input_before = input.remaining();
@@ -2145,7 +2147,7 @@ mod tests {
                     async || input.remaining() < input_before,
                 )
                 .await;
-                assert_eq!(pool.available_permits(), 1);
+                assert_eq!(pool.calls().available_permits(), 1);
                 assert_eq!(queued.available_permits(), 0);
 
                 let mut drained = vec![0; junk];

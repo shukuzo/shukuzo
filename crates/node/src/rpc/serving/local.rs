@@ -43,7 +43,7 @@ struct ServingRpcInner {
     prometheus: Option<tokio::task::JoinHandle<()>>,
     remote_client: Arc<rpc::remote::client::RemoteClient>,
     runtime_slots: Arc<tokio::sync::Semaphore>,
-    serving: Arc<tokio::sync::Semaphore>,
+    serving: Arc<rpc::concurrency::Pool>,
     wakeup: Option<rpc::remote::client::WakeupThread>,
     boundary_pool: Arc<crate::boundary::BoundaryPool>,
     boundary_server: Option<service::BoundaryServer>,
@@ -76,7 +76,7 @@ impl ServingRpc {
     }
 
     pub fn serving(&self) -> &Arc<tokio::sync::Semaphore> {
-        &self.0.serving
+        self.0.serving.calls()
     }
 
     pub fn address(&self) -> SocketAddr {
@@ -196,7 +196,7 @@ pub fn start(
     let count = width.get();
     let Connected { services, client_boundary, wakeup, boundary_pool, boundary_server } =
         connect(&memory, &boundary, store, count, plan.read_cache, &serving_config)?;
-    let serving = Arc::new(tokio::sync::Semaphore::new(count));
+    let serving = Arc::new(rpc::concurrency::Pool::new(count, serving_config.block_time));
     let slots = usize::try_from(serving_config.offchain_runtime_slots.get())
         .expect("runtime slots fit in usize");
     let runtime_slots = Arc::new(tokio::sync::Semaphore::new(slots));
@@ -245,7 +245,7 @@ async fn scrape(
     registry: Option<Registry>,
     boundary: crate::boundary::BoundaryClient,
     root: Arc<Budget>,
-    serving: Arc<tokio::sync::Semaphore>,
+    serving: Arc<rpc::concurrency::Pool>,
 ) {
     let registry = match registry {
         Some(registry) => registry,

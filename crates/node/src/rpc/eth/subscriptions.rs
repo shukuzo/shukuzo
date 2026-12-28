@@ -17,10 +17,10 @@ use shukuzo_core::memory::Budget;
 use shukuzo_store::cache::{PoolKey, Resident, SharedPool};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{H160, H256};
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{broadcast, watch};
 
 use crate::rpc::answer::Response;
-use crate::rpc::concurrency::{self, Connection, Subscription};
+use crate::rpc::concurrency::{self, Connection, Pool, Subscription};
 use crate::rpc::eth::filters::route::{self, Head, Route};
 use crate::rpc::eth::logs::{self, Filter, RawFilter};
 use crate::rpc::eth::receipt::{self, BlockMeta, LogInclusion};
@@ -281,7 +281,7 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static, V: Clone + Send + Sync + 'sta
     }
 }
 
-fn neutral_extensions(pool: &Arc<Semaphore>) -> Extensions {
+fn neutral_extensions(pool: &Arc<Pool>) -> Extensions {
     let mut ext = Extensions::new();
     let _ = ext.insert(Arc::new(Subscription::new(None, Arc::clone(pool))));
     ext
@@ -836,7 +836,7 @@ impl Subscriptions {
                 let pool = Arc::clone(self.calls.memo.serving());
                 let system = Arc::clone(&self.system);
                 async move {
-                    let _permit_guard = concurrency::owned_permit(&pool).await;
+                    let _permit_guard = pool.acquire().await;
                     let state = system.sync_state().await.map_err(|_error| {
                         RpcError::from(EthError::Internal("fetch sync state failed"))
                     })?;

@@ -108,7 +108,7 @@ fn stateless() -> RpcModule<()> {
 pub(crate) struct Native {
     module: RpcModule<()>,
     memo: Arc<crate::rpc::memo::Memo>,
-    pub pool: Arc<tokio::sync::Semaphore>,
+    pub pool: Arc<crate::rpc::concurrency::Pool>,
     client: Arc<crate::service::Client>,
     store: Arc<shukuzo_store::Store>,
     pub remote: RemoteFixture,
@@ -180,7 +180,7 @@ pub(crate) fn native() -> Native {
         crate::boundary::UnsafeGate::Allow,
     );
     remote.publish_sync(false, false, 0);
-    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let pool = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         1 << 20,
         Arc::clone(&pool),

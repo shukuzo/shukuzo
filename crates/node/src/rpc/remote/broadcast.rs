@@ -350,7 +350,7 @@ mod tests {
 
     fn session() -> (tokio::sync::watch::Sender<bool>, Connection) {
         let (paused, pause) = tokio::sync::watch::channel(false);
-        let connection = Connection::new(Arc::new(Semaphore::new(1)), 1);
+        let connection = Connection::new(Arc::new(concurrency::Pool::new(1, None)), 1);
         (paused, connection.with_pause(Some(pause)))
     }
 
