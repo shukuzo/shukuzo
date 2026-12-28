@@ -407,7 +407,6 @@ fn hard_fork_extension(
                 let mut overlay = OverlayedChanges::default();
                 crate::finality::decode_authorities(&code.call_with(
                     &mut Ext::new(&mut overlay, &backend, None),
-                    &crate::runtime::OFFCHAIN,
                     method,
                     &[],
                 )?)?

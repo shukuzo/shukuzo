@@ -32,7 +32,6 @@ impl Settings {
             Self::Patch(patch) => {
                 let response = runtime.call_with(
                     &mut BasicExternalities::new_empty(),
-                    &crate::runtime::OFFCHAIN,
                     "GenesisBuilder_get_preset",
                     &Option::<String>::None.encode(),
                 )?;
@@ -46,7 +45,6 @@ impl Settings {
         let mut state = BasicExternalities::new_empty();
         let response = runtime.call_with(
             &mut state,
-            &crate::runtime::OFFCHAIN,
             "GenesisBuilder_build_state",
             &serde_json::to_vec_pretty(&config)?.encode(),
         )?;

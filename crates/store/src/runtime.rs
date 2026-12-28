@@ -107,19 +107,6 @@ impl Metadata {
 // blake2_64(b"Metadata"), the SDK runtime API identity.
 pub(crate) const METADATA_API: [u8; 8] = [0x37, 0xE3, 0x97, 0xFC, 0x7C, 0x91, 0xF5, 0xE4];
 
-/// The SDK runtime instance a call selects: its `CallContext` and the `:heappages` its
-/// `RuntimeCode` carries, which together choose the heap strategy (`executor.rs:511-523`).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Instance {
-    /// The call's context.
-    context: CallContext,
-    /// The `:heappages` the call's runtime code carries.
-    heap_pages: Option<u64>,
-}
-
-/// The node's Offchain instance, under its default heap strategy.
-pub(crate) const OFFCHAIN: Instance = Instance { context: CallContext::Offchain, heap_pages: None };
-
 /// A code's storage-free metadata or version call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, parity_scale_codec::Encode)]
 pub struct Call(Selector);
@@ -1020,21 +1007,17 @@ impl Code {
     pub(crate) fn call_with(
         &self,
         ext: &mut dyn sp_externalities::Externalities,
-        instance: &Instance,
         method: &str,
         input: &[u8],
     ) -> Result<Vec<u8>, StoreError> {
-        let Instance { context, heap_pages } = *instance;
-        let bytes = call(
+        call(
             &self.executor,
             ext,
-            &code(&self.hash, &WrappedRuntimeCode(Cow::Borrowed(&self.blob)), heap_pages),
+            &code(&self.hash, &WrappedRuntimeCode(Cow::Borrowed(&self.blob)), None),
             method,
             input,
-            context,
-        )?;
-
-        Ok(bytes)
+            CallContext::Offchain,
+        )
     }
 
     #[expect(
@@ -1303,7 +1286,7 @@ impl Code {
     }
 
     fn call(&self, method: &str, input: &[u8]) -> Result<Vec<u8>, StoreError> {
-        self.call_with(&mut BasicExternalities::new_empty(), &OFFCHAIN, method, input)
+        self.call_with(&mut BasicExternalities::new_empty(), method, input)
     }
 }
 
