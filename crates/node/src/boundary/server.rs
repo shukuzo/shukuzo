@@ -3970,7 +3970,8 @@ mod tests {
         // `PoolStatuses` must succeed using its already-reserved headroom, never failing `Limit`.
         let held = lanes
             .shared
-            .charge(shared_limit - boundary::server::GATED_SLICE_INITIAL_BYTES)
+            .charge_wait(shared_limit - boundary::server::GATED_SLICE_INITIAL_BYTES)
+            .await
             .unwrap();
         let polled =
             lanes.client.call(PoolStatusesRequest { watches: vec![(submitted.hash, 0)] }).unwrap();
@@ -4046,7 +4047,8 @@ mod tests {
         // available, without escalating to `GATED_SLICE_MEDIUM_BYTES`.
         let mut held = lanes
             .shared
-            .charge(shared_limit - boundary::server::GATED_SLICE_INITIAL_BYTES)
+            .charge_wait(shared_limit - boundary::server::GATED_SLICE_INITIAL_BYTES)
+            .await
             .unwrap();
         let (diff_tx, diff_rx) = std::sync::mpsc::channel();
         let diff_client = lanes.client.clone();
@@ -4084,7 +4086,7 @@ mod tests {
         let initial = wire_len
             .saturating_mul(2)
             .clamp(boundary::server::GATED_SLICE_INITIAL_BYTES, boundary::CALL_BYTES);
-        let held = lanes.shared.charge(shared_limit - initial).unwrap();
+        let held = lanes.shared.charge_wait(shared_limit - initial).await.unwrap();
         let (batch_tx, batch_rx) = std::sync::mpsc::channel();
         let batch_client = lanes.client.clone();
         let batch_caller = std::thread::spawn(move || {
