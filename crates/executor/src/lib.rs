@@ -36,7 +36,9 @@ use sc_executor_common::util;
 use sc_executor_common::wasm_runtime::HeapAllocStrategy;
 use schnellru::{ByLength, LruMap};
 use shukuzo_wasm_form::{Directory, PeerWeight};
-use shukuzo_wasm_memory::{Access, Bound, BoundStore, FixedView, Growing, InstantiateError, View};
+use shukuzo_wasm_memory::{
+    Access, Bound, BoundStore, FixedView, Growing, InstantiateError, Stop, View,
+};
 use sp_core::traits::{
     CallContext, CodeExecutor, Externalities, FetchRuntimeCode as _, ReadRuntimeVersion,
     RuntimeCode,
@@ -69,10 +71,20 @@ const POOL_INSTANCE_BYTES: usize = 1024 * 1024;
 /// The WebAssembly features `sc-executor-wasmtime` at the pinned SDK revision keeps enabled after
 /// disabling reference types, SIMD, bulk memory, multi-value, multi-memory, threads and memory64
 /// (`runtime.rs:270-296`).
+///
+/// [`Stop`] revokes linear memory with `mprotect(PROT_NONE)` and relies on every guest
+/// linear-memory access trapping through Wasmtime's signal handler: bulk memory (`memory.copy`,
+/// `memory.fill`, `memory.init`), threads, and GC must stay disabled while `Stop` is in use.
 const WASM_FEATURES: WasmFeatures = WasmFeatures::FLOATS
     .union(WasmFeatures::MUTABLE_GLOBAL)
     .union(WasmFeatures::SIGN_EXTENSION)
     .union(WasmFeatures::SATURATING_FLOAT_TO_INT);
+
+const _: () = assert!(
+    !WASM_FEATURES
+        .intersects(WasmFeatures::BULK_MEMORY.union(WasmFeatures::THREADS).union(WasmFeatures::GC)),
+    "Stop requires every guest linear-memory access to trap through Wasmtime's signal handler",
+);
 
 /// A host call made while no heap exists, which only a start function can make.
 const NO_HEAP: &str = "the runtime called the host before its instance existed";
@@ -112,12 +124,13 @@ pub struct Walk<'engine> {
     kept: BTreeSet<String>,
 }
 
-/// The engine and host functions inherited from the zygote.
+/// The engine and host functions of the calls that decide no block: the zygote's in a worker, and
+/// those of the calls that can be stopped in the node.
 pub struct Worker {
     linker: Linker<Bound<Guest, Growing>>,
     head: Option<([u8; form::HASH_BYTES], Arc<Linked>)>,
     /// Makes the empty linear memory of each instance.
-    heap: Box<dyn Fn() -> Growing + Send + Sync>,
+    heap: Box<dyn Fn(&Linked) -> Growing + Send + Sync>,
 }
 
 /// A runtime ready for calls in this worker.
@@ -167,7 +180,8 @@ struct Shared {
     directory: Option<Arc<Directory>>,
     /// What earlier processes left beside this engine's directory and in it, until a walk ends.
     found: Mutex<Vec<form::Found>>,
-    worker: Engine,
+    /// Runs the calls that a [`Stop`] ends, and its engine compiles the workers' forms.
+    worker: Arc<Worker>,
     compiler_weight: PeerWeight,
     forms: Mutex<form::Forms>,
     runtimes: Mutex<Runtimes>,
@@ -282,6 +296,8 @@ impl Refused {
 /// reaches: one runtime compiles once however small the cache is.
 struct Runtimes {
     ready: LruMap<Id<Vec<u8>>, Arc<Runtime>, ByLength, BuildHasherDefault<DefaultHasher>>,
+    worker:
+        LruMap<[u8; form::HASH_BYTES], Arc<Linked>, ByLength, BuildHasherDefault<DefaultHasher>>,
     preparing: HashMap<Id<Vec<u8>>, Preparing, BuildHasherDefault<DefaultHasher>>,
     /// The code refused for imports the host lacks, by code hash, in place of its runtime under
     /// any heap; never evicted, so the refusal answers every later call in this process, and a
@@ -298,6 +314,7 @@ impl Runtimes {
     fn new(kept: NonZeroU32) -> Self {
         Self {
             ready: LruMap::with_hasher(ByLength::new(kept.get()), BuildHasherDefault::new()),
+            worker: LruMap::with_hasher(ByLength::new(kept.get()), BuildHasherDefault::new()),
             preparing: HashMap::with_hasher(BuildHasherDefault::new()),
             refused: HashMap::with_hasher(BuildHasherDefault::new()),
         }
@@ -380,12 +397,19 @@ struct Runtime {
 
 tokio::task_local! {
     static IMPORT: ();
+    static STOP: Arc<Stop>;
 }
 
 /// Let verification and import use the on-chain reserve. The SDK calls runtime APIs with
 /// off-chain heaps even during consensus checks, so admission must leave their context intact.
 pub async fn importing<F: Future>(work: F) -> F::Output {
     IMPORT.scope((), work).await
+}
+
+/// Runs `work`, whose runtime calls end when `stop` says so. What decides a block has no such end,
+/// so these calls run in the workers' engine and never in the one that executes blocks.
+pub fn stopped_by<T, F: FnOnce() -> T>(stop: Arc<Stop>, work: F) -> T {
+    STOP.sync_scope(stop, work)
 }
 
 /// The engine's pooling slots (`runtime.rs:109-131`). A lone slot is shared. In larger pools
@@ -579,10 +603,14 @@ impl Executor {
         }
         let _ = config.memory_init_cow(copy_on_write);
         let _ = config.allocation_strategy(pooling(instances.get()));
-        let worker = engine(compiler().parallel_compilation(rayon::current_num_threads() > 1))?;
+        let worker = Worker::compiling(
+            compiler().parallel_compilation(rayon::current_num_threads() > 1),
+            heap_pages,
+        )?;
         let engine = engine(&config)?;
         let compiler_weight = PeerWeight::below_caller();
-        let directory = cache_path.map(|path| Arc::new(form::directory(path, &engine, &worker)));
+        let directory = cache_path
+            .map(|path| Arc::new(form::directory(path, &engine, worker.linker().engine())));
         let found = match &directory {
             Some(directory) => form::found(directory)?,
             None => Vec::new(),
@@ -592,7 +620,7 @@ impl Executor {
                 linker: linker(&engine)?,
                 directory,
                 found: Mutex::new(found),
-                worker,
+                worker: Arc::new(worker),
                 compiler_weight,
                 forms: Mutex::default(),
                 runtimes: Mutex::new(Runtimes::new(runtimes)),
@@ -614,7 +642,7 @@ impl Executor {
                 linker: linker(&engine(&config)?)?,
                 directory: None,
                 found: Mutex::default(),
-                worker: shared.worker.clone(),
+                worker: Arc::clone(&shared.worker),
                 compiler_weight: shared.compiler_weight,
                 forms: Mutex::default(),
                 runtimes: Mutex::new(Runtimes::new(NonZeroU32::MIN)),
@@ -776,6 +804,13 @@ impl Executor {
         context: CallContext,
     ) -> Result<Vec<u8>, CallError> {
         tracing::trace!(target: "executor", %method, "Executing function");
+        if let Ok(stopped) = STOP.try_with(|stop| stop.is_stopped()) {
+            if stopped {
+                return Err(stopped_trap());
+            }
+            let form = self.worker_runtime(runtime_code)?;
+            return self.shared.worker.invoke(&form, ext, method, data);
+        }
         let heap_pages = self.context_heap_pages(runtime_code, context);
         let runtime = self.runtime(ext, runtime_code, heap_pages)?;
         match sc_executor::with_externalities_safe(
@@ -813,6 +848,54 @@ impl Executor {
             Ok(result) => result,
             Err(unwound) => Err(CallError::Unwind(Box::new(unwound))),
         }
+    }
+
+    /// `code` for the workers' engine, compiled and linked there once.
+    fn worker_runtime(&self, code: &RuntimeCode<'_>) -> Result<Arc<Linked>, CallError> {
+        let mut fetched = None;
+        let hash = match <[u8; form::HASH_BYTES]>::try_from(code.hash.as_slice()) {
+            Ok(hash) => hash,
+            Err(_) => {
+                // reason: the SDK names substitutes by a process-local 64-bit hash.
+                let bytes =
+                    code.fetch_runtime_code().ok_or(CallError::Prepare(WasmError::CodeNotFound))?;
+                let hash = sp_crypto_hashing::blake2_256(&bytes);
+                fetched = Some(bytes);
+                hash
+            }
+        };
+        {
+            let mut runtimes = self.shared.runtimes.lock();
+            if let Some(refused) = runtimes.refused.get(code.hash.as_slice()) {
+                return Err(CallError::Unpreparable(Arc::clone(refused)));
+            }
+            if let Some(linked) = runtimes.worker.get(&hash) {
+                return Ok(Arc::clone(linked));
+            }
+        }
+        let bytes = match fetched {
+            Some(bytes) => bytes,
+            None => code.fetch_runtime_code().ok_or(CallError::Prepare(WasmError::CodeNotFound))?,
+        };
+        let bytes = Arc::<[u8]>::from(bytes);
+        let form = self.worker_form(&hash, move || Ok(bytes)).map_err(CallError::Prepare)?;
+        self.advance(&form);
+        let file = match form.wait_call() {
+            Ok(file) => file,
+            Err(CallError::Unpreparable(refusal)) => {
+                let _ = self
+                    .shared
+                    .runtimes
+                    .lock()
+                    .refused
+                    .insert(code.hash.clone(), Arc::clone(&refusal));
+                return Err(CallError::Unpreparable(refusal));
+            }
+            Err(error) => return Err(error),
+        };
+        let linked = Arc::new(self.shared.worker.link(file).map_err(CallError::Prepare)?);
+        let _ = self.shared.runtimes.lock().worker.insert(hash, Arc::clone(&linked));
+        Ok(linked)
     }
 
     /// `code`'s runtime with `heap_pages`, prepared once by its first caller while the cache stays
@@ -1056,7 +1139,7 @@ fn invoke<V: View>(
         return Err(CallError::InputTooLarge);
     };
     V::grow(&mut store.context(), |_| allocator.required_end(length));
-    let bytes = store.memory_mut();
+    let Some(bytes) = store.memory_mut() else { return Err(stopped_trap()) };
     let allocated = allocator.allocate(bytes, length);
     // reason: the SDK places the input before its host state holds the allocator, so an overflowing
     // bump panics there as Rust's own overflow (`freeing_bump.rs:561`, `runtime.rs:686`).
@@ -1075,7 +1158,7 @@ fn invoke<V: View>(
     store.data_mut().heap = Some(allocator);
     let result = call_entry(&mut store, &entry, (u32::from(pointer), length))?;
     let (output, output_length) = sp_runtime_interface::unpack_ptr_and_len(result);
-    let output_bytes = store.memory();
+    let Some(output_bytes) = store.memory() else { return Err(stopped_trap()) };
     let output = usize::try_from(output).expect("a usize holds every u32 pointer");
     let output_length = usize::try_from(output_length).expect("a usize holds every u32 length");
     let Some(slice) = util::checked_range(output, output_length, output_bytes.len())
@@ -1084,6 +1167,14 @@ fn invoke<V: View>(
         return Err(CallError::InvalidOutputRange);
     };
     Ok(Vec::from(slice))
+}
+
+/// The error returned when a call was already stopped before entering Wasm.
+pub(crate) fn stopped_trap() -> CallError {
+    CallError::Trap(Box::new(MessageWithBacktrace {
+        message: String::from("the call was stopped"),
+        backtrace: None,
+    }))
 }
 
 /// Calls `entry` once and asserts the allocator did not overflow during it.
@@ -1466,6 +1557,7 @@ fn malloc<V: View>(mut caller: Caller<'_, Bound<Guest, V>>, size: u32) -> wasmti
         || tracing::trace_span!(target: "sp_io::allocator", "malloc_version_1"),
         || match HostCall(Access::new(&mut caller)).allocate(size) {
             Ok((pointer, _)) => Ok(u32::from(pointer)),
+            Err(HostError::MissingHeap) => Err(wasmtime::Error::msg(NO_HEAP)),
             Err(error) => refused(error, |result| {
                 result.map_err(|cause| format!("{cause}")).expect("Failed to allocate memory")
             }),
@@ -1476,11 +1568,15 @@ fn malloc<V: View>(mut caller: Caller<'_, Bound<Guest, V>>, size: u32) -> wasmti
 fn free<V: View>(mut caller: Caller<'_, Bound<Guest, V>>, pointer: u32) -> wasmtime::Result<()> {
     allocator_call(
         || tracing::trace_span!(target: "sp_io::allocator", "free_version_1"),
-        || match HostCall(Access::new(&mut caller)).deallocate(Pointer::new(pointer)) {
-            Ok(()) => Ok(()),
-            Err(error) => refused(error, |result| {
-                result.map_err(|cause| format!("{cause}")).expect("Failed to deallocate memory")
-            }),
+        || {
+            let freed = HostCall(Access::new(&mut caller)).deallocate(Pointer::new(pointer));
+            match freed {
+                Ok(()) => Ok(()),
+                Err(HostError::MissingHeap) => Err(wasmtime::Error::msg(NO_HEAP)),
+                Err(error) => refused(error, |result| {
+                    result.map_err(|cause| format!("{cause}")).expect("Failed to deallocate memory")
+                }),
+            }
         },
     )
 }

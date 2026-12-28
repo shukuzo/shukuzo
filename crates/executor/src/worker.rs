@@ -9,7 +9,7 @@ use shukuzo_allocator::{Apart, Mapping};
 use shukuzo_wasm_form::FormFile;
 use shukuzo_wasm_memory::{Bound, Growing};
 use sp_core::traits::{Externalities, ReadRuntimeVersion, ReadRuntimeVersionExt};
-use wasmtime::{Engine, Linker};
+use wasmtime::{Engine, ExternType, Linker};
 
 use crate::{CallError, Failure, Guest, Linked, MissingImports, Worker, form};
 
@@ -25,18 +25,36 @@ impl Worker {
     pub fn try_new() -> Result<Self, WasmError> {
         initialize_thread()?;
         let linker = initialize(&mut crate::config())?;
-        Ok(Self { linker, head: None, heap: Box::new(Growing::default) })
+        Ok(Self { linker, head: None, heap: Box::new(|_| Growing::default()) })
     }
 
     /// Initializes the linker when the process already has its own thread pool.
     pub fn in_process() -> Result<Self, WasmError> {
         let linker = initialize(&mut crate::config())?;
-        Ok(Self { linker, head: None, heap: Box::new(Growing::default) })
+        Ok(Self { linker, head: None, heap: Box::new(|_| Growing::default()) })
+    }
+
+    /// The node's own worker, whose engine compiles by `config`. A call holds no more memory than
+    /// the module's initial linear memory plus `heap_pages`.
+    pub(crate) fn compiling(config: &wasmtime::Config, heap_pages: u32) -> Result<Self, WasmError> {
+        let linker = crate::linker(&crate::engine(config)?)?;
+        let extra = usize::try_from(heap_pages)
+            .expect("a usize holds every u32 count")
+            .saturating_mul(crate::PAGE_BYTES);
+        let heap = Box::new(move |form: &Linked| {
+            let limit = initial_memory(form).saturating_add(extra);
+            Growing::admitted(move |bytes| bytes <= limit)
+        });
+        Ok(Self { linker, head: None, heap })
     }
 
     /// The extension available to a worker without a compiler.
     pub fn version_reader() -> ReadRuntimeVersionExt {
         ReadRuntimeVersionExt::new(Embedded)
+    }
+
+    pub(crate) const fn linker(&self) -> &Linker<Bound<Guest, Growing>> {
+        &self.linker
     }
 
     /// The inherited form and its identity, even while a worker uses a different code.
@@ -60,6 +78,37 @@ impl Worker {
         self.invoke(form, ext, method, input).map_err(|failure| Failure::of(failure, method))
     }
 
+    pub(crate) fn invoke(
+        &self,
+        form: &Linked,
+        ext: &mut dyn Externalities,
+        method: &str,
+        input: &[u8],
+    ) -> Result<Vec<u8>, CallError> {
+        assert!(
+            Engine::same(self.linker.engine(), form.instance.module().engine()),
+            "the worker calls its own linked form"
+        );
+        Engine::tls_eager_initialize();
+        let stop = crate::STOP.try_with(Arc::clone).ok();
+        if stop.as_ref().is_some_and(|stop| stop.is_stopped()) {
+            return Err(crate::stopped_trap());
+        }
+        let mut view = (self.heap)(form);
+        if let Some(stop) = stop {
+            view = view.stopped_by(stop);
+        }
+        let result = sc_executor::with_externalities_safe(
+            ext,
+            AssertUnwindSafe(|| crate::invoke(&form.instance, view, method, input)),
+        );
+        let _ = shukuzo_allocator::settle();
+        match result {
+            Ok(answer) => answer,
+            Err(error) => Err(CallError::Unwind(Box::new(error))),
+        }
+    }
+
     /// Keeps only the current form between calls in a statement.
     pub fn replace(
         &mut self,
@@ -79,31 +128,19 @@ impl Worker {
         mut self,
         admission: F,
     ) -> Self {
-        self.heap = Box::new(move || Growing::admitted(admission()));
+        self.heap = Box::new(move |_| Growing::admitted(admission()));
         self
     }
+}
 
-    fn invoke(
-        &self,
-        form: &Linked,
-        ext: &mut dyn Externalities,
-        method: &str,
-        input: &[u8],
-    ) -> Result<Vec<u8>, CallError> {
-        assert!(
-            Engine::same(self.linker.engine(), form.instance.module().engine()),
-            "the worker calls its own linked form"
-        );
-        Engine::tls_eager_initialize();
-        let result = sc_executor::with_externalities_safe(
-            ext,
-            AssertUnwindSafe(|| crate::invoke(&form.instance, (self.heap)(), method, input)),
-        );
-        let _ = shukuzo_allocator::settle();
-        match result {
-            Ok(answer) => answer,
-            Err(error) => Err(CallError::Unwind(Box::new(error))),
-        }
+fn initial_memory(form: &Linked) -> usize {
+    match form.instance.module().get_export("memory") {
+        Some(ExternType::Memory(ty)) => ty
+            .minimum()
+            .checked_mul(ty.page_size())
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .unwrap_or(usize::MAX),
+        _ => 0,
     }
 }
 
@@ -305,6 +342,47 @@ mod tests {
             let error = call(method, 255).unwrap_err();
             assert!(error.to_string().contains("memory grant refused"), "{error}");
         }
+    }
+
+    #[test]
+    fn already_stopped_call_and_missing_heap_do_not_panic() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let compiler =
+            Executor::try_new(8, NonZeroU32::MIN, NonZeroU32::MIN, Some(directory.path())).unwrap();
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))
+                (import "env" "ext_allocator_free_version_1" (func $free (param i32)))
+                (memory (export "memory") 1)
+                (global (export "__heap_base") i32 (i32.const 1024))
+                (func $init (drop (call $malloc (i32.const 8))))
+                (start $init)
+                (func (export "noop") (param i32 i32) (result i64) (i64.const 0)))"#,
+        )
+        .unwrap();
+        let hash = sp_crypto_hashing::blake2_256(&wasm);
+        let form = compiler
+            .worker_form(&hash, move || Ok(Arc::from(wasm.as_slice())))
+            .unwrap()
+            .wait(None)
+            .unwrap();
+        let worker = Worker::in_process().unwrap();
+        let linked = worker.link(form).unwrap();
+
+        // Start-function malloc returns MissingHeap directly without panicking into host_panic.
+        let error =
+            worker.call(&linked, &mut BasicExternalities::new_empty(), "noop", &[]).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(crate::NO_HEAP), "{message}");
+        assert!(!message.contains("host code panicked"), "{message}");
+
+        // Already-stopped call exits before instantiation, so the failing start function never runs.
+        let stop = Arc::new(shukuzo_wasm_memory::Stop::of_calls());
+        stop.stop();
+        let stopped = crate::stopped_by(stop, || {
+            worker.call(&linked, &mut BasicExternalities::new_empty(), "noop", &[]).unwrap_err()
+        });
+        assert!(stopped.to_string().contains("the call was stopped"), "{stopped}");
     }
 
     #[test]

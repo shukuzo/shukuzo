@@ -9998,6 +9998,8 @@ dependencies = [
 name = "shukuzo-wasm-memory"
 version = "0.1.4"
 dependencies = [
+ "parking_lot 0.12.5",
+ "rustix 1.1.6",
  "shukuzo-allocator",
  "wasmtime 50.0.4",
  "wat",

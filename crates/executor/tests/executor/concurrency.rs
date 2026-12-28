@@ -104,6 +104,118 @@ fn calls_beyond_the_instances_wait_and_all_complete() {
     assert_eq!(MOST_INSIDE.load(Ordering::SeqCst), 2);
 }
 
+/// A call that can be stopped takes none of the instances that decide blocks.
+#[test]
+fn a_stopped_call_ends_beside_the_calls_of_other_threads() {
+    let wasm = wasm::runtime(&[
+        wasm::MEMORY,
+        wasm::HEAP_BASE,
+        r#"(func (export "spin") (param i32 i32) (result i64)
+            (loop $more (drop (i32.load (i32.const 8))) (br $more)) (i64.const 0))"#,
+        &crate::crafted::answering(b"answer"),
+    ]);
+    let executor =
+        shukuzo_executor::Executor::try_new(crate::HEAP_PAGES, ONE, ONE, Some(&crate::cache()))
+            .expect("executor");
+    let call = |method, context| {
+        let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
+        let mut ext = BasicExternalities::default();
+        executor
+            .call(&mut ext, &wasm::code(&fetcher, None), method, &[], context)
+            .0
+            .map_err(Box::new)
+    };
+    let stop = Arc::new(shukuzo_wasm_memory::Stop::of_calls());
+    std::thread::scope(|scope| {
+        let spinning = scope.spawn(|| {
+            shukuzo_executor::stopped_by(Arc::clone(&stop), || {
+                assert_eq!(call("Core_version", CallContext::Offchain).unwrap(), b"answer");
+                call("spin", CallContext::Offchain).unwrap_err()
+            })
+        });
+        while stop.began().is_none() && !spinning.is_finished() {
+            std::thread::yield_now();
+        }
+        assert_eq!(call("Core_version", CallContext::Onchain).unwrap(), b"answer");
+        stop.stop();
+        let error = spinning.join().unwrap().to_string();
+        assert!(error.contains("the call was stopped"), "{error}");
+    });
+    // An already-stopped handle returns immediately without instantiating the guest.
+    let error = shukuzo_executor::stopped_by(Arc::clone(&stop), || {
+        call("Core_version", CallContext::Offchain).unwrap_err()
+    });
+    assert!(error.to_string().contains("the call was stopped"), "{error}");
+    assert!(
+        matches!(
+            *error,
+            sc_executor::error::Error::AbortedDueToTrap(ref trapped) if trapped.backtrace.is_none()
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn stopped_worker_preserves_unpreparable_and_respects_configured_heap_pages() {
+    let missing = wasm::runtime(&[
+        r#"(import "env" "ext_unknown_host_version_1" (func $missing))"#,
+        wasm::MEMORY,
+        wasm::HEAP_BASE,
+        r#"(func (export "run") (param i32 i32) (result i64) (call $missing) (i64.const 0))"#,
+    ]);
+    let executor =
+        shukuzo_executor::Executor::try_new(8, ONE, ONE, Some(&crate::cache())).expect("executor");
+    let fetcher = WrappedRuntimeCode(Cow::Borrowed(&missing));
+    let mut ext = BasicExternalities::default();
+    let stop = Arc::new(shukuzo_wasm_memory::Stop::of_calls());
+    let failure = shukuzo_executor::stopped_by(Arc::clone(&stop), || {
+        executor
+            .execute_call(&mut ext, &wasm::code(&fetcher, None), "run", &[], CallContext::Offchain)
+            .unwrap_err()
+    });
+    assert!(
+        matches!(
+            failure,
+            shukuzo_executor::Failure::Unpreparable(ref code)
+                if code.imports() == ["env:ext_unknown_host_version_1"]
+        ),
+        "{failure:?}"
+    );
+
+    // Configured heap_pages bounds total linear memory plus host allocations (initial + heap_pages).
+    let storing = wasm::runtime(&[
+        r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))"#,
+        r#"(memory (export "memory") 2)"#,
+        wasm::HEAP_BASE,
+        r#"(func (export "store") (param $input i32) (param i32) (result i64)
+            (local $key i32)
+            (local.set $key (i32.load8_u (local.get $input)))
+            (loop $more
+                (i32.store (i32.const 0) (local.get $key))
+                (call $set (i64.const 0x400000000) (i64.const 0x1000000000000))
+                (br_if $more (local.tee $key (i32.sub (local.get $key) (i32.const 1)))))
+            (i64.const 0))"#,
+    ]);
+    let fetcher = WrappedRuntimeCode(Cow::Borrowed(&storing));
+    let code = wasm::code(&fetcher, None);
+    // 8 extra pages = 512 KiB; 16 * 64 KiB = 1 MiB must be refused.
+    let mut ext = BasicExternalities::default();
+    let failure =
+        shukuzo_executor::stopped_by(Arc::new(shukuzo_wasm_memory::Stop::of_calls()), || {
+            executor
+                .execute_call(&mut ext, &code, "store", &[16], CallContext::Offchain)
+                .unwrap_err()
+        });
+    assert!(failure.to_string().contains("memory grant refused"), "{failure}");
+    // A second call uses the cached linked worker form and completes cleanly within budget.
+    let mut ext = BasicExternalities::default();
+    let answer =
+        shukuzo_executor::stopped_by(Arc::new(shukuzo_wasm_memory::Stop::of_calls()), || {
+            executor.execute_call(&mut ext, &code, "store", &[2], CallContext::Offchain).unwrap()
+        });
+    assert_eq!(answer, Vec::<u8>::new());
+}
+
 static READS: Gate = Gate::new(2);
 
 /// Every instance is held by a call that reads, through `sp_io::misc::runtime_version`, the version

@@ -11,6 +11,8 @@ doctest = false
 bench = false
 
 [dependencies]
+parking_lot.workspace = true
+rustix = { workspace = true, features = ["mm", "std"] }
 shukuzo-allocator.workspace = true
 wasmtime = { workspace = true, features = ["runtime"] }
 
