@@ -1,4 +1,4 @@
-//! Idle HTTP connections, each marked with the order in which it began to wait.
+//! Idle HTTP and Flight SQL connections, each marked with the order in which it began to wait.
 
 use core::net::{IpAddr, SocketAddr};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 /// Minimum retained capacity before shrinking the peer map.
 const MIN_CAPACITY: usize = 16;
 
-/// Idle HTTP connections tracked in global and per-peer FIFO order.
+/// Idle connections tracked in global and per-peer FIFO order.
 pub(crate) struct Idle {
     connections: Arc<Mutex<Waits>>,
 }
@@ -100,50 +100,68 @@ impl Idle {
         clippy::disallowed_types,
         reason = "the acceptor marks an evicted connection for lock-free poll checks"
     )]
-    fn register(&self, address: &IpAddr) -> Registered {
+    pub(crate) fn register(&self, address: &IpAddr) -> Registered {
         let entry = Arc::new(Entry {
             chosen: AtomicBool::new(false),
             waker: AtomicWaker::new(),
             address: *address,
         });
-        Registered { entry, mark: None, connections: Arc::clone(&self.connections) }
+        Registered { entry, mark: Mutex::new(None), connections: Arc::clone(&self.connections) }
     }
 }
 
 /// A connection keeps its wake entry across idle waits and removes any active wait on drop.
 #[clippy::has_significant_drop]
-struct Registered {
+pub struct Registered {
     entry: Arc<Entry>,
-    mark: Option<u64>,
+    mark: Mutex<Option<u64>>,
     connections: Arc<Mutex<Waits>>,
 }
 
 impl Registered {
-    fn park(&mut self) {
-        let mut waits = self.connections.lock();
-        if let Some(previous) = self.mark.take() {
-            let _ = waits.remove(previous);
-        }
-        // reason: the eviction flag resets under the same mutex `close_oldest` takes.
-        self.entry.chosen.store(false, Ordering::Relaxed);
-        self.mark = Some(waits.insert(&self.entry));
+    /// Whether this connection is currently parked as idle.
+    pub fn is_parked(&self) -> bool {
+        self.mark.lock().is_some()
     }
 
-    fn chosen(&self) -> bool {
+    /// Whether the acceptor has chosen this connection for eviction.
+    pub fn chosen(&self) -> bool {
         // reason: acquire pairs with release in `close_oldest`.
         self.entry.chosen.load(Ordering::Acquire)
     }
 
-    /// Takes the wait back for the connection: false if the acceptor took it first.
-    fn resume(&mut self) -> bool {
-        let Some(mark) = self.mark.take() else { return false };
+    /// Ends once the acceptor has chosen this connection.
+    pub async fn replaced(&self) {
+        core::future::poll_fn(|cx| {
+            self.entry.waker.register(cx.waker());
+            if self.chosen() { Poll::Ready(()) } else { Poll::Pending }
+        })
+        .await;
+    }
+
+    /// Starts an idle wait.
+    pub fn park(&self) {
+        let mut slot = self.mark.lock();
+        let mut waits = self.connections.lock();
+        if let Some(previous) = slot.take() {
+            let _ = waits.remove(previous);
+        }
+        // reason: the eviction flag resets under the same mutex `close_oldest` takes.
+        self.entry.chosen.store(false, Ordering::Relaxed);
+        *slot = Some(waits.insert(&self.entry));
+    }
+
+    /// Takes the wait back for the connection: false if the acceptor took it first or it was not
+    /// parked.
+    pub fn resume(&self) -> bool {
+        let Some(mark) = self.mark.lock().take() else { return false };
         self.connections.lock().remove(mark).is_some()
     }
 }
 
 impl Drop for Registered {
     fn drop(&mut self) {
-        if let Some(mark) = self.mark.take() {
+        if let Some(mark) = self.mark.get_mut().take() {
             let _ = self.connections.lock().remove(mark);
         }
     }
@@ -171,8 +189,8 @@ impl Parking {
         stream: &TcpStream,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<bool>> {
-        if let Some(registered) = self.registered.as_mut()
-            && registered.mark.is_some()
+        if let Some(registered) = self.registered.as_ref()
+            && registered.is_parked()
         {
             let Poll::Ready(result) = stream.poll_read_ready(cx) else {
                 registered.entry.waker.register(cx.waker());
@@ -214,7 +232,7 @@ mod tests {
     #[test]
     fn the_mark_exchange_decides_in_either_order() {
         let idle = idle();
-        let mut registered = idle.register(&LOCAL);
+        let registered = idle.register(&LOCAL);
         registered.park();
         assert!(registered.resume());
         assert!(!registered.resume());
@@ -235,9 +253,9 @@ mod tests {
     #[test]
     fn an_arrival_chooses_its_own_address_first() {
         let idle = idle();
-        let mut other = idle.register(&OTHER);
-        let mut older = idle.register(&LOCAL);
-        let mut newer = idle.register(&LOCAL);
+        let other = idle.register(&OTHER);
+        let older = idle.register(&LOCAL);
+        let newer = idle.register(&LOCAL);
         other.park();
         older.park();
         newer.park();
@@ -253,13 +271,13 @@ mod tests {
     #[test]
     fn churn_behind_an_idle_peer_keeps_both_queues_bounded() {
         let idle = idle();
-        let mut oldest = idle.register(&LOCAL);
+        let oldest = idle.register(&LOCAL);
         oldest.park();
-        let mut busy = idle.register(&LOCAL);
+        let busy = idle.register(&LOCAL);
         for _ in 0..1000 {
             busy.park();
             assert!(busy.resume());
-            let mut gone = idle.register(&OTHER);
+            let gone = idle.register(&OTHER);
             gone.park();
         }
         {

@@ -5,7 +5,8 @@ use core::marker::PhantomData;
 use core::net::{IpAddr, Ipv6Addr};
 use core::ops::ControlFlow;
 use core::pin::{Pin, pin};
-use core::task::{Context, Poll};
+use core::sync::atomic::{AtomicU8, Ordering};
+use core::task::{Context, Poll, ready};
 use core::time::Duration;
 use std::io::{self, IoSlice};
 use std::os::fd::OwnedFd;
@@ -27,7 +28,7 @@ use shukuzo_node::boundary::wire::{
 };
 use shukuzo_node::listener::{self, SendCap, Sent};
 use shukuzo_node::service::{self, AdmittedFlight, FlightAdmitter};
-use shukuzo_node::sockets::{self, Sockets};
+use shukuzo_node::sockets::{self, Sockets, idle};
 use shukuzo_sql::boundary::{
     AnswerFrame, Failure, Publication, Publications, QueryPayload, ReadGate, Task, Terminal,
 };
@@ -40,6 +41,7 @@ use shukuzo_workers::pool::{self, Pool};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tonic::body::Body;
 use tonic::codec::{self, BufferSettings, Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
@@ -57,6 +59,10 @@ const PIECE: usize = WINDOW / 2;
 const HEADER_LIST: usize = 8 << 10;
 /// What one open call holds beside its messages: its stream, its task and its futures.
 const CALL_BYTES: usize = 16 << 10;
+/// Length of the HTTP/2 client connection preface.
+const PREFACE_BYTES: usize = 24;
+/// Length of an HTTP/2 frame header.
+const FRAME_HEADER_BYTES: usize = 9;
 /// What a call counts as holding when it asks for its request's memory. Many may wait for a slot,
 /// and together they leave the reserve of small requests free.
 const WAITING: usize = shukuzo_workers::budget::SMALL_RESERVE_BYTES;
@@ -467,10 +473,110 @@ async fn accept(
     None
 }
 
+const READ_IDLE: u8 = 1;
+const FLUSHED: u8 = 2;
+
+/// Whether the connection's reader is idle at a frame boundary and its writer has flushed.
+#[expect(
+    clippy::disallowed_types,
+    reason = "tracks quiescent flags written by `Client` and read by `connection` on one task"
+)]
+#[derive(Default)]
+struct Quiescent(AtomicU8);
+
+impl Quiescent {
+    fn clear(&self) {
+        // reason: only the connection task polls `Client` and reads these flags, never concurrently.
+        self.0.store(0, Ordering::Relaxed);
+    }
+
+    fn mark(&self, flag: u8) {
+        // reason: only the connection task polls `Client` and reads these flags, never concurrently.
+        let _ = self.0.fetch_or(flag, Ordering::Relaxed);
+    }
+
+    fn unmark(&self, flag: u8) {
+        // reason: only the connection task polls `Client` and reads these flags, never concurrently.
+        let _ = self.0.fetch_and(!flag, Ordering::Relaxed);
+    }
+
+    fn is_ready(&self) -> bool {
+        // reason: only the connection task polls `Client` and reads these flags, never concurrently.
+        self.0.load(Ordering::Relaxed) == READ_IDLE | FLUSHED
+    }
+}
+
+/// Position in the client's HTTP/2 byte stream, tracking frame boundaries.
+struct Frames {
+    preface: usize,
+    header: [u8; FRAME_HEADER_BYTES],
+    header_len: usize,
+    payload_left: usize,
+    in_headers: bool,
+}
+
+impl Frames {
+    const START: Self = Self {
+        preface: PREFACE_BYTES,
+        header: [0; FRAME_HEADER_BYTES],
+        header_len: 0,
+        payload_left: 0,
+        in_headers: false,
+    };
+
+    const fn at_boundary(&self) -> bool {
+        let between_frames = self.preface == 0 && self.header_len == 0 && self.payload_left == 0;
+        between_frames && !self.in_headers
+    }
+
+    fn consume_frame(&mut self, bytes: &mut &[u8]) {
+        let take = bytes.len().min(FRAME_HEADER_BYTES - self.header_len);
+        let Some((head, tail)) = bytes.split_at_checked(take) else { return };
+        if let Some(slot) = self.header.get_mut(self.header_len..) {
+            // reason: `head` has length `take <= slot.len()`, so `head` bounds the loop.
+            for (target, &byte) in slot.iter_mut().zip(head) {
+                *target = byte;
+            }
+        }
+        self.header_len += take;
+        *bytes = tail;
+        if self.header_len < FRAME_HEADER_BYTES {
+            return;
+        }
+        self.header_len = 0;
+        let [l0, l1, l2, kind, flags, ..] = self.header;
+        self.payload_left =
+            (usize::from(l0) << 16_u32) | (usize::from(l1) << 8_u32) | usize::from(l2);
+        if matches!(kind, 1 | 9) {
+            self.in_headers = flags & 0x04 == 0;
+        }
+    }
+
+    fn observe(&mut self, mut bytes: &[u8]) {
+        // Bound: each pass consumes at least one byte from `bytes`.
+        while !bytes.is_empty() {
+            if self.preface > 0 {
+                let skip = bytes.len().min(self.preface);
+                self.preface -= skip;
+                bytes = bytes.get(skip..).unwrap_or(&[]);
+            } else if self.payload_left > 0 {
+                let skip = bytes.len().min(self.payload_left);
+                self.payload_left -= skip;
+                bytes = bytes.get(skip..).unwrap_or(&[]);
+            } else {
+                self.consume_frame(&mut bytes);
+            }
+        }
+    }
+}
+
 /// A client's socket as HTTP/2 uses it, with its part of what the kernel keeps charged.
 struct Client<'io> {
     io: &'io mut TcpStream,
     sent: &'io mut Sent,
+    idle: &'io idle::Registered,
+    quiescent: &'io Quiescent,
+    frames: Frames,
 }
 
 impl AsyncRead for Client<'_> {
@@ -479,10 +585,33 @@ impl AsyncRead for Client<'_> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let Self { io, sent } = &mut *self;
+        let Self { io, sent, idle, quiescent, frames } = &mut *self;
+        quiescent.unmark(READ_IDLE);
+        if idle.is_parked() {
+            if io.poll_read_ready(cx)?.is_pending() {
+                quiescent.mark(READ_IDLE);
+                return Poll::Pending;
+            }
+            if !idle.resume() {
+                return Poll::Ready(Ok(()));
+            }
+        }
         // HTTP/2 always waits for the client's next frame, and so for its acknowledgements.
         let Poll::Pending = sent.poll_settled(io, cx);
-        Pin::new(&mut **io).poll_read(cx, buf)
+        let before = buf.filled().len();
+        match Pin::new(&mut **io).poll_read(cx, buf) {
+            Poll::Pending => {
+                if frames.at_boundary() {
+                    quiescent.mark(READ_IDLE);
+                }
+                Poll::Pending
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) => {
+                frames.observe(buf.filled().get(before..).unwrap_or(&[]));
+                Poll::Ready(Ok(()))
+            }
+        }
     }
 }
 
@@ -500,8 +629,9 @@ impl AsyncWrite for Client<'_> {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let Self { io, sent } = &mut *self;
-        let wrote = std::task::ready!(Pin::new(&mut **io).poll_write_vectored(cx, bufs))?;
+        let Self { io, sent, idle: _, quiescent, frames: _ } = &mut *self;
+        quiescent.unmark(FLUSHED);
+        let wrote = ready!(Pin::new(&mut **io).poll_write_vectored(cx, bufs))?;
         sent.wrote(io, wrote);
         let Poll::Pending = sent.poll_settled(io, cx);
         Poll::Ready(Ok(wrote))
@@ -512,14 +642,38 @@ impl AsyncWrite for Client<'_> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Self { io, sent } = &mut *self;
+        let Self { io, sent, idle: _, quiescent, frames: _ } = &mut *self;
         let Poll::Pending = sent.poll_settled(io, cx);
-        Pin::new(&mut **io).poll_flush(cx)
+        ready!(Pin::new(&mut **io).poll_flush(cx))?;
+        quiescent.mark(FLUSHED);
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut *self.io).poll_shutdown(cx)
     }
+}
+
+/// Polls `connection` for the next incoming stream, parking `parkable` once no calls or streams
+/// are active, the reader is idle at a frame boundary, and all buffered frames have flushed.
+async fn accept_next(
+    connection: &mut h2::server::Connection<Client<'_>, Bytes>,
+    parkable: Option<&idle::Registered>,
+    quiescent: &Quiescent,
+) -> Option<Result<(http::Request<h2::RecvStream>, SendResponse<Bytes>), h2::Error>> {
+    future::poll_fn(|cx| {
+        quiescent.clear();
+        let poll = connection.poll_accept(cx);
+        let ready = poll.is_pending() && !connection.has_streams() && quiescent.is_ready();
+        if ready
+            && let Some(idle) = parkable
+            && !idle.is_parked()
+        {
+            idle.park();
+        }
+        poll
+    })
+    .await
 }
 
 #[derive(Clone)]
@@ -993,46 +1147,83 @@ impl Requests {
             .await;
     }
 
-    /// Serves one connection. `io` closes before `place` is free.
-    async fn connection(self, mut place: sockets::Socket, peer: &IpAddr, mut io: TcpStream) {
+    /// Serves one connection. Drops happen in the order calls, HTTP/2 state, socket, place.
+    async fn connection(
+        self,
+        places: Arc<Sockets>,
+        mut place: sockets::Socket,
+        peer: &IpAddr,
+        mut io: TcpStream,
+    ) {
         let mut sent = Sent::new(&self.budget);
-        let streams = u32::try_from(STREAMS).expect("the HTTP/2 stream limit fits in u32");
-        let window = u32::try_from(WINDOW).expect("the HTTP/2 window fits in u32");
-        let headers = u32::try_from(HEADER_LIST).expect("the header list limit fits in u32");
-        let mut builder = h2::server::Builder::new();
-        let handshake = builder
-            .max_concurrent_streams(streams)
-            .initial_connection_window_size(window)
-            .initial_window_size(window)
-            .max_header_list_size(headers)
-            .handshake(Client { io: &mut io, sent: &mut sent });
-        let mut connection = tokio::select! {
-            opened = handshake => match opened {
-                Ok(connection) => connection,
-                Err(_) => return,
-            },
-            () = place.expired() => return,
-        };
-        let pings = connection.ping_pong().expect("the pings are taken once");
-        let mut silent = pin!(silent(pings));
-        // Bound: each pass starts one call of the connection.
-        loop {
-            tokio::select! {
-                accepted = connection.accept() => {
-                    let Some(Ok((request, respond))) = accepted else { break };
-                    place.requested();
-                    let (requests, peer) = (self.clone(), *peer);
-                    drop(tokio::spawn(async move {
-                        requests.call(request, respond, &peer).await;
-                    }));
-                }
+        let clean = {
+            let idle = places.register(peer);
+            let quiescent = Quiescent::default();
+            let handshake = http2_builder().handshake(Client {
+                io: &mut io,
+                sent: &mut sent,
+                idle: &idle,
+                quiescent: &quiescent,
+                frames: Frames::START,
+            });
+            let mut connection = tokio::select! {
+                opened = handshake => match opened {
+                    Ok(connection) => connection,
+                    Err(_) => return,
+                },
                 () = place.expired() => return,
-                () = &mut silent => return,
-            }
+            };
+            let pings = connection.ping_pong().expect("the pings are taken once");
+            let mut silent = pin!(silent(pings));
+            let mut calls = JoinSet::new();
+            // Bound: each pass starts or ends one call of the connection.
+            let graceful = loop {
+                let parkable = if calls.is_empty() { Some(&idle) } else { None };
+                tokio::select! {
+                    // First, for it also writes what is left of the last answer.
+                    biased;
+                    accepted = accept_next(&mut connection, parkable, &quiescent) => {
+                        match accepted {
+                            Some(Ok((request, respond))) => {
+                                place.requested();
+                                let (requests, peer) = (self.clone(), *peer);
+                                drop(calls.spawn(async move {
+                                    requests.call(request, respond, &peer).await;
+                                }));
+                            }
+                            Some(Err(_)) | None => break !idle.chosen(),
+                        }
+                    }
+                    Some(_) = calls.join_next() => {}
+                    () = idle.replaced() => break false,
+                    () = place.expired() => break false,
+                    () = &mut silent => break false,
+                }
+            };
+            let _ = idle.resume();
+            calls.shutdown().await;
+            graceful
+        };
+        if clean {
+            listener::clean_close(&io, sockets::KEEPALIVE_TIMEOUT).await;
         }
-        drop(connection);
-        listener::clean_close(&io, sockets::KEEPALIVE_TIMEOUT).await;
+        drop(sent);
+        drop(io);
+        drop(place);
     }
+}
+
+fn http2_builder() -> h2::server::Builder {
+    let streams = u32::try_from(STREAMS).expect("the HTTP/2 stream limit fits in u32");
+    let window = u32::try_from(WINDOW).expect("the HTTP/2 window fits in u32");
+    let headers = u32::try_from(HEADER_LIST).expect("the header list limit fits in u32");
+    let mut builder = h2::server::Builder::new();
+    let _ = builder
+        .max_concurrent_streams(streams)
+        .initial_connection_window_size(window)
+        .initial_window_size(window)
+        .max_header_list_size(headers);
+    builder
 }
 
 /// Serves Flight SQL on `listeners` with connections and memory of its own, as
@@ -1066,8 +1257,8 @@ pub async fn serve_shared(
     let mut listeners = accepting(listeners);
     // Bound: each pass serves one accepted connection.
     while let Some((io, peer, place)) = accept(&mut listeners, &sockets).await {
-        let requests = requests.clone();
-        drop(tokio::spawn(async move { requests.connection(place, &peer, io).await }));
+        let (requests, places) = (requests.clone(), Arc::clone(&sockets));
+        drop(tokio::spawn(async move { requests.connection(places, place, &peer, io).await }));
     }
 }
 
@@ -1147,7 +1338,7 @@ mod tests {
     };
     use shukuzo_node::boundary::{self, BoundaryError};
     use shukuzo_node::listener::{self, Sent};
-    use shukuzo_node::sockets::{self, Sockets};
+    use shukuzo_node::sockets::{self, Sockets, idle};
     use shukuzo_sql::boundary::{AnswerFrame, FlightFrame, QueryPayload, Task, Terminal};
     use shukuzo_sql::flight::{
         self, BlockTarget, Budget, Call, H256, Memory, Metrics, Server, StatementBackend as _,
@@ -1896,12 +2087,33 @@ mod tests {
         }
         let (places, serving) = listening(listeners, server, 1, [&budget(1 << 20); 2]);
         let free = || places.available() == 1;
-        let mut first = open(addresses[0]).await;
-        let _ = read_http2_frame(&mut first).await.unwrap();
+        // A connection without a call makes room for another, while a partial HEADERS frame or an
+        // active call does not.
+        let mut idle = open(addresses[0]).await;
+        ping(&mut idle).await;
+        let mut first = open(addresses[1]).await;
+        ping(&mut first).await;
+        // reason: the node may reset the connection that it ends.
+        drop(idle.read_to_end(&mut Vec::new()).await);
+        // Send PING + the first half of a HEADERS frame in one write; receiving PONG proves the
+        // server read the partial HEADERS frame and must not re-park or evict the connection.
+        let doget = headers("DoGet");
+        let mut partial_frame = Vec::new();
+        push_http2_frame(&mut partial_frame, 1, 4, 1, &doget);
+        let mut with_ping = Vec::new();
+        push_http2_frame(&mut with_ping, 6, 0, 0, &[0; 8]);
+        with_ping.extend_from_slice(partial_frame.get(..12).unwrap());
+        first.write_all(&with_ping).await.unwrap();
+        while read_http2_frame(&mut first).await.unwrap().0 != 6 {}
+        let mut intruder = tokio::net::TcpStream::connect(addresses[1]).await.unwrap();
+        assert!(!matches!(intruder.read(&mut [0]).await, Ok(1..)));
+        first.write_all(partial_frame.get(12..).unwrap()).await.unwrap();
+        ping(&mut first).await;
         let mut second = tokio::net::TcpStream::connect(addresses[1]).await.unwrap();
         assert!(!matches!(second.read(&mut [0]).await, Ok(1..)));
 
-        // A client reads why its connection ended, and gives the place back by closing its side.
+        // A client reads why its connection ended, and clean_close does not stall an arrival on a
+        // parked idle mark.
         write_http2_frame(&mut first, 0, 0, 0, &[]).await;
         let mut last = 0;
         let end = loop {
@@ -1912,6 +2124,11 @@ mod tests {
         };
         assert_eq!((last, end), (7, ErrorKind::UnexpectedEof));
         assert!(!free());
+        let mut during_close = tokio::net::TcpStream::connect(addresses[1]).await.unwrap();
+        let rejected = tokio::time::timeout(Duration::from_secs(1), during_close.read(&mut [0]))
+            .await
+            .expect("clean_close must not stall eviction");
+        assert!(!matches!(rejected, Ok(1..)));
         drop(first);
         until("a closed connection frees its place", free).await;
 
@@ -2400,6 +2617,13 @@ mod tests {
         assert!(status.message().contains("closed"), "{status}");
     }
 
+    fn push_http2_frame(output: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, bytes: &[u8]) {
+        let [_, l0, l1, l2] = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+        let [s0, s1, s2, s3] = stream.to_be_bytes();
+        output.extend_from_slice(&[l0, l1, l2, kind, flags, s0, s1, s2, s3]);
+        output.extend_from_slice(bytes);
+    }
+
     async fn write_http2_frame(
         socket: &mut tokio::net::TcpStream,
         kind: u8,
@@ -2407,14 +2631,15 @@ mod tests {
         stream: u32,
         bytes: &[u8],
     ) {
-        let length = u32::try_from(bytes.len()).unwrap().to_be_bytes();
-        let mut header = [0_u8; 9];
-        header[..3].copy_from_slice(&length[1..]);
-        header[3] = kind;
-        header[4] = flags;
-        header[5..9].copy_from_slice(&stream.to_be_bytes());
-        socket.write_all(&header).await.unwrap();
-        socket.write_all(bytes).await.unwrap();
+        let mut frame = Vec::with_capacity(9 + bytes.len());
+        push_http2_frame(&mut frame, kind, flags, stream, bytes);
+        socket.write_all(&frame).await.unwrap();
+    }
+
+    /// Waits until the node has read all that was sent before.
+    async fn ping(socket: &mut tokio::net::TcpStream) {
+        write_http2_frame(socket, 6, 0, 0, &[0; 8]).await;
+        while read_http2_frame(socket).await.unwrap().0 != 6 {}
     }
 
     async fn read_http2_frame(

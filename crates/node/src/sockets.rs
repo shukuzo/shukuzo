@@ -15,7 +15,7 @@ use std::sync::Arc;
 use shukuzo_store::SeedableRandomState;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub(crate) mod idle;
+pub mod idle;
 
 /// Maximum wait for a complete request, starting again after each HTTP response's output.
 pub const FIRST_REQUEST: Duration = Duration::from_secs(10);
@@ -118,6 +118,11 @@ impl Sockets {
             }
         };
         Some(self.wrap(permit))
+    }
+
+    /// Registers a connection of `address`, which an arrival can replace while it is parked.
+    pub fn register(&self, address: &IpAddr) -> idle::Registered {
+        self.idle.register(&address.to_canonical())
     }
 
     pub(crate) fn idle(&self) -> &Arc<idle::Idle> {
