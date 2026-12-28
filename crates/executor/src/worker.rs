@@ -263,4 +263,92 @@ mod tests {
             }
         });
     }
+
+    const HOLDING: &str = r#"(module
+        (import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
+        (import "env" "ext_storage_append_version_1" (func $append (param i64 i64)))
+        (memory (export "memory") 2)
+        (global (export "__heap_base") i32 (i32.const 1024))
+        (func $times (param $input i32) (param $append i32)
+            (local $key i32)
+            (local.set $key (i32.load8_u (local.get $input)))
+            (loop $more
+                (i32.store (i32.const 0) (local.get $key))
+                (if (local.get $append)
+                    (then (call $append (i64.const 0) (i64.const 0x1000000000000)))
+                    (else (call $set (i64.const 0x400000000) (i64.const 0x1000000000000))))
+                (br_if $more (local.tee $key (i32.sub (local.get $key) (i32.const 1))))))
+        (func (export "set") (param $input i32) (param i32) (result i64)
+            (call $times (local.get $input) (i32.const 0)) (i64.const 0))
+        (func (export "append") (param $input i32) (param i32) (result i64)
+            (call $times (local.get $input) (i32.const 1)) (i64.const 0)))"#;
+
+    #[test]
+    fn a_call_holds_no_more_than_it_is_admitted() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let compiler =
+            Executor::try_new(8, NonZeroU32::MIN, NonZeroU32::MIN, Some(directory.path())).unwrap();
+        let wasm = wat::parse_str(HOLDING).unwrap();
+        let hash = sp_crypto_hashing::blake2_256(&wasm);
+        let form = compiler
+            .worker_form(&hash, move || Ok(Arc::from(wasm.as_slice())))
+            .unwrap()
+            .wait(None)
+            .unwrap();
+        let worker = Worker::in_process().unwrap().with_admission(|| |bytes| bytes <= 4 << 20);
+        let linked = worker.link(form).unwrap();
+        let call = |method, values: u8| {
+            worker.call(&linked, &mut BasicExternalities::new_empty(), method, &[values])
+        };
+        for method in ["set", "append"] {
+            assert_eq!(call(method, 16).unwrap(), Vec::<u8>::new());
+            let error = call(method, 255).unwrap_err();
+            assert!(error.to_string().contains("memory grant refused"), "{error}");
+        }
+    }
+
+    #[test]
+    fn storage_get_accounts_for_host_allocations() {
+        let mut backend =
+            sp_state_machine::InMemoryBackend::<sp_runtime::traits::BlakeTwo256>::default();
+        let rows: Vec<_> = (0_u8..100).map(|key| (vec![key], Some(vec![key; 64 << 10]))).collect();
+        backend.insert(core::iter::once((None, rows)), sp_storage::StateVersion::V1);
+        let recorder = sp_trie::recorder::Recorder::<sp_runtime::traits::BlakeTwo256>::default();
+        let recorded =
+            sp_state_machine::TrieBackendBuilder::wrap(&backend).with_recorder(recorder).build();
+        let mut overlay = sp_state_machine::OverlayedChanges::default();
+        let mut ext = sp_state_machine::Ext::new(&mut overlay, &recorded, None);
+
+        let directory = shukuzo_test_utils::directory::scratch();
+        let compiler =
+            Executor::try_new(8, NonZeroU32::MIN, NonZeroU32::MIN, Some(directory.path())).unwrap();
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))
+                (import "env" "ext_allocator_free_version_1" (func $free (param i32)))
+                (memory (export "memory") 4)
+                (global (export "__heap_base") i32 (i32.const 1024))
+                (func (export "read") (param $input i32) (param i32) (result i64)
+                    (local $key i32)
+                    (local $packed i64)
+                    (local.set $key (i32.load8_u (local.get $input)))
+                    (loop $more
+                        (i32.store8 (i32.const 0) (local.get $key))
+                        (local.set $packed (call $get (i64.const 0x100000000)))
+                        (call $free (i32.wrap_i64 (local.get $packed)))
+                        (br_if $more (local.tee $key (i32.sub (local.get $key) (i32.const 1)))))
+                    (i64.const 0)))"#,
+        )
+        .unwrap();
+        let hash = sp_crypto_hashing::blake2_256(&wasm);
+        let form = compiler
+            .worker_form(&hash, move || Ok(Arc::from(wasm.as_slice())))
+            .unwrap()
+            .wait(None)
+            .unwrap();
+        let worker = Worker::in_process().unwrap().with_admission(|| |bytes| bytes <= 4 << 20);
+        let linked = worker.link(form).unwrap();
+        let error = worker.call(&linked, &mut ext, "read", &[99]).unwrap_err();
+        assert!(error.to_string().contains("memory grant refused"), "{error}");
+    }
 }

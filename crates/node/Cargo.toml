@@ -35,6 +35,7 @@ tracing-subscriber = { workspace = true, features = ["registry", "env-filter", "
 chrono = { workspace = true, features = ["clock", "std"] }
 fdlimit.workspace = true
 sp-panic-handler.workspace = true
+shukuzo-allocator.workspace = true
 shukuzo-store.workspace = true
 shukuzo-executor.workspace = true
 shukuzo-kernel.workspace = true

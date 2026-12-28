@@ -168,7 +168,7 @@ impl TrieBackendStorage<BlakeTwo256> for RemoteTrieDb {
         match self.client.call(request) {
             Ok(node) => {
                 if let Some(bytes) = &node {
-                    self.nodes.replace(0, key, bytes);
+                    shukuzo_allocator::balance_exclude(|| self.nodes.replace(0, key, bytes));
                 }
                 Ok(node)
             }
@@ -190,10 +190,13 @@ impl StateFetch for RemoteFetch<'_> {
     type Error = BoundaryError;
 
     fn get(&self, child: Option<&ChildInfo>, key: &[u8]) -> Result<Option<Vec<u8>>, Self::Error> {
-        self.source
-            .storage(&self.block, child.map(ChildInfo::storage_key), key)
-            .map(|value| value.map(Vec::from))
-            .map_err(boundary_error)
+        let stored = shukuzo_allocator::balance_exclude(|| {
+            self.source.storage(&self.block, child.map(ChildInfo::storage_key), key)
+        })
+        .map_err(boundary_error)?;
+        let value = stored.as_deref().map(Vec::from);
+        shukuzo_allocator::balance_exclude(|| drop(stored));
+        Ok(value)
     }
 
     fn page(
@@ -425,7 +428,9 @@ impl RemoteTrie {
         key: &[u8],
     ) -> Result<Option<H256>, BoundaryError> {
         if let Some(cache) = self.cache.get()
-            && let Some(hit) = cache.cached(child, key, |value| value.map(BlakeTwo256::hash))
+            && let Some(hit) = shukuzo_allocator::balance_exclude(|| {
+                cache.cached(child, key, |value| value.map(BlakeTwo256::hash))
+            })
         {
             return Ok(hit);
         }
@@ -442,7 +447,12 @@ impl RemoteTrie {
         key: &[u8],
         receive: F,
     ) -> Result<T, BoundaryError> {
-        self.state_cache().read(&self.fetch(), child, key, receive).map_err(map_page_error)
+        shukuzo_allocator::balance_exclude(|| {
+            self.state_cache().read(&self.fetch(), child, key, |value| {
+                shukuzo_allocator::balance_include(|| receive(value))
+            })
+        })
+        .map_err(map_page_error)
     }
 
     fn next_key(
@@ -450,7 +460,13 @@ impl RemoteTrie {
         child: Option<&ChildInfo>,
         key: &[u8],
     ) -> Result<Option<StorageKey>, BoundaryError> {
-        self.state_cache().next(&self.fetch(), child, &[], key, Seek::After).map_err(map_page_error)
+        let found = shukuzo_allocator::balance_exclude(|| {
+            self.state_cache().next(&self.fetch(), child, &[], key, Seek::After)
+        })
+        .map_err(map_page_error)?;
+        let copied = found.as_deref().map(Vec::from);
+        shukuzo_allocator::balance_exclude(|| drop(found));
+        Ok(copied)
     }
 }
 
@@ -851,9 +867,11 @@ impl fmt::Debug for RemoteBlockchain {
 
 impl HeaderBackend<Block> for RemoteBlockchain {
     fn header(&self, hash: H256) -> sp_blockchain::Result<Option<Header>> {
-        self.header_arc_sync(&hash)
-            .map_err(FlightError::into_blockchain_error)
-            .map(|found| found.map(|header| (*header).clone()))
+        let header = shukuzo_allocator::balance_exclude(|| self.header_arc_sync(&hash))
+            .map_err(FlightError::into_blockchain_error)?;
+        let cloned = header.as_deref().cloned();
+        shukuzo_allocator::balance_exclude(|| drop(header));
+        Ok(cloned)
     }
 
     fn info(&self) -> Info<Block> {
@@ -922,14 +940,16 @@ impl HeaderMetadata<Block> for RemoteBlockchain {
     type Error = sp_blockchain::Error;
 
     fn header_metadata(&self, hash: H256) -> Result<CachedHeaderMetadata<Block>, Self::Error> {
-        let Some(header) =
-            self.header_arc_sync(&hash).map_err(FlightError::into_blockchain_error)?
-        else {
+        let header = shukuzo_allocator::balance_exclude(|| self.header_arc_sync(&hash))
+            .map_err(FlightError::into_blockchain_error)?;
+        let Some(header) = header else {
             return Err(sp_blockchain::Error::UnknownBlock(format!(
                 "Header was not found in the database: {hash:?}"
             )));
         };
-        Ok(CachedHeaderMetadata::from(&*header))
+        let metadata = CachedHeaderMetadata::from(&*header);
+        shukuzo_allocator::balance_exclude(|| drop(header));
+        Ok(metadata)
     }
 
     fn insert_header_metadata(&self, _hash: H256, _header_metadata: CachedHeaderMetadata<Block>) {}
@@ -1407,7 +1427,9 @@ impl backend::Backend<Block> for RemoteBackend {
 mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
+    use parity_scale_codec::Encode as _;
     use sc_client_api::backend::Backend as _;
+    use sp_state_machine::Backend as _;
 
     use super::*;
     use crate::boundary::wire::Request;
@@ -1469,5 +1491,75 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(!backend.have_state_at(other, 2));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn shared_cache_population_and_cross_thread_eviction_do_not_grow_balance() {
+        let best = H256::repeat_byte(9);
+        let root = H256::repeat_byte(3);
+        let transport = tests::scripted(move |request, _| match request {
+            Request::StateGet(_) => {
+                Ok(ReadAt { finalized: Some(1), value: Some(vec![0x5A_u8; 64 << 10]) }.encode())
+            }
+            Request::StatePage(page) => Ok(StatePageReply {
+                entries: vec![(page.start.unwrap_or_default(), Some(vec![0x5A_u8; 64 << 10]))],
+                has_more: false,
+            }
+            .encode()),
+            Request::StateNode(_) => Ok(Some(vec![0xC3_u8; 64 << 10]).encode()),
+            unexpected => panic!("unexpected request: {unexpected:?}"),
+        });
+        let reader = tests::make_reader(&Snapshot::initial(&best.0, 1));
+        let memory = Arc::new(Budget::try_new(8 << 20).unwrap());
+        let backend = Arc::new(RemoteBackend::within(
+            &memory,
+            BoundaryClient::new(transport),
+            reader,
+            2 << 20,
+            SeedableRandomState::fixed(),
+        ));
+        let trie = backend.trie(&best, &root);
+
+        let balance = shukuzo_allocator::Balance::of_thread();
+        for index in 0_u8..24 {
+            let key = [index; 32];
+            let value = trie.storage(&key).unwrap().unwrap();
+            assert_eq!(value.len(), 64 << 10);
+            drop(value);
+            let node =
+                trie.as_trie_backend().backend_storage().get(&H256(key), (&[], None)).unwrap();
+            assert_eq!(node.unwrap().len(), 64 << 10);
+        }
+        // Evict entries populated by this thread from another thread.
+        let other = Arc::clone(&backend);
+        std::thread::Builder::new()
+            .spawn(move || {
+                let other_trie = other.trie(&best, &root);
+                for index in 100_u8..164 {
+                    let key = [index; 32];
+                    let _ = other_trie.storage(&key).unwrap();
+                    let _ = other_trie
+                        .as_trie_backend()
+                        .backend_storage()
+                        .get(&H256(key), (&[], None))
+                        .unwrap();
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        // Shared cache misses and cross-thread evictions leave the thread's call balance near zero.
+        let drift = balance.bytes();
+        assert!(drift <= 64 << 10, "unexpected balance drift after shared cache churn: {drift}");
+
+        // Caller-retained allocations remain fully accounted.
+        let kept = trie
+            .as_trie_backend()
+            .backend_storage()
+            .get(&H256::repeat_byte(200), (&[], None))
+            .unwrap()
+            .unwrap();
+        assert!(balance.bytes() >= drift + 64 * 1024);
+        drop(kept);
     }
 }

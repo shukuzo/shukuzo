@@ -756,6 +756,239 @@ pub fn base_mapped_bytes() -> Option<usize> {
     mapped.checked_sub(extents)
 }
 
+/// What a thread allocated since this was made less what it freed, whoever allocated that.
+#[derive(Debug)]
+pub struct Balance {
+    start: i64,
+    thread: core::marker::PhantomData<*const ()>,
+}
+
+impl Balance {
+    /// The balance of this thread, from zero. It stays with the thread that it counts for.
+    #[must_use]
+    pub fn of_thread() -> Self {
+        let start = with_balance(|cell| cell.get().effective_bytes());
+        Self { start, thread: core::marker::PhantomData }
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> i64 {
+        with_balance(|cell| cell.get().effective_bytes()).wrapping_sub(self.start)
+    }
+}
+
+/// Runs `work` without counting its net allocations or deallocations against [`Balance`].
+///
+/// Any allocation created inside `work` must stay outside per-call accounting (for example in a
+/// shared cache) or be freed before `work` returns, so later drops outside this scope do not drive
+/// [`Balance::bytes`] negative.
+pub fn balance_exclude<T, F: FnOnce() -> T>(work: F) -> T {
+    let _exclude_guard = ExcludeGuard::enter();
+    work()
+}
+
+/// Runs `work` with per-thread [`Balance`] accounting temporarily re-enabled inside a surrounding
+/// [`balance_exclude`] scope.
+pub fn balance_include<T, F: FnOnce() -> T>(work: F) -> T {
+    let _include_guard = IncludeGuard::enter();
+    work()
+}
+
+#[derive(Clone, Copy)]
+struct ThreadBalance {
+    allocated: *const u64,
+    freed: *const u64,
+    excluded: i64,
+    excluding: usize,
+    entered: i64,
+}
+
+impl ThreadBalance {
+    fn raw_bytes(&self) -> i64 {
+        // SAFETY: jemalloc keeps the count as long as the thread, which alone changes it.
+        let allocated = unsafe { self.allocated.read_volatile() };
+        // SAFETY: as above.
+        let freed = unsafe { self.freed.read_volatile() };
+        allocated.wrapping_sub(freed).cast_signed()
+    }
+
+    fn effective_bytes(&self) -> i64 {
+        let current = if self.excluding == 0 { self.raw_bytes() } else { self.entered };
+        current.wrapping_sub(self.excluded)
+    }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "caches the one-time pthread key for lock-free thread-balance reads"
+)]
+static BALANCE_KEY: AtomicUsize = AtomicUsize::new(0);
+
+static BALANCE_KEY_INIT: Lock<Option<libc::pthread_key_t>> = Lock::new(None);
+
+fn balance_key() -> libc::pthread_key_t {
+    // reason: synchronizes with the Release store after `pthread_key_create`.
+    let cached = BALANCE_KEY.load(Ordering::Acquire);
+    if cached != 0 {
+        return libc::pthread_key_t::try_from(cached - 1).expect("cached key fits pthread_key_t");
+    }
+    let Some(mut guard) = lock::take(&BALANCE_KEY_INIT) else { exit_grant() };
+    if let Some(key) = *guard {
+        return key;
+    }
+    let mut key: libc::pthread_key_t = 0;
+    // SAFETY: `key` is a valid out-pointer and `drop_thread_balance` matches the Box stored under it.
+    let created = unsafe { libc::pthread_key_create(&raw mut key, Some(drop_thread_balance)) };
+    assert_eq!(created, 0_i32, "pthread_key_create");
+    *guard = Some(key);
+    let stored = usize::try_from(key).expect("pthread key fits inside usize") + 1;
+    // reason: publishes the created key to lock-free readers.
+    BALANCE_KEY.store(stored, Ordering::Release);
+    key
+}
+
+/// Frees a thread's balance state when the thread exits.
+///
+/// # Safety
+///
+/// `raw` is either null or a pointer produced by `Box::into_raw` in [`with_balance`] for a thread
+/// that is exiting and will not access it again.
+#[expect(
+    clippy::disallowed_types,
+    reason = "frees the Copy thread-local balance cell when its thread exits"
+)]
+unsafe extern "C" fn drop_thread_balance(raw: *mut c_void) {
+    if !raw.is_null() {
+        // SAFETY: `raw` was produced by `Box::into_raw` in `with_balance` and is freed once here.
+        drop(unsafe { Box::from_raw(raw.cast::<core::cell::Cell<ThreadBalance>>()) });
+    }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "Copy thread-local counters read and updated only by their own thread"
+)]
+fn with_balance<T, F: FnOnce(&core::cell::Cell<ThreadBalance>) -> T>(visit: F) -> T {
+    let key = balance_key();
+    // SAFETY: `key` was created by `pthread_key_create` and never deleted.
+    let existing = unsafe { libc::pthread_getspecific(key) };
+    let pointer = if existing.is_null() {
+        let state = ThreadBalance {
+            allocated: thread_count(c"thread.allocatedp"),
+            freed: thread_count(c"thread.deallocatedp"),
+            excluded: 0,
+            excluding: 0,
+            entered: 0,
+        };
+        let boxed = Box::into_raw(Box::new(core::cell::Cell::new(state)));
+        // SAFETY: `key` is valid and `boxed` is owned by this thread until `drop_thread_balance`.
+        let status = unsafe { libc::pthread_setspecific(key, boxed.cast::<c_void>()) };
+        assert_eq!(status, 0_i32, "pthread_setspecific");
+        boxed
+    } else {
+        existing.cast::<core::cell::Cell<ThreadBalance>>()
+    };
+    // SAFETY: `pointer` belongs solely to this thread and remains valid until thread exit.
+    visit(unsafe { &*pointer })
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "Copy thread-local counters read and updated only by their own thread"
+)]
+fn try_with_balance<T, F: FnOnce(&core::cell::Cell<ThreadBalance>) -> T>(visit: F) -> Option<T> {
+    // reason: synchronizes with the Release store after `pthread_key_create`.
+    let cached = BALANCE_KEY.load(Ordering::Acquire);
+    if cached == 0 {
+        return None;
+    }
+    let key = libc::pthread_key_t::try_from(cached - 1).expect("cached key fits pthread_key_t");
+    // SAFETY: `key` was created by `pthread_key_create` and never deleted.
+    let existing = unsafe { libc::pthread_getspecific(key) };
+    if existing.is_null() {
+        return None;
+    }
+    // SAFETY: `existing` belongs solely to this thread and remains valid until thread exit.
+    Some(visit(unsafe { &*existing.cast::<core::cell::Cell<ThreadBalance>>() }))
+}
+
+#[clippy::has_significant_drop]
+struct ExcludeGuard(bool);
+
+impl ExcludeGuard {
+    fn enter() -> Self {
+        let active = try_with_balance(|cell| {
+            let mut state = cell.get();
+            if state.excluding == 0 {
+                state.entered = state.raw_bytes();
+            }
+            state.excluding += 1;
+            cell.set(state);
+        })
+        .is_some();
+        Self(active)
+    }
+}
+
+impl Drop for ExcludeGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            with_balance(|cell| {
+                let mut state = cell.get();
+                state.excluding -= 1;
+                if state.excluding == 0 {
+                    let delta = state.raw_bytes().wrapping_sub(state.entered);
+                    state.excluded = state.excluded.wrapping_add(delta);
+                }
+                cell.set(state);
+            });
+        }
+    }
+}
+
+#[clippy::has_significant_drop]
+struct IncludeGuard(usize);
+
+impl IncludeGuard {
+    fn enter() -> Self {
+        let depth = try_with_balance(|cell| {
+            let mut state = cell.get();
+            let depth = state.excluding;
+            if depth > 0 {
+                let current = state.raw_bytes();
+                state.excluded = state.excluded.wrapping_add(current.wrapping_sub(state.entered));
+                state.excluding = 0;
+                cell.set(state);
+            }
+            depth
+        })
+        .unwrap_or(0);
+        Self(depth)
+    }
+}
+
+impl Drop for IncludeGuard {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            with_balance(|cell| {
+                let mut state = cell.get();
+                state.excluding = self.0;
+                state.entered = state.raw_bytes();
+                cell.set(state);
+            });
+        }
+    }
+}
+
+/// Where jemalloc keeps the count `name` of this thread.
+fn thread_count(name: &CStr) -> *const u64 {
+    let mut count = ptr::null::<u64>();
+    let mut size = size_of::<*const u64>();
+    let output = (&raw mut count).cast::<c_void>();
+    assert_eq!(ctl(name, output, &raw mut size, ptr::null_mut(), 0), 0_i32, "jemalloc counts");
+    count
+}
+
 /// This process's memory by the kernel's count, or `None` where no grant bounds it.
 #[must_use]
 pub fn data_bytes() -> Option<usize> {

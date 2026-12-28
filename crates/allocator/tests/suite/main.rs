@@ -387,3 +387,81 @@ fn a_range_apart_leaves_the_grant_as_it_goes() {
     });
     assert_eq!(reserved, Some(Ok(())), "a file not mapped yet adds nothing to an ask");
 }
+
+#[test]
+fn a_thread_counts_what_it_holds() {
+    let balance = shukuzo_allocator::Balance::of_thread();
+    let body = vec![1_u8; 1 << 20];
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "keeps the compiler from eliding the test allocation under release"
+    )]
+    let _ = core::hint::black_box(&body);
+    assert_eq!(balance.bytes(), 1 << 20);
+    drop(body);
+    assert_eq!(balance.bytes(), 0);
+}
+
+#[test]
+fn excluded_allocations_do_not_drift_the_thread_balance() {
+    let slot = Arc::new(shukuzo_platform::lock::Lock::new(None::<Vec<u8>>));
+    let handoff = Arc::new(Barrier::new(2));
+    let slot_peer = Arc::clone(&slot);
+    let handoff_peer = Arc::clone(&handoff);
+    let dropper = std::thread::Builder::new()
+        .spawn(move || {
+            let _ = handoff_peer.wait();
+            let buffer = shukuzo_platform::lock::take(&slot_peer).unwrap().take();
+            drop(buffer);
+            let _ = handoff_peer.wait();
+        })
+        .unwrap();
+    let balance = shukuzo_allocator::Balance::of_thread();
+    let (kept, counted) = shukuzo_allocator::balance_exclude(|| {
+        let shared = shukuzo_allocator::balance_exclude(|| vec![7_u8; 1 << 20]);
+        let own = shukuzo_allocator::balance_include(|| vec![3_u8; 256 << 10]);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "keeps the compiler from eliding the test allocations under release"
+        )]
+        let _ = core::hint::black_box((&shared, &own));
+        (shared, own)
+    });
+    assert_eq!(balance.bytes(), 256 << 10);
+    // Dropping the excluded buffer on another thread must not drift this thread's balance.
+    *shukuzo_platform::lock::take(&slot).unwrap() = Some(kept);
+    // reason: std::sync::Barrier may lazily allocate its condvar on macOS on the first wait.
+    shukuzo_allocator::balance_exclude(|| {
+        let _ = handoff.wait();
+        let _ = handoff.wait();
+    });
+    assert_eq!(balance.bytes(), 256 << 10);
+    drop(counted);
+    assert_eq!(balance.bytes(), 0);
+    dropper.join().unwrap();
+
+    // Unwinding out of an excluded scope restores balance accounting for later allocations.
+    #[expect(clippy::disallowed_methods, reason = "verifies drop guards restore balance state")]
+    let _ = std::panic::catch_unwind(|| {
+        shukuzo_allocator::balance_exclude(|| {
+            let temporary = vec![5_u8; 512 << 10];
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "keeps the compiler from eliding the test allocation under release"
+            )]
+            let _ = core::hint::black_box(&temporary);
+            panic!("unwind out of exclusion")
+        });
+    })
+    .unwrap_err();
+    let after_unwind = shukuzo_allocator::Balance::of_thread();
+    let after = vec![9_u8; 1 << 20];
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "keeps the compiler from eliding the test allocation under release"
+    )]
+    let _ = core::hint::black_box(&after);
+    assert_eq!(after_unwind.bytes(), 1 << 20);
+    drop(after);
+    assert_eq!(after_unwind.bytes(), 0);
+}

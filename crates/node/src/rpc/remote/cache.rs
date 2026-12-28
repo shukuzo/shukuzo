@@ -642,7 +642,7 @@ impl ReadCache {
 
     fn insert(&self, key: &CacheKey, value: &CachedEntry) {
         let (_, index) = self.hash_key(key);
-        self.entries.replace(index, key, value);
+        shukuzo_allocator::balance_exclude(|| self.entries.replace(index, key, value));
     }
 }
 

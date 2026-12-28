@@ -42,6 +42,7 @@ sp-maybe-compressed-blob = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["std", "preserve_order"] }
 blake2b_simd = { workspace = true }
+shukuzo-allocator.workspace = true
 shukuzo-core.workspace = true
 shukuzo-executor.workspace = true
 shukuzo-kernel.workspace = true

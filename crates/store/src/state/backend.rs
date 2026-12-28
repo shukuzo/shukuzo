@@ -268,7 +268,7 @@ impl FlatStorage {
             &crate::cache::Values,
             &[u8; H256::len_bytes()],
             Option<&[u8]>,
-            &mut Receive,
+            &mut dyn FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
         ) -> Option<Result<T, StoreError>>,
         Receive: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
     >(
@@ -280,6 +280,30 @@ impl FlatStorage {
     ) -> Result<T, StoreError> {
         let _read_guard = self.reads.start();
         let Some(at) = self.hash() else { return receive(None) };
+        shukuzo_allocator::balance_exclude(|| {
+            self.read_cached_excluded(at, child, key, hit, &mut |outcome| {
+                shukuzo_allocator::balance_include(|| receive(outcome))
+            })
+        })
+    }
+
+    fn read_cached_excluded<
+        T,
+        Hit: FnOnce(
+            &crate::cache::Values,
+            &[u8; H256::len_bytes()],
+            Option<&[u8]>,
+            &mut dyn FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
+        ) -> Option<Result<T, StoreError>>,
+        Receive: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
+    >(
+        &self,
+        at: &[u8; H256::len_bytes()],
+        child: Option<&ChildInfo>,
+        key: &[u8],
+        hit: Hit,
+        receive: &mut Receive,
+    ) -> Result<T, StoreError> {
         if let Some(result) = self.with_position(child, key, receive) {
             return result;
         }

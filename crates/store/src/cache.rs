@@ -604,10 +604,12 @@ impl<K: PoolKey, V: Resident, S: core::hash::BuildHasher + Clone> SharedPool<K, 
 
     /// Removes an entry, returning its byte charge to the pool.
     pub fn remove(&self, index: usize, key: &K) {
-        if let Some(shard) = self.nodes.get(index) {
-            let _operation_guard = self.budget.operation();
-            let _ = shard.lock().remove(key);
-        }
+        shukuzo_allocator::balance_exclude(|| {
+            if let Some(shard) = self.nodes.get(index) {
+                let _operation_guard = self.budget.operation();
+                let _ = shard.lock().remove(key);
+            }
+        });
     }
 
     /// Replaces a cached value, removing the old entry even if the new one cannot fit.
@@ -637,31 +639,33 @@ impl<K: PoolKey, V: Resident, S: core::hash::BuildHasher + Clone> SharedPool<K, 
         mut prepare: F,
         make: G,
     ) {
-        let Some(shard) = self.nodes.get(index) else { return };
-        let _operation_guard = self.budget.operation();
-        let mut reserved: u64 = 0;
-        for attempt in 0..=2_u8 {
-            let mut state = shard.lock();
-            let Some((bytes, input)) = prepare(&mut state) else {
+        shukuzo_allocator::balance_exclude(|| {
+            let Some(shard) = self.nodes.get(index) else { return };
+            let _operation_guard = self.budget.operation();
+            let mut reserved: u64 = 0;
+            for attempt in 0..=2_u8 {
+                let mut state = shard.lock();
+                let Some((bytes, input)) = prepare(&mut state) else {
+                    self.budget.release(reserved);
+                    return;
+                };
+                let mut needed = cast::widen_usize_to_u64(bytes);
+                if state.limiter().table == 0 {
+                    needed = needed.saturating_add(self.first_table);
+                }
+                if self.budget.try_reserve(needed.saturating_sub(reserved)) {
+                    let (key, value) = make(input);
+                    let _ = insert_reserved(&mut state, reserved.max(needed), key, value);
+                    return;
+                }
                 self.budget.release(reserved);
-                return;
-            };
-            let mut needed = cast::widen_usize_to_u64(bytes);
-            if state.limiter().table == 0 {
-                needed = needed.saturating_add(self.first_table);
+                drop(state);
+                if attempt == 2 || !self.evict_for(needed) {
+                    return;
+                }
+                reserved = needed;
             }
-            if self.budget.try_reserve(needed.saturating_sub(reserved)) {
-                let (key, value) = make(input);
-                let _ = insert_reserved(&mut state, reserved.max(needed), key, value);
-                return;
-            }
-            self.budget.release(reserved);
-            drop(state);
-            if attempt == 2 || !self.evict_for(needed) {
-                return;
-            }
-            reserved = needed;
-        }
+        });
     }
 
     fn with_account(
@@ -697,6 +701,10 @@ impl<K: PoolKey, V: Resident, S: core::hash::BuildHasher + Clone> SharedPool<K, 
     }
 
     fn evict_for(&self, needed: u64) -> bool {
+        shukuzo_allocator::balance_exclude(|| self.evict_shards(needed))
+    }
+
+    fn evict_shards(&self, needed: u64) -> bool {
         if !self.budget.attainable(needed) {
             return false;
         }

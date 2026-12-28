@@ -37,7 +37,7 @@
 use core::ptr::NonNull;
 use std::sync::Arc;
 
-use shukuzo_allocator::{Apart, Mapping};
+use shukuzo_allocator::{Apart, Balance, Mapping};
 use wasmtime::{
     AsContextMut as _, Caller, Extern, ExternType, Func, Global, Instance, InstancePre, Memory,
     Store, StoreContextMut, TypedFunc, Val, WasmParams, WasmResults,
@@ -124,16 +124,9 @@ impl<T: 'static, V: View> BoundStore<T, V> {
         view: V,
         data: T,
     ) -> Result<Self, InstantiateError> {
-        let apart = V::Apart::from(&view);
+        let apart = view.apart();
         let mut store = Store::new(pre.module().engine(), Bound { view, data });
-        let instance = V::instantiate(pre, memory_export, &mut store)?;
-        let Some(export) = instance.get_export(&mut store, memory_export) else {
-            return Err(InstantiateError::MissingMemory);
-        };
-        let Some(memory) = export.into_memory() else {
-            return Err(InstantiateError::InvalidMemory);
-        };
-        V::bind(&mut store, &memory)?;
+        let (instance, memory) = V::instantiate(pre, memory_export, &mut store)?;
         Ok(Self { store, instance, memory, apart })
     }
 
@@ -219,25 +212,43 @@ impl<'borrow, T: 'static, V: View> Access<'borrow, T, V> {
     pub fn data_mut(&mut self) -> &mut T {
         &mut self.0.data_mut().data
     }
+
+    /// Accounts for what the host function left allocated.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instance may not take as much.
+    #[inline]
+    pub fn hold(&mut self) -> wasmtime::Result<()> {
+        if self.0.data_mut().view.hold() {
+            Ok(())
+        } else {
+            Err(wasmtime::Error::msg("memory grant refused"))
+        }
+    }
+}
+
+/// The turns that a guest and its host functions take.
+pub trait Turn {
+    /// Accounts for what the host left allocated. Returns whether the instance may take as much.
+    fn hold(&mut self) -> bool;
 }
 
 /// The instance's linear memory policy.
-pub trait View: Sized + 'static {
+pub trait View: Turn + Sized + 'static {
     /// Holds what the store maps beside the granted memory, and outlives the store.
-    type Apart: for<'view> From<&'view Self>;
+    type Apart;
 
-    /// Configures `store` and instantiates `pre` under this view's memory grant policy.
+    /// What the store maps beside the granted memory, for [`BoundStore`] to hold past it.
+    fn apart(&self) -> Self::Apart;
+
+    /// Configures `store`, instantiates `pre`, and binds `memory_export` under this view's
+    /// memory grant policy.
     fn instantiate<T: 'static>(
         pre: &InstancePre<Bound<T, Self>>,
         memory_export: &str,
         store: &mut Store<Bound<T, Self>>,
-    ) -> Result<Instance, InstantiateError>;
-
-    /// Binds the exported memory once, after the start function.
-    fn bind<T: 'static>(
-        store: &mut Store<Bound<T, Self>>,
-        memory: &Memory,
-    ) -> Result<(), InstantiateError>;
+    ) -> Result<(Instance, Memory), InstantiateError>;
 
     /// The bound bytes, absent during the start function.
     fn read<'borrow, T>(access: &'borrow Access<'_, T, Self>) -> Option<&'borrow [u8]>;
@@ -251,31 +262,42 @@ pub trait View: Sized + 'static {
     fn grow<T, F: FnOnce(&T) -> u64>(access: &mut Access<'_, T, Self>, end: F);
 }
 
-impl From<&FixedView> for () {
-    fn from(_: &FixedView) -> Self {}
+fn exported_memory<T, V>(
+    store: &mut Store<Bound<T, V>>,
+    instance: Instance,
+    memory_export: &str,
+) -> Result<Memory, InstantiateError> {
+    let Some(export) = instance.get_export(store, memory_export) else {
+        return Err(InstantiateError::MissingMemory);
+    };
+    export.into_memory().ok_or(InstantiateError::InvalidMemory)
+}
+
+impl Turn for FixedView {
+    #[inline]
+    fn hold(&mut self) -> bool {
+        true
+    }
 }
 
 impl View for FixedView {
     type Apart = ();
 
+    fn apart(&self) {}
+
     fn instantiate<T: 'static>(
         pre: &InstancePre<Bound<T, Self>>,
-        _: &str,
+        memory_export: &str,
         store: &mut Store<Bound<T, Self>>,
-    ) -> Result<Instance, InstantiateError> {
-        pre.instantiate(store).map_err(InstantiateError::Instantiate)
-    }
-
-    fn bind<T: 'static>(
-        store: &mut Store<Bound<T, Self>>,
-        memory: &Memory,
-    ) -> Result<(), InstantiateError> {
+    ) -> Result<(Instance, Memory), InstantiateError> {
+        let instance = pre.instantiate(&mut *store).map_err(InstantiateError::Instantiate)?;
+        let memory = exported_memory(store, instance, memory_export)?;
         let memory_type = memory.ty(&*store);
         if memory_type.maximum() != Some(memory_type.minimum()) {
             return Err(InstantiateError::MemoryNotFixed);
         }
-        store.data_mut().view.0 = Some(RawView::new(memory, &*store));
-        Ok(())
+        store.data_mut().view.0 = Some(RawView::new(&memory, &*store));
+        Ok((instance, memory))
     }
 
     #[inline]
@@ -312,20 +334,37 @@ pub struct Growing {
     memory: Option<(Memory, RawView)>,
     heap_end: HeapEnd,
     apart: Arc<Apart>,
-    admit: Option<Box<dyn FnMut(usize) -> bool + Send>>,
+    admission: Option<Admission>,
+}
+
+/// Asks for all that one instance takes: its linear memory, and what the host functions it calls
+/// leave allocated.
+struct Admission {
+    admit: Box<dyn FnMut(usize) -> bool + Send>,
+    /// What the thread allocated since the instance was made.
+    balance: Balance,
+    /// The most that the host held for the instance so far.
+    host: usize,
 }
 
 impl Growing {
-    /// A memory whose size `admit` accepts before it is mapped. A growth that then fails returns
-    /// to the size before it. What `admit` owns lives as long as the instance.
+    /// An instance whose bytes `admit` accepts before they are mapped. A growth that then fails
+    /// returns to the size before it. What `admit` owns lives as long as the instance.
     pub fn admitted<F: FnMut(usize) -> bool + Send + 'static>(admit: F) -> Self {
-        let mut view = Self::default();
-        view.admit = Some(Box::new(admit));
-        view
+        let balance = Balance::of_thread();
+        let admission = Admission { admit: Box::new(admit), balance, host: 0 };
+        Self {
+            memory: None,
+            heap_end: HeapEnd(0),
+            apart: Arc::default(),
+            admission: Some(admission),
+        }
     }
 
-    fn admits(&mut self, bytes: usize) -> bool {
-        self.admit.as_mut().is_none_or(|admit| admit(bytes))
+    fn admits(&mut self, memory: usize) -> bool {
+        self.admission
+            .as_mut()
+            .is_none_or(|Admission { admit, balance: _, host }| admit(memory.saturating_add(*host)))
     }
 }
 
@@ -352,20 +391,18 @@ impl wasmtime::ResourceLimiter for HeapEnd {
     }
 }
 
-impl From<&Growing> for Arc<Apart> {
-    fn from(view: &Growing) -> Self {
-        Self::clone(&view.apart)
-    }
-}
-
 impl View for Growing {
     type Apart = Arc<Apart>;
+
+    fn apart(&self) -> Arc<Apart> {
+        Arc::clone(&self.apart)
+    }
 
     fn instantiate<T: 'static>(
         pre: &InstancePre<Bound<T, Self>>,
         memory_export: &str,
         store: &mut Store<Bound<T, Self>>,
-    ) -> Result<Instance, InstantiateError> {
+    ) -> Result<(Instance, Memory), InstantiateError> {
         store.limiter(|bound| &mut bound.view.heap_end);
         let initial = match pre.module().get_export(memory_export) {
             Some(ExternType::Memory(ty)) => {
@@ -395,7 +432,7 @@ impl View for Growing {
                 rest: range.saturating_sub(initial),
                 apart: &apart,
             };
-            shukuzo_allocator::try_granted(&mapping, || pre.instantiate(store))
+            shukuzo_allocator::try_granted(&mapping, || pre.instantiate(&mut *store))
         } else {
             None
         };
@@ -404,18 +441,13 @@ impl View for Growing {
                 "memory grant refused",
             )));
         };
-        result.map_err(InstantiateError::Instantiate)
-    }
-
-    fn bind<T: 'static>(
-        store: &mut Store<Bound<T, Self>>,
-        memory: &Memory,
-    ) -> Result<(), InstantiateError> {
-        let raw = RawView::new(memory, &*store);
-        let view = &mut store.data_mut().view;
-        assert_eq!(raw.len, view.heap_end.0, "a start function cannot grow the memory");
-        view.memory = Some((*memory, raw));
-        Ok(())
+        let instance = result.map_err(InstantiateError::Instantiate)?;
+        let memory = exported_memory(store, instance, memory_export)?;
+        let raw = RawView::new(&memory, &*store);
+        let bound = &mut store.data_mut().view;
+        assert_eq!(raw.len, bound.heap_end.0, "a start function cannot grow the memory");
+        bound.memory = Some((memory, raw));
+        Ok((instance, memory))
     }
 
     #[inline]
@@ -469,6 +501,20 @@ impl View for Growing {
             // The allocator reports out of space from the unchanged slice.
             let _ = bound.admits(raw.len);
         }
+    }
+}
+
+impl Turn for Growing {
+    #[inline]
+    fn hold(&mut self) -> bool {
+        let Some(admission) = &mut self.admission else { return true };
+        // reason: below zero the thread freed what the instance found allocated.
+        let host = usize::try_from(admission.balance.bytes()).unwrap_or(0);
+        if host <= admission.host {
+            return true;
+        }
+        admission.host = host;
+        self.admits(self.heap_end.0)
     }
 }
 

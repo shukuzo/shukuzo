@@ -1434,7 +1434,7 @@ fn dynamic_host_call<V: View>(
     {
         *slot = from_interface_value(value);
     }
-    Ok(())
+    context.0.hold()
 }
 
 // reason: keeps refusal off the untraced allocation path (2,015,975 vs 2,025,978 instructions for 10,000 pairs).
@@ -1650,7 +1650,7 @@ fn storage_get<V: View>(
     key: u64,
 ) -> wasmtime::Result<u64> {
     let mut context = HostCall(Access::new(&mut caller));
-    host_call(|| {
+    let packed = host_call(|| {
         let (pointer, length) = sp_runtime_interface::unpack_ptr_and_len(key);
         let length = usize::try_from(length).expect("a usize holds every u32 length");
         let key_bytes = context
@@ -1669,7 +1669,9 @@ fn storage_get<V: View>(
         let (address, mut output) = context.allocate_slice(word)?;
         value.encode_to(&mut output);
         Ok(sp_runtime_interface::pack_ptr_and_len(u32::from(address), word))
-    })
+    })?;
+    context.0.hold()?;
+    Ok(packed)
 }
 
 fn storage_set<V: View>(
@@ -1677,7 +1679,7 @@ fn storage_set<V: View>(
     key: u64,
     value: u64,
 ) -> wasmtime::Result<()> {
-    let context = HostCall(Access::new(&mut caller));
+    let mut context = HostCall(Access::new(&mut caller));
     host_call(|| {
         let (key_pointer, key_length) = sp_runtime_interface::unpack_ptr_and_len(key);
         let key_length = usize::try_from(key_length).expect("a usize holds every u32 length");
@@ -1699,7 +1701,8 @@ fn storage_set<V: View>(
             },
         );
         Ok(())
-    })
+    })?;
+    context.0.hold()
 }
 
 /// Avoid constructing and entering disabled spans on every host call.
