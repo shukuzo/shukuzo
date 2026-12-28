@@ -68,6 +68,7 @@ fn main() -> ExitCode {
         a_web_answer_carries_its_trailers_in_the_body().await;
         every_client_of_many_is_answered().await;
         a_statement_renews_the_declarations_of_the_workers().await;
+        a_statement_makes_room_for_a_client_that_waits_for_a_block().await;
     });
     println!("shukuzo-flight integration tests: ok");
     ExitCode::SUCCESS
@@ -632,18 +633,12 @@ async fn immediate_follow_up_after_end_or_cancel_sees_released_grant() {
     let cancel_idle_free = started.pool - 2 * shukuzo_workers::pool::charge(started.image).unwrap();
     let pool_check = pool.clone();
     let admit = shukuzo_flight::flight::admitter(Arc::clone(&store), pool, reads, blocking);
-    let mut flight_clients = Vec::with_capacity(2);
-    let mut lane_tasks = Vec::with_capacity(2);
-    for _ in 0..2 {
-        let (client, server) = UnixStream::pair().unwrap();
-        flight_clients.push(client);
-        lane_tasks.push(service::spawn_flight_lane(server, Arc::clone(&admit)));
-    }
-    let lanes = Arc::new(FlightLanes::try_new(flight_clients, Arc::new(|_| {})).unwrap());
+    let (lane, node) = UnixStream::pair().unwrap();
+    let lane_task = service::spawn_flight_lane(node, Arc::clone(&admit));
+    let lanes = Arc::new(FlightLanes::try_new(vec![lane], None, Arc::new(|_| {})).unwrap());
     let start = async |task: &Task| {
-        let place = lanes.place().await.unwrap();
         let request = FlightExecRequest { head: None };
-        let FlightLease { worker, ending, .. } = lanes.open(place, &request).await.unwrap();
+        let FlightLease { worker, ending, .. } = lanes.open(None, &request).await.unwrap();
         let mut answers = Answers::new(worker, Arc::default());
         answers.send(task).await.unwrap();
         (answers.read().await.unwrap(), answers, ending)
@@ -660,8 +655,9 @@ async fn immediate_follow_up_after_end_or_cancel_sees_released_grant() {
             "round {round}: cancelled statement did not produce a first frame"
         );
         drop(cancelled);
-        // The node has ended the statement once every lane is idle.
-        drop([lanes.place().await.unwrap(), lanes.place().await.unwrap()]);
+        // The node has ended the statement once the lane serves the next one.
+        let unknown = FlightExecRequest { head: Some(flight::BlockTarget::Number(999_999)) };
+        drop(lanes.open(None, &unknown).await.unwrap_err());
         let free = pool_check.free_bytes();
         assert!(
             free >= cancel_idle_free,
@@ -676,9 +672,7 @@ async fn immediate_follow_up_after_end_or_cancel_sees_released_grant() {
             "round {round}: follow-up after cancel refused (ending={ending:?}, answer={answer:?})"
         );
     }
-    for task in lane_tasks {
-        task.abort();
-    }
+    lane_task.abort();
     drop((admit, pool_check));
     let _ = supervisor_task.await;
 }
@@ -775,5 +769,41 @@ async fn a_statement_renews_the_declarations_of_the_workers() {
     assert_eq!(drain_do_get(&mut answer).await.unwrap(), 1);
     tokio::time::timeout(Duration::from_secs(15), renewed.recv()).await.unwrap().unwrap();
     drop((server, loopback));
+    let _ = supervisor.await;
+}
+
+async fn a_statement_makes_room_for_a_client_that_waits_for_a_block() {
+    let (_directory, store) = store();
+    let (pool, _, supervisor, reads, blocking) = start_pool(&store, 2 << 30, None, || {}).await;
+    let admit = shukuzo_flight::flight::admitter(store, pool, reads, blocking);
+    let (lane, node) = UnixStream::pair().unwrap();
+    let lane_task = service::spawn_flight_lane(node, admit);
+    let block = Some(Duration::from_millis(100));
+    let lanes = FlightLanes::try_new(vec![lane], block, Arc::new(|_| {})).unwrap();
+    let server = shukuzo_flight::flight::remote_server(lanes, flight::STACK_BYTES, None);
+    let (address, task) = start(server, sockets::FIRST_REQUEST).await;
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
+    let ask = async |client: &str, sql: &str| {
+        let mut request = tonic::Request::new(Ticket::new(sql_descriptor(sql).cmd));
+        let _ = request.metadata_mut().insert("x-forwarded-for", client.parse().unwrap());
+        let mut client = FlightServiceClient::new(endpoint.connect().await.unwrap());
+        client.do_get(request).await.unwrap().into_inner()
+    };
+    // The proxy that wrote the last address runs beside the server.
+    let mut long =
+        ask("192.0.2.9, 192.0.2.1", "SELECT * FROM generate_series(1, 1000000000000)").await;
+    assert!(long.message().await.unwrap().is_some());
+    let short = async {
+        let short = ask("192.0.2.9, 192.0.2.2", "SELECT 1").await;
+        short.try_collect::<Vec<_>>().await.unwrap()
+    };
+    let (answer, ended) = tokio::join!(short, long.try_for_each(async |_| Ok(())));
+    assert_ne!(answer, []);
+    let ended = ended.unwrap_err();
+    assert_eq!(ended.code(), tonic::Code::Unavailable, "{ended}");
+    assert!(ended.message().contains("for a query worker, try it again"), "{ended}");
+    task.abort();
+    let _ = task.await;
+    lane_task.abort();
     let _ = supervisor.await;
 }

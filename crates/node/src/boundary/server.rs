@@ -3091,8 +3091,7 @@ mod tests {
         lanes: &Arc<FlightLanes>,
         block: Option<u32>,
     ) -> Result<FlightLease, BoundaryError> {
-        let place = lanes.place().await?;
-        lanes.open(place, &FlightExecRequest { head: block.map(BlockId::Number) }).await
+        lanes.open(None, &FlightExecRequest { head: block.map(BlockId::Number) }).await
     }
 
     /// Darwin empties a socket in flight that no process holds whenever another such socket closes.
@@ -3113,7 +3112,7 @@ mod tests {
         });
         let (flight, lane) = UnixStream::pair().unwrap();
         let lane = spawn_flight_lane(lane, admitter);
-        let lanes = Arc::new(FlightLanes::try_new(vec![flight], noop_fatal()).unwrap());
+        let lanes = Arc::new(FlightLanes::try_new(vec![flight], None, noop_fatal()).unwrap());
         let statements = tokio::spawn(async move {
             for _ in 0..5_000 {
                 let FlightLease { mut worker, ending, .. } = open(&lanes, None).await.unwrap();
@@ -3219,7 +3218,7 @@ mod tests {
 
         let (flight, lane) = UnixStream::pair().unwrap();
         let lane = spawn_flight_lane(lane, admitter);
-        let lanes = Arc::new(FlightLanes::try_new(vec![flight], noop_fatal()).unwrap());
+        let lanes = Arc::new(FlightLanes::try_new(vec![flight], None, noop_fatal()).unwrap());
 
         let empty = open(&lanes, None).await.unwrap_err();
         assert!(matches!(empty, BoundaryError::Remote(WireError::EmptyPublication)));
@@ -3231,7 +3230,7 @@ mod tests {
         });
         queued_rx.recv().await.unwrap();
         queued.abort();
-        drop(lanes.place().await.unwrap());
+        drop(open(&lanes, None).await.unwrap_err());
         assert!(*withdrawn.lock(), "pending Flight admission future must be dropped on cancel");
 
         // One that leaves with its worker ends it.
@@ -3241,7 +3240,7 @@ mod tests {
         let _ = worker.read_exact(&mut rows).await.unwrap();
         assert_eq!(&rows, b"rows");
         drop(ending);
-        drop(lanes.place().await.unwrap());
+        drop(open(&lanes, None).await.unwrap_err());
         assert!(*active_cancelled.lock(), "active Flight ending future must drop on cancel");
 
         for (block, exit, needed) in [

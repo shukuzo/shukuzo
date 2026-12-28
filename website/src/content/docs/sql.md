@@ -124,7 +124,7 @@ let ticket = Ticket::new(
 let stream = client.do_get(ticket).await?;
 ```
 
-Statements run in isolated worker processes starting at 24 MiB and drawing from the shared `--query-memory` budget (auto-sized when omitted). One that needs more than is free waits for others to finish. Connections allow 128 concurrent HTTP/2 streams, 4 MiB requests, 8 MiB result messages, 10 s for a request to arrive and 10 s for a stalled result stream (`DeadlineExceeded`).
+Statements run in isolated worker processes starting at 24 MiB and drawing from the shared `--query-memory` budget (auto-sized when omitted). One that needs more than is free waits for others to finish. When all workers are busy, the next free one goes to the client address that has the fewest. Once a client without one has waited for a block time, a statement that has run at least as long ends with `Unavailable` and can be sent again. Behind a proxy on the node's machine, the client address is the last one in `X-Forwarded-For`. Connections allow 128 concurrent HTTP/2 streams, 4 MiB requests, 8 MiB result messages, 10 s for a request to arrive and 10 s for a stalled result stream (`DeadlineExceeded`).
 
 ## Querying a stopped store
 

@@ -806,18 +806,20 @@ impl LentFlight {
     /// Registers what the node passed with `runtime`. A node without SQL passes no listener.
     fn try_new(
         runtime: &tokio::runtime::Runtime,
-        listeners: Vec<std::net::TcpListener>,
-        sockets: Vec<std::os::unix::net::UnixStream>,
+        flight: (Vec<std::net::TcpListener>, Vec<std::os::unix::net::UnixStream>),
+        block_time: Option<Duration>,
         on_fatal: &shukuzo_node::boundary::OnFatal,
     ) -> Result<Option<Self>, ServingError> {
+        let (listeners, sockets) = flight;
         if listeners.is_empty() {
             return Ok(None);
         }
         let _runtime_guard = runtime.enter();
         let registered: io::Result<Vec<_>> =
             listeners.into_iter().map(TcpListener::from_std).collect();
+        let on_fatal = Arc::clone(on_fatal);
         let lanes =
-            shukuzo_node::boundary::flight::FlightLanes::try_new(sockets, Arc::clone(on_fatal))?;
+            shukuzo_node::boundary::flight::FlightLanes::try_new(sockets, block_time, on_fatal)?;
         Ok(Some(Self { listeners: registered?, lanes }))
     }
 }
@@ -929,7 +931,8 @@ fn prepare_granted_serving(
         serving_runtime(&budget)
     })
     .ok_or(ServingError::Allocation)??;
-    let lent = LentFlight::try_new(&runtime, inherited.flight, inherited.flight_sockets, on_fatal)?;
+    let flight = (inherited.flight, inherited.flight_sockets);
+    let lent = LentFlight::try_new(&runtime, flight, serving_config.block_time, on_fatal)?;
     let built = build_serving_child(
         &runtime,
         &budget,

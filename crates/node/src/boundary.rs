@@ -2,6 +2,7 @@
 
 use core::fmt;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::os::fd::{BorrowedFd, OwnedFd};
@@ -100,6 +101,13 @@ impl LaneCounts {
 /// Unified error returned by boundary client calls and read-only remote surfaces.
 #[derive(Debug)]
 pub enum BoundaryError {
+    /// The statement ran for longer than a block, and another client waited as long for a worker.
+    Ended {
+        /// How long the statement ran.
+        ran: Duration,
+        /// How long the other client had waited.
+        waited: Duration,
+    },
     /// Framing, transport, admission, or SCALE codec failure.
     Frame(FrameError),
     /// A write operation was attempted against the read-only serving-process view.
@@ -120,6 +128,7 @@ impl BoundaryError {
             Self::Frame(error) => sp_blockchain::Error::Backend(format!("{error}")),
             Self::ReadOnly => sp_blockchain::Error::Backend(String::from("read-only backend")),
             Self::Remote(error) => sp_blockchain::Error::Backend(format!("{error}")),
+            Self::Ended { ran: _, waited: _ } => sp_blockchain::Error::Backend(format!("{self}")),
             Self::Unsupported => {
                 sp_blockchain::Error::Backend(String::from("unsupported remote operation"))
             }
@@ -139,6 +148,12 @@ impl fmt::Display for BoundaryError {
             Self::ReadOnly => f.write_str("write operation rejected on read-only remote view"),
             Self::Remote(error) => write!(f, "{error}"),
             Self::Unsupported => f.write_str("operation is unsupported on remote client"),
+            Self::Ended { ran, waited } => write!(
+                f,
+                "query ended after {} s for a client that had waited {} s for a query worker, try it again",
+                ran.as_secs(),
+                waited.as_secs()
+            ),
         }
     }
 }
@@ -148,7 +163,7 @@ impl core::error::Error for BoundaryError {
         match self {
             Self::Frame(error) => Some(error),
             Self::Remote(error) => Some(error),
-            Self::ReadOnly | Self::Unsupported => None,
+            Self::ReadOnly | Self::Unsupported | Self::Ended { ran: _, waited: _ } => None,
         }
     }
 }

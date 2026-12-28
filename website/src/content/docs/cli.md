@@ -225,7 +225,7 @@ Checks `store.redb` and `state.redb` exclusively (stop the node first), printing
 | The block is pruned, not yet imported, or has no kept history or checked header | `NotFound` |
 | A malformed or unserved request, or one that conflicts with the store | `InvalidArgument` |
 | A memory, concurrency or row limit reached | `ResourceExhausted` |
-| The node is stopping | `Unavailable` |
+| The node is stopping, or another client waited a block time for a query worker | `Unavailable` |
 | The client read no output for 10 seconds | `DeadlineExceeded` |
 | The store's disk failing, or the store missing a record | `Internal` |
 | Login, transactions or an unsupported SQL or Flight feature | `Unimplemented` |

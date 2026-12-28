@@ -2,6 +2,7 @@
 
 use core::future;
 use core::marker::PhantomData;
+use core::net::{IpAddr, Ipv6Addr};
 use core::ops::ControlFlow;
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll};
@@ -256,6 +257,7 @@ fn boundary_error_status(error: BoundaryError) -> Status {
         }
         BoundaryError::Remote(WireError::Internal(message)) => Status::internal(message),
         BoundaryError::Remote(other) => Status::internal(format!("{other}")),
+        BoundaryError::Ended { ran: _, waited: _ } => Status::unavailable(format!("{error}")),
         BoundaryError::Unsupported => Status::unavailable("Flight SQL is disabled"),
         BoundaryError::Frame(frame_error) => Status::unavailable(format!("{frame_error}")),
         BoundaryError::ReadOnly => Status::internal("read-only boundary"),
@@ -300,13 +302,6 @@ struct Statement {
 }
 
 impl BoundaryBackend {
-    /// Waits for a lane. The statements of one connection come one at a time, so that a connection
-    /// with many of them holds no other back.
-    async fn place(&self, call: &Call) -> Result<OwnedSemaphorePermit, Status> {
-        let _turn_guard = call.turn.lock().await;
-        self.lanes.place().await.map_err(boundary_error_status)
-    }
-
     /// Waits for a worker and gives it `task`.
     fn start(
         &self,
@@ -318,8 +313,7 @@ impl BoundaryBackend {
         let backend = self.clone();
         let request = FlightExecRequest { head: at.copied() };
         async move {
-            let place = backend.place(&call).await?;
-            let lease = backend.lanes.open(place, &request).await;
+            let lease = backend.lanes.open(call.client.as_ref(), &request).await;
             let FlightLease { head, worker, ending } = lease.map_err(boundary_error_status)?;
             let answers = Answers::new(worker, call);
             let stack_bytes = backend.stack_bytes;
@@ -462,11 +456,11 @@ fn accepting(listeners: Vec<TcpListener>) -> stream::SelectAll<AcceptedStream> {
 async fn accept(
     listeners: &mut stream::SelectAll<AcceptedStream>,
     places: &Sockets,
-) -> Option<(TcpStream, sockets::Socket)> {
+) -> Option<(TcpStream, IpAddr, sockets::Socket)> {
     // Bound: each pass consumes one accepted connection.
     while let Some((io, peer)) = listeners.next().await {
         if let Some(place) = places.admit_or_replace(&peer.ip()).await {
-            return Some((io, place));
+            return Some((io, peer.ip(), place));
         }
         tracing::debug!(limit = places.limit(), "connection limit reached, connection dropped");
     }
@@ -610,6 +604,24 @@ struct Input {
     call: Arc<Call>,
     first_request: Duration,
     deadline: Instant,
+}
+
+/// The client of a request, whose last proxy is trusted if it runs on this machine. An IPv6
+/// client is its /64, which one subscriber has.
+fn client(peer: &IpAddr, headers: &http::HeaderMap) -> IpAddr {
+    let peer = peer.to_canonical();
+    let last = headers.get_all("x-forwarded-for").iter().next_back();
+    let last = last.and_then(|addresses| addresses.to_str().ok());
+    let named = last
+        .and_then(|addresses| addresses.rsplit(',').next())
+        .and_then(|address| address.trim_ascii().parse::<IpAddr>().ok())
+        .filter(|_| peer.is_loopback());
+    match named.unwrap_or(peer).to_canonical() {
+        IpAddr::V6(address) => {
+            IpAddr::from(Ipv6Addr::from_bits(address.to_bits() & !u128::from(u64::MAX)))
+        }
+        address @ IpAddr::V4(_) => address,
+    }
 }
 
 struct Answer {
@@ -936,15 +948,16 @@ impl Requests {
         mut self,
         request: http::Request<h2::RecvStream>,
         mut respond: SendResponse<Bytes>,
-        turn: Arc<tokio::sync::Mutex<()>>,
+        peer: &IpAddr,
     ) {
+        let client = Some(client(peer, request.headers()));
         let web = request.headers().get(http::header::CONTENT_TYPE).is_some_and(|content| {
             [GRPC_WEB.as_bytes(), b"application/grpc-web"].contains(&content.as_bytes())
         });
         let budget = Arc::clone(&self.budget);
         let [received, held, reply] = [&self.inputs, &budget, &budget]
             .map(|budget| Memory::try_new(budget, 0).expect("a budget always holds no bytes"));
-        let call = Arc::new(Call { request: [received, held], reply, turn });
+        let call = Arc::new(Call { request: [received, held], reply, client });
         let mut request = request.map(|body| {
             Input {
                 body,
@@ -981,7 +994,7 @@ impl Requests {
     }
 
     /// Serves one connection. `io` closes before `place` is free.
-    async fn connection(self, mut place: sockets::Socket, mut io: TcpStream) {
+    async fn connection(self, mut place: sockets::Socket, peer: &IpAddr, mut io: TcpStream) {
         let mut sent = Sent::new(&self.budget);
         let streams = u32::try_from(STREAMS).expect("the HTTP/2 stream limit fits in u32");
         let window = u32::try_from(WINDOW).expect("the HTTP/2 window fits in u32");
@@ -1000,7 +1013,6 @@ impl Requests {
             },
             () = place.expired() => return,
         };
-        let turn = Arc::default();
         let pings = connection.ping_pong().expect("the pings are taken once");
         let mut silent = pin!(silent(pings));
         // Bound: each pass starts one call of the connection.
@@ -1009,7 +1021,10 @@ impl Requests {
                 accepted = connection.accept() => {
                     let Some(Ok((request, respond))) = accepted else { break };
                     place.requested();
-                    drop(tokio::spawn(self.clone().call(request, respond, Arc::clone(&turn))));
+                    let (requests, peer) = (self.clone(), *peer);
+                    drop(tokio::spawn(async move {
+                        requests.call(request, respond, &peer).await;
+                    }));
                 }
                 () = place.expired() => return,
                 () = &mut silent => return,
@@ -1050,8 +1065,9 @@ pub async fn serve_shared(
     let requests = Requests::new(server, first_request, budget, inputs);
     let mut listeners = accepting(listeners);
     // Bound: each pass serves one accepted connection.
-    while let Some((io, place)) = accept(&mut listeners, &sockets).await {
-        drop(tokio::spawn(requests.clone().connection(place, io)));
+    while let Some((io, peer, place)) = accept(&mut listeners, &sockets).await {
+        let requests = requests.clone();
+        drop(tokio::spawn(async move { requests.connection(place, &peer, io).await }));
     }
 }
 
@@ -1090,8 +1106,8 @@ pub fn loopback_server(
         sockets.push(lane);
         tasks.push(service::spawn_flight_lane(node, Arc::clone(&admit)));
     }
-    let lanes =
-        FlightLanes::try_new(sockets, Arc::new(|_| {})).expect("the loopback has one lane or more");
+    let lanes = FlightLanes::try_new(sockets, None, Arc::new(|_| {}))
+        .expect("the loopback has one lane or more");
     (remote_server(lanes, stack_bytes, metrics), LocalFlight(tasks))
 }
 
@@ -1099,6 +1115,7 @@ pub fn loopback_server(
 mod tests {
     use core::cell::Cell;
     use core::marker::PhantomData;
+    use core::net::{IpAddr, Ipv4Addr};
     use core::pin::Pin;
     use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
     use core::task::Poll;
@@ -1238,9 +1255,11 @@ mod tests {
     /// A client whose calls `service` answers.
     async fn client(service: &Requests) -> SendRequest<Bytes> {
         let (near, far) = tokio::io::duplex(64 << 10);
-        let (service, turn) = (service.clone(), Arc::default());
+        let service = service.clone();
+        let peer = IpAddr::from(Ipv4Addr::LOCALHOST);
         answering(far, move |request, respond| {
-            service.clone().call(request, respond, Arc::clone(&turn))
+            let service = service.clone();
+            async move { service.call(request, respond, &peer).await }
         });
         connect(near).await
     }
@@ -1347,7 +1366,7 @@ mod tests {
 
     fn flight_lanes(slots: usize) -> (FlightLanes, Vec<UnixStream>) {
         let (lanes, nodes) = (0..slots).map(|_| UnixStream::pair().unwrap()).unzip();
-        (FlightLanes::try_new(lanes, Arc::new(|_| {})).unwrap(), nodes)
+        (FlightLanes::try_new(lanes, None, Arc::new(|_| {})).unwrap(), nodes)
     }
 
     fn sql_descriptor(sql: &str) -> Request<FlightDescriptor> {
@@ -1637,32 +1656,6 @@ mod tests {
             }
         }
         serving.join().unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_connection_with_many_statements_holds_no_other_back() {
-        let (lanes, _flight) = flight_lanes(1);
-        let backend = crate::flight::BoundaryBackend {
-            lanes: Arc::new(lanes),
-            stack_bytes: flight::STACK_BYTES,
-        };
-        let [busy, other] = [(); 2].map(|()| Call::default());
-        let running = backend.place(&busy).await.unwrap();
-        let mut many: Vec<_> =
-            (0..crate::flight::STREAMS).map(|_| Box::pin(backend.place(&busy))).collect();
-        let mut one = Box::pin(backend.place(&other));
-        for wait in many.iter_mut().chain([&mut one]) {
-            assert!(futures::poll!(wait).is_pending());
-        }
-        drop(running);
-        drop(many.remove(0).await.unwrap());
-        for wait in &mut many {
-            assert!(futures::poll!(wait).is_pending());
-        }
-        assert!(futures::poll!(one).is_ready());
-        for wait in many {
-            drop(wait.await.unwrap());
-        }
     }
 
     #[tokio::test]

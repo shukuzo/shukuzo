@@ -638,6 +638,7 @@ impl RemotePoolError {
             other @ (BoundaryError::Frame(_)
             | BoundaryError::ReadOnly
             | BoundaryError::Remote(_)
+            | BoundaryError::Ended { ran: _, waited: _ }
             | BoundaryError::Unsupported) => Self::Boundary(other),
         }
     }

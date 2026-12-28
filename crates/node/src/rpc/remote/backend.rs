@@ -91,6 +91,7 @@ fn copy_error(error: &BoundaryError) -> BoundaryError {
         BoundaryError::Remote(wire) => BoundaryError::Remote(wire.clone()),
         BoundaryError::ReadOnly => BoundaryError::ReadOnly,
         BoundaryError::Unsupported => BoundaryError::Unsupported,
+        &BoundaryError::Ended { ran, waited } => BoundaryError::Ended { ran, waited },
         BoundaryError::Frame(frame) => BoundaryError::Frame(match frame {
             FrameError::Closed => FrameError::Closed,
             FrameError::Limit => FrameError::Limit,

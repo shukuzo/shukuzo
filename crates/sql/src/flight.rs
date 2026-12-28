@@ -1,5 +1,6 @@
 //! The Arrow Flight SQL service over a store and worker pool.
 
+use core::net::IpAddr;
 use core::pin::Pin;
 use std::io;
 use std::sync::Arc;
@@ -219,8 +220,8 @@ pub struct Call {
     pub request: [Memory; 2],
     /// The bytes of the reply.
     pub reply: Memory,
-    /// Held by the one call of the connection that is in line for a worker.
-    pub turn: Arc<tokio::sync::Mutex<()>>,
+    /// The address whose calls share the workers with those of other addresses.
+    pub client: Option<IpAddr>,
 }
 
 impl Call {

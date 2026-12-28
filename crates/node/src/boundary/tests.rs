@@ -111,7 +111,7 @@ fn lane_counts_scale_with_cpus_and_worker_limits() {
         BoundaryPool::try_new(Vec::new(), Vec::new(), noop_fatal()),
         Err(BoundaryError::Frame(FrameError::Closed))
     ));
-    let error = FlightLanes::try_new(Vec::new(), noop_fatal()).unwrap_err();
+    let error = FlightLanes::try_new(Vec::new(), None, noop_fatal()).unwrap_err();
     assert!(matches!(error, BoundaryError::Frame(FrameError::Closed)));
 }
 
@@ -422,8 +422,7 @@ fn a_compiled_form_comes_as_a_descriptor_once_it_is_ready() {
 }
 
 async fn open(lanes: &Arc<FlightLanes>, block: u32) -> Result<FlightLease, BoundaryError> {
-    let place = lanes.place().await?;
-    lanes.open(place, &FlightExecRequest { head: Some(BlockId::Number(block)) }).await
+    lanes.open(None, &FlightExecRequest { head: Some(BlockId::Number(block)) }).await
 }
 
 /// The node's end of a Flight lane, whose steps are the test's own.
@@ -472,7 +471,7 @@ impl LaneNode {
 #[tokio::test]
 async fn a_flight_lane_serves_on_however_a_statement_ended() {
     let (lane, node) = UnixStream::pair().unwrap();
-    let lanes = Arc::new(FlightLanes::try_new(vec![lane], noop_fatal()).unwrap());
+    let lanes = Arc::new(FlightLanes::try_new(vec![lane], None, noop_fatal()).unwrap());
     let (seen, mut asked) = tokio::sync::mpsc::unbounded_channel();
     let refusal =
         WireRefusal { held: 128 << 20, needed: 64 << 20, free: 16 << 20, budget: 1 << 30 };
@@ -544,17 +543,15 @@ async fn a_malformed_answer_closes_the_flight_lanes() {
         assert!(matches!(error, BoundaryError::Frame(FrameError::Malformed)));
         let _ = seen.fetch_add(1, Ordering::SeqCst);
     });
-    let lanes = Arc::new(FlightLanes::try_new(clients, on_fatal).unwrap());
+    let lanes = Arc::new(FlightLanes::try_new(clients, None, on_fatal).unwrap());
     let header: u32 = (1 << 31) | 0x00FF_FFFF;
     for mut node in &nodes {
         node.write_all(&header.to_le_bytes()).unwrap();
     }
-    let kept = lanes.place().await.unwrap();
     for _ in 0..2 {
         assert!(matches!(open(&lanes, 1).await, Err(BoundaryError::Frame(FrameError::Closed))));
     }
     assert_eq!(fatal_calls.load(Ordering::SeqCst), 1);
-    drop(kept);
 }
 
 #[test]
@@ -701,7 +698,7 @@ fn descriptor_exhaustion_ctrunc_fails_per_call_without_killing_lanes() {
 async fn descriptor_exhaustion_fails_one_statement_and_no_lane() {
     let (lane, node) = UnixStream::pair().unwrap();
     let on_fatal: OnFatal = Arc::new(|error| panic!("the lane closed: {error}"));
-    let lanes = Arc::new(FlightLanes::try_new(vec![lane], on_fatal).unwrap());
+    let lanes = Arc::new(FlightLanes::try_new(vec![lane], None, on_fatal).unwrap());
     let node = thread::spawn(move || {
         let mut node = LaneNode::new(node);
         node.request(1);
