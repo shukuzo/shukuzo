@@ -16,7 +16,7 @@ use std::sync::Arc;
 use arrow_flight::flight_service_server::{FlightService as _, FlightServiceServer};
 use arrow_flight::{FlightData, FlightDescriptor, FlightInfo, Ticket};
 use bytes::Bytes;
-use futures::{Stream, StreamExt as _, TryFutureExt as _, stream};
+use futures::{Stream, StreamExt as _, TryFutureExt as _, TryStreamExt as _, stream};
 use h2::server::SendResponse;
 use h2::{Ping, PingPong, Reason, SendStream};
 use http_body::{Body as _, Frame};
@@ -686,78 +686,28 @@ struct Requests {
     inputs: Arc<Budget>,
 }
 
-/// Follows a request's length-prefixed messages through data frames cut anywhere.
+/// Reads one request, and gives tonic each message once all of it has arrived.
 ///
-/// tonic reserves a message's whole declared length once it has read the prefix, so the length is
-/// charged before tonic sees the prefix's last byte. The call holds its request's memory until its
-/// answer ends, because the statement, its descriptor and its ticket are read from those bytes.
-#[derive(Clone, Copy, Default)]
-struct Messages {
-    prefix: [u8; codec::HEADER_SIZE],
-    filled: usize,
-    /// Bytes still to come of the message whose prefix is filled.
-    left: usize,
-    /// Declared bytes of every message so far, prefixes included.
-    declared: usize,
-}
-
-impl Messages {
-    fn measure(mut self, mut data: &[u8]) -> Result<(Self, usize), Status> {
-        let mut needed: usize = 0;
-        // Bound: each pass consumes a byte of a prefix or the rest of a message or of `data`.
-        while let Some((byte, rest)) = data.split_first() {
-            if let Some(slot) = self.prefix.get_mut(self.filled) {
-                *slot = *byte;
-                self.filled += 1;
-                data = rest;
-                if self.filled < codec::HEADER_SIZE {
-                    continue;
-                }
-                needed = needed.saturating_add(self.declare()?);
-            }
-            let taken = data.len().min(self.left);
-            data = data.get(taken..).unwrap_or(&[]);
-            self.left -= taken;
-            if self.left == 0 {
-                self.filled = 0;
-                // The decoded statement copies its text out of a complete message.
-                needed = needed.saturating_add(self.length());
-            }
-        }
-        Ok((self, needed))
-    }
-
-    fn length(&self) -> usize {
-        let [_, length @ ..] = self.prefix;
-        usize::try_from(u32::from_be_bytes(length)).expect("u32 fits in usize")
-    }
-
-    fn declare(&mut self) -> Result<usize, Status> {
-        let length = self.length();
-        if length > flight::MAX_MESSAGE_BYTES {
-            // The code tonic gives such a message.
-            return Err(Status::out_of_range(format!(
-                "Flight message too large: {length} bytes, past the limit of {} bytes.",
-                flight::MAX_MESSAGE_BYTES
-            )));
-        }
-        let bytes = codec::HEADER_SIZE + length;
-        if bytes > flight::MAX_MESSAGE_BYTES - self.declared {
-            return Err(flight::request_too_large());
-        }
-        self.declared += bytes;
-        self.left = length;
-        Ok(bytes)
-    }
-}
-
-/// Reads one request, whose messages are charged before tonic sees them.
+/// tonic reserves a message's whole declared length once it has read the prefix. A message that is
+/// still arriving is charged the room it has here instead. The call holds its request's memory
+/// until its answer ends, because the statement, its descriptor and its ticket are read from those
+/// bytes.
 struct Input {
     body: h2::RecvStream,
-    messages: Messages,
+    /// What is left of the last data.
+    data: Bytes,
+    /// The message that is arriving, behind its prefix.
+    message: Vec<u8>,
+    /// Bytes of every message before it, prefixes included.
+    received: usize,
     call: Arc<Call>,
     first_request: Duration,
     deadline: Instant,
+}
+
+fn cut(mut message: Bytes) -> impl Stream<Item = Result<Frame<Bytes>, Status>> {
+    let prefix = message.split_to(message.len().min(codec::HEADER_SIZE));
+    stream::iter([prefix, message].map(|data| Ok(Frame::data(data))))
 }
 
 /// The client of a request, whose last proxy is trusted if it runs on this machine. An IPv6
@@ -826,17 +776,76 @@ fn web_trailers(trailers: &http::HeaderMap) -> Bytes {
 }
 
 impl Input {
-    async fn receive(&mut self) -> Result<Option<Bytes>, Status> {
-        let Some(data) = self.body.data().await else { return Ok(None) };
-        let data = data.map_err(|error| Status::from_error(Box::new(error)))?;
-        let (next, needed) = self.messages.measure(&data)?;
-        if needed > 0 {
-            self.call.receive(WAITING, needed).await?;
+    /// The bytes of the message starting at `bytes`, or of its prefix while fewer have arrived.
+    fn whole(&self, bytes: &[u8]) -> Result<usize, Status> {
+        let Some([_, length @ ..]) = bytes.first_chunk::<{ codec::HEADER_SIZE }>() else {
+            return Ok(codec::HEADER_SIZE);
+        };
+        let length = usize::try_from(u32::from_be_bytes(*length)).expect("u32 fits in usize");
+        if length > flight::MAX_MESSAGE_BYTES {
+            // The code tonic gives such a message.
+            return Err(Status::out_of_range(format!(
+                "Flight message too large: {length} bytes, past the limit of {} bytes.",
+                flight::MAX_MESSAGE_BYTES
+            )));
         }
-        self.messages = next;
-        // reason: the credit is refused only once the connection has ended.
-        self.body.flow_control().release_capacity(data.len()).unwrap_or(());
-        Ok(Some(data))
+        let whole = codec::HEADER_SIZE + length;
+        if whole > flight::MAX_MESSAGE_BYTES - self.received {
+            return Err(flight::request_too_large());
+        }
+        Ok(whole)
+    }
+
+    async fn read_data(&mut self) -> Result<bool, Status> {
+        // Bound: skips empty DATA frames until bytes arrive or the stream ends.
+        while self.data.is_empty() {
+            let Some(data) = self.body.data().await else { return Ok(false) };
+            self.data = data.map_err(|error| Status::from_error(Box::new(error)))?;
+        }
+        Ok(true)
+    }
+
+    async fn receive(&mut self) -> Result<Option<Bytes>, Status> {
+        if self.message.is_empty() {
+            if !self.read_data().await? {
+                return Ok(None);
+            }
+            if self.data.len() >= codec::HEADER_SIZE {
+                let whole = self.whole(&self.data)?;
+                if self.data.len() >= whole {
+                    // One copy in the message plus tonic's copy of its payload.
+                    self.call.receive(WAITING, 2 * whole - codec::HEADER_SIZE).await?;
+                    // reason: the credit is refused only once the connection has ended.
+                    self.body.flow_control().release_capacity(whole).unwrap_or(());
+                    self.received += whole;
+                    return Ok(Some(self.data.split_to(whole)));
+                }
+            }
+        }
+        // Bound: each pass takes data of the request, which ends.
+        loop {
+            let whole = self.whole(&self.message)?;
+            let missing = whole - self.message.len();
+            if missing == 0 {
+                // tonic copies the message, and the decoded statement its text out of the copy.
+                self.call.receive(WAITING, whole - codec::HEADER_SIZE).await?;
+                self.received += whole;
+                return Ok(Some(Bytes::from(core::mem::take(&mut self.message))));
+            }
+            if !self.read_data().await? {
+                return Err(Status::internal("Unexpected EOF decoding stream."));
+            }
+            let part = self.data.split_to(missing.min(self.data.len()));
+            let (length, room) = (self.message.len() + part.len(), self.message.capacity());
+            if length > room {
+                let more = length.max(2 * room).min(whole) - room;
+                self.call.receive(WAITING, more).await?;
+                self.message.reserve_exact(room + more - self.message.len());
+            }
+            // reason: the credit is refused only once the connection has ended.
+            self.body.flow_control().release_capacity(part.len()).unwrap_or(());
+            self.message.extend_from_slice(&part);
+        }
     }
 
     async fn next(&mut self) -> Result<Option<Bytes>, Status> {
@@ -850,9 +859,11 @@ impl Input {
     }
 
     fn into_body(self) -> Body {
-        Body::new(StreamBody::new(stream::try_unfold(self, async |mut input| {
-            Ok::<_, Status>(input.next().await?.map(|data| (Frame::data(data), input)))
-        })))
+        let messages = stream::try_unfold(self, async |mut input| {
+            Ok::<_, Status>(input.next().await?.map(|message| (message, input)))
+        });
+        // The prefix goes first, so that tonic makes room for the message before it copies it.
+        Body::new(StreamBody::new(messages.map_ok(cut).try_flatten()))
     }
 }
 
@@ -1115,7 +1126,9 @@ impl Requests {
         let mut request = request.map(|body| {
             Input {
                 body,
-                messages: Messages::default(),
+                data: Bytes::new(),
+                message: Vec::new(),
+                received: 0,
                 call: Arc::clone(&call),
                 first_request: self.first_request,
                 deadline: Instant::now() + self.first_request,
@@ -1610,7 +1623,7 @@ mod tests {
         let service = requests(server, &budget);
         let stalled = client(&service).await;
         let partial = async |method| {
-            let data = [&prefix(4 << 20)[..], &[0; 8192]].concat();
+            let data = [&prefix(4 << 20)[..], &[0; (4 << 20) - 6]].concat();
             send(&stalled, method, data.into(), false).await
         };
         let parked = [partial("GetSchema").await, partial("DoPut").await];
@@ -1633,44 +1646,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prefixes_cut_anywhere_are_charged_before_tonic_reads_them() {
+    async fn a_message_cut_anywhere_is_charged_as_it_arrives() {
         let (server, _nodes) = idle_server();
-        let budget = budget(16 << 20);
-        let service = requests(server, &budget);
+        let budget = &budget(16 << 20);
+        let service = requests(server, budget);
         let client = client(&service).await;
-        let first =
-            message(&FlightData { app_metadata: vec![7; 100].into(), ..Default::default() });
-        let text = first.len() - 5;
-        let sent = [&first[..], &prefix(3 << 20)].concat();
+        let sent = message(&FlightData { app_metadata: vec![7; 100].into(), ..Default::default() });
         for size in [1, 4, 5, 6, sent.len()] {
-            let chunks: Vec<_> = sent.chunks(size).map(Bytes::copy_from_slice).collect();
-            let mut received = Vec::new();
-            let mut messages = crate::flight::Messages::default();
-            let mut read = |messages: &mut crate::flight::Messages, data: &[u8]| {
-                let (next, needed) = messages.measure(data)?;
-                received.push(Memory::try_new(&budget, needed)?);
-                *messages = next;
-                Ok::<(), tonic::Status>(())
-            };
-            let (last, before) = chunks.split_last().unwrap();
-            for chunk in before {
-                read(&mut messages, chunk).unwrap();
+            let (answer, mut stream) = send(&client, "DoPut", Bytes::new(), false).await;
+            for chunk in sent.chunks(size) {
+                stream.send_data(Bytes::copy_from_slice(chunk), false).unwrap();
             }
-            if !before.is_empty() {
-                assert_eq!(budget.limit() - budget.remaining(), first.len() + text);
-            }
-            read(&mut messages, last).unwrap();
-            assert_eq!(budget.limit() - budget.remaining(), first.len() + text + (3 << 20));
-            // The two messages together may not pass the limit of one.
-            let status = read(&mut messages, &vec![0; (3 << 20) - 5])
-                .and_then(|()| read(&mut messages, &prefix(1 << 20)));
-            assert_eq!(status.unwrap_err().code(), Code::ResourceExhausted);
+            stream.send_data(Bytes::new(), true).unwrap();
+            let whole = answer.await.unwrap();
+            let (answer, _stream) = send(&client, "DoPut", sent.clone(), true).await;
+            assert_eq!(whole.headers(), answer.await.unwrap().headers());
         }
+        let held = |bytes| {
+            until("the bytes that arrived are charged", move || {
+                budget.limit() - budget.remaining() == crate::flight::CALL_BYTES + bytes
+            })
+        };
         let peak_guard = allocations::peak(1 << 20);
+        let (_answer, mut stream) =
+            send(&client, "GetSchema", prefix(4 << 20).to_vec().into(), false).await;
+        held(5).await;
+        stream.send_data(vec![0; 1000].into(), false).unwrap();
+        held(1005).await;
         let sent = Bytes::from_static(&[0, 255, 255, 255, 255]);
         let (oversized, _stream) = send(&client, "DoPut", sent, false).await;
         assert_eq!(oversized.await.unwrap().headers()["grpc-status"], "11");
         assert_eq!(peak_guard.bytes(), 0);
+
+        // The messages of one request together may not pass the limit of one.
+        let data = [&message(&FlightDescriptor::default())[..], &prefix(4 << 20)].concat();
+        let (refused, _stream) = send(&client, "GetSchema", data.into(), false).await;
+        assert_eq!(refused.await.unwrap().headers()["grpc-status"], "8");
+
+        // A truncated prefix ends with an error before tonic can reserve its declared length.
+        for truncated in [prefix(4 << 20).to_vec(), vec![0, 0, 63]] {
+            let (ended, _stream) = send(&client, "GetSchema", truncated.into(), true).await;
+            let ended = ended.await.unwrap();
+            assert_eq!(ended.headers()["grpc-status"], "13");
+            assert_eq!(peak_guard.bytes(), 0);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1716,66 +1735,6 @@ mod tests {
         let reset = answer.await.unwrap().into_body().data().await.unwrap().unwrap_err();
         assert_eq!(reset.reason(), Some(Reason::INTERNAL_ERROR));
         assert_eq!(budget.remaining(), budget.limit());
-    }
-
-    #[tokio::test]
-    async fn partial_prefixes_reserve_no_more_than_the_budget() {
-        let limit = 42 << 20;
-        let call = crate::flight::CALL_BYTES + flight::MAX_MESSAGE_BYTES;
-        for (connections, streams) in [(16, 64), (2, 128)] {
-            let (server, _nodes) = idle_server();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let budget = budget(limit);
-            // The server runs on this test's thread, whose large allocations are tonic's messages.
-            let peak_guard = allocations::peak(1 << 20);
-            let inputs = self::budget(limit);
-            let (_places, serving) =
-                listening(vec![listener], server, connections, [&budget, &inputs]);
-            let mut clients = Vec::new();
-            for _ in 0..connections {
-                let mut socket = open(address).await;
-                for stream in 0..streams {
-                    let stream = 2 * stream + 1;
-                    write_http2_frame(&mut socket, 1, 4, stream, &headers("GetSchema")).await;
-                    let message = prefix(flight::MAX_MESSAGE_BYTES);
-                    write_http2_frame(&mut socket, 0, 0, stream, &message).await;
-                }
-                clients.push(socket);
-            }
-            let refused = AtomicUsize::new(0);
-            let calls = connections * usize::try_from(streams).unwrap();
-            let reads = futures::future::join_all(clients.iter_mut().map(async |socket| {
-                loop {
-                    let (kind, flags, _) = read_http2_frame(socket).await.unwrap();
-                    if kind == 1 && flags & 1 != 0 {
-                        let _ = refused.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }));
-            let all = async {
-                // Bound: ends when every call is refused or holds its message, or in 8 seconds.
-                while limit - budget.remaining() != (calls - refused.load(Ordering::Relaxed)) * call
-                {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            };
-            tokio::time::timeout(Duration::from_secs(8), async {
-                tokio::select! {
-                    ended = reads => drop::<Vec<()>>(ended),
-                    () = all => {}
-                }
-            })
-            .await
-            .expect("every call past the budget is refused");
-            assert!(peak_guard.bytes() > limit / 2);
-            assert!(peak_guard.bytes() <= limit, "{} bytes were live", peak_guard.bytes());
-            drop(clients);
-            let whole = || budget.remaining() == budget.limit();
-            until("closed connections release their requests", whole).await;
-            serving.abort();
-            let _ = serving.await;
-        }
     }
 
     #[tokio::test]
