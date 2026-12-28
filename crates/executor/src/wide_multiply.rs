@@ -42,7 +42,13 @@ const MULTIPLY_BODIES: [&[u8; 110]; 4] = [
 
 const PARAMS: [ValType; 5] = [ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I64];
 
-/// Rewrites every direct call of a function whose signature and bytes match the builtin exactly.
+/// The parameters and locals of one function, and the bytes of its body, that `wasmparser` takes at
+/// most. It keeps both numbers to itself.
+const MAX_LOCALS: u32 = 50_000;
+const MAX_BODY_LEN: usize = 7_654_321;
+
+/// Rewrites every direct call of a function whose signature and bytes match the builtin exactly,
+/// except in a function that would pass a limit by it.
 pub(crate) fn lower(wasm: Vec<u8>) -> Vec<u8> {
     lowered(&wasm).unwrap_or(wasm)
 }
@@ -61,7 +67,7 @@ fn lowered(wasm: &[u8]) -> Option<Vec<u8>> {
 
 /// What the rewritten bodies need of their module.
 struct Calls {
-    /// The indices of the builtin's copies.
+    /// The indices of the builtin's copies, ascending.
     multiply: Vec<u32>,
     /// The parameter count of each body still to be written; the body's locals follow them.
     params: vec::IntoIter<u32>,
@@ -101,7 +107,44 @@ impl Calls {
     }
 
     fn multiplies(&self, operator: &Operator<'_>) -> bool {
-        matches!(operator, Operator::Call { function_index } if self.multiply.contains(function_index))
+        matches!(operator, Operator::Call { function_index }
+            if self.multiply.binary_search(function_index).is_ok())
+    }
+
+    /// The function with the product in place of each call, its own locals from `first`. `None` for
+    /// one without a call, and for one that would pass a limit.
+    fn rewritten(
+        &mut self,
+        func: &FunctionBody<'_>,
+        mut first: u32,
+    ) -> Result<Option<Function>, Error<Infallible>> {
+        let mut operators = func.get_operators_reader()?.into_iter();
+        if !operators.any(|operator| operator.is_ok_and(|operator| self.multiplies(&operator))) {
+            return Ok(None);
+        }
+        let mut locals = Vec::new();
+        for group in func.get_locals_reader()? {
+            let (count, ty) = group?;
+            first = first.saturating_add(count);
+            locals.push((count, self.val_type(ty)?));
+        }
+        if first > MAX_LOCALS - 5 {
+            return Ok(None);
+        }
+        locals.extend([(1, wasm_encoder::ValType::I32), (4, wasm_encoder::ValType::I64)]);
+        let mut function = Function::new(locals);
+        for operator in func.get_operators_reader()? {
+            let operator = operator?;
+            if self.multiplies(&operator) {
+                product(first, &mut function);
+            } else {
+                let _ = function.instruction(&self.instruction(operator)?);
+            }
+            if function.byte_len() > MAX_BODY_LEN {
+                return Ok(None);
+            }
+        }
+        Ok(Some(function))
     }
 }
 
@@ -114,29 +157,11 @@ impl Reencode for Calls {
         func: FunctionBody<'_>,
     ) -> Result<(), Error<Infallible>> {
         // reason: `read` counted the parameters of every body.
-        let mut first = self.params.next().expect("a body has a type");
-        let operators: Result<Vec<_>, _> = func.get_operators_reader()?.into_iter().collect();
-        let operators = operators?;
-        if !operators.iter().any(|operator| self.multiplies(operator)) {
-            let _ = code.raw(func.as_bytes());
-            return Ok(());
-        }
-        let mut locals = Vec::new();
-        for group in func.get_locals_reader()? {
-            let (count, ty) = group?;
-            first += count;
-            locals.push((count, self.val_type(ty)?));
-        }
-        locals.extend([(1, wasm_encoder::ValType::I32), (4, wasm_encoder::ValType::I64)]);
-        let mut function = Function::new(locals);
-        for operator in operators {
-            if self.multiplies(&operator) {
-                product(first, &mut function);
-            } else {
-                let _ = function.instruction(&self.instruction(operator)?);
-            }
-        }
-        let _ = code.function(&function);
+        let params = self.params.next().expect("a body has a type");
+        let _ = match self.rewritten(&func, params)? {
+            Some(function) => code.function(&function),
+            None => code.raw(func.as_bytes()),
+        };
         Ok(())
     }
 }

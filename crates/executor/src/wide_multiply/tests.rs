@@ -11,6 +11,11 @@ type Operands = (i32, i64, i64, i64, i64);
 /// A caller of `body` that keeps the last operand in a local of its own over the call and then
 /// writes it to address 0.
 fn module(body: &[u8]) -> Vec<u8> {
+    module_of(body, 1, 0)
+}
+
+/// The same caller with this many locals, and with this many instructions that do nothing.
+fn module_of(body: &[u8], locals: u32, nops: usize) -> Vec<u8> {
     let mut types = TypeSection::new();
     types.ty().function([ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I64], []);
     types.ty().function([], []);
@@ -28,7 +33,8 @@ fn module(body: &[u8]) -> Vec<u8> {
     });
     let mut exports = ExportSection::new();
     let _ = exports.export("memory", ExportKind::Memory, 0).export("multiply", ExportKind::Func, 2);
-    let mut caller = Function::new([(1, ValType::I64)]);
+    let mut caller = Function::new([(locals, ValType::I64)]);
+    let _ = caller.raw(core::iter::repeat_n(0x01, nops));
     let mut sink = caller.instructions();
     let _ = sink.local_get(4).local_set(5);
     for index in 0..5 {
@@ -174,4 +180,31 @@ fn a_different_body_is_left_unchanged() {
             assert_eq!(crate::wide_multiply::lower(original.clone()), original);
         }
     }
+}
+
+#[test]
+fn a_function_is_rewritten_up_to_the_limits_and_kept_beyond() {
+    let engine = Engine::new(&crate::compiler()).expect("engine");
+    let [body, ..] = crate::wide_multiply::MULTIPLY_BODIES;
+    let lower = |locals, nops| {
+        let original = module_of(body, locals, nops);
+        let lowered = crate::wide_multiply::lower(original.clone());
+        Module::validate(&engine, &lowered).expect("the limits hold");
+        (lowered != original).then_some(lowered.len())
+    };
+    // Five parameters, and five locals of the product.
+    assert!(lower(49_990, 0).is_some());
+    assert!(lower(49_991, 0).is_none());
+    assert!(lower(49_995, 0).is_none());
+
+    let mut caller = 0;
+    let rewritten = crate::wide_multiply::lower(module(body));
+    for payload in wasmparser::Parser::new(0).parse_all(&rewritten) {
+        if let wasmparser::Payload::CodeSectionEntry(function) = payload.expect("valid Wasm") {
+            caller = function.as_bytes().len();
+        }
+    }
+    let nops = crate::wide_multiply::MAX_BODY_LEN - caller;
+    assert!(lower(1, nops).is_some());
+    assert!(lower(1, nops + 1).is_none());
 }
