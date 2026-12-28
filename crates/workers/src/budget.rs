@@ -21,15 +21,26 @@ pub const THREAD_BYTES: usize = shukuzo_platform::process::thread_bytes(THREAD_S
 /// health check wait.
 pub const SMALL_RESERVE_BYTES: usize = 16 << 20;
 
-/// The node's private memory at the head of an archive, measured at 948 MiB. It holds the store
-/// cache and the head's runtimes.
-const NODE_HEAP_BYTES: usize = 948 << 20;
+/// Minimum available memory for keeping every inner branch of the head trie in memory (`3.5 GiB`,
+/// so nominal 4 GiB Linux hosts whose `MemTotal` excludes kernel-reserved RAM stay full while
+/// 2-3 GiB boards and containers collapse small subtrees).
+const FULL_HEAD_MIN_BYTES: usize = 3_584 << 20;
+
+/// The node's private memory outside the store cache, measured with the full head trie.
+const NODE_HEAP_FULL_BYTES: usize = 692 << 20;
+
+/// The node's private memory outside the store cache, measured with the collapsed head trie.
+const NODE_HEAP_COMPACT_BYTES: usize = 320 << 20;
+
+/// Minimum and maximum store cache (redb pages, native files, values and rebuilt nodes).
+const STORE_CACHE_MIN_BYTES: usize = 64 << 20;
+const STORE_CACHE_MAX_BYTES: usize = 256 << 20;
 
 /// Private memory of the runtime the node keeps beside the head's, measured.
 const RUNTIME_BYTES: usize = 30 << 20;
 
-/// One history answer to each of the 8 outgoing, 32 incoming and 100 incoming light peers.
-const HISTORY_BYTES: usize = (8 + 32 + 100) * (2 << 20);
+/// Sixteen concurrent 2 MiB history answers (`history::MAX_IN_FLIGHT`).
+const HISTORY_BYTES: usize = 16 * (2 << 20);
 
 /// The transaction pool's ready and future limits, its incoming and leaving buffers, and its
 /// validation metadata.
@@ -41,9 +52,9 @@ pub const BOUNDARY_BYTES: usize = 64 << 20;
 /// Page tables, kernel stacks and slabs, measured at no more than 10 MiB.
 const KERNEL_BYTES: usize = 16 << 20;
 
-/// Page cache left to the node: 123 MiB of executable pages measured resident in its processes,
-/// and as much again for the store's.
-const PAGE_CACHE_BYTES: usize = 256 << 20;
+/// Page cache left to the node: resident executable pages and hot store pages, scaled with RAM.
+const PAGE_CACHE_MIN_BYTES: usize = 128 << 20;
+const PAGE_CACHE_MAX_BYTES: usize = 256 << 20;
 
 /// Kernel memory a stalled connection holds: 128 KiB of answer, and the 69,632 bytes the kernel
 /// accepts on an empty receive queue whatever its limit.
@@ -79,7 +90,7 @@ const STATEMENT_DESCRIPTORS: usize = 6;
 const PROCESS_DESCRIPTORS: usize = 1024;
 
 /// Owners of memory beside the connections and the query memory.
-const NODE_TERMS: usize = 7;
+const NODE_TERMS: usize = 8;
 
 /// Owners of the memory serving cannot do without.
 const SERVING_TERMS: usize = 7;
@@ -244,6 +255,13 @@ impl fmt::Display for Term {
     }
 }
 
+/// Internal choice of head-trie layout when planning node memory.
+#[derive(Clone, Copy)]
+enum HeadLayout {
+    Full,
+    Compact,
+}
+
 /// Every byte the node may use, by owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryPlan {
@@ -253,6 +271,8 @@ pub struct MemoryPlan {
     pub source: Source,
     /// The node process and the kernel memory of everything but connections.
     pub node: [Term; NODE_TERMS],
+    /// Whether the plan collapses small inner subtrees of the head trie to stay within memory.
+    pub compact_head: bool,
     /// Connections all JSON-RPC and Flight SQL listeners share.
     pub connections: u32,
     /// The pool the serving process and the query workers share.
@@ -278,20 +298,52 @@ impl MemoryPlan {
         kernel_bytes(self.connections)
     }
 
+    /// Store cache budget derived from available memory.
+    #[must_use]
+    pub fn store_cache(&self) -> u64 {
+        let [_, store_cache, ..] = self.node;
+        u64::try_from(store_cache.bytes).unwrap_or(u64::MAX)
+    }
+
     fn of(
         needs: &Needs,
         available: usize,
         source: &Source,
         descriptors: usize,
     ) -> Result<Self, BudgetError> {
+        if available < FULL_HEAD_MIN_BYTES {
+            return Self::plan_with(needs, available, source, descriptors, HeadLayout::Compact);
+        }
+        match Self::plan_with(needs, available, source, descriptors, HeadLayout::Full) {
+            Err(BudgetError::MemoryExceeded(_))
+                if needs.query_memory.is_some() || needs.connections.is_some() =>
+            {
+                Self::plan_with(needs, available, source, descriptors, HeadLayout::Compact)
+            }
+            outcome => outcome,
+        }
+    }
+
+    fn plan_with(
+        needs: &Needs,
+        available: usize,
+        source: &Source,
+        descriptors: usize,
+        layout: HeadLayout,
+    ) -> Result<Self, BudgetError> {
+        let compact_head = matches!(layout, HeadLayout::Compact);
+        let node_heap = if compact_head { NODE_HEAP_COMPACT_BYTES } else { NODE_HEAP_FULL_BYTES };
+        let store_cache = (available / 32).clamp(STORE_CACHE_MIN_BYTES, STORE_CACHE_MAX_BYTES);
+        let page_cache = (available / 16).clamp(PAGE_CACHE_MIN_BYTES, PAGE_CACHE_MAX_BYTES);
         let node = [
-            Term { name: "node heap", bytes: NODE_HEAP_BYTES },
+            Term { name: "node heap", bytes: node_heap },
+            Term { name: "store cache", bytes: store_cache },
             Term { name: "cached runtimes", bytes: RUNTIME_BYTES },
             Term { name: "history answers", bytes: HISTORY_BYTES },
             Term { name: "transaction pool", bytes: TRANSACTIONS_BYTES },
             Term { name: "boundary frames", bytes: BOUNDARY_BYTES },
             Term { name: "kernel", bytes: KERNEL_BYTES },
-            Term { name: "page cache", bytes: PAGE_CACHE_BYTES },
+            Term { name: "page cache", bytes: page_cache },
         ];
         // A plan that leaves nothing is refused below with these terms.
         let room = available.saturating_sub(total(&node));
@@ -320,7 +372,15 @@ impl MemoryPlan {
         let left = room.saturating_sub(kernel_bytes(connections));
         let query_memory = needs.query_memory.unwrap_or(left);
         let serving = Serving::of(needs.cpus, query_memory);
-        let plan = Self { available, source: *source, node, connections, query_memory, serving };
+        let plan = Self {
+            available,
+            source: *source,
+            node,
+            compact_head,
+            connections,
+            query_memory,
+            serving,
+        };
         if query_memory > left || total(&serving.least) > query_memory {
             return Err(BudgetError::MemoryExceeded(Box::new(plan)));
         }
@@ -371,30 +431,34 @@ impl Serving {
     /// Computes the serving child's sub-budgets and width for `cpus` and `query_memory`.
     #[must_use]
     pub fn of(cpus: NonZero<usize>, query_memory: usize) -> Self {
-        let call_memo = (query_memory / 8).min(CALL_MEMO_BYTES);
-        let read_cache = (query_memory / 16).min(READ_CACHE_BYTES);
         let headroom = shukuzo_allocator::HEAD_BYTES
             .max(query_memory / shukuzo_allocator::HEAD_DIVISOR)
             .next_multiple_of(shukuzo_allocator::GRANT_BYTES);
-        let others = [
+        let fixed = [
             Term { name: "zygote images", bytes: 2 * IMAGE_BYTES },
             Term { name: "page tables", bytes: query_memory / pool::PAGE_ENTRIES },
             Term { name: "grant headroom", bytes: headroom },
             Term { name: "serving heap", bytes: SERVING_HEAP_BYTES },
-            Term { name: "caches", bytes: shukuzo_allocator::mapped_bytes(call_memo + read_cache) },
             Term { name: "requests", bytes: shukuzo_allocator::mapped_bytes(LEAST_REQUEST_BYTES) },
         ];
         // Each unit of width needs a runtime worker, an RPC thread and two blocking threads. Three
         // auxiliary threads beside them wake remote calls, request memory grants asynchronously and
         // compute the BLS host functions.
         let services = METRICS_THREADS + 3;
-        let stacks = query_memory.saturating_sub(total(&others)).min(query_memory / 4);
+        let stacks = query_memory.saturating_sub(total(&fixed)).min(query_memory / 4);
         let most = NonZero::new((stacks / THREAD_BYTES).saturating_sub(services) / 4)
             .unwrap_or(NonZero::<usize>::MIN);
         let width = cpus.min(most);
         let threads = width.get() + 3 * width.get().max(2) + services;
-        let [images, tables, free, heap, caches, requests] = others;
         let threaded = Term { name: "thread stacks", bytes: threads * THREAD_BYTES };
+        // Optional caches draw from the room above the fixed floor, so tight hosts still start.
+        let room = query_memory.saturating_sub(total(&fixed).saturating_add(threaded.bytes));
+        let cache_budget = room / 5 * 2;
+        let call_memo = (query_memory / 8).min(CALL_MEMO_BYTES).min(cache_budget / 3 * 2);
+        let read_cache = (query_memory / 16).min(READ_CACHE_BYTES).min(cache_budget / 3);
+        let caches =
+            Term { name: "caches", bytes: shukuzo_allocator::mapped_bytes(call_memo + read_cache) };
+        let [images, tables, free, heap, requests] = fixed;
         let least = [images, tables, free, heap, threaded, caches, requests];
         // Statements keep half of a pool that holds more than the least.
         let spare = query_memory.saturating_sub(total(&least)) / 5 * 4;
@@ -635,29 +699,49 @@ mod tests {
 
     #[test]
     fn hosts_get_the_connections_and_query_memory_they_have_room_for() {
+        let sbc = plan(&needs(6), 1947 << 20).unwrap();
+        assert!(sbc.compact_head);
+        assert_eq!(sbc.store_cache(), 64 << 20);
+        assert!(sbc.connections >= 2000);
+        assert!(sbc.query_memory > 750 << 20);
+        let below = plan(&needs(4), budget::FULL_HEAD_MIN_BYTES - 1).unwrap();
+        assert!(below.compact_head);
+        assert_eq!(below.node[0].bytes, budget::NODE_HEAP_COMPACT_BYTES);
+        let nominal_4g = plan(&needs(4), 3850 << 20).unwrap();
+        assert!(!nominal_4g.compact_head);
+        assert_eq!(nominal_4g.node[0].bytes, budget::NODE_HEAP_FULL_BYTES);
         for cpus in [1, 4, 8, 16, 32, 64] {
             let small = plan(&needs(cpus), 4 * GIB).unwrap();
-            assert_eq!(small.connections, 4207);
-            assert!(small.query_memory > 1600 << 20);
+            assert!(!small.compact_head);
+            assert_eq!(small.node[0].bytes, budget::NODE_HEAP_FULL_BYTES);
+            assert_eq!(small.store_cache(), 128 << 20);
+            assert!(small.connections > 4500);
+            assert!(small.query_memory > 1800 << 20);
             for gib in [8, 16, 64] {
-                assert_eq!(plan(&needs(cpus), gib * GIB).unwrap().connections, 10_000);
+                let large = plan(&needs(cpus), gib * GIB).unwrap();
+                assert!(!large.compact_head);
+                assert_eq!(large.store_cache(), 256 << 20);
+                assert_eq!(large.connections, 10_000);
             }
         }
-        let refused = plan(&needs(4), 2 * GIB).unwrap_err().to_string();
+        let refused = plan(&needs(4), GIB).unwrap_err().to_string();
         assert!(refused.contains("cached runtimes 31457280, "), "{refused}");
-        assert!(refused.contains("query memory 385675264, of which serving needs "), "{refused}");
+        assert!(refused.contains("of which serving needs "), "{refused}");
     }
 
     #[test]
     fn every_byte_has_one_owner() {
-        let node = budget::total(&plan(&needs(1), 8 * GIB).unwrap().node);
+        let base_node = budget::total(&plan(&needs(1), 2 * GIB).unwrap().node);
         for cpus in 1..=64 {
             let least = Serving::least_query(NonZero::new(cpus).unwrap());
-            let smallest = node + budget::SOCKET_BYTES + least;
+            let smallest = base_node + budget::SOCKET_BYTES + least;
             let _ = plan(&needs(cpus), smallest - 1).unwrap_err();
             for available in (smallest..=64 * GIB).step_by(100 << 20) {
                 let plan = plan(&needs(cpus), available).unwrap();
-                assert_eq!(node + plan.socket_bytes() + plan.query_memory, available);
+                assert_eq!(
+                    budget::total(&plan.node) + plan.socket_bytes() + plan.query_memory,
+                    available
+                );
             }
             for query in (least..=64 * GIB).step_by(64 << 20) {
                 let serving = Serving::of(NonZero::new(cpus).unwrap(), query);
@@ -689,11 +773,28 @@ mod tests {
         let few = plan(&asked(None, Some(100)), host).unwrap();
         assert_eq!(few.query_memory, room - few.socket_bytes());
 
+        // Explicit options that only fit with the compact head trie fall back across the threshold
+        // instead of failing monotonically when a host has more RAM.
+        for (available, explicit) in [
+            (budget::FULL_HEAD_MIN_BYTES, asked(Some(2400 << 20), None)),
+            (4 * GIB, asked(Some(2800 << 20), None)),
+            (4 * GIB, asked(Some(GIB), Some(10_000))),
+        ] {
+            let fitted = plan(&explicit, available).unwrap();
+            assert!(fitted.compact_head);
+            assert_eq!(fitted.node[0].bytes, budget::NODE_HEAP_COMPACT_BYTES);
+            let with_files = plan(&Needs { store_files: 5000, ..explicit }, available).unwrap();
+            assert_eq!(with_files.compact_head, fitted.compact_head);
+        }
+
+        let compact_room = host
+            - (budget::total(&plan(&needs(4), host).unwrap().node)
+                - (budget::NODE_HEAP_FULL_BYTES - budget::NODE_HEAP_COMPACT_BYTES));
         for needs in [
-            asked(Some(room), None),
+            asked(Some(compact_room), None),
             asked(Some(64 << 20), None),
             asked(None, Some(40_000)),
-            asked(Some(4 * GIB), Some(13_000)),
+            asked(Some(5 * GIB), Some(13_000)),
         ] {
             assert!(matches!(plan(&needs, host), Err(BudgetError::MemoryExceeded(_))));
         }

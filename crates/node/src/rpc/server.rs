@@ -524,18 +524,6 @@ impl ServingConfiguration {
         Ok(serde_json::from_slice(bytes)?)
     }
 
-    /// Retained runtime call results cap derived from `Serving::of`.
-    #[must_use]
-    pub fn call_memo_bytes(&self) -> usize {
-        Serving::of(NonZero::<usize>::MIN, self.query_memory).call_memo
-    }
-
-    /// Serving-side read cache cap derived from `Serving::of`.
-    #[must_use]
-    pub fn read_cache_bytes(&self) -> usize {
-        Serving::of(NonZero::<usize>::MIN, self.query_memory).read_cache
-    }
-
     /// Serializes the serving child's bootstrap payload.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {

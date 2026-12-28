@@ -23,7 +23,7 @@ use tikv_jemallocator::Jemalloc;
 
 #[cfg(target_os = "linux")]
 #[unsafe(export_name = "malloc_conf")]
-static MALLOC_CONF: Option<&u8> = b"background_thread:true,thp:never\0".first();
+static MALLOC_CONF: Option<&u8> = b"background_thread:true,thp:never,dirty_decay_ms:1000\0".first();
 
 // Nothing else refers to the object that makes jemalloc serve C's `malloc` too.
 #[cfg(target_os = "macos")]

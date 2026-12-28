@@ -108,6 +108,7 @@ fn connect(
     boundary: &service::Boundary,
     store: Arc<shukuzo_store::Store>,
     count: usize,
+    read_cache_bytes: usize,
     config: &rpc::server::ServingConfiguration,
 ) -> Result<Connected, BoxError> {
     let (fast, fast_clients) = lanes(count)?;
@@ -134,7 +135,7 @@ fn connect(
                 .wait(None)
                 .expect("the recorded form is ready")
         }),
-        config.read_cache_bytes(),
+        read_cache_bytes,
         rpc::serving::seed_hasher(config.hasher_seed),
     )?;
     let wakeup = services.wakeup(on_fatal)?;
@@ -175,11 +176,8 @@ pub fn start(
     let chain_spec = serving_config.chain_spec()?;
     let runtime = config.tokio_handle.clone();
     let (serving_listeners, p2p_flag) = listeners.release();
-    let rpc::ChildListeners {
-        rpc: rpc_listeners,
-        prometheus: prom_listener,
-        registry: node_registry,
-    } = serving_listeners.into_child_listeners();
+    let rpc::ChildListeners { rpc: tcp, prometheus: prom_listener, registry: node_registry } =
+        serving_listeners.into_child_listeners();
     let (started, boundary) = service::start(
         p2p_flag,
         crate::boundary::server::read_gate(width),
@@ -193,11 +191,11 @@ pub fn start(
     let plan = Serving::of(width, serving_config.query_memory);
     let memory = rpc::server::root_budget(plan.budget_bytes())?;
     let inputs = rpc::server::input_budget(&serving_config.rpc, plan.input_bytes())?;
-    let bound = rpc::server::try_from_listeners(&serving_config.rpc, rpc_listeners, width)?
+    let bound = rpc::server::try_from_listeners(&serving_config.rpc, tcp, width)?
         .with_budget(Arc::clone(&memory), inputs);
     let count = width.get();
     let Connected { services, client_boundary, wakeup, boundary_pool, boundary_server } =
-        connect(&memory, &boundary, store, count, &serving_config)?;
+        connect(&memory, &boundary, store, count, plan.read_cache, &serving_config)?;
     let serving = Arc::new(tokio::sync::Semaphore::new(count));
     let slots = usize::try_from(serving_config.offchain_runtime_slots.get())
         .expect("runtime slots fit in usize");
@@ -217,6 +215,7 @@ pub fn start(
         runtime_slots: Arc::clone(&runtime_slots),
         chain_spec,
         config: serving_config,
+        call_memo_bytes: plan.call_memo,
         id_provider,
     };
     let Started { server, failed: _, captured: mut rpc_module } =

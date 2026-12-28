@@ -227,7 +227,7 @@ pub(crate) async fn receive(
     )
     .await?;
     if complete.is_none() {
-        bootstrap(store, peers, &hashes, from, network, &mut files).await?;
+        bootstrap(store, &mut peers, &hashes, from, network, &mut files).await?;
     }
     let cursor::Top { block, body, justification } =
         cursor::climb(store, calls, from, &hashes, &mut peers, &mut files, top).await?;
@@ -378,8 +378,10 @@ pub(crate) fn provide(
     Ok(())
 }
 
-/// The protocol's configuration and the queue its requests arrive on, one place per peer as the
-/// SDK block handler sizes its own.
+/// Maximum concurrent history answers held in flight across all peers (`16 * 2 MiB = 32 MiB`).
+pub(crate) const MAX_IN_FLIGHT: usize = 16;
+
+/// The protocol's configuration and the queue its requests arrive on, bounded to [`MAX_IN_FLIGHT`].
 pub(crate) fn config(
     protocol: ProtocolName,
     peer_places: usize,
@@ -387,7 +389,7 @@ pub(crate) fn config(
     <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::RequestResponseProtocolConfig,
     async_channel::Receiver<IncomingRequest>,
 ) {
-    let (queue, requests) = async_channel::bounded(peer_places.max(1));
+    let (queue, requests) = async_channel::bounded(peer_places.clamp(1, MAX_IN_FLIGHT));
     let config = <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::request_response_config(
         protocol,
         Vec::new(),

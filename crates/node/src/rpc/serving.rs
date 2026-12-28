@@ -60,6 +60,7 @@ pub struct Endpoint<'startup> {
     pub runtime_slots: Arc<Semaphore>,
     pub chain_spec: Box<dyn ChainSpec>,
     pub config: server::ServingConfiguration,
+    pub call_memo_bytes: usize,
     pub id_provider: Option<Box<dyn SubscriptionIdProvider>>,
 }
 
@@ -110,9 +111,9 @@ impl Services {
             runtime_slots,
             chain_spec,
             config,
+            call_memo_bytes,
             id_provider,
         } = endpoint;
-        let call_memo_bytes = config.call_memo_bytes();
         let remote = rpc::build(RemoteRpcParams {
             client: Arc::clone(&self.client),
             pool: Arc::clone(&self.pool),

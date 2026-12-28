@@ -99,7 +99,7 @@ Any other Substrate node option is either accepted with no effect, and named onc
 
 | Group | Accepted with no effect | What Shukuzo does instead |
 |---|---|---|
-| Storage and cache | `--database`, `--db`, `--db-cache`, `--trie-cache-size`, `--warm-up-trie-cache` | Keeps its own databases and fixed caches, 256 MiB for the store |
+| Storage and cache | `--database`, `--db`, `--db-cache`, `--trie-cache-size`, `--warm-up-trie-cache` | Keeps its own databases and caches, 64 to 256 MiB for the store scaled to host memory |
 | Runtime | `--execution`, `--execution-block-construction`, `--execution-import-block`, `--execution-offchain-worker`, `--execution-other`, `--execution-syncing`, `--wasm-execution`, `--wasmtime-instantiation-strategy`, `--max-runtime-instances`, `--runtime-cache-size` | Uses wasmtime with 8 node call slots, CPU-scaled serving call slots within `--query-memory`, and a 2-runtime cache |
 | Private addresses | `--allow-private-ip`, `--allow-private-ipv4`, `--no-private-ip`, `--no-private-ipv4` | Decides by the networks this host is attached to. See [private addresses](#private-addresses) |
 | Network and peers | `--network-backend`, `--in-peers`, `--in-peers-light`, `--out-peers`, `--max-parallel-downloads`, `--max-blocks-per-request`, `--kademlia-disjoint-query-paths`, `--kademlia-replication-factor`, `--ipfs-server`, `--node-key-type`, `--unsafe-force-node-key-generation` | Uses litep2p with 8 outgoing, 32 incoming full and 100 incoming light peers, 128 blocks per request and no IPFS |

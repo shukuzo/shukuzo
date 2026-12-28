@@ -559,6 +559,7 @@ impl PreparedServing {
         bound: shukuzo_node::rpc::server::Bound,
         mut config: shukuzo_node::rpc::server::ServingConfiguration,
         chain_spec: Box<dyn sc_service::ChainSpec>,
+        call_memo_bytes: usize,
     ) -> Result<(), ServingError> {
         let rpc_stack_grant = self
             .budget
@@ -579,6 +580,7 @@ impl PreparedServing {
             runtime_slots: Arc::new(tokio::sync::Semaphore::new(self.budget.runtime_permits.get())),
             chain_spec,
             config,
+            call_memo_bytes,
             id_provider: None,
         };
         let prepared = shukuzo_allocator::try_granted(&Mapping::Memory(rpc_stack_grant), || {
@@ -835,8 +837,9 @@ fn build_serving_child(
         &Arc<shukuzo_workers::shared_page::SharedPageReader>,
         shukuzo_workers::serve::FormReceiver,
     ),
-    config: &shukuzo_node::rpc::server::ServingConfiguration,
+    config: (&shukuzo_node::rpc::server::ServingConfiguration, usize),
 ) -> Result<ServingChild, ServingError> {
+    let (config, read_cache_bytes) = config;
     let (lent, prometheus) = inherited;
     let (boundary, shared_page, receive_form) = remote;
     let labels =
@@ -852,7 +855,7 @@ fn build_serving_child(
         &boundary,
         shared_page,
         receive_form,
-        config.read_cache_bytes(),
+        read_cache_bytes,
         serving::seed_hasher(config.hasher_seed),
     )
     .map_err(ServingError::Server)?;
@@ -940,7 +943,7 @@ fn prepare_granted_serving(
         sockets,
         (lent, inherited.prometheus),
         (boundary, shared_page, receive_form),
-        &serving_config,
+        (&serving_config, serving.read_cache),
     );
     let child = match built {
         Ok(child) => child,
@@ -951,7 +954,8 @@ fn prepare_granted_serving(
     };
     let mut prepared = PreparedServing { budget, runtime, child, inputs };
     if let Some(bound) = rpc_bound
-        && let Err(error) = prepared.prepare_rpc(bound, serving_config, chain_spec)
+        && let Err(error) =
+            prepared.prepare_rpc(bound, serving_config, chain_spec, serving.call_memo)
     {
         prepared.teardown();
         return Err(error);
@@ -1693,7 +1697,8 @@ async fn serve(
     announce_start(&config, run);
     let pre_plan = resolve_memory_plan(startup.cpus, 0, run)?;
     let (listeners, flight) = reserve(&mut config, run, &pre_plan)?;
-    let (store, prepared) = open_store_for_serve(config, run, document, startup).await?;
+    let (store, prepared) =
+        open_store_for_serve(config, run, document, startup, store_budgets(&pre_plan)).await?;
     // reason: a failed start's report precedes the teardown that closes this store, so the start
     // holds it until it has started.
     *cleanup.opened = Some(Arc::clone(&store));
@@ -1760,11 +1765,23 @@ async fn serve(
     Ok((task_manager, store, shutdown))
 }
 
+fn store_budgets(plan: &shukuzo_workers::budget::MemoryPlan) -> shukuzo_store::Budgets {
+    shukuzo_store::Budgets {
+        cache_bytes: plan.store_cache(),
+        head_trie: if plan.compact_head {
+            shukuzo_store::HeadTrie::Compact
+        } else {
+            shukuzo_store::HeadTrie::Full
+        },
+    }
+}
+
 async fn open_store_for_serve(
     mut config: Configuration,
     run: &cli::Run,
     document: shukuzo_store::chain::input::Input,
     startup: &Startup,
+    budgets: shukuzo_store::Budgets,
 ) -> Result<(Arc<Store>, Result<Opened, CommandError>), CommandError> {
     let (retention, store_randomness, hasher) =
         (run.pruning, startup.randomness, serving::seed_hasher(startup.hasher_seed));
@@ -1772,7 +1789,7 @@ async fn open_store_for_serve(
     blocking::run(move || {
         service::data_path(config.base_path.path(), &config.data_path)?;
         let directory = service::store_directory(&config.data_path);
-        let admission = Store::admit_to_create(&directory, service::CACHE_BYTES)?;
+        let admission = Store::admit_to_create(&directory, budgets.cache_bytes)?;
         let new = !admission.exists();
         let pruning =
             cli::pruning::parse(retention, if new { Existence::New } else { Existence::Existing });
@@ -1785,13 +1802,15 @@ async fn open_store_for_serve(
         let (chain, genesis) =
             service::chain(&config, document, Some(&cache), None, admission.chain())?;
         event::Opening::Genesis { hash: &format!("{:#x}", chain.genesis().hash()) }.emit();
+        let resources =
+            shukuzo_store::Resources { hasher, effects: shukuzo_store::sync::issue, budgets };
         let (store, key) = service::open_admitted(
             &config,
             admission,
             inputs,
             chain,
             pruning,
-            service::resources(shukuzo_store::sync::issue, hasher),
+            resources,
             &store_randomness,
         )?;
         let prepared = (|| {
@@ -1959,7 +1978,8 @@ async fn open_existing(
         admission.chain(),
     )?;
     Ok(blocking::run(move || {
-        let resources = service::resources(shukuzo_store::sync::issue, hasher);
+        let mut resources = service::resources(shukuzo_store::sync::issue, hasher);
+        resources.budgets.head_trie = shukuzo_store::HeadTrie::Compact;
         admission.open_existing(chain, resources)
     })
     .await??)
