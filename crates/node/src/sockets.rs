@@ -120,9 +120,15 @@ impl Sockets {
         Some(self.wrap(permit))
     }
 
-    /// Registers a connection of `address`, which an arrival can replace while it is parked.
+    /// Closes the oldest idle Flight connection (one of `address` first), skipping non-Flight
+    /// connections, and returns a handle that resolves once its state has dropped.
+    pub fn close_oldest_flight(&self, address: &IpAddr) -> Option<idle::Released> {
+        self.idle.close_oldest_flight(&address.to_canonical())
+    }
+
+    /// Registers a Flight connection of `address`, which an arrival can replace while it is parked.
     pub fn register(&self, address: &IpAddr) -> idle::Registered {
-        self.idle.register(&address.to_canonical())
+        self.idle.register_flight(&address.to_canonical())
     }
 
     pub(crate) fn idle(&self) -> &Arc<idle::Idle> {

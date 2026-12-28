@@ -33,8 +33,8 @@ use shukuzo_sql::boundary::{
     AnswerFrame, Failure, Publication, Publications, QueryPayload, ReadGate, Task, Terminal,
 };
 use shukuzo_sql::flight::{
-    self, Answers, BlockTarget, Budget, Call, DataStream, DeclarationKey, H256, HistogramTimer,
-    Memory, Metrics, Refusal, Server, SingleFuture, StatementBackend,
+    self, Answers, BlockTarget, Budget, Call, Charge, DataStream, DeclarationKey, H256,
+    HistogramTimer, Memory, MemoryError, Metrics, Refusal, Server, SingleFuture, StatementBackend,
 };
 use shukuzo_store::Store;
 use shukuzo_workers::pool::{self, Pool};
@@ -59,6 +59,21 @@ const PIECE: usize = WINDOW / 2;
 const HEADER_LIST: usize = 8 << 10;
 /// What one open call holds beside its messages: its stream, its task and its futures.
 const CALL_BYTES: usize = 16 << 10;
+/// What HTTP/2 holds for a connection beside its calls and the headers it remembers.
+const CONNECTION: usize = 64 << 10;
+/// Largest `BytesMut` allocation `h2`'s frame reader reaches under frame pipelining (65,568 bytes,
+/// rounded to jemalloc's 80 KiB size class).
+const PINNED: usize = 80 << 10;
+/// Largest `BytesMut` allocation `h2`'s frame reader reaches while every frame is at most
+/// [`SMALL_FRAME`] bytes.
+const SMALL_BUFFER: usize = 16 << 10;
+/// Largest frame payload that cannot double `h2`'s initial 8 KiB read buffer past 16 KiB.
+const SMALL_FRAME: usize = 4 << 10;
+/// Maximum HPACK dynamic-table entries that can retain a read buffer (`:path` takes at least 37
+/// of 4,096 bytes).
+const MAX_PINNED: usize = 4_096 / 37;
+/// Worst-case memory `h2`'s header table and active read buffer can retain on one connection.
+const HEADERS: usize = (MAX_PINNED + 1) * PINNED;
 /// Length of the HTTP/2 client connection preface.
 const PREFACE_BYTES: usize = 24;
 /// Length of an HTTP/2 frame header.
@@ -103,12 +118,6 @@ fn failure_to_wire_error(error: Failure) -> WireError {
         | Code::DataLoss
         | Code::Unauthenticated => WireError::Internal(message),
     }
-}
-
-async fn release_call(call: pool::Call) {
-    drop((call.returned, call.status, call.request));
-    // reason: `released` closes when the last `Request` drops and never carries a value.
-    call.released.await.unwrap_or(());
 }
 
 async fn finish_flight_call(
@@ -506,13 +515,77 @@ impl Quiescent {
     }
 }
 
-/// Position in the client's HTTP/2 byte stream, tracking frame boundaries.
+/// Classification of one complete plain `HEADERS` block for HPACK dynamic-table accounting.
+enum HeaderBlock {
+    /// Resized the dynamic table to 0 after acknowledging `SETTINGS(HEADER_TABLE_SIZE = 0)`.
+    Zeroed,
+    /// Contains only indexed or non-indexed representations; inserts nothing into the table.
+    Unindexed,
+    /// May insert into the dynamic table.
+    Indexed,
+}
+
+/// Advances `bytes` past an HPACK prefix integer of `prefix` bits and returns its value.
+fn hpack_int(bytes: &mut &[u8], prefix: u8) -> Option<usize> {
+    let (&first, rest) = bytes.split_first()?;
+    *bytes = rest;
+    let mask = 1_u8.checked_shl(u32::from(prefix))? - 1;
+    let mut value = usize::from(first & mask);
+    if value < usize::from(mask) {
+        return Some(value);
+    }
+    let mut shift: u32 = 0;
+    // Bound: each pass consumes one continuation byte from `bytes`.
+    while let Some((&byte, tail)) = bytes.split_first() {
+        *bytes = tail;
+        let part = usize::from(byte & 0x7F).checked_shl(shift)?;
+        value = value.checked_add(part)?;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn hpack_string(bytes: &mut &[u8]) -> Option<()> {
+    let len = hpack_int(bytes, 7)?;
+    let (_, rest) = bytes.split_at_checked(len)?;
+    *bytes = rest;
+    Some(())
+}
+
+/// State of `h2`'s HPACK dynamic table for this connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DynamicTable {
+    /// Client has not acknowledged `SETTINGS(HEADER_TABLE_SIZE = 0)`.
+    Default,
+    /// Client acknowledged settings; a leading `SizeUpdate(0)` zeroes the table permanently.
+    SettingsAcked,
+    /// Dynamic table size is permanently zeroed.
+    Zeroed,
+}
+
+/// Kind of payload currently being skipped in the HTTP/2 frame stream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Payload {
+    NonHeaders,
+    CheckZero,
+    Headers,
+}
+
+/// Position in the client's HTTP/2 byte stream, tracking frame boundaries and whether frames may
+/// pin read buffers in `h2`'s HPACK dynamic table.
 struct Frames {
     preface: usize,
     header: [u8; FRAME_HEADER_BYTES],
     header_len: usize,
     payload_left: usize,
+    payload: Payload,
+    table: DynamicTable,
     in_headers: bool,
+    large_frame: bool,
+    retained: usize,
 }
 
 impl Frames {
@@ -521,7 +594,11 @@ impl Frames {
         header: [0; FRAME_HEADER_BYTES],
         header_len: 0,
         payload_left: 0,
+        payload: Payload::NonHeaders,
+        table: DynamicTable::Default,
         in_headers: false,
+        large_frame: false,
+        retained: 0,
     };
 
     const fn at_boundary(&self) -> bool {
@@ -529,9 +606,103 @@ impl Frames {
         between_frames && !self.in_headers
     }
 
-    fn consume_frame(&mut self, bytes: &mut &[u8]) {
+    const fn target(&self) -> usize {
+        let extra = if self.large_frame {
+            self.retained + PINNED
+        } else {
+            self.retained.saturating_sub(SMALL_BUFFER)
+        };
+        let clamped = if extra < HEADERS { extra } else { HEADERS };
+        CONNECTION + clamped
+    }
+
+    fn inspect_headers(&self, mut block: &[u8]) -> HeaderBlock {
+        let mut can_resize = self.table == DynamicTable::SettingsAcked;
+        // Bound: each pass consumes one HPACK representation from `block`.
+        while let Some(&first) = block.first() {
+            if first & 0x80 != 0 {
+                can_resize = false;
+                if hpack_int(&mut block, 7).is_none() {
+                    return HeaderBlock::Indexed;
+                }
+            } else if first & 0x40 != 0 {
+                return HeaderBlock::Indexed;
+            } else if first & 0x20 != 0 {
+                let Some(size) = hpack_int(&mut block, 5) else { return HeaderBlock::Indexed };
+                if can_resize && size == 0 {
+                    return HeaderBlock::Zeroed;
+                }
+            } else {
+                can_resize = false;
+                let Some(index) = hpack_int(&mut block, 4) else { return HeaderBlock::Indexed };
+                if index == 0 && hpack_string(&mut block).is_none() {
+                    return HeaderBlock::Indexed;
+                }
+                if hpack_string(&mut block).is_none() {
+                    return HeaderBlock::Indexed;
+                }
+            }
+        }
+        HeaderBlock::Unindexed
+    }
+
+    fn consume_payload(&mut self, bytes: &mut &[u8]) -> bool {
+        if self.payload == Payload::CheckZero {
+            self.payload = Payload::Headers;
+            if bytes.first() == Some(&0x20) {
+                self.table = DynamicTable::Zeroed;
+                self.retained = 0;
+            }
+        }
+        let pinned = self.payload == Payload::Headers && self.table != DynamicTable::Zeroed;
+        let skip = bytes.len().min(self.payload_left);
+        self.payload_left -= skip;
+        if self.payload_left == 0 {
+            self.payload = Payload::NonHeaders;
+        }
+        *bytes = bytes.get(skip..).unwrap_or(&[]);
+        pinned
+    }
+
+    fn consume_headers_frame(
+        &mut self,
+        bytes: &mut &[u8],
+        len: usize,
+        flags: u8,
+        stream: u32,
+    ) -> bool {
+        let plain = !self.in_headers && stream != 0 && flags & 0x28 == 0;
+        let end_headers = flags & 0x04 != 0;
+        self.in_headers = !end_headers;
+        if self.table == DynamicTable::Zeroed {
+            return false;
+        }
+        let inline = plain && end_headers && len > 0;
+        if inline && let Some((block, rest)) = bytes.split_at_checked(len) {
+            *bytes = rest;
+            self.payload_left = 0;
+            return match self.inspect_headers(block) {
+                HeaderBlock::Zeroed => {
+                    self.table = DynamicTable::Zeroed;
+                    self.retained = 0;
+                    false
+                }
+                HeaderBlock::Unindexed => false,
+                HeaderBlock::Indexed => true,
+            };
+        }
+        if plain && self.table == DynamicTable::SettingsAcked && len > 0 {
+            self.payload = Payload::CheckZero;
+            false
+        } else {
+            self.payload = Payload::Headers;
+            true
+        }
+    }
+
+    fn consume_frame(&mut self, bytes: &mut &[u8]) -> bool {
         let take = bytes.len().min(FRAME_HEADER_BYTES - self.header_len);
-        let Some((head, tail)) = bytes.split_at_checked(take) else { return };
+        let Some((head, tail)) = bytes.split_at_checked(take) else { return false };
         if let Some(slot) = self.header.get_mut(self.header_len..) {
             // reason: `head` has length `take <= slot.len()`, so `head` bounds the loop.
             for (target, &byte) in slot.iter_mut().zip(head) {
@@ -541,18 +712,40 @@ impl Frames {
         self.header_len += take;
         *bytes = tail;
         if self.header_len < FRAME_HEADER_BYTES {
-            return;
+            return false;
         }
         self.header_len = 0;
-        let [l0, l1, l2, kind, flags, ..] = self.header;
-        self.payload_left =
-            (usize::from(l0) << 16_u32) | (usize::from(l1) << 8_u32) | usize::from(l2);
-        if matches!(kind, 1 | 9) {
-            self.in_headers = flags & 0x04 == 0;
+        let [l0, l1, l2, kind, flags, s0, s1, s2, s3] = self.header;
+        let len = (usize::from(l0) << 16_u32) | (usize::from(l1) << 8_u32) | usize::from(l2);
+        let stream = u32::from_be_bytes([s0, s1, s2, s3]) & 0x7FFF_FFFF;
+        if len > SMALL_FRAME {
+            self.large_frame = true;
+        }
+        self.payload_left = len;
+        self.payload = Payload::NonHeaders;
+        match kind {
+            4 if flags & 0x01 != 0 && len == 0 && stream == 0 => {
+                if self.table == DynamicTable::Default {
+                    self.table = DynamicTable::SettingsAcked;
+                }
+                false
+            }
+            1 => self.consume_headers_frame(bytes, len, flags, stream),
+            9 => {
+                self.in_headers = flags & 0x04 == 0;
+                if self.table == DynamicTable::Zeroed {
+                    false
+                } else {
+                    self.payload = Payload::Headers;
+                    true
+                }
+            }
+            _ => false,
         }
     }
 
     fn observe(&mut self, mut bytes: &[u8]) {
+        let mut may_pin = false;
         // Bound: each pass consumes at least one byte from `bytes`.
         while !bytes.is_empty() {
             if self.preface > 0 {
@@ -560,13 +753,115 @@ impl Frames {
                 self.preface -= skip;
                 bytes = bytes.get(skip..).unwrap_or(&[]);
             } else if self.payload_left > 0 {
-                let skip = bytes.len().min(self.payload_left);
-                self.payload_left -= skip;
-                bytes = bytes.get(skip..).unwrap_or(&[]);
+                may_pin |= self.consume_payload(&mut bytes);
             } else {
-                self.consume_frame(&mut bytes);
+                may_pin |= self.consume_frame(&mut bytes);
             }
         }
+        if may_pin && self.table != DynamicTable::Zeroed {
+            let buffer = if self.large_frame { PINNED } else { SMALL_BUFFER };
+            self.retained = (self.retained + buffer).min(MAX_PINNED * PINNED);
+        }
+    }
+}
+
+/// What HTTP/2 keeps of the bytes that a client sends.
+struct Received {
+    places: Arc<Sockets>,
+    peer: IpAddr,
+    budgets: [Arc<Budget>; 2],
+    held: [Charge; 2],
+    frames: Frames,
+    more: Option<BoxFuture<[Charge; 2], MemoryError>>,
+}
+
+impl Received {
+    fn shrink(&mut self, whole: usize) {
+        for held in &mut self.held {
+            held.shrink(held.bytes().saturating_sub(whole));
+        }
+    }
+
+    fn observe(&mut self, bytes: &[u8]) {
+        self.frames.observe(bytes);
+        let whole = self.frames.target();
+        let [held_inputs, _] = &self.held;
+        if whole < held_inputs.bytes() {
+            self.shrink(whole);
+        }
+    }
+
+    /// Ready once the connection holds memory for what has come.
+    fn poll_charged(&mut self, context: &mut Context<'_>) -> Poll<Result<(), MemoryError>> {
+        let whole = self.frames.target();
+        let [held_inputs, held_budget] = &mut self.held;
+        let own = held_inputs.bytes();
+        if whole <= own {
+            self.shrink(whole);
+            self.more = None;
+            return Poll::Ready(Ok(()));
+        }
+        let missing = whole - own;
+        let [inputs, budget] = &self.budgets;
+        if self.more.is_none()
+            && let Ok(input_charge) = inputs.try_charge_for(own, missing)
+            && let Ok(budget_charge) = budget.try_charge_for(own, missing)
+        {
+            held_inputs.absorb(input_charge);
+            held_budget.absorb(budget_charge);
+            return Poll::Ready(Ok(()));
+        }
+        let more = match &mut self.more {
+            Some(more) => more,
+            None => {
+                let (places, peer, budgets) =
+                    (Arc::clone(&self.places), self.peer, self.budgets.clone());
+                self.more.insert(Box::pin(async move {
+                    room(&places, &peer, &budgets, own, missing).await
+                }))
+            }
+        };
+        let result = ready!(more.as_mut().poll(context));
+        self.more = None;
+        let added = result?;
+        // reason: each budget has one charge on either side.
+        for (held, chunk) in self.held.iter_mut().zip(added) {
+            held.absorb(chunk);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Charges `bytes` of a connection to both budgets without holding one while waiting on the other.
+/// Where either is full, idle Flight connections make room until both admit or none remain.
+async fn room(
+    places: &Sockets,
+    peer: &IpAddr,
+    budgets: &[Arc<Budget>; 2],
+    own: usize,
+    bytes: usize,
+) -> Result<[Charge; 2], MemoryError> {
+    let [inputs, budget] = budgets;
+    if !inputs.can_admit_for(own, bytes) || !budget.can_admit_for(own, bytes) {
+        return Err(MemoryError::Exhausted);
+    }
+    // Bound: each pass either admits both budgets or evicts one idle Flight connection.
+    loop {
+        if let Ok(input_charge) = inputs.try_charge_for(own, bytes) {
+            if let Ok(budget_charge) = budget.try_charge_for(own, bytes) {
+                return Ok([input_charge, budget_charge]);
+            }
+            drop(input_charge);
+            if let Ok(budget_charge) = budget.charge_async_for(own, bytes).await
+                && let Ok(charged_inputs) = inputs.try_charge_for(own, bytes)
+            {
+                return Ok([charged_inputs, budget_charge]);
+            }
+        }
+        let Some(released) = places.close_oldest_flight(peer) else {
+            return Err(MemoryError::Exhausted);
+        };
+        released.wait().await;
     }
 }
 
@@ -576,7 +871,7 @@ struct Client<'io> {
     sent: &'io mut Sent,
     idle: &'io idle::Registered,
     quiescent: &'io Quiescent,
-    frames: Frames,
+    received: Received,
 }
 
 impl AsyncRead for Client<'_> {
@@ -585,7 +880,7 @@ impl AsyncRead for Client<'_> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let Self { io, sent, idle, quiescent, frames } = &mut *self;
+        let Self { io, sent, idle, quiescent, received } = &mut *self;
         quiescent.unmark(READ_IDLE);
         if idle.is_parked() {
             if io.poll_read_ready(cx)?.is_pending() {
@@ -598,17 +893,20 @@ impl AsyncRead for Client<'_> {
         }
         // HTTP/2 always waits for the client's next frame, and so for its acknowledgements.
         let Poll::Pending = sent.poll_settled(io, cx);
+        if let Err(error) = ready!(received.poll_charged(cx)) {
+            return Poll::Ready(Err(io::Error::other(error)));
+        }
         let before = buf.filled().len();
         match Pin::new(&mut **io).poll_read(cx, buf) {
             Poll::Pending => {
-                if frames.at_boundary() {
+                if received.frames.at_boundary() {
                     quiescent.mark(READ_IDLE);
                 }
                 Poll::Pending
             }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             Poll::Ready(Ok(())) => {
-                frames.observe(buf.filled().get(before..).unwrap_or(&[]));
+                received.observe(buf.filled().get(before..).unwrap_or(&[]));
                 Poll::Ready(Ok(()))
             }
         }
@@ -629,7 +927,7 @@ impl AsyncWrite for Client<'_> {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let Self { io, sent, idle: _, quiescent, frames: _ } = &mut *self;
+        let Self { io, sent, idle: _, quiescent, received: _ } = &mut *self;
         quiescent.unmark(FLUSHED);
         let wrote = ready!(Pin::new(&mut **io).poll_write_vectored(cx, bufs))?;
         sent.wrote(io, wrote);
@@ -642,7 +940,7 @@ impl AsyncWrite for Client<'_> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Self { io, sent, idle: _, quiescent, frames: _ } = &mut *self;
+        let Self { io, sent, idle: _, quiescent, received: _ } = &mut *self;
         let Poll::Pending = sent.poll_settled(io, cx);
         ready!(Pin::new(&mut **io).poll_flush(cx))?;
         quiescent.mark(FLUSHED);
@@ -1172,12 +1470,18 @@ impl Requests {
         let clean = {
             let idle = places.register(peer);
             let quiescent = Quiescent::default();
+            let budgets = [&self.inputs, &self.budget].map(Arc::clone);
+            let held = budgets
+                .each_ref()
+                .map(|budget| budget.charge(0).expect("a budget always holds no bytes"));
+            let received =
+                Received { places, peer: *peer, budgets, held, frames: Frames::START, more: None };
             let handshake = http2_builder().handshake(Client {
                 io: &mut io,
                 sent: &mut sent,
                 idle: &idle,
                 quiescent: &quiescent,
-                frames: Frames::START,
+                received,
             });
             let mut connection = tokio::select! {
                 opened = handshake => match opened {
@@ -1232,6 +1536,7 @@ fn http2_builder() -> h2::server::Builder {
     let headers = u32::try_from(HEADER_LIST).expect("the header list limit fits in u32");
     let mut builder = h2::server::Builder::new();
     let _ = builder
+        .header_table_size(0)
         .max_concurrent_streams(streams)
         .initial_connection_window_size(window)
         .initial_window_size(window)
@@ -1301,7 +1606,7 @@ pub fn loopback_server(
     flight_slots: usize,
     metrics: Option<Metrics>,
 ) -> (Server, LocalFlight) {
-    let stack_bytes = pool.serving().stack_bytes();
+    let stack_bytes = pool.stack_bytes();
     let admit = admitter(store, pool, reads, blocking);
     let mut sockets = Vec::new();
     let mut tasks = Vec::new();
@@ -1351,7 +1656,7 @@ mod tests {
     };
     use shukuzo_node::boundary::{self, BoundaryError};
     use shukuzo_node::listener::{self, Sent};
-    use shukuzo_node::sockets::{self, Sockets, idle};
+    use shukuzo_node::sockets::{self, Sockets};
     use shukuzo_sql::boundary::{AnswerFrame, FlightFrame, QueryPayload, Task, Terminal};
     use shukuzo_sql::flight::{
         self, BlockTarget, Budget, Call, H256, Memory, Metrics, Server, StatementBackend as _,
@@ -1819,7 +2124,8 @@ mod tests {
         ];
         let calls =
             methods.each_ref().map(|(_, sent)| crate::flight::CALL_BYTES + 2 * sent.len() - 5);
-        let limit = connections / 2 * crate::flight::STREAMS * calls.iter().sum::<usize>();
+        let limit = connections / 2 * crate::flight::STREAMS * calls.iter().sum::<usize>()
+            + connections * crate::flight::CONNECTION;
         let reserve = shukuzo_workers::budget::SMALL_RESERVE_BYTES;
         let [budget, inputs] = [2 * reserve, reserve]
             .map(|beside| shukuzo_node::rpc::server::root_budget(limit + beside).unwrap());
@@ -1844,8 +2150,9 @@ mod tests {
             }
             clients.push(socket);
         }
-        let full = || inputs.remaining() <= reserve;
+        let full = || inputs.remaining() < reserve + 2 * crate::flight::CALL_BYTES;
         until("every statement within the memory waits", full).await;
+        let _rest = Memory::try_new(&inputs, inputs.remaining() - reserve).unwrap();
         let _piece = Memory::new_async(&budget, crate::flight::PIECE).await.unwrap();
         assert!(held.live() <= isize::try_from(limit).unwrap(), "{} bytes are live", held.live());
 
@@ -1857,6 +2164,154 @@ mod tests {
         serving.abort();
         let _ = serving.await;
         drop(flight_servers);
+    }
+
+    #[tokio::test]
+    async fn a_connection_is_charged_what_it_keeps_of_its_requests() {
+        // The path is one for HTTP/2 to remember.
+        let headers =
+            b"\x83\x86\x44\x01/\x01\x09localhost\x0f\x10\x10application/grpc\x00\x02te\x08trailers";
+        let (server, _nodes) = idle_server();
+        let limit = 16 << 20;
+        let [budget, inputs] = [(); 2].map(|()| budget(limit));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // The server runs on this test's thread, and the client on another.
+        let held = allocations::peak(1);
+        let (_places, serving) = listening(vec![listener], server, 8, [&budget, &inputs]);
+        let (answered, mut answers) = tokio::sync::mpsc::channel(1);
+        let calls = async move {
+            let mut client = open(address).await;
+            // Pipeline unknown frames that double h2's BytesMut to 65,564 bytes before each
+            // indexing HEADERS frame, then drain the pinned buffer so the next round allocates anew.
+            let zeros = vec![0_u8; 16_384];
+            for number in 0..130_u32 {
+                let stream = 2 * number + 1;
+                let mut burst = Vec::new();
+                for len in [0_usize, 16_344, 16_376, 16_371, 16_384] {
+                    push_http2_frame(&mut burst, 0x10, 0, 0, zeros.get(..len).unwrap());
+                }
+                push_http2_frame(&mut burst, 1, 4, stream, headers);
+                push_http2_frame(&mut burst, 0, 1, stream, &[]);
+                for _ in 0..4 {
+                    push_http2_frame(&mut burst, 0x10, 0, 0, zeros.get(..8_183).unwrap());
+                }
+                push_http2_frame(&mut burst, 6, 0, 0, &[0; 8]);
+                client.write_all(&burst).await.unwrap();
+                let (mut got_reply, mut got_pong) = (false, false);
+                while !(got_reply && got_pong) {
+                    let kind = read_http2_frame(&mut client).await.unwrap().0;
+                    got_reply |= kind == 1;
+                    got_pong |= kind == 6;
+                }
+                if answered.send(()).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let client = thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(calls);
+        });
+        let mut most = 0;
+        while answers.recv().await.is_some() {
+            let live = usize::try_from(held.live()).unwrap();
+            for account in [&budget, &inputs] {
+                let charged = limit - account.remaining();
+                assert!(live <= charged, "{live} bytes are live, and {charged} are charged");
+                assert!(charged <= crate::flight::CONNECTION + crate::flight::HEADERS);
+            }
+            most = most.max(live);
+        }
+        assert!(most > 4 << 20, "{most} bytes were live at most");
+        client.join().unwrap();
+        until("closing the connection releases its charge", || {
+            budget.remaining() == limit && inputs.remaining() == limit
+        })
+        .await;
+
+        // A cooperating client acknowledges header_table_size(0) and keeps only CONNECTION.
+        let cooperating = connect(tokio::net::TcpStream::connect(address).await.unwrap()).await;
+        let payload = message(&Empty {});
+        for _ in 0..200 {
+            let (answer, _stream) = send(&cooperating, "ListActions", payload.clone(), true).await;
+            let (_, trailers) = read(answer.await.unwrap().into_body()).await;
+            assert_eq!(trailers.unwrap()["grpc-status"], "0");
+        }
+        until("cooperating client keeps only CONNECTION", || {
+            limit - budget.remaining() == crate::flight::CONNECTION
+                && limit - inputs.remaining() == crate::flight::CONNECTION
+        })
+        .await;
+        drop(cooperating);
+        serving.abort();
+        let _ = serving.await;
+    }
+
+    #[tokio::test]
+    async fn connection_memory_evicts_idle_flight_and_survives_grower_refusal() {
+        // When budgets are full of idle Flight connections, a new connection evicts one to fit.
+        {
+            let (server, _nodes) = idle_server();
+            let limit = 2 * crate::flight::CONNECTION;
+            let [budget, inputs] = [(); 2].map(|()| budget(limit));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (_places, serving) = listening(vec![listener], server, 8, [&budget, &inputs]);
+            let mut idle_a = open(address).await;
+            ping(&mut idle_a).await;
+            let mut idle_b = open(address).await;
+            ping(&mut idle_b).await;
+            let mut newcomer = open(address).await;
+            ping(&mut newcomer).await;
+            // reason: the node resets the evicted idle connection.
+            drop(idle_a.read_to_end(&mut Vec::new()).await);
+            drop((idle_b, newcomer));
+            serving.abort();
+            let _ = serving.await;
+        }
+
+        // A grower refusal while held <= SMALL_RESERVE_BYTES does not kill an active connection.
+        let (server, _nodes) = idle_server();
+        let limit = 32 << 20;
+        let reserve = shukuzo_workers::budget::SMALL_RESERVE_BYTES;
+        let root = Arc::new(
+            Budget::with_account(
+                limit,
+                move |bytes| {
+                    if bytes <= reserve { Ok(()) } else { Err(flight::MemoryError::Exhausted) }
+                },
+                |_bytes| {},
+            )
+            .unwrap()
+            .with_grower()
+            .with_small(shukuzo_node::rpc::server::small_reserve())
+            .unwrap(),
+        );
+        let grower = thread::spawn({
+            let root = Arc::clone(&root);
+            move || root.drive_grower(|_target| false)
+        });
+        let inputs = shukuzo_node::rpc::server::root_budget(limit).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (_places, serving) = listening(vec![listener], server, 8, [&root, &inputs]);
+        let mut raw = open(address).await;
+        ping(&mut raw).await;
+        write_http2_frame(&mut raw, 8, 0, 0, &65_536_u32.to_be_bytes()).await;
+        ping(&mut raw).await;
+        drop(raw);
+        let client = connect(tokio::net::TcpStream::connect(address).await.unwrap()).await;
+        let (answer, _stream) = send(&client, "ListActions", message(&Empty {}), true).await;
+        assert_eq!(answer.await.unwrap().headers()["grpc-status"], "8");
+        drop(client);
+        root.stop_grower();
+        grower.join().unwrap();
+        serving.abort();
+        let _ = serving.await;
     }
 
     #[tokio::test]
@@ -2044,7 +2499,10 @@ mod tests {
             addresses.push(listener.local_addr().unwrap());
             listeners.push(listener);
         }
-        let (places, serving) = listening(listeners, server, 1, [&budget(1 << 20); 2]);
+        let limit = 1 << 20;
+        let budget = budget(limit);
+        let inputs = self::budget(limit);
+        let (places, serving) = listening(listeners, server, 1, [&budget, &inputs]);
         let free = || places.available() == 1;
         // A connection without a call makes room for another, while a partial HEADERS frame or an
         // active call does not.
@@ -2071,8 +2529,8 @@ mod tests {
         let mut second = tokio::net::TcpStream::connect(addresses[1]).await.unwrap();
         assert!(!matches!(second.read(&mut [0]).await, Ok(1..)));
 
-        // A client reads why its connection ended, and clean_close does not stall an arrival on a
-        // parked idle mark.
+        // A client reads why its connection ended; HTTP/2 state drops before clean_close finishes,
+        // and clean_close does not stall an arrival on a parked idle mark.
         write_http2_frame(&mut first, 0, 0, 0, &[]).await;
         let mut last = 0;
         let end = loop {
@@ -2083,6 +2541,10 @@ mod tests {
         };
         assert_eq!((last, end), (7, ErrorKind::UnexpectedEof));
         assert!(!free());
+        until("HTTP/2 charges release before clean_close finishes", || {
+            budget.remaining() == limit && inputs.remaining() == limit
+        })
+        .await;
         let mut during_close = tokio::net::TcpStream::connect(addresses[1]).await.unwrap();
         let rejected = tokio::time::timeout(Duration::from_secs(1), during_close.read(&mut [0]))
             .await
@@ -2615,6 +3077,7 @@ mod tests {
 
     async fn open(address: core::net::SocketAddr) -> tokio::net::TcpStream {
         let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket.set_nodelay(true).unwrap();
         socket.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
         write_http2_frame(&mut socket, 4, 0, 0, &[]).await;
         socket
@@ -2716,6 +3179,27 @@ mod tests {
         let total = 16 << 20;
         let budget = budget(total);
         let mut sent = Sent::new(&budget);
+        let places = Arc::new(Sockets::new(1, Duration::from_secs(10)));
+        let peer_ip = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let idle = places.register(&peer_ip);
+        let quiescent = crate::flight::Quiescent::default();
+        let recv_budget = self::budget(total);
+        let recv_budgets = [Arc::clone(&recv_budget), recv_budget];
+        let held = recv_budgets.each_ref().map(|item| item.charge(0).unwrap());
+        let mut client = Client {
+            io: &mut io,
+            sent: &mut sent,
+            idle: &idle,
+            quiescent: &quiescent,
+            received: crate::flight::Received {
+                places,
+                peer: peer_ip,
+                budgets: recv_budgets,
+                held,
+                frames: crate::flight::Frames::START,
+                more: None,
+            },
+        };
         let chunk = vec![0_u8; listener::SOCKET_BUFFER_BYTES];
         let wrote = Cell::new(0_usize);
         let mut charged = false;
@@ -2724,7 +3208,6 @@ mod tests {
         // Fill past the planned send buffer in HTTP/2's order: poll_read, then write and flush.
         while !charged {
             let step = core::future::poll_fn(|context| {
-                let mut client = Client { io: &mut io, sent: &mut sent };
                 let mut buffer = ReadBuf::new(&mut scratch);
                 let _ = Pin::new(&mut client).poll_read(context, &mut buffer);
                 let slices = [IoSlice::new(&chunk)];
@@ -2749,7 +3232,6 @@ mod tests {
         // and stays quiet, so only the timer armed during write/flush can wake this task.
         let mut armed = false;
         let settled = core::future::poll_fn(|context| {
-            let mut client = Client { io: &mut io, sent: &mut sent };
             if !armed {
                 let slices = [IoSlice::new(&chunk)];
                 if let Poll::Ready(Ok(bytes)) =

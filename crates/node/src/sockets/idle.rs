@@ -10,6 +10,7 @@ use futures::task::AtomicWaker;
 use parking_lot::Mutex;
 use shukuzo_store::SeedableRandomState;
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 
 /// Minimum retained capacity before shrinking the peer map.
 const MIN_CAPACITY: usize = 16;
@@ -22,24 +23,36 @@ pub(crate) struct Idle {
 struct Waits {
     next: u64,
     global: BTreeMap<u64, Arc<Entry>>,
+    flight: BTreeSet<u64>,
     peers: HashMap<IpAddr, BTreeSet<u64>, SeedableRandomState>,
 }
 
 impl Waits {
     fn new(hasher: SeedableRandomState) -> Self {
-        Self { next: 0, global: BTreeMap::new(), peers: HashMap::with_hasher(hasher) }
+        Self {
+            next: 0,
+            global: BTreeMap::new(),
+            flight: BTreeSet::new(),
+            peers: HashMap::with_hasher(hasher),
+        }
     }
 
     fn insert(&mut self, entry: &Arc<Entry>) -> u64 {
         let mark = self.next;
         self.next += 1;
         let _ = self.global.insert(mark, Arc::clone(entry));
+        if entry.kind == Kind::Flight {
+            let _ = self.flight.insert(mark);
+        }
         let _ = self.peers.entry(entry.address).or_insert(BTreeSet::new()).insert(mark);
         mark
     }
 
     fn remove(&mut self, mark: u64) -> Option<Arc<Entry>> {
         let entry = self.global.remove(&mark)?;
+        if entry.kind == Kind::Flight {
+            let _ = self.flight.remove(&mark);
+        }
         let empty = match self.peers.get_mut(&entry.address) {
             Some(marks) => {
                 let _ = marks.remove(&mark);
@@ -57,6 +70,17 @@ impl Waits {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Http,
+    Flight,
+}
+
+enum Release {
+    Live(Option<oneshot::Sender<()>>),
+    Dropped,
+}
+
 /// Shared wake handle for a registered connection; `chosen` lets a pending poll observe eviction
 /// without locking `Waits`.
 #[expect(
@@ -68,6 +92,21 @@ struct Entry {
     waker: AtomicWaker,
     /// The connection's peer, canonical, so an arrival can replace one of its own first.
     address: IpAddr,
+    /// Whether this connection is HTTP or Flight SQL.
+    kind: Kind,
+    /// Closed when the owning [`Registered`] drops after releasing its connection state.
+    release: Mutex<Release>,
+}
+
+/// Resolves once an evicted idle Flight connection has dropped its HTTP/2 state and charges.
+pub struct Released(oneshot::Receiver<()>);
+
+impl Released {
+    /// Waits for the evicted connection to release its state.
+    pub async fn wait(self) {
+        // reason: the sender drops once the evicted connection has released its state.
+        self.0.await.unwrap_or(());
+    }
 }
 
 impl Idle {
@@ -96,15 +135,55 @@ impl Idle {
         true
     }
 
+    /// Closes the oldest idle Flight connection (preferring `address` first), skipping non-Flight
+    /// connections, and returns a handle that resolves once its state has dropped.
+    pub(crate) fn close_oldest_flight(&self, address: &IpAddr) -> Option<Released> {
+        let (chosen, released) = {
+            let mut waits = self.connections.lock();
+            let peer_mark = waits.peers.get(address).and_then(|marks| {
+                marks
+                    .iter()
+                    .find(|mark| {
+                        waits.global.get(mark).is_some_and(|entry| entry.kind == Kind::Flight)
+                    })
+                    .copied()
+            });
+            let mark = match peer_mark {
+                Some(mark) => mark,
+                None => *waits.flight.first()?,
+            };
+            let entry = waits.remove(mark).expect("selected flight mark is present in global");
+            // reason: release pairs with acquire in `chosen()` after the waker is registered.
+            entry.chosen.store(true, Ordering::Release);
+            let (tx, rx) = oneshot::channel();
+            if let Release::Live(slot) = &mut *entry.release.lock() {
+                *slot = Some(tx);
+            }
+            (entry, Released(rx))
+        };
+        chosen.waker.wake();
+        Some(released)
+    }
+
+    pub(crate) fn register(&self, address: &IpAddr) -> Registered {
+        self.register_kind(address, Kind::Http)
+    }
+
+    pub(crate) fn register_flight(&self, address: &IpAddr) -> Registered {
+        self.register_kind(address, Kind::Flight)
+    }
+
     #[expect(
         clippy::disallowed_types,
         reason = "the acceptor marks an evicted connection for lock-free poll checks"
     )]
-    pub(crate) fn register(&self, address: &IpAddr) -> Registered {
+    fn register_kind(&self, address: &IpAddr, kind: Kind) -> Registered {
         let entry = Arc::new(Entry {
             chosen: AtomicBool::new(false),
             waker: AtomicWaker::new(),
             address: *address,
+            kind,
+            release: Mutex::new(Release::Live(None)),
         });
         Registered { entry, mark: Mutex::new(None), connections: Arc::clone(&self.connections) }
     }
@@ -126,7 +205,7 @@ impl Registered {
 
     /// Whether the acceptor has chosen this connection for eviction.
     pub fn chosen(&self) -> bool {
-        // reason: acquire pairs with release in `close_oldest`.
+        // reason: acquire pairs with release in `close_oldest` and `close_oldest_flight`.
         self.entry.chosen.load(Ordering::Acquire)
     }
 
@@ -164,6 +243,7 @@ impl Drop for Registered {
         if let Some(mark) = self.mark.get_mut().take() {
             let _ = self.connections.lock().remove(mark);
         }
+        *self.entry.release.lock() = Release::Dropped;
     }
 }
 
@@ -312,5 +392,22 @@ mod tests {
             Poll::Ready(Ok(false))
         ));
         assert_eq!(server.try_read(&mut [0; 2]).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn close_oldest_flight_skips_http_and_resolves_on_drop() {
+        let idle = idle();
+        let http = idle.register(&LOCAL);
+        let flight = idle.register_flight(&OTHER);
+        http.park();
+        flight.park();
+        let released = idle.close_oldest_flight(&LOCAL).unwrap();
+        assert!(!http.chosen());
+        assert!(flight.chosen());
+        assert!(idle.close_oldest_flight(&LOCAL).is_none());
+        let mut wait = Box::pin(released.wait());
+        assert!(futures::poll!(&mut wait).is_pending());
+        drop(flight);
+        assert!(futures::poll!(&mut wait).is_ready());
     }
 }

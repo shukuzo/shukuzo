@@ -338,6 +338,13 @@ impl Budget {
         Ok(Charge { budget: Some(Arc::clone(self)), bytes })
     }
 
+    /// Whether `bytes` more for an owner already holding `own` bytes can ever fit in this budget.
+    #[must_use]
+    pub fn can_admit_for(&self, own: usize, bytes: usize) -> bool {
+        own.checked_add(bytes)
+            .is_some_and(|total| total <= self.limit.saturating_sub(self.ahead(self.size(total))))
+    }
+
     /// Admits bytes without blocking on an external preempting grant: draws only from already
     /// covered bytes or non-blocking spare room, without scheduling a preempting grow on failure.
     pub fn try_charge(self: &Arc<Self>, bytes: usize) -> Result<Charge, MemoryError> {
