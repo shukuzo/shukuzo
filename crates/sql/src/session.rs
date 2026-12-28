@@ -209,7 +209,7 @@ fn install_analyzer_rules(state: &mut SessionStateBuilder, comparisons: Arc<ss58
         arithmetic::FloatCoercion::needed,
     )));
     rules.append(&mut analyzer.rules);
-    rules.push(Arc::new(planner::Rewrite::new(
+    rules.push(Arc::new(planner::Rewrite::last(
         Arc::new(arithmetic::Checked),
         arithmetic::Checked::needed,
     )));

@@ -8,7 +8,7 @@ use datafusion::common::tree_node::{
     Transformed, TreeNode as _, TreeNodeRecursion, TreeNodeVisitor,
 };
 use datafusion::common::{
-    DFSchema, DataFusionError, ParamValues, Result, ScalarValue, TableReference,
+    DFSchema, DFSchemaRef, DataFusionError, ParamValues, Result, ScalarValue, TableReference,
 };
 use datafusion::datasource;
 use datafusion::execution::SessionState;
@@ -18,8 +18,8 @@ use datafusion::logical_expr::planner::{
     PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning, TypePlanner,
 };
 use datafusion::logical_expr::{
-    Expr, ExprSchemable as _, LogicalPlan, LogicalPlanBuilder, PlanType, Projection,
-    ToStringifiedPlan as _,
+    Expr, ExprSchemable as _, LogicalPlan, LogicalPlanBuilder, MaterializedCte, MaterializedCteId,
+    MaterializedCtePlan, MaterializedCteScan, PlanType, Projection, ToStringifiedPlan as _, Union,
 };
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::optimizer::analyzer::function_rewrite::ApplyFunctionRewrites;
@@ -28,17 +28,23 @@ use datafusion::sql::sqlparser::ast::{
     self, DescribeAlias, FunctionArg, FunctionArgExpr, ObjectName, TableAlias, TableFactor,
     TableVersion, Value, ValueWithSpan,
 };
+use shukuzo_kernel::limits::Depth;
 
 use crate::block::time;
 use crate::session::{discovery, exported};
 use crate::tables::{Catalog, Statement};
 use crate::{error, relation};
 
+/// Maximum nesting of materialized CTEs restated after a late expression rewrite.
+const PLAN_DEPTH: Depth = Depth(256);
+
 /// Applies a native expression rewrite when the plan contains its expression shape.
 #[derive(Debug)]
 pub(crate) struct Rewrite {
     native: ApplyFunctionRewrites,
     needed: fn(&Expr) -> bool,
+    /// Whether the steps above a change are to be stated anew.
+    last: bool,
 }
 
 impl Rewrite {
@@ -46,7 +52,15 @@ impl Rewrite {
         rewrite: Arc<dyn FunctionRewrite + Send + Sync>,
         needed: fn(&Expr) -> bool,
     ) -> Self {
-        Self { native: ApplyFunctionRewrites::new(vec![rewrite]), needed }
+        Self { native: ApplyFunctionRewrites::new(vec![rewrite]), needed, last: false }
+    }
+
+    /// A rewrite after the engine's coercion, which states the steps above those before it anew.
+    pub(crate) fn last(
+        rewrite: Arc<dyn FunctionRewrite + Send + Sync>,
+        needed: fn(&Expr) -> bool,
+    ) -> Self {
+        Self { native: ApplyFunctionRewrites::new(vec![rewrite]), needed, last: true }
     }
 }
 
@@ -67,8 +81,79 @@ impl AnalyzerRule for Rewrite {
                 })
             })
         })?;
-        if found == TreeNodeRecursion::Stop { self.native.analyze(plan, config) } else { Ok(plan) }
+        if found != TreeNodeRecursion::Stop {
+            return Ok(plan);
+        }
+        let plan = self.native.analyze(plan, config)?;
+        if !self.last {
+            return Ok(plan);
+        }
+        restate(plan, PLAN_DEPTH)
     }
+}
+
+fn restate(plan: LogicalPlan, depth: Depth) -> Result<LogicalPlan> {
+    let restated =
+        plan.transform_down_up_with_subqueries(|node| restate_cte(node, depth), restate_node);
+    Ok(restated?.data)
+}
+
+fn restate_cte(node: LogicalPlan, depth: Depth) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = node else {
+        return Ok(Transformed::no(node));
+    };
+    let Some(below) = depth.descend() else {
+        return Err(DataFusionError::Plan(String::from("plan nesting limit exceeded")));
+    };
+    let body = restate(Arc::unwrap_or_clone(cte.cte), below)?;
+    let continuation = Arc::unwrap_or_clone(cte.continuation)
+        .transform_down_with_subqueries(|child| restate_scan(child, cte.id, body.schema()))?
+        .data;
+    let continuation = restate(continuation, below)?;
+    let updated = MaterializedCte {
+        id: cte.id,
+        name: cte.name,
+        cte: Arc::new(body),
+        continuation: Arc::new(continuation),
+    };
+    Ok(Transformed::new(
+        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(updated)),
+        true,
+        TreeNodeRecursion::Jump,
+    ))
+}
+
+fn restate_scan(
+    node: LogicalPlan,
+    id: MaterializedCteId,
+    body_schema: &DFSchemaRef,
+) -> Result<Transformed<LogicalPlan>> {
+    if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(nested)) = &node
+        && nested.id == id
+    {
+        return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+    }
+    let LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) = node else {
+        return Ok(Transformed::no(node));
+    };
+    if scan.id != id || scan.schema.inner() == body_schema.inner() {
+        return Ok(Transformed::no(LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan))));
+    }
+    let qualifiers = scan.schema.iter().map(|(qualifier, _)| qualifier.cloned()).collect();
+    let schema = DFSchema::from_field_specific_qualified_schema(qualifiers, body_schema.inner())?
+        .with_functional_dependencies(body_schema.functional_dependencies().clone())?;
+    let updated = MaterializedCteScan { id: scan.id, name: scan.name, schema: Arc::new(schema) };
+    Ok(Transformed::yes(LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(updated))))
+}
+
+fn restate_node(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    // `recompute_schema` keeps a union's schema.
+    let restated = if let LogicalPlan::Union(union) = node {
+        Union::try_new_with_loose_types(union.inputs).map(LogicalPlan::Union)
+    } else {
+        node.recompute_schema()
+    };
+    restated.map(Transformed::yes)
 }
 
 /// Only the statement result crosses the Arrow interface. Leave the engine's
