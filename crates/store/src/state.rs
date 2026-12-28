@@ -933,6 +933,25 @@ impl crate::nodes::head::Rows for TrieRows<'_> {
             Ok(value.as_ref().map(|value| crate::nodes::head::stored(&value.as_slice())))
         })
     }
+
+    fn collect(
+        &self,
+        path: &[u8],
+        nibbles: usize,
+    ) -> Result<Vec<(Vec<u8>, crate::nodes::head::Payload)>, StoreError> {
+        let (start, end) = crate::nodes::head::bounds(path, nibbles, None);
+        let bounds = (start.as_ref().map(Vec::as_slice), end.as_ref().map(Vec::as_slice));
+        if crate::store::inverted(&bounds.0, &bounds.1) {
+            return Ok(Vec::new());
+        }
+        let mut rows = self.state.pair_rows(self.child, &bounds, self.state.branch())?;
+        let mut collected = Vec::new();
+        // Bound: consumes each row under the bounded prefix until the range ends.
+        while let Some(row) = rows.next_payload(|bytes| self.admit(bytes)).transpose()? {
+            collected.push(row);
+        }
+        Ok(collected)
+    }
 }
 
 impl crate::nodes::head::Source for FlatStorage {
@@ -1459,9 +1478,15 @@ impl FlatStorage {
         let (unresolved, successor) = match trie.next_after(key) {
             None => return Ok(None),
             Some(crate::nodes::head::NextKey::Strict(strict)) => (None, Some(strict)),
-            Some(crate::nodes::head::NextKey::UnresolvedLeaf { path, nibbles, successor }) => {
-                (if previous.is_none() { Some((path, nibbles)) } else { None }, successor)
-            }
+            Some(crate::nodes::head::NextKey::UnresolvedLeaf {
+                path,
+                nibbles,
+                single,
+                successor,
+            }) => (
+                if !single || previous.is_none() { Some((path, nibbles)) } else { None },
+                successor,
+            ),
         };
         if let Some((path, nibbles)) = unresolved {
             let (from, to) = crate::nodes::head::bounds(&path, nibbles, Some(key));

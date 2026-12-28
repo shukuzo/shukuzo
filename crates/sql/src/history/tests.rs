@@ -247,7 +247,7 @@ fn reopen_with_cache(
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes },
+            budgets: shukuzo_store::Budgets { cache_bytes, ..shukuzo_store::Budgets::DEFAULT },
         },
         None,
         &shukuzo_store::testing::RANDOMNESS,

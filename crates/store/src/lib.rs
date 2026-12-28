@@ -39,7 +39,10 @@
 //!     None,
 //!     shukuzo_store::Resources {
 //!         effects: shukuzo_store::sync::issue,
-//!         budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
+//!         budgets: shukuzo_store::Budgets {
+//!             cache_bytes: 8 << 20,
+//!             ..shukuzo_store::Budgets::DEFAULT
+//!         },
 //!         hasher: shukuzo_store::SeedableRandomState::fixed(),
 //!     },
 //!     None,
@@ -121,6 +124,7 @@ mod unfinalized;
 pub use foldhash::quality::SeedableRandomState;
 
 pub use crate::file::File;
+pub use crate::nodes::head::HeadTrie;
 pub use crate::pin::{Identity, Pin};
 #[cfg(any(test, feature = "testing"))]
 pub use crate::state::RowSource;

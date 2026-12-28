@@ -774,7 +774,10 @@ async fn flight_counts_the_headers_and_their_requested_bytes() {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 effects: shukuzo_store::sync::testing::observed,
-                budgets: shukuzo_store::Budgets { cache_bytes: 0 },
+                budgets: shukuzo_store::Budgets {
+                    cache_bytes: 0,
+                    ..shukuzo_store::Budgets::DEFAULT
+                },
             },
             None,
             &shukuzo_store::testing::RANDOMNESS,

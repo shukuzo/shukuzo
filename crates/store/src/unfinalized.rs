@@ -1990,7 +1990,7 @@ mod tests {
             overlay: state::BlockOverlay::new(
                 Arc::new(state::NonCanonicalOverlay::default()),
                 Arc::clone(&changes),
-                Some(crate::nodes::head::Head::default()),
+                Some(crate::nodes::head::tests::empty()),
             ),
             changes,
             code: None,

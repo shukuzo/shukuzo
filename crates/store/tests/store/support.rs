@@ -33,7 +33,7 @@ pub(crate) fn resources(cache_bytes: u64) -> Resources {
     Resources {
         hasher: shukuzo_store::SeedableRandomState::fixed(),
         effects: shukuzo_store::sync::testing::observed,
-        budgets: Budgets { cache_bytes },
+        budgets: Budgets { cache_bytes, ..Budgets::DEFAULT },
     }
 }
 

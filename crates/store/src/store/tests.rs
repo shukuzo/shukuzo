@@ -57,7 +57,7 @@ fn held(blocks: &[Arc<crate::changes::Changes>]) -> Vec<crate::state::BlockOverl
             crate::state::BlockOverlay::new(
                 Arc::clone(&rows),
                 Arc::clone(changes),
-                Some(crate::nodes::head::Head::default()),
+                Some(crate::nodes::head::tests::empty()),
             )
         })
         .collect()
@@ -210,7 +210,7 @@ fn open_unpruned(path: &Path) -> Result<Arc<Store>, StoreError> {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 64 << 20_u32 },
+            budgets: Budgets::DEFAULT,
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -299,7 +299,7 @@ fn open_requested(path: &Path, requested: u32) -> Result<Arc<Store>, StoreError>
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 64 << 20_u32 },
+            budgets: Budgets::DEFAULT,
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1481,7 +1481,7 @@ fn incompatible_chain_preserves_pending_and_unreferenced_files() {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 64 << 20_u32 },
+            budgets: Budgets::DEFAULT,
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1568,7 +1568,7 @@ fn opening_layout_refusals_preserve_the_recorded_policy() {
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: Budgets { cache_bytes: 64 << 20_u32 },
+                budgets: Budgets::DEFAULT,
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -1678,7 +1678,7 @@ fn reopen_refused(
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 64 << 20_u32 },
+            budgets: Budgets::DEFAULT,
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1741,7 +1741,7 @@ fn contradictory_checkpoint_refuses_before_recovery() {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 1 << 20_u32 },
+            budgets: Budgets { cache_bytes: 1 << 20_u32, ..Budgets::DEFAULT },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1799,7 +1799,7 @@ fn contradictory_checkpoint_refuses_before_recovery() {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 1 << 20_u32 },
+            budgets: Budgets { cache_bytes: 1 << 20_u32, ..Budgets::DEFAULT },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1827,7 +1827,7 @@ fn contradictory_checkpoint_refuses_before_recovery() {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 1 << 20_u32 },
+            budgets: Budgets { cache_bytes: 1 << 20_u32, ..Budgets::DEFAULT },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -2259,7 +2259,7 @@ fn flat_state_serves_backend() {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 4 << 30_u32 },
+            budgets: Budgets { cache_bytes: 4 << 30_u32, ..Budgets::DEFAULT },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -2733,7 +2733,7 @@ fn measure_bootstrap(child: Option<&ChildInfo>, count: u32) -> (u32, usize) {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: CACHE_BYTES },
+            budgets: Budgets { cache_bytes: CACHE_BYTES, ..Budgets::DEFAULT },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -2906,7 +2906,7 @@ fn materialize_resolves_by_hash() {
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: Budgets { cache_bytes: bytes },
+                budgets: Budgets { cache_bytes: bytes, ..Budgets::DEFAULT },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -3122,7 +3122,7 @@ fn root_error_names_entry() {
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: Budgets { cache_bytes: 64 << 20_u32 },
+                budgets: Budgets::DEFAULT,
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -3245,7 +3245,7 @@ fn storage_root_matches_delta_trie_root() {
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: Budgets { cache_bytes: bytes },
+                budgets: Budgets { cache_bytes: bytes, ..Budgets::DEFAULT },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -3586,7 +3586,7 @@ fn admission_refuses_a_state_database_from_a_divergent_history() {
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: Budgets { cache_bytes: 64 << 20 },
+                budgets: Budgets::DEFAULT,
             },
             None,
             &randomness,
@@ -3962,7 +3962,7 @@ fn refuse_before_recovery(path: &Path, chain: &Signed) {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 64 << 20 },
+            budgets: Budgets::DEFAULT,
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -4151,7 +4151,7 @@ fn only_a_creating_open_reports_a_file_root_as_taken() {
         chain(&[spec::small_genesis()]),
         Resources {
             effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 64 << 20 },
+            budgets: Budgets::DEFAULT,
             hasher: crate::SeedableRandomState::fixed(),
         },
     )
@@ -4164,7 +4164,7 @@ fn only_a_creating_open_reports_a_file_root_as_taken() {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 64 << 20 },
+            budgets: Budgets::DEFAULT,
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -4655,7 +4655,7 @@ fn an_absent_admission_refuses_the_store_another_creator_made() {
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: Budgets { cache_bytes: 64 << 20 },
+                budgets: Budgets::DEFAULT,
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -4680,7 +4680,7 @@ fn an_absent_admission_refuses_the_store_another_creator_made() {
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: Budgets { cache_bytes: 64 << 20 },
+                budgets: Budgets::DEFAULT,
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -4708,7 +4708,7 @@ pub(crate) fn opened_stating(
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: Budgets { cache_bytes: 64 << 20 },
+                budgets: Budgets::DEFAULT,
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -4799,7 +4799,7 @@ pub(crate) fn reader(
         chain,
         Resources {
             effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 64 << 20_u32 },
+            budgets: Budgets::DEFAULT,
             hasher: crate::SeedableRandomState::fixed(),
         },
     )
@@ -5005,4 +5005,111 @@ fn packed_block_changes_page_through_rows_larger_than_the_page() {
     assert_eq!(page(&header.hash(), None, max_bytes), first);
     assert_eq!(page(&header.hash(), Some(&k1), max_bytes), (Some(false), vec![(k2, Some(v2))]));
     assert_eq!(page(&store.chain().genesis_hash(), None, 4096), (None, vec![]));
+}
+
+fn genesis_with_child(chain: &Signed) -> (sp_storage::Storage, Header) {
+    let genesis = chain.headers[0].clone();
+    let child = ChildInfo::new_default(b"genesis_child");
+    let mut storage = sp_storage::Storage::default();
+    let _ = storage
+        .top
+        .insert(sp_storage::well_known_keys::CODE.to_vec(), chain.chain().code().blob().to_vec());
+    let mut child_data = BTreeMap::new();
+    for index in 0..80_u8 {
+        let _ = storage.top.insert(vec![0x10, index], vec![1; 40]);
+        let _ = child_data.insert(vec![0x20, index], vec![2; 40]);
+    }
+    let _ = storage.children_default.insert(
+        child.storage_key().to_vec(),
+        sp_storage::StorageChild { data: child_data, child_info: child },
+    );
+    let root = crate::genesis::Rooted::try_new(storage.clone(), StateVersion::V1).unwrap().root();
+    (storage, Header { state_root: root, ..genesis })
+}
+
+fn assert_store_head(
+    store: &Store,
+    header: &Header,
+    mode: crate::HeadTrie,
+    children: &[&[u8]],
+) -> H256 {
+    let at = crate::block::Key { number: header.number, hash: header.hash().0 };
+    let published = store.core.published.load();
+    let head = published.published.held.branch(&at).unwrap().head().unwrap();
+    assert_eq!(head.main.mode(), mode);
+    crate::nodes::head::tests::assert_canonical_layout(&head.main);
+    for child in children {
+        let trie = head.children.get(*child).unwrap();
+        assert_eq!(trie.mode(), mode);
+        crate::nodes::head::tests::assert_canonical_layout(trie);
+    }
+    *head.main.root()
+}
+
+fn check_store_head_trie_mode(mode: crate::HeadTrie) {
+    let mut chain = Signed::new();
+    let (storage, genesis_header) = genesis_with_child(&chain);
+    chain.headers[0] = genesis_header.clone();
+    let request = chain.chain();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let open = || {
+        Store::open(
+            directory.path(),
+            request.clone(),
+            None,
+            Resources {
+                hasher: crate::SeedableRandomState::fixed(),
+                effects: crate::sync::testing::observed,
+                budgets: Budgets { head_trie: mode, ..Budgets::DEFAULT },
+            },
+            None,
+            &crate::testing::RANDOMNESS,
+        )
+        .unwrap()
+    };
+    let store = open();
+    let mut operation = store.begin_operation().unwrap();
+    assert_eq!(
+        operation.set_genesis_state(storage, true, StateVersion::V1).unwrap(),
+        genesis_header.state_root
+    );
+    operation
+        .set_block_data(genesis_header.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
+        .unwrap();
+    {
+        let _import = store.import_lock().write();
+        store.commit_operation(operation).unwrap();
+    }
+    let _ = assert_store_head(&store, &genesis_header, mode, &[b"genesis_child"]);
+
+    let later_child = ChildInfo::new_default(b"later_child");
+    let later_writes = (0..80_u8).map(|index| (vec![0x30, index], Some(vec![3; 40]))).collect();
+    let header = backend::tests::import_child(
+        &store,
+        &genesis_header,
+        vec![(b"k1".to_vec(), Some(vec![4; 40]))],
+        vec![(later_child.storage_key().to_vec(), later_writes)],
+        NewBlockState::Best,
+    );
+    backend::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
+    let tip = header.number + limits::SEGMENT_BLOCKS;
+    chain.finalize_through(&store, tip);
+    let (_, tip_hash) = store.head().unwrap();
+    let tip_header = sc_client_api::HeaderBackend::header(&*store, tip_hash).unwrap().unwrap();
+    let expected_root =
+        assert_store_head(&store, &tip_header, mode, &[b"genesis_child", b"later_child"]);
+    drop(store);
+
+    let reopened = open();
+    assert_eq!(
+        assert_store_head(&reopened, &tip_header, mode, &[b"genesis_child", b"later_child"]),
+        expected_root
+    );
+}
+
+#[test]
+fn store_preserves_head_trie_mode_across_genesis_import_and_reopen() {
+    for mode in [crate::HeadTrie::Full, crate::HeadTrie::Compact] {
+        check_store_head_trie_mode(mode);
+    }
 }

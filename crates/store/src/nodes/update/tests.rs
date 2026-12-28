@@ -186,11 +186,22 @@ fn continued(
     deltas: &[Delta],
     version: StateVersion,
 ) {
+    for mode in [crate::HeadTrie::Full, crate::HeadTrie::Compact] {
+        continued_in_mode(parent, deltas, version, mode);
+    }
+}
+
+fn continued_in_mode(
+    parent: &sp_state_machine::InMemoryBackend<BlakeTwo256>,
+    deltas: &[Delta],
+    version: StateVersion,
+    mode: crate::HeadTrie,
+) {
     let read = |hash: &H256, prefix: hash_db::Prefix<'_>| {
         Ok(hash_db::HashDB::get(parent.as_trie_backend().backend_storage(), hash, prefix))
     };
     let stored = Stored::of(parent);
-    let head = stored.head();
+    let head = stored.head(mode);
     let mut previous: Option<TrieUpdate> = None;
     let mut previous_over: Option<TrieUpdate> = None;
     for (main, children) in deltas {
@@ -308,11 +319,11 @@ impl Stored {
         Self { main, children }
     }
 
-    fn head(&self) -> crate::nodes::head::Head {
+    fn head(&self, mode: crate::HeadTrie) -> crate::nodes::head::Head {
         let trie = |table: &Table| {
             let rows =
                 table.held().iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone())));
-            crate::nodes::head::Trie::build(rows).unwrap()
+            crate::nodes::head::Trie::build(rows, mode).unwrap()
         };
         let children = self.children.iter().map(|(child, rows)| (child.clone(), trie(rows)));
         crate::nodes::head::Head {
@@ -812,7 +823,7 @@ fn update_rows_follow_the_sdk_trie() {
                 };
                 let stored = Stored::of(&sdk);
                 let direct_over = TrieUpdate::over(
-                    &stored.head(),
+                    &stored.head(crate::HeadTrie::Compact),
                     None,
                     &stored,
                     main.clone(),

@@ -67,7 +67,7 @@ fn resources() -> crate::Resources {
     crate::Resources {
         hasher: crate::SeedableRandomState::fixed(),
         effects: crate::sync::testing::observed,
-        budgets: crate::Budgets { cache_bytes: 64 << 20_u32 },
+        budgets: crate::Budgets::DEFAULT,
     }
 }
 

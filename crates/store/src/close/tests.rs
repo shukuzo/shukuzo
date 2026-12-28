@@ -1098,7 +1098,7 @@ fn reopen_refuses_drained_above_the_finalized_head() {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
             },
         );
         if accepted {
@@ -1970,7 +1970,7 @@ fn head_closing_packs_entries_by_kind() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            budgets: crate::Budgets::DEFAULT,
         },
     )
     .unwrap();
@@ -3284,7 +3284,7 @@ fn closing_merge(sources: u32) -> (usize, u64) {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 0 },
+            budgets: crate::Budgets { cache_bytes: 0, ..crate::Budgets::DEFAULT },
         },
     )
     .unwrap();

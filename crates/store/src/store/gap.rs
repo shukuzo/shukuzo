@@ -1390,7 +1390,7 @@ mod tests {
                     crate::Resources {
                         hasher: crate::SeedableRandomState::fixed(),
                         effects: crate::sync::testing::observed,
-                        budgets: crate::Budgets { cache_bytes: 1 << 20 },
+                        budgets: crate::Budgets { cache_bytes: 1 << 20, ..crate::Budgets::DEFAULT },
                     },
                     None,
                     &crate::testing::RANDOMNESS,

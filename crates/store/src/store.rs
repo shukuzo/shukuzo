@@ -1236,6 +1236,7 @@ impl Db {
 pub(crate) struct Core {
     pub slots: block_times::Slots,
     pub hasher: crate::SeedableRandomState,
+    pub head_trie: crate::HeadTrie,
     pub chain: Arc<Chain>,
     /// After files when nested. Serializes the first computation of an availability slot's
     /// timeline, which a reader waiting for it can cancel.
@@ -2867,11 +2868,13 @@ impl Importing<'_, '_> {
     fn received(
         &mut self,
         completed: &crate::execution::Completed,
+        head_trie: crate::HeadTrie,
     ) -> Result<crate::nodes::head::Head, StoreError> {
         let mut children = BTreeMap::new();
         let rows = completed.trie(None, &Bound::Unbounded)?;
         let main = Trie::build(
-            rows.map(|row| row.and_then(|row| self.main(completed, &mut children, row))),
+            rows.map(|row| row.and_then(|row| self.main(completed, &mut children, head_trie, row))),
+            head_trie,
         )?;
         Ok(crate::nodes::head::Head { main, children: Arc::new(children) })
     }
@@ -2882,6 +2885,7 @@ impl Importing<'_, '_> {
         &mut self,
         completed: &crate::execution::Completed,
         children: &mut BTreeMap<Vec<u8>, Trie>,
+        head_trie: crate::HeadTrie,
         row: StoredRow,
     ) -> Result<(Vec<u8>, Payload), StoreError> {
         if let Some(name) =
@@ -2892,6 +2896,7 @@ impl Importing<'_, '_> {
             if rows.peek().is_some() {
                 let trie = Trie::build(
                     rows.map(|held| held.and_then(|held| self.write(Some(&child), held))),
+                    head_trie,
                 )?;
                 let _ = children.insert(Vec::from(name), trie);
             }
@@ -2963,15 +2968,17 @@ impl StateRows<'_> {
         block: u32,
         flat: &mut crate::state::flat::Tables<'write>,
         live: &mut Table<'write, &'static [u8], u64>,
+        head_trie: crate::HeadTrie,
     ) -> Result<crate::nodes::head::Head, StoreError> {
         let mut importing = Importing { flat, live, block, counted: None };
         let head = match self {
             Self::Pairs(state) => {
                 let (rows, head) = state.into_rows();
+                let head = if head.main.mode() == head_trie { Some(head) } else { None };
                 importing.rows(rows.map(Ok))?;
-                Some(head)
+                head
             }
-            Self::Received(completed) => Some(importing.received(completed)?),
+            Self::Received(completed) => Some(importing.received(completed, head_trie)?),
             Self::Stream(rows) => {
                 importing.rows(rows)?;
                 None
@@ -2980,7 +2987,7 @@ impl StateRows<'_> {
         importing.finish()?;
         match head {
             Some(head) => Ok(head),
-            None => crate::state::tries::imported(flat),
+            None => crate::state::tries::imported(flat, head_trie),
         }
     }
 }
@@ -3029,6 +3036,13 @@ pub struct Resources {
 pub struct Budgets {
     /// Bytes shared by redb, native files, values and rebuilt nodes.
     pub cache_bytes: u64,
+    /// How the store keeps its head trie in memory.
+    pub head_trie: crate::HeadTrie,
+}
+
+impl Budgets {
+    /// Default store budgets with a 64 MiB cache and the full head trie in memory.
+    pub const DEFAULT: Self = Self { cache_bytes: 64 << 20, head_trie: crate::HeadTrie::Full };
 }
 
 /// What the catalogue rows naming one file agree on: the tag of their kind, and the file's hash,
@@ -3170,7 +3184,7 @@ impl<'open> Accepted<'open> {
             requested,
             registry,
             randomness,
-            resources: Resources { hasher, effects: _, budgets: Budgets { cache_bytes } },
+            resources: Resources { hasher, effects: _, budgets: Budgets { cache_bytes, head_trie } },
             writes,
         } = self;
         let (directory, source) = admission.into_parts();
@@ -3182,14 +3196,14 @@ impl<'open> Accepted<'open> {
         // reason: building the head's tries admits each head row.
         let resumed = resume(&db.begin_read()?)?;
         let dense = match resumed.committed {
-            Some(_) => Some(crate::state::tries::dense(&state.begin_read()?)?),
+            Some(_) => Some(crate::state::tries::dense(&state.begin_read()?, head_trie)?),
             None => None,
         };
         if importing {
             remove_leftovers(&directory)?;
         }
         let store = Store::load(
-            CoreParts { hasher, directory, lock, db, state, writes, pruning, cache },
+            CoreParts { hasher, head_trie, directory, lock, db, state, writes, pruning, cache },
             dense,
             files,
             chain,
@@ -3224,6 +3238,8 @@ impl fmt::Debug for Accepted<'_> {
 /// What `Store::open_core` builds the store's core from.
 struct CoreParts {
     hasher: crate::SeedableRandomState,
+    /// How the store keeps its head trie in memory.
+    head_trie: crate::HeadTrie,
     /// The canonical store directory.
     directory: PathBuf,
     /// The exclusive lock on `directory`.
@@ -3294,7 +3310,7 @@ impl Store {
             if name == view::FILE {
                 let read = db.begin_read()?;
                 crate::state::flat::check_graves(&read)?;
-                drop(crate::state::tries::dense(&read)?);
+                drop(crate::state::tries::dense(&read, crate::HeadTrie::Compact)?);
             }
         }
         Ok(Checked { intact })
@@ -4276,7 +4292,8 @@ impl Store {
         parts: CoreParts,
         checked: pin::Checked,
     ) -> Result<CoreHandles, StoreError> {
-        let CoreParts { hasher, directory, lock, db, state, writes, pruning, cache } = parts;
+        let CoreParts { hasher, head_trie, directory, lock, db, state, writes, pruning, cache } =
+            parts;
         let progress = progress::Progress::start();
         let held = Arc::new(crate::state::NonCanonicalOverlay::default());
         let db = Arc::new(db);
@@ -4310,6 +4327,7 @@ impl Store {
         let core = Arc::new(Core {
             slots,
             hasher,
+            head_trie,
             chain: Arc::clone(chain),
             db: Arc::clone(&db),
             state,
@@ -5376,7 +5394,7 @@ impl Store {
             let mut flat = crate::state::flat::Tables::open(&stated)?;
             let mut live = stated.open_table(counts::LIVE)?;
             let header = finalized.header();
-            let head = rows.write(header.number, &mut flat, &mut live)?;
+            let head = rows.write(header.number, &mut flat, &mut live, self.core.head_trie)?;
             let merkle = crate::state::tries::merkle(&flat, &head)?;
             let _ = stated
                 .open_table(view::APPLIED)?

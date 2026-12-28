@@ -41,7 +41,7 @@ pub fn open(
     pruning: Option<Pruning>,
     effects: crate::sync::Effects,
 ) -> Arc<Store> {
-    let budgets = crate::Budgets { cache_bytes: 64 << 20 };
+    let budgets = crate::Budgets::DEFAULT;
     let resources =
         crate::Resources { hasher: crate::SeedableRandomState::fixed(), effects, budgets };
     Store::open(path, chain, pruning, resources, None, &RANDOMNESS).expect("the test store opens")

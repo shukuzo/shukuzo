@@ -769,7 +769,7 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 1 << 20 },
+                budgets: crate::Budgets { cache_bytes: 1 << 20, ..crate::Budgets::DEFAULT },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -1198,7 +1198,7 @@ fn live_and_reopened_stores_serve_the_proof_appended_to_the_finalized_head() {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
             },
         )
         .unwrap();

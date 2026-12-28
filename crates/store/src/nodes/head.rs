@@ -31,6 +31,29 @@ const EMPTY_NODES: [Option<Node>; crate::nodes::stored::CHILDREN] =
 /// reaches.
 const HASHED: u8 = 32;
 
+/// How the store keeps its head trie in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadTrie {
+    /// Keep every inner branch in memory so updates, proofs and key walks read no collapsed
+    /// subtree from the state database.
+    Full,
+    /// Collapse inner subtrees of at most 64 rows to their reference and rebuild them on demand,
+    /// keeping the head trie in a few megabytes on tight-memory hosts.
+    Compact,
+}
+
+impl HeadTrie {
+    /// Whether an inner branch with `rows` rows collapses to its reference alone.
+    fn collapses(self, rows: u16) -> bool {
+        matches!(self, Self::Compact) && rows <= u16::from(COLLAPSE_ROWS)
+    }
+}
+
+/// An inner subtree with at most this many rows is stored by its reference alone under
+/// [`HeadTrie::Compact`] and rebuilt from the state's rows when an update, proof or key lookup
+/// enters it.
+const COLLAPSE_ROWS: u8 = 64;
+
 /// The most branches an update's walk enters on its way down, one for each level. Each level takes
 /// at least one nibble of a key, and Finney's state is a few dozen levels deep.
 pub(crate) const MAX_LEVELS: u16 = 512;
@@ -71,6 +94,14 @@ impl Reference {
     fn hash(self) -> Option<H256> {
         if self.length == HASHED { Some(self.bytes) } else { None }
     }
+}
+
+/// A collapsed subtree in a branch: its reference, and the count of rows below it (`1` for a single
+/// leaf, `2..=COLLAPSE_ROWS` for a collapsed inner branch).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Leaf {
+    reference: Reference,
+    rows: u8,
 }
 
 /// A value as the trie holds it: inline, or the hash its value node is stored under.
@@ -130,6 +161,18 @@ pub(crate) trait Rows {
     /// Whether the rows lack `key` and hold a key that extends it.
     fn extends_absent(&self, key: &[u8]) -> Result<bool, StoreError> {
         Ok(self.first(key, nibbles(key), None)?.is_some_and(|(found, _)| found != key))
+    }
+
+    /// All rows whose first `nibbles` nibbles are those of `path`, in ascending key order.
+    fn collect(&self, path: &[u8], nibbles: usize) -> Result<Vec<(Vec<u8>, Payload)>, StoreError> {
+        let mut collected = Vec::new();
+        let mut after: Option<Vec<u8>> = None;
+        // Bound: each step advances strictly past the previous key until the prefix has none left.
+        while let Some((key, payload)) = self.first(path, nibbles, after.as_deref())? {
+            after = Some(key.clone());
+            collected.push((key, payload));
+        }
+        Ok(collected)
     }
 }
 
@@ -276,6 +319,47 @@ impl<R: Rows, V: Content> Rows for Written<'_, R, V> {
             None => self.rows.payload(key),
         }
     }
+
+    fn collect(&self, path: &[u8], nibbles: usize) -> Result<Vec<(Vec<u8>, Payload)>, StoreError> {
+        let lower = lowest(path, nibbles);
+        let from = self.writes.partition_point(|(key, _)| key.as_slice() < lower.as_slice());
+        let pending = self.writes.get(from..).unwrap_or(&[]);
+        let mut written =
+            pending.iter().take_while(|(key, _)| begins(key, path, nibbles)).peekable();
+        let mut held = self.rows.collect(path, nibbles)?.into_iter().peekable();
+        let mut merged = Vec::new();
+        // Bound: each iteration consumes from `written`, `held`, or both until both are empty.
+        loop {
+            match (written.peek(), held.peek()) {
+                (Some((written_key, _)), Some((held_key, _)))
+                    if written_key.as_slice() < held_key.as_slice() =>
+                {
+                    if let Some((key, Some(value))) = written.next() {
+                        merged.push((key.clone(), value.payload(self.version)));
+                    }
+                }
+                (Some((written_key, _)), Some((held_key, _)))
+                    if written_key.as_slice() == held_key.as_slice() =>
+                {
+                    let _ = held.next();
+                    if let Some((key, Some(value))) = written.next() {
+                        merged.push((key.clone(), value.payload(self.version)));
+                    }
+                }
+                (Some(_) | None, Some(_)) => {
+                    if let Some(row) = held.next() {
+                        merged.push(row);
+                    }
+                }
+                (Some(_), None) => {
+                    if let Some((key, Some(value))) = written.next() {
+                        merged.push((key.clone(), value.payload(self.version)));
+                    }
+                }
+                (None, None) => return Ok(merged),
+            }
+        }
+    }
 }
 
 /// Where a state's rows are read, for its main trie or for one child trie.
@@ -288,7 +372,7 @@ pub(crate) trait Source {
 }
 
 /// The tries of one state: the main trie and each child trie by its unprefixed storage key.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Head {
     pub main: Trie,
     pub children: Arc<std::collections::BTreeMap<Vec<u8>, Trie>>,
@@ -320,43 +404,53 @@ impl Head {
 }
 
 /// A branch node: its partial key in nibbles, its value, its reference at its place in the trie,
-/// and its children in nibble order, each leaf by its reference and each branch by its node.
+/// and its children in nibble order, each collapsed subtree by its reference and row count and each
+/// larger branch by its node.
 struct Branch {
     partial: Box<[u8]>,
     value: Option<Box<Payload>>,
     reference: Reference,
     present: u16,
     nested: u16,
-    leaves: Box<[Reference]>,
+    /// Saturated count of rows in this subtree; exact whenever `<= u16::MAX`.
+    rows: u16,
+    leaves: Box<[Leaf]>,
     branches: Box<[Arc<Self>]>,
 }
 
 /// A child of a branch, or the top of a trie.
 #[derive(Clone)]
 enum Node {
-    Leaf(Reference),
+    Leaf(Leaf),
     Branch(Arc<Branch>),
 }
 
 /// A borrowed child of a branch, or the top of a trie.
 #[derive(Clone, Copy)]
 enum NodeRef<'node> {
-    Leaf(&'node Reference),
+    Leaf(&'node Leaf),
     Branch(&'node Branch),
 }
 
 impl Node {
     fn as_ref(&self) -> NodeRef<'_> {
         match self {
-            Self::Leaf(reference) => NodeRef::Leaf(reference),
+            Self::Leaf(leaf) => NodeRef::Leaf(leaf),
             Self::Branch(branch) => NodeRef::Branch(branch),
         }
     }
 
     fn reference(&self) -> Reference {
         match self {
-            Self::Leaf(reference) => *reference,
+            Self::Leaf(leaf) => leaf.reference,
             Self::Branch(branch) => branch.reference,
+        }
+    }
+
+    fn rows(&self) -> u16 {
+        match self {
+            Self::Leaf(leaf) => u16::from(leaf.rows),
+            Self::Branch(branch) => branch.rows,
         }
     }
 }
@@ -404,6 +498,24 @@ impl Branch {
         Some(NodeRef::Leaf(reference))
     }
 
+    fn child_owned(&self, nibble: u8) -> Option<Node> {
+        if self.nested & bit(nibble) != 0 {
+            let branch = self
+                .branches
+                .get(Self::slot(self.nested, nibble))
+                .expect("a nested child has its branch");
+            return Some(Node::Branch(Arc::clone(branch)));
+        }
+        if self.present & bit(nibble) == 0 {
+            return None;
+        }
+        let leaf = self
+            .leaves
+            .get(Self::slot(self.present & !self.nested, nibble))
+            .expect("a present child that is no branch has its reference");
+        Some(Node::Leaf(*leaf))
+    }
+
     /// The branch of `partial`, `value` and the children `child` yields by nibble, at `position`.
     fn sealed<F: FnMut(u8) -> Option<Node>>(
         partial: Box<[u8]>,
@@ -414,14 +526,16 @@ impl Branch {
     ) -> Arc<Self> {
         let mut references = [None; crate::nodes::stored::CHILDREN];
         let (mut present, mut nested) = (0_u16, 0_u16);
+        let mut rows = u16::from(value.is_some());
         let mut leaves = Vec::with_capacity(capacities.0);
         let mut branches = Vec::with_capacity(capacities.1);
         for (nibble, slot) in (0_u8..).zip(references.iter_mut()) {
             let Some(node) = child(nibble) else { continue };
             present |= bit(nibble);
+            rows = rows.saturating_add(node.rows());
             *slot = Some(node.reference());
             match node {
-                Node::Leaf(reference) => leaves.push(reference),
+                Node::Leaf(leaf) => leaves.push(leaf),
                 Node::Branch(branch) => {
                     nested |= bit(nibble);
                     branches.push(branch);
@@ -435,6 +549,7 @@ impl Branch {
             reference: Reference::of(&encoded, position),
             present,
             nested,
+            rows,
             leaves: leaves.into_boxed_slice(),
             branches: branches.into_boxed_slice(),
         })
@@ -448,12 +563,17 @@ impl Branch {
         position: Position,
     ) -> Arc<Self> {
         let encoded = encoded(&partial, value.as_deref(), &self.references());
+        let rows = self
+            .rows
+            .saturating_sub(u16::from(self.value.is_some()))
+            .saturating_add(u16::from(value.is_some()));
         Arc::new(Self {
             partial,
             value,
             reference: Reference::of(&encoded, position),
             present: self.present,
             nested: self.nested,
+            rows,
             leaves: self.leaves.clone(),
             branches: self.branches.clone(),
         })
@@ -467,7 +587,7 @@ impl Branch {
             if self.nested & bit(nibble) != 0 {
                 *slot = branches.next().map(|branch| branch.reference);
             } else if self.present & bit(nibble) != 0 {
-                *slot = leaves.next().copied();
+                *slot = leaves.next().map(|leaf| leaf.reference);
             }
         }
         references
@@ -526,7 +646,7 @@ fn leaf(key: &[u8], start: usize, value: &Payload, position: Position) -> Refere
     Reference::of(&encoded, position)
 }
 
-/// A subtree an update or a build made: none, a leaf whose row it knows, or a branch.
+/// A subtree an update or a build made: none, a single leaf whose row it knows, or a branch.
 enum Made {
     Empty,
     Leaf(Box<LeafRow>),
@@ -544,24 +664,40 @@ impl Made {
     fn node(self) -> Option<Node> {
         match self {
             Self::Empty => None,
-            Self::Leaf(leaf) => Some(Node::Leaf(leaf.reference)),
+            Self::Leaf(leaf) => Some(Node::Leaf(Leaf { reference: leaf.reference, rows: 1 })),
+            Self::Branch(branch) => Some(Node::Branch(branch)),
+        }
+    }
+
+    /// Converts an inner child into a stored `Node`, collapsing branches admitted by `mode`.
+    fn child_node(self, mode: HeadTrie) -> Option<Node> {
+        match self {
+            Self::Branch(branch) if mode.collapses(branch.rows) => {
+                let rows =
+                    u8::try_from(branch.rows).expect("a collapsed row count fits in COLLAPSE_ROWS");
+                Some(Node::Leaf(Leaf { reference: branch.reference, rows }))
+            }
+            Self::Empty => None,
+            Self::Leaf(leaf) => Some(Node::Leaf(Leaf { reference: leaf.reference, rows: 1 })),
             Self::Branch(branch) => Some(Node::Branch(branch)),
         }
     }
 }
 
-/// A branch a build has opened: the nibble that selects its children, a key below it, its value
-/// and the children it has so far.
+/// A branch a build has opened: the nibble that selects its children, a key below it, its value,
+/// its saturated row count and the children it has so far.
 struct Frame {
     depth: usize,
     path: Vec<u8>,
     value: Option<Box<Payload>>,
+    rows: u16,
     children: [Option<Node>; crate::nodes::stored::CHILDREN],
 }
 
 impl Frame {
     fn adopt(&mut self, path: &[u8], node: Node) {
         let at = nibble(path, self.depth).expect("a child's key goes past its branch");
+        self.rows = self.rows.saturating_add(node.rows());
         if let Some(slot) = self.children.get_mut(usize::from(at)) {
             *slot = Some(node);
         }
@@ -579,13 +715,31 @@ impl Frame {
             position,
         )
     }
+
+    fn into_child(self, start: usize, mode: HeadTrie) -> Node {
+        if mode.collapses(self.rows) {
+            let mut references = [None; crate::nodes::stored::CHILDREN];
+            // reason: both arrays hold one slot for each nibble.
+            for (slot, child) in references.iter_mut().zip(self.children.iter()) {
+                *slot = child.as_ref().map(Node::reference);
+            }
+            let partial = span(&self.path, start, self.depth);
+            let encoded = encoded(&partial, self.value.as_deref(), &references);
+            let rows =
+                u8::try_from(self.rows).expect("a collapsed row count fits in COLLAPSE_ROWS");
+            return Node::Leaf(Leaf { reference: Reference::of(&encoded, Position::Inner), rows });
+        }
+        Node::Branch(self.sealed(start, Position::Inner))
+    }
 }
 
 /// Builds the trie of `rows`, sorted and distinct, whose keys share their first `start` nibbles.
+/// Proper inner descendants collapse according to `mode`.
 fn subtrie<I: Iterator<Item = Result<(Vec<u8>, Payload), StoreError>>>(
     rows: I,
     start: usize,
     position: Position,
+    mode: HeadTrie,
 ) -> Result<Made, StoreError> {
     let mut stack: Vec<Frame> = Vec::new();
     let mut last: Option<(Vec<u8>, Payload)> = None;
@@ -599,13 +753,14 @@ fn subtrie<I: Iterator<Item = Result<(Vec<u8>, Payload), StoreError>>>(
                     depth: shared,
                     path: previous,
                     value: Some(Box::new(held)),
+                    rows: 1,
                     children: EMPTY_NODES,
                 });
             } else {
                 let parent = open(&mut stack, shared, &previous);
                 let reference = leaf(&previous, parent.depth + 1, &held, Position::Inner);
-                parent.adopt(&previous, Node::Leaf(reference));
-                close(&mut stack, shared);
+                parent.adopt(&previous, Node::Leaf(Leaf { reference, rows: 1 }));
+                close(&mut stack, shared, mode);
             }
         }
         last = Some((key, value));
@@ -619,12 +774,13 @@ fn subtrie<I: Iterator<Item = Result<(Vec<u8>, Payload), StoreError>>>(
         return Ok(Made::Leaf(Box::new(LeafRow { reference, key: previous, value: held })));
     };
     let reference = leaf(&previous, top.depth + 1, &held, Position::Inner);
-    top.adopt(&previous, Node::Leaf(reference));
+    top.adopt(&previous, Node::Leaf(Leaf { reference, rows: 1 }));
     let mut frame = stack.pop().expect("a frame took the last key");
     // Bound: pop one parent per pass until the stack is empty.
     while let Some(parent) = stack.last_mut() {
         let path = frame.path.clone();
-        parent.adopt(&path, Node::Branch(frame.sealed(parent.depth + 1, Position::Inner)));
+        let child = frame.into_child(parent.depth + 1, mode);
+        parent.adopt(&path, child);
         frame = stack.pop().expect("the loop saw a frame");
     }
     Ok(Made::Branch(frame.sealed(start, position)))
@@ -654,6 +810,7 @@ fn ends<T, I: DoubleEndedIterator<Item = Result<T, redb::StorageError>>>(
 struct Division<R, F> {
     rows: R,
     row: F,
+    mode: HeadTrie,
     /// The first failure: a database answers the reads after it with one that names no cause.
     failed: Mutex<Option<StoreError>>,
 }
@@ -694,7 +851,7 @@ impl<
         };
         let Some((left, (first, last))) = ends else {
             let rows = (self.rows)(from, to)?.map(&self.row);
-            return Ok(Some(subtrie(rows, start, position)?));
+            return Ok(Some(subtrie(rows, start, position, self.mode)?));
         };
         let ((first, value), (last, _)) = ((self.row)(Ok(first))?, (self.row)(Ok(last))?);
         let depth =
@@ -706,12 +863,17 @@ impl<
             .collect();
         let Some(divided) = divided else { return Ok(None) };
         let mut children = EMPTY_NODES;
+        let value = if depth == nibbles(&first) { Some(Box::new(value)) } else { None };
+        let mut rows = u16::from(value.is_some());
         // reason: both sides hold one item for each nibble.
         for (child, made) in children.iter_mut().zip(divided) {
-            *child = made.node();
+            let node = made.child_node(self.mode);
+            if let Some(node) = &node {
+                rows = rows.saturating_add(node.rows());
+            }
+            *child = node;
         }
-        let value = if depth == nibbles(&first) { Some(Box::new(value)) } else { None };
-        let frame = Frame { depth, path: first, value, children };
+        let frame = Frame { depth, path: first, value, rows, children };
         Ok(Some(Made::Branch(frame.sealed(start, position))))
     }
 }
@@ -720,20 +882,26 @@ impl<
 /// over the key `path`.
 fn open<'stack>(stack: &'stack mut Vec<Frame>, depth: usize, path: &[u8]) -> &'stack mut Frame {
     if stack.last().is_none_or(|top| top.depth < depth) {
-        stack.push(Frame { depth, path: Vec::from(path), value: None, children: EMPTY_NODES });
+        stack.push(Frame {
+            depth,
+            path: Vec::from(path),
+            value: None,
+            rows: 0,
+            children: EMPTY_NODES,
+        });
     }
     stack.last_mut().expect("a frame was there or was pushed")
 }
 
 /// Seals each frame deeper than `depth` into the frame above it, opening one at `depth` where
 /// none is.
-fn close(stack: &mut Vec<Frame>, depth: usize) {
+fn close(stack: &mut Vec<Frame>, depth: usize, mode: HeadTrie) {
     // Bound: pop one deeper frame until the top is at the requested depth.
     while stack.last().is_some_and(|top| top.depth > depth) {
         let frame = stack.pop().expect("the loop saw a frame");
         let parent = open(stack, depth, &frame.path);
         let path = frame.path.clone();
-        let node = Node::Branch(frame.sealed(parent.depth + 1, Position::Inner));
+        let node = frame.into_child(parent.depth + 1, mode);
         parent.adopt(&path, node);
     }
 }
@@ -831,10 +999,10 @@ pub(crate) enum NextStrict {
 pub(crate) enum NextKey {
     /// Strictly after the search key, without probing any leaf containing the search key.
     Strict(NextStrict),
-    /// The search key reached a leaf at `(path, nibbles)`. The trie keeps no leaf keys, so the
-    /// leaf's one key is read from its range; if it is at most the search key, the answer is
-    /// `successor`.
-    UnresolvedLeaf { path: Vec<u8>, nibbles: usize, successor: Option<NextStrict> },
+    /// The search key reached a leaf or collapsed subtree at `(path, nibbles)`. The trie keeps no
+    /// leaf keys, so its keys are read from its range; if none lies past the search key, the
+    /// answer is `successor`. `single` is true only when this prefix holds exactly one key.
+    UnresolvedLeaf { path: Vec<u8>, nibbles: usize, single: bool, successor: Option<NextStrict> },
 }
 
 /// The least key in `node`, whose path begins with the first `count` nibbles packed in `bytes`.
@@ -865,9 +1033,10 @@ fn next_branch(after: &[u8], branch: &Branch, start: usize, least: u8) -> NextSt
     leftmost(child, bytes, count)
 }
 
-/// An update's walk: the rows it reads leaves from, and what its writes replaced.
+/// An update's walk: the rows it reads leaves from, the trie's layout, and what its writes replaced.
 struct Walk<'rows, R> {
     rows: &'rows R,
+    mode: HeadTrie,
     replaced: Replaced,
 }
 
@@ -882,9 +1051,24 @@ impl<R: Rows> Walk<'_, R> {
     ) -> Result<Option<Made>, StoreError> {
         match old {
             None if writes.iter().all(|write| write.value.is_none()) => Ok(None),
-            None => Ok(Some(subtrie(inserted(writes), at.start, at.position)?)),
-            Some(NodeRef::Leaf(_)) => self.at_leaf(writes, at),
+            None => Ok(Some(subtrie(inserted(writes), at.start, at.position, self.mode)?)),
+            Some(NodeRef::Leaf(leaf)) if leaf.rows == 1 => self.at_leaf(writes, at),
+            Some(NodeRef::Leaf(_)) => self.at_collapsed(writes, at),
             Some(NodeRef::Branch(branch)) => self.at_branch(branch, writes, at),
+        }
+    }
+
+    fn at_collapsed(
+        &mut self,
+        writes: &[Write<'_>],
+        at: &Place,
+    ) -> Result<Option<Made>, StoreError> {
+        let base = writes.first().expect("an update has a write").key;
+        let existing = self.rows.collect(base, at.start)?;
+        match subtrie(existing.into_iter().map(Ok), at.start, at.position, HeadTrie::Full)? {
+            Made::Branch(branch) => self.at_branch(&branch, writes, at),
+            Made::Leaf(_) => self.at_leaf(writes, at),
+            Made::Empty => Err(StoreError::MissingRecord),
         }
     }
 
@@ -916,7 +1100,7 @@ impl<R: Rows> Walk<'_, R> {
             None => Some(Ok((key, held))),
         };
         let rows = inserted(before).chain(kept).chain(inserted(after));
-        subtrie(rows, at.start, at.position).map(Some)
+        subtrie(rows, at.start, at.position, self.mode).map(Some)
     }
 
     /// The row of the leaf at `at`. A written key the rows hold is the leaf's, as the leaf's is
@@ -1040,9 +1224,12 @@ impl<R: Rows> Walk<'_, R> {
                 depth: below.depth,
             };
             let Some(child) = self.update(node.child(nibble), group, &at)? else { continue };
-            match child {
+            match &child {
                 Made::Empty => emptied |= bit(nibble),
                 Made::Leaf(_) => leaves |= bit(nibble),
+                Made::Branch(branch) if self.mode.collapses(branch.rows) => {
+                    leaves |= bit(nibble);
+                }
                 Made::Branch(_) => branches |= bit(nibble),
             }
             if let Some(slot) = made.get_mut(usize::from(nibble)) {
@@ -1096,7 +1283,12 @@ impl<R: Rows> Walk<'_, R> {
                         };
                         let created = made.get_mut(usize::from(nibble)).and_then(Option::take);
                         match (created, old_branch) {
-                            (Some(created), _) => created.node(),
+                            (Some(created), _) => created.child_node(self.mode),
+                            (None, Some(branch)) if self.mode.collapses(branch.rows) => {
+                                let rows = u8::try_from(branch.rows)
+                                    .expect("a collapsed row count fits in COLLAPSE_ROWS");
+                                Some(Node::Leaf(Leaf { reference: branch.reference, rows }))
+                            }
                             (None, Some(branch)) => Some(Node::Branch(Arc::clone(branch))),
                             (None, None) => old_leaf.copied().map(Node::Leaf),
                         }
@@ -1128,19 +1320,41 @@ impl<R: Rows> Walk<'_, R> {
             let mut partial = Vec::from(&*node.partial);
             partial.push(nibble);
             partial.extend_from_slice(&lower.partial);
-            return Ok(Made::Branch(lower.reshaped(
-                partial.into_boxed_slice(),
-                lower.value.clone(),
-                at.position,
-            )));
+            let branch = if lower.nested != 0 && self.mode.collapses(lower.rows) {
+                let leaf_count = usize::try_from(lower.present.count_ones())
+                    .expect("a branch has at most sixteen children");
+                Branch::sealed(
+                    partial.into_boxed_slice(),
+                    lower.value.clone(),
+                    (leaf_count, 0),
+                    |child| match lower.child(child)? {
+                        NodeRef::Leaf(leaf) => Some(Node::Leaf(*leaf)),
+                        NodeRef::Branch(branch) => {
+                            let rows = u8::try_from(branch.rows)
+                                .expect("a collapsed row count fits in COLLAPSE_ROWS");
+                            Some(Node::Leaf(Leaf { reference: branch.reference, rows }))
+                        }
+                    },
+                    at.position,
+                )
+            } else {
+                lower.reshaped(partial.into_boxed_slice(), lower.value.clone(), at.position)
+            };
+            return Ok(Made::Branch(branch));
         }
         let (key, held) = match made {
             Some(Made::Leaf(leaf)) => (leaf.key, leaf.value),
             None => {
                 let (prefix, count) = path(base, at.start, &node.partial, Some(nibble));
+                if matches!(node.child(nibble), Some(NodeRef::Leaf(leaf)) if leaf.rows > 1) {
+                    let existing = self.rows.collect(&prefix, count)?;
+                    return subtrie(existing.into_iter().map(Ok), at.start, at.position, self.mode);
+                }
                 self.rows.only(&prefix, count)?
             }
-            Some(Made::Empty | Made::Branch(_)) => unreachable!("an emptied child is no child"),
+            Some(Made::Empty | Made::Branch(_)) => {
+                unreachable!("an emptied child is not merged as a leaf")
+            }
         };
         let reference = leaf(&key, at.start, &held, at.position);
         Ok(Made::Leaf(Box::new(LeafRow { reference, key, value: held })))
@@ -1194,28 +1408,26 @@ fn split(node: &Branch, at: usize, position: Position) -> Arc<Branch> {
     )
 }
 
-/// A trie at one version: its root, and its top node unless it is empty.
+/// A trie at one version: its root, its top node unless it is empty, and its inner-branch layout.
 #[derive(Clone)]
 pub(crate) struct Trie {
     root: H256,
     top: Option<Node>,
-}
-
-impl Default for Trie {
-    fn default() -> Self {
-        Self::EMPTY
-    }
+    mode: HeadTrie,
 }
 
 impl Trie {
-    /// The trie that holds no key.
-    pub(crate) const EMPTY: Self = Self { root: merkle::EMPTY_TRIE_ROOT, top: None };
+    /// The trie that holds no key under `mode`.
+    pub(crate) const fn empty(mode: HeadTrie) -> Self {
+        Self { root: merkle::EMPTY_TRIE_ROOT, top: None, mode }
+    }
 
-    /// The trie of `rows`, sorted and distinct.
+    /// The trie of `rows`, sorted and distinct, under `mode`.
     pub(crate) fn build<I: Iterator<Item = Result<(Vec<u8>, Payload), StoreError>>>(
         rows: I,
+        mode: HeadTrie,
     ) -> Result<Self, StoreError> {
-        Ok(Self::of(subtrie(rows, 0, Position::Root)?))
+        Ok(Self::of(subtrie(rows, 0, Position::Root, mode)?, mode))
     }
 
     /// [`Self::build`] of the rows `rows` finds between two bounds, which `row` reads, on every
@@ -1228,12 +1440,18 @@ impl Trie {
     >(
         rows: R,
         row: F,
+        mode: HeadTrie,
     ) -> Result<Self, StoreError> {
-        let build = Division { rows, row, failed: Mutex::new(None) };
+        let build = Division { rows, row, mode, failed: Mutex::new(None) };
         let Some(made) = build.made((Vec::new(), 0), Position::Root, DIVISIONS) else {
             return Err(build.failed.into_inner().expect("a build that made nothing failed"));
         };
-        Ok(Self::of(made))
+        Ok(Self::of(made, mode))
+    }
+
+    /// How this trie stores inner subtrees.
+    pub(crate) const fn mode(&self) -> HeadTrie {
+        self.mode
     }
 
     pub(crate) const fn root(&self) -> &H256 {
@@ -1248,14 +1466,14 @@ impl Trie {
         rows: &R,
     ) -> Result<(Self, Replaced), StoreError> {
         let replaced = Replaced { old: vec![None; writes.len()], taken: Vec::new() };
-        let mut walk = Walk { rows, replaced };
+        let mut walk = Walk { rows, mode: self.mode, replaced };
         let trie = if writes.is_empty() {
             None
         } else {
             walk.update(self.top.as_ref().map(Node::as_ref), writes, &Place::ROOT)?
         };
         let trie = match trie {
-            Some(made) => Self::of(made),
+            Some(made) => Self::of(made, self.mode),
             None => self.clone(),
         };
         Ok((trie, walk.replaced))
@@ -1277,55 +1495,27 @@ impl Trie {
         }
         let count = nibbles(bytes) + usize::from(odd.is_some());
         let path = [bytes, odd.as_slice()].concat();
-        let mut node = self.top.as_ref().map(Node::as_ref);
-        let mut start = 0;
-        // Bound: each descent consumes a nibble until a hit, miss, leaf or error.
-        while let Some(current) = node {
-            let branch = match current {
-                NodeRef::Leaf(reference) => {
-                    let (key, value) = rows.only(&path, start)?;
-                    if start == count && reference.hash() == Some(*hash) {
-                        rows.admit(
-                            crate::verify::node_bytes(key.len(), value.len())
-                                .ok_or(StoreError::SizeOverflow)?,
-                        )?;
-                        let partial = trie_db::NibbleSlice::new_offset(&key, start);
-                        let encoded =
-                            Codec::leaf_node(partial.right_iter(), partial.len(), value.node());
-                        return Ok(Some(encoded));
-                    }
-                    if nibbles(&key) == count && key.as_slice() == bytes && odd.is_none() {
-                        return hashed(&key, &value, hash, rows);
-                    }
-                    return Ok(None);
+        match node_in(self.top.as_ref().map(Node::as_ref), 0, hash, &path, prefix, count, rows)? {
+            Lookup::Done(found) => Ok(found),
+            Lookup::Collapsed(start) => {
+                let subtree = rows.collect(&path, start)?;
+                let expanded =
+                    subtrie(subtree.into_iter().map(Ok), start, Position::Inner, HeadTrie::Full)?
+                        .node();
+                match node_in(
+                    expanded.as_ref().map(Node::as_ref),
+                    start,
+                    hash,
+                    &path,
+                    prefix,
+                    count,
+                    rows,
+                )? {
+                    Lookup::Done(found) => Ok(found),
+                    Lookup::Collapsed(_) => Err(StoreError::MissingRecord),
                 }
-                NodeRef::Branch(branch) => {
-                    if start == count && branch.reference.hash() == Some(*hash) {
-                        let value = branch.value.as_deref().map(Payload::len).unwrap_or(0);
-                        rows.admit(
-                            crate::verify::node_bytes(branch.partial.len().div_ceil(2), value)
-                                .ok_or(StoreError::SizeOverflow)?,
-                        )?;
-                        return Ok(Some(branch.encode()));
-                    }
-                    branch
-                }
-            };
-            let end = start + branch.partial.len();
-            if shared(&path, start, &branch.partial) != branch.partial.len() || end > count {
-                return Ok(None);
             }
-            if end == count {
-                return match (odd, branch.value.as_deref()) {
-                    (None, Some(value)) => hashed(bytes, value, hash, rows),
-                    (Some(_), _) | (None, None) => Ok(None),
-                };
-            }
-            let next = nibble(&path, end).expect("the path goes past the branch");
-            node = branch.child(next);
-            start = end + 1;
         }
-        Ok(None)
     }
 
     /// The encoded node whose subtree holds exactly the keys beginning with `key`, with the depth
@@ -1336,36 +1526,19 @@ impl Trie {
         rows: &R,
     ) -> Result<Option<(Vec<u8>, usize)>, StoreError> {
         let count = nibbles(key);
-        let mut node = self.top.as_ref().map(Node::as_ref);
-        let mut start = 0;
-        // Bound: follow a nibble until the prefix ends, diverges or hits a leaf, gap or error.
-        while let Some(current) = node {
-            let branch = match current {
-                NodeRef::Leaf(_) => {
-                    let (found, value) = rows.only(key, start)?;
-                    if !found.starts_with(key) {
-                        return Ok(None);
-                    }
-                    let partial = trie_db::NibbleSlice::new_offset(&found, start);
-                    let encoded =
-                        Codec::leaf_node(partial.right_iter(), partial.len(), value.node());
-                    return Ok(Some((encoded, start)));
+        match closest_in(self.top.as_ref().map(Node::as_ref), 0, key, count, rows)? {
+            Lookup::Done(found) => Ok(found),
+            Lookup::Collapsed(start) => {
+                let subtree = rows.collect(key, start)?;
+                let expanded =
+                    subtrie(subtree.into_iter().map(Ok), start, Position::Inner, HeadTrie::Full)?
+                        .node();
+                match closest_in(expanded.as_ref().map(Node::as_ref), start, key, count, rows)? {
+                    Lookup::Done(found) => Ok(found),
+                    Lookup::Collapsed(_) => Err(StoreError::MissingRecord),
                 }
-                NodeRef::Branch(branch) => branch,
-            };
-            let matched = shared(key, start, &branch.partial);
-            if start + matched == count {
-                return Ok(Some((branch.encode(), start)));
             }
-            if matched < branch.partial.len() {
-                return Ok(None);
-            }
-            let end = start + matched;
-            let next = nibble(key, end).expect("the key goes past the branch");
-            node = branch.child(next);
-            start = end + 1;
         }
-        Ok(None)
     }
 
     /// Where the least key strictly greater than `after` lies in this trie, or `None` where no
@@ -1378,10 +1551,11 @@ impl Trie {
         // Bound: follow one nibble until a leaf, mismatch, missing child or end of key.
         loop {
             let branch = match node {
-                NodeRef::Leaf(_) => {
+                NodeRef::Leaf(leaf) => {
                     return Some(NextKey::UnresolvedLeaf {
                         path: lowest(after, start),
                         nibbles: start,
+                        single: leaf.rows == 1,
                         successor: successor
                             .map(|(ancestor, at, least)| next_branch(after, ancestor, at, least)),
                     });
@@ -1431,12 +1605,23 @@ impl Trie {
     /// value as the trie holds it.
     pub(crate) fn merkle<R: Rows>(&self, rows: &R) -> Result<MerkleValues, StoreError> {
         let mut elements = Vec::new();
-        let mut pending: Vec<_> =
-            self.top.iter().map(|top| (top.as_ref(), Vec::new(), 0)).collect();
+        let mut pending: Vec<(Node, Vec<u8>, usize)> =
+            self.top.iter().map(|top| (top.clone(), Vec::new(), 0)).collect();
         // Bound: visit each node once, queuing only children, until empty or error.
         while let Some((node, base, start)) = pending.pop() {
             let branch = match node {
-                NodeRef::Leaf(_) => {
+                Node::Leaf(leaf) if leaf.rows > 1 => {
+                    let subtree = rows.collect(&base, start)?;
+                    let position = if start == 0 { Position::Root } else { Position::Inner };
+                    if let Some(expanded) =
+                        subtrie(subtree.into_iter().map(Ok), start, position, HeadTrie::Full)?
+                            .node()
+                    {
+                        pending.push((expanded, base, start));
+                    }
+                    continue;
+                }
+                Node::Leaf(_) => {
                     let (key, value) = rows.only(&base, start)?;
                     let entry = Entry::of(&key).into_owned();
                     let value = if matches!(entry, Key::Short(_)) {
@@ -1452,7 +1637,7 @@ impl Trie {
                     elements.push(Element::try_new(entry, value)?);
                     continue;
                 }
-                NodeRef::Branch(branch) => branch,
+                Node::Branch(branch) => branch,
             };
             let (key, end) = path(&base, start, &branch.partial, None);
             let entry = Entry::of(&key);
@@ -1472,23 +1657,128 @@ impl Trie {
                 elements.push(Element::try_new(entry.into_owned(), short(value))?);
             }
             for next in (0_u8..).take(crate::nodes::stored::CHILDREN) {
-                if let Some(child) = branch.child(next) {
+                if let Some(owned) = branch.child_owned(next) {
                     let (base, _) = path(&base, start, &branch.partial, Some(next));
-                    pending.push((child, base, end + 1));
+                    pending.push((owned, base, end + 1));
                 }
             }
         }
         Ok(MerkleValues::try_from_elements(elements)?)
     }
 
-    fn of(made: Made) -> Self {
+    fn of(made: Made, mode: HeadTrie) -> Self {
         let top = made.node();
         let root = match &top {
             None => merkle::EMPTY_TRIE_ROOT,
             Some(top) => top.reference().hash().expect("a root is held by its hash"),
         };
-        Self { root, top }
+        Self { root, top, mode }
     }
+}
+
+/// Result of walking a trie for a read: resolved directly or paused at a collapsed inner subtree.
+enum Lookup<T> {
+    Done(Option<T>),
+    Collapsed(usize),
+}
+
+/// The node or hashed value at `hash` under `node` starting at `start` nibbles.
+fn node_in<R: Rows>(
+    mut node: Option<NodeRef<'_>>,
+    mut start: usize,
+    hash: &H256,
+    path: &[u8],
+    prefix: &Prefix<'_>,
+    count: usize,
+    rows: &R,
+) -> Result<Lookup<Vec<u8>>, StoreError> {
+    let (bytes, odd) = *prefix;
+    // Bound: each descent consumes a nibble until a hit, miss, leaf or error.
+    while let Some(current) = node {
+        let branch = match current {
+            NodeRef::Leaf(leaf) if leaf.rows > 1 => return Ok(Lookup::Collapsed(start)),
+            NodeRef::Leaf(leaf) => {
+                let (key, value) = rows.only(path, start)?;
+                if start == count && leaf.reference.hash() == Some(*hash) {
+                    rows.admit(
+                        crate::verify::node_bytes(key.len(), value.len())
+                            .ok_or(StoreError::SizeOverflow)?,
+                    )?;
+                    let partial = trie_db::NibbleSlice::new_offset(&key, start);
+                    let encoded =
+                        Codec::leaf_node(partial.right_iter(), partial.len(), value.node());
+                    return Ok(Lookup::Done(Some(encoded)));
+                }
+                if nibbles(&key) == count && key.as_slice() == bytes && odd.is_none() {
+                    return hashed(&key, &value, hash, rows).map(Lookup::Done);
+                }
+                return Ok(Lookup::Done(None));
+            }
+            NodeRef::Branch(branch) => {
+                if start == count && branch.reference.hash() == Some(*hash) {
+                    let value = branch.value.as_deref().map(Payload::len).unwrap_or(0);
+                    rows.admit(
+                        crate::verify::node_bytes(branch.partial.len().div_ceil(2), value)
+                            .ok_or(StoreError::SizeOverflow)?,
+                    )?;
+                    return Ok(Lookup::Done(Some(branch.encode())));
+                }
+                branch
+            }
+        };
+        let end = start + branch.partial.len();
+        if shared(path, start, &branch.partial) != branch.partial.len() || end > count {
+            return Ok(Lookup::Done(None));
+        }
+        if end == count {
+            return match (odd, branch.value.as_deref()) {
+                (None, Some(value)) => hashed(bytes, value, hash, rows).map(Lookup::Done),
+                (Some(_), _) | (None, None) => Ok(Lookup::Done(None)),
+            };
+        }
+        let next = nibble(path, end).expect("the path goes past the branch");
+        node = branch.child(next);
+        start = end + 1;
+    }
+    Ok(Lookup::Done(None))
+}
+
+/// The encoded node under `node` starting at `start` nibbles whose subtree holds `key`.
+fn closest_in<R: Rows>(
+    mut node: Option<NodeRef<'_>>,
+    mut start: usize,
+    key: &[u8],
+    count: usize,
+    rows: &R,
+) -> Result<Lookup<(Vec<u8>, usize)>, StoreError> {
+    // Bound: follow a nibble until the prefix ends, diverges or hits a leaf, gap or error.
+    while let Some(current) = node {
+        let branch = match current {
+            NodeRef::Leaf(leaf) if leaf.rows > 1 => return Ok(Lookup::Collapsed(start)),
+            NodeRef::Leaf(_) => {
+                let (found, value) = rows.only(key, start)?;
+                if !found.starts_with(key) {
+                    return Ok(Lookup::Done(None));
+                }
+                let partial = trie_db::NibbleSlice::new_offset(&found, start);
+                let encoded = Codec::leaf_node(partial.right_iter(), partial.len(), value.node());
+                return Ok(Lookup::Done(Some((encoded, start))));
+            }
+            NodeRef::Branch(branch) => branch,
+        };
+        let matched = shared(key, start, &branch.partial);
+        if start + matched == count {
+            return Ok(Lookup::Done(Some((branch.encode(), start))));
+        }
+        if matched < branch.partial.len() {
+            return Ok(Lookup::Done(None));
+        }
+        let end = start + matched;
+        let next = nibble(key, end).expect("the key goes past the branch");
+        node = branch.child(next);
+        start = end + 1;
+    }
+    Ok(Lookup::Done(None))
 }
 
 /// A short key's Merkle value: the value the trie holds inline, or its hash.

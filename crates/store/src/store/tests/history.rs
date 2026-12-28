@@ -242,7 +242,7 @@ pub(crate) fn generated_store(
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            budgets: crate::Budgets::DEFAULT,
         },
         None,
         &crate::testing::RANDOMNESS,

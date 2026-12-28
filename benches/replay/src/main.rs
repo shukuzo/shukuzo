@@ -564,7 +564,7 @@ fn resources() -> Resources {
     Resources {
         hasher: SeedableRandomState::fixed(),
         effects: shukuzo_store::sync::issue,
-        budgets: Budgets { cache_bytes: CACHE_BYTES },
+        budgets: Budgets { cache_bytes: CACHE_BYTES, ..Budgets::DEFAULT },
     }
 }
 

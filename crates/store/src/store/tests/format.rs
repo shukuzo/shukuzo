@@ -51,7 +51,7 @@ fn open_default(path: &Path, chain: &Signed) -> Result<Arc<Store>, StoreError> {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 64 << 20 },
+            budgets: Budgets::DEFAULT,
         },
         None,
         &crate::testing::RANDOMNESS,

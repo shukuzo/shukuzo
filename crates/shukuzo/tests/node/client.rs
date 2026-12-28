@@ -84,7 +84,10 @@ impl GeneratedHistory {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 effects: shukuzo_store::sync::testing::observed,
-                budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
+                budgets: shukuzo_store::Budgets {
+                    cache_bytes: 8 << 20,
+                    ..shukuzo_store::Budgets::DEFAULT
+                },
             },
             None,
             &shukuzo_store::testing::RANDOMNESS,

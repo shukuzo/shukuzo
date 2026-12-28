@@ -108,7 +108,7 @@ fn recovery_heap_stays_within_its_limit() {
                         request,
                         crate::Resources {
                             effects: crate::sync::testing::observed,
-                            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                            budgets: crate::Budgets::DEFAULT,
                             hasher: crate::SeedableRandomState::fixed(),
                         },
                     )

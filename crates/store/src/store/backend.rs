@@ -3122,13 +3122,7 @@ pub(crate) mod tests {
 
         /// Opens a store keeping the last `blocks` blocks and bootstraps it at the first block.
         pub(crate) fn open(&self, path: &Path, blocks: Option<u32>) -> Arc<Store> {
-            self.open_pruned(
-                path,
-                Pruning {
-                    states: blocks.map(|blocks| NonZeroU32::new(blocks).unwrap()),
-                    blocks: blocks.map(|blocks| NonZeroU32::new(blocks).unwrap()),
-                },
-            )
+            self.open_with_head_trie(path, blocks, crate::HeadTrie::Full)
         }
 
         /// Opens a store under `pruning` and bootstraps it at the first block.
@@ -3238,17 +3232,66 @@ pub(crate) mod tests {
             }
         }
 
+        /// Opens a store keeping the last `blocks` blocks with `head_trie` and bootstraps it at
+        /// the first block.
+        pub(crate) fn open_with_head_trie(
+            &self,
+            path: &Path,
+            blocks: Option<u32>,
+            head_trie: crate::HeadTrie,
+        ) -> Arc<Store> {
+            let kept = blocks.map(|count| NonZeroU32::new(count).unwrap());
+            let pruning = Some(Pruning { states: kept, blocks: kept });
+            let store = self.reopen_with_budgets(
+                path,
+                pruning,
+                crate::Budgets { head_trie, ..crate::Budgets::DEFAULT },
+            );
+            self.bootstrap(&store);
+            store
+        }
+
+        /// Opens the store at `path` again with `head_trie` and its recorded pruning.
+        pub(crate) fn reopen_with_head_trie(
+            &self,
+            path: &Path,
+            head_trie: crate::HeadTrie,
+        ) -> Arc<Store> {
+            self.reopen_with_budgets(
+                path,
+                None,
+                crate::Budgets { head_trie, ..crate::Budgets::DEFAULT },
+            )
+        }
+
         fn reopen_within(
             &self,
             path: &Path,
             pruning: Option<Pruning>,
             cache_bytes: u64,
         ) -> Arc<Store> {
+            self.reopen_with_budgets(
+                path,
+                pruning,
+                crate::Budgets { cache_bytes, ..crate::Budgets::DEFAULT },
+            )
+        }
+
+        fn reopen_with_budgets(
+            &self,
+            path: &Path,
+            pruning: Option<Pruning>,
+            budgets: crate::Budgets,
+        ) -> Arc<Store> {
             Store::open(
                 path,
                 self.chain(),
                 pruning,
-                Self::resources(cache_bytes, crate::SeedableRandomState::fixed()),
+                crate::Resources {
+                    hasher: crate::SeedableRandomState::fixed(),
+                    effects: crate::sync::testing::observed,
+                    budgets,
+                },
                 None,
                 &crate::testing::RANDOMNESS,
             )
@@ -3259,7 +3302,7 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher,
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes },
+                budgets: crate::Budgets { cache_bytes, ..crate::Budgets::DEFAULT },
             }
         }
     }
@@ -4289,7 +4332,7 @@ pub(crate) mod tests {
             chain.chain(),
             crate::Resources {
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
                 hasher: crate::SeedableRandomState::fixed(),
             },
         ) else {
@@ -4366,7 +4409,7 @@ pub(crate) mod tests {
                     chain.chain(),
                     crate::Resources {
                         effects: crate::sync::testing::observed,
-                        budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                        budgets: crate::Budgets::DEFAULT,
                         hasher: crate::SeedableRandomState::fixed(),
                     },
                 ) else {
@@ -4498,7 +4541,7 @@ pub(crate) mod tests {
             chain.chain(),
             crate::Resources {
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
                 hasher: crate::SeedableRandomState::fixed(),
             },
         ) else {
@@ -4629,7 +4672,7 @@ pub(crate) mod tests {
             chain.chain(),
             crate::Resources {
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
                 hasher: crate::SeedableRandomState::fixed(),
             },
         )

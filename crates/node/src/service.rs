@@ -412,7 +412,10 @@ pub fn resources(
     shukuzo_store::Resources {
         hasher,
         effects,
-        budgets: shukuzo_store::Budgets { cache_bytes: CACHE_BYTES },
+        budgets: shukuzo_store::Budgets {
+            cache_bytes: CACHE_BYTES,
+            ..shukuzo_store::Budgets::DEFAULT
+        },
     }
 }
 

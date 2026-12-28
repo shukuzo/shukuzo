@@ -11,7 +11,7 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{DefaultError, TrieBackendStorage};
 use sp_storage::{ChildInfo, StateVersion, Storage, StorageChild, StorageMap, well_known_keys};
 
-use crate::nodes::head::{self, Head, Payload, Trie};
+use crate::nodes::head::{self, Head, HeadTrie, Payload, Trie};
 use crate::{Row, StoreError};
 
 /// A state's sorted pairs and the tries built from exactly those pairs.
@@ -95,7 +95,10 @@ impl Rooted {
 }
 
 fn build(pairs: &StorageMap, version: StateVersion) -> Result<Trie, StoreError> {
-    Trie::build(pairs.iter().map(|(key, value)| Ok((key.clone(), head::form(version, value)))))
+    Trie::build(
+        pairs.iter().map(|(key, value)| Ok((key.clone(), head::form(version, value)))),
+        HeadTrie::Full,
+    )
 }
 
 impl TrieBackendStorage<BlakeTwo256> for Rooted {

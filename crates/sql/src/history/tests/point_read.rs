@@ -403,7 +403,7 @@ async fn version_key_reads_within_its_file() {
                 shukuzo_store::Resources {
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
                     effects: shukuzo_store::sync::testing::observed,
-                    budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
+                    budgets: shukuzo_store::Budgets::DEFAULT,
                 },
             )
             .unwrap();

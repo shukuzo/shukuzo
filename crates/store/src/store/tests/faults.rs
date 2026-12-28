@@ -303,7 +303,7 @@ fn open(recovery: &Recovery, directory: &Path) -> Result<Arc<Store>, StoreError>
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            budgets: crate::Budgets::DEFAULT,
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -405,7 +405,7 @@ fn a_creation_stopped_after_publishing_its_state_is_discarded() {
         crate::chain::Request::from(Arc::clone(&recovery.chain)),
         crate::Resources {
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            budgets: crate::Budgets::DEFAULT,
             hasher: crate::SeedableRandomState::fixed(),
         },
     )
@@ -422,7 +422,7 @@ fn a_creation_stopped_after_publishing_its_state_is_discarded() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            budgets: crate::Budgets::DEFAULT,
         },
         None,
         &crate::testing::OTHER_RANDOMNESS,
@@ -906,7 +906,7 @@ fn recover_creation(recovery: &Recovery, image: &Image, loss: u64, seed: u64, ca
         crate::chain::Request::from(Arc::clone(&recovery.chain)),
         crate::Resources {
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            budgets: crate::Budgets::DEFAULT,
             hasher: crate::SeedableRandomState::fixed(),
         },
     ) {
@@ -1061,7 +1061,7 @@ fn concurrent_creation_is_refused() {
                     crate::Resources {
                         hasher: crate::SeedableRandomState::fixed(),
                         effects: crate::sync::testing::observed,
-                        budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                        budgets: crate::Budgets::DEFAULT,
                     },
                     None,
                     &crate::testing::RANDOMNESS,
@@ -1078,7 +1078,7 @@ fn concurrent_creation_is_refused() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            budgets: crate::Budgets::DEFAULT,
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1094,7 +1094,7 @@ fn concurrent_creation_is_refused() {
             chain(&[shukuzo_test_support::spec::small_genesis()]),
             crate::Resources {
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
                 hasher: crate::SeedableRandomState::fixed()
             }
         )
@@ -1107,7 +1107,7 @@ fn concurrent_creation_is_refused() {
             chain(&[shukuzo_test_support::spec::small_genesis()]),
             crate::Resources {
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
                 hasher: crate::SeedableRandomState::fixed(),
             },
         )

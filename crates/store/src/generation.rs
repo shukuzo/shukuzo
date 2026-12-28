@@ -507,7 +507,7 @@ pub(crate) mod tests {
                     crate::state::BlockOverlay::new(
                         Arc::clone(&rows),
                         Arc::clone(changes),
-                        Some(crate::nodes::head::Head::default()),
+                        Some(crate::nodes::head::tests::empty()),
                     )
                 })
                 .collect();
@@ -865,7 +865,7 @@ pub(crate) mod tests {
         let next = generation.prepare(&[crate::state::BlockOverlay::new(
             held,
             later,
-            Some(crate::nodes::head::Head::default()),
+            Some(crate::nodes::head::tests::empty()),
         )]);
         let rows = |generation: &Generation| {
             generation

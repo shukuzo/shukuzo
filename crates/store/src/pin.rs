@@ -1688,7 +1688,7 @@ pub(crate) mod tests {
                 crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
                 crate::Resources {
                     effects: crate::sync::testing::observed,
-                    budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                    budgets: crate::Budgets::DEFAULT,
                     hasher: crate::SeedableRandomState::fixed(),
                 },
             )
@@ -1789,7 +1789,7 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
             },
             Some(&registry),
             &crate::testing::RANDOMNESS,

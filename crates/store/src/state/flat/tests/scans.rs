@@ -149,7 +149,7 @@ struct DifferentialFixture {
 /// Builds the differential fixture: a retired main prefix and a retired child trie removed in an
 /// unapplied segment, a live map with empty values and neighbouring removals, strict-prefix branch
 /// values, high-byte keys, and a live child trie.
-fn differential_fixture() -> DifferentialFixture {
+fn differential_fixture(mode: crate::HeadTrie) -> DifferentialFixture {
     let live_child = ChildInfo::new_default(b"live");
     let dead_child = ChildInfo::new_default(b"dead");
     let mut main = vec![
@@ -171,13 +171,16 @@ fn differential_fixture() -> DifferentialFixture {
     ];
     let dead_rows =
         (0_u32..16).map(|index| (format!("k{index:02}").into_bytes(), Some(vec![8; 40]))).collect();
-    let mut history = History::new(
+    let mut history = History::with_head_trie(
         N,
         vec![
             (None, main),
             (Some(live_child.clone()), live_rows),
             (Some(dead_child.clone()), dead_rows),
         ],
+        None,
+        None,
+        mode,
     );
     let dead_removals: Vec<_> =
         (0_u32..16).map(|index| (format!("k{index:02}").into_bytes(), None)).collect();
@@ -311,7 +314,13 @@ fn assert_head_skips_dead_subtrees(view: &BlockTrie, dead_child: &ChildInfo) {
 
 #[test]
 fn head_trie_next_key_matches_sdk_oracle() {
-    let DifferentialFixture { history, head, live_child, dead_child } = differential_fixture();
+    for mode in [crate::HeadTrie::Full, crate::HeadTrie::Compact] {
+        check_head_trie_next_key(mode);
+    }
+}
+
+fn check_head_trie_next_key(mode: crate::HeadTrie) {
+    let DifferentialFixture { history, head, live_child, dead_child } = differential_fixture(mode);
     let probes = main_probes();
     let cprobes = child_probes();
 

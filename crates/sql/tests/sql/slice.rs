@@ -108,7 +108,10 @@ fn open(chain: Request) -> (Arc<Store>, Scratch) {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             effects: shukuzo_store::sync::issue,
-            budgets: shukuzo_store::Budgets { cache_bytes: CACHE_BYTES },
+            budgets: shukuzo_store::Budgets {
+                cache_bytes: CACHE_BYTES,
+                ..shukuzo_store::Budgets::DEFAULT
+            },
         },
         None,
         &shukuzo_store::testing::RANDOMNESS,
