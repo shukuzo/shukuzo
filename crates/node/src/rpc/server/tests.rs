@@ -1853,6 +1853,7 @@ fn bootstrap_configuration_round_trips_operator_flags() {
         query_storage_rpc: true,
         service_methods: vec![String::from("shukuzo_status"), String::from("system_syncState")],
         offchain_runtime_slots: NonZeroU32::new(8).unwrap(),
+        block_time: Some(Duration::from_secs(12)),
         query_memory: 1 << 30,
         filter_seed: [7, 19],
         hasher_seed: 99,

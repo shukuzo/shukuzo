@@ -463,6 +463,8 @@ pub struct ServingConfiguration {
     /// Maximum concurrent off-chain runtime calls allowed in the serving child, bounded by the
     /// serving stack budget.
     pub offchain_runtime_slots: NonZeroU32,
+    /// The time that the chain gives a block, if it gives one.
+    pub block_time: Option<Duration>,
     /// Resolved memory limit shared with the SQL workers.
     pub query_memory: usize,
     /// Per-process seed obfuscating Ethereum filter identifiers.
@@ -508,6 +510,7 @@ impl ServingConfiguration {
             query_storage_rpc: run.query_storage_rpc.is_some(),
             service_methods: Vec::new(),
             offchain_runtime_slots,
+            block_time: store.block_time()?,
             query_memory,
             filter_seed,
             hasher_seed,

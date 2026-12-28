@@ -2690,6 +2690,7 @@ mod tests {
             query_storage_rpc: false,
             service_methods: Vec::new(),
             offchain_runtime_slots: core::num::NonZeroU32::new(8).unwrap(),
+            block_time: None,
             query_memory: 1 << 30,
             filter_seed: [7, 19],
             hasher_seed: 42,

@@ -552,6 +552,20 @@ fn copied(bytes: &[u8], charge: &mut Charge) -> Result<Vec<u8>, StoreError> {
 }
 
 impl Store {
+    /// The time that the store's chain gives a block, if its runtime declares one.
+    pub fn block_time(&self) -> Result<Option<core::time::Duration>, StoreError> {
+        let duration = if self.head().is_some() {
+            self.state()?.code().and_then(|code| code.code().block_time())
+        } else {
+            self.runtimes().attach(self.chain().code()).block_time()
+        };
+        match duration {
+            Ok(duration) => Ok(duration),
+            Err(StoreError::Unpreparable(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The version and metadata identity `runtimes` keeps for executed code `hash`, read without
     /// the code's bytes; `None` until a typed reader prepared that code.
     #[cfg(any(test, feature = "testing"))]
@@ -840,10 +854,7 @@ impl Cache {
                 return Ok(names);
             }
         };
-        let duration = match code.duration() {
-            Err(error @ StoreError::Unpreparable(_)) => return Err(error),
-            duration => duration.unwrap_or(Duration::None),
-        };
+        let duration = code.admitted_duration()?;
         let _ = write.open_table(DURATIONS)?.insert(code.hash, duration.encode().as_slice())?;
         let held = code.record()?;
         if let Some(selection) = held.selected.get() {
@@ -977,6 +988,20 @@ impl Code {
         self.prepare_aura_slot_duration(&facts)
     }
 
+    /// The time that this runtime gives a block, if it declares one.
+    pub fn block_time(&self) -> Result<Option<core::time::Duration>, StoreError> {
+        let duration = match self.stored_duration()? {
+            Some(duration) => duration,
+            None => self.admitted_duration()?,
+        };
+        Ok(match duration {
+            Duration::Declared(slot) | Duration::Differ { aura: slot, babe: _ } => {
+                Some(core::time::Duration::from_millis(slot))
+            }
+            Duration::None => None,
+        })
+    }
+
     pub(crate) fn validate_execution(&self, heap_pages: Option<u64>) -> Result<(), StoreError> {
         let _ = version_of(&self.executor, &self.blob, &self.hash, heap_pages)?;
         Ok(())
@@ -1073,6 +1098,28 @@ impl Code {
     fn configuration<T: Decode>(&self) -> Result<T, StoreError> {
         let bytes = self.call("BabeApi_configuration", &[])?;
         Ok(scale::decode_all(&bytes)?)
+    }
+
+    fn stored_duration(&self) -> Result<Option<Duration>, StoreError> {
+        let Some(store) = self.store.upgrade() else { return Ok(None) };
+        let published = store.core().published.load();
+        let table = match published.read.open_table(DURATIONS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(StoreError::from(error)),
+        };
+        table
+            .get(self.hash)?
+            .map(|row| scale::decode_all(row.value()).map_err(StoreError::from))
+            .transpose()
+    }
+
+    /// The slot duration that admission records: none where the runtime fails to answer.
+    fn admitted_duration(&self) -> Result<Duration, StoreError> {
+        match self.duration() {
+            Err(error @ StoreError::Unpreparable(_)) => Err(error),
+            duration => Ok(duration.unwrap_or(Duration::None)),
+        }
     }
 
     fn duration(&self) -> Result<Duration, StoreError> {
