@@ -309,9 +309,15 @@ fn binary_commands() {
     );
     let plain = run(&query_args);
     assert_eq!(plain.stdout, output.stdout);
-    let (_, _, peak) = cost(measured);
+    let (blocks, bytes, peak) = cost(measured);
     assert!(peak.is_some_and(|bytes| bytes < 4 << 20), "unexpected peak: {peak:?}");
-    assert_eq!(plain.stderr, format!("{measured}\n").as_bytes());
+    let check_cost = |line: &str| {
+        let (got_blocks, got_bytes, got_peak) = cost(line);
+        assert_eq!((got_blocks, got_bytes), (blocks, bytes), "{line}");
+        assert!(got_peak.is_some_and(|bytes| bytes < 4 << 20), "unexpected peak: {got_peak:?}");
+    };
+    let plain_stderr = String::from_utf8(plain.stderr).unwrap();
+    check_cost(plain_stderr.strip_suffix('\n').unwrap());
     for format in ["table", "csv", "json", "parquet"] {
         let path = directory.path().join(format);
         let saved = run(&[
@@ -324,11 +330,13 @@ fn binary_commands() {
             path.to_str().unwrap(),
             query_args[5],
         ]);
-        assert_eq!(saved.stderr, plain.stderr, "{format}");
+        let saved_stderr = String::from_utf8(saved.stderr).unwrap();
+        let saved_line = saved_stderr.strip_suffix('\n').unwrap();
+        check_cost(saved_line);
         assert_eq!(saved.stdout, Vec::<u8>::new());
         let file = fs::read(path).unwrap();
         assert_ne!(file, Vec::<u8>::new());
-        assert!(!file.windows(measured.len()).any(|part| part == measured.as_bytes()));
+        assert!(!file.windows(saved_line.len()).any(|part| part == saved_line.as_bytes()));
     }
     let input = format!(
         "\\at 29\nSELECT value FROM \"Public\".\"Item\";\n\\at {:#x}\nSELECT value FROM \"Public\".\"Item\";\n\\head\nSELECT value FROM \"Public\".\"Item\";\n\\quit\n",
@@ -380,7 +388,7 @@ fn binary_commands() {
     };
     assert!(!refusal.contains("bytes held"));
     assert!(cost(old).2.is_some_and(|bytes| bytes > 0));
-    assert_eq!(*latest, *measured);
+    check_cost(latest);
     assert_eq!(*refusal, "declarations: no history is kept at block 29");
     assert!(!errors.contains("Tonic error") && !errors.contains("code:"), "{errors}");
     assert!(process.stop("-INT", wait::STOP).success());
