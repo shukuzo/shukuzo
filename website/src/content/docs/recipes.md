@@ -6,6 +6,22 @@ lede: Look up a coldkey’s balance and stake, read a subnet’s metagraph and f
 
 Run with [`shukuzo query`](/docs/sql). Results are from Finney at finalized block 8,874,496. Amounts are in [rao](/docs/glossary#rao).
 
+## Balance history
+
+Save every change of a wallet's free balance as `wallet.csv`, in TAO and with its exact time. Install [Docker](https://docs.docker.com/get-started/get-docker/), open a terminal, paste this command and replace `YOUR_ADDRESS` with your coldkey's address.
+
+```sh
+docker run --rm ghcr.io/shukuzo/shukuzo query --connect http://finney.shukuzo.org:8815 --format csv "SELECT timestamp, value.data.free / 1e9 AS tao FROM changes.System.Account WHERE key_0 = 'YOUR_ADDRESS'" > wallet.csv
+```
+
+| timestamp | tao |
+|---|---|
+| 2026-12-28T13:02:36Z | 1.956557221 |
+| 2026-12-28T14:21:36Z | 1.95645784 |
+| 2026-12-28T14:37:12Z | 1.842253538 |
+
+Staked TAO is not included. The first run downloads Shukuzo, about 114 MB. The rows come from the [public node](/docs/public-node).
+
 ## What a coldkey's free balance is
 
 ```sql
