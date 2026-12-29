@@ -2,6 +2,8 @@
 // being read, the navigation opens as a sheet on narrow screens, and search.
 // Each page reads completely without it.
 
+import { fold, score } from '../lib/search';
+
 const doc = document;
 const wide = matchMedia('(min-width: 68.75rem)');
 const sheet = doc.getElementById('docs-nav')!;
@@ -58,6 +60,18 @@ for (const button of doc.querySelectorAll<HTMLButtonElement>('.prose .code .copy
       () => {},
     );
   });
+}
+
+// A block of one SQL statement runs in the playground.
+for (const code of doc.querySelectorAll('.prose .code[data-lang="sql"] code')) {
+  const sql = lines(code, false);
+  if (sql.includes(';')) continue;
+  const run = Object.assign(doc.createElement('a'), {
+    className: 'copy run',
+    href: `/playground#${new URLSearchParams({ sql })}`,
+    textContent: 'Run',
+  });
+  code.before(run);
 }
 
 // The page's own Markdown, fetched as the copy happens; the clipboard takes
@@ -222,29 +236,7 @@ const load = () =>
       throw error;
     }));
 
-// Case and the curly apostrophe do not matter; lengths stay, so a match's
-// place in the folded text is its place in the text.
-const fold = (text: string) => text.toLowerCase().replace(/[‘’]/g, "'");
 const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
-// Each word must be found in one of the fields; a field's weight counts for
-// the best place each word is found, more at the start of a word. A title
-// outweighs a heading, a heading the text.
-const score = (words: string[], fields: [string, number][]) => {
-  let total = 0;
-  for (const word of words) {
-    let best = 0;
-    for (const [text, weight] of fields) {
-      const at = text.indexOf(word);
-      if (at < 0) continue;
-      const start = at === 0 || !/[\p{L}\p{N}]/u.test(text[at - 1]);
-      best = Math.max(best, weight * (start ? 1.5 : 1));
-    }
-    if (!best) return 0;
-    total += best;
-  }
-  return total;
-};
 
 // The sentence around the first word found, or the text's start when no
 // word is in it, its words marked; a sentence too long to show is cut to
@@ -469,5 +461,3 @@ doc.addEventListener('keydown', (event) => {
   event.preventDefault();
   openSearch();
 });
-
-export {};

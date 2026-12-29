@@ -10,6 +10,8 @@ lede: Query finney.shukuzo.org, a Shukuzo node that keeps every Finney block, wi
 | SQL | `grpc+tls://finney.shukuzo.org:443` |
 | `shukuzo query` | `http://finney.shukuzo.org:8815` |
 
+The [SQL playground](/playground) queries it from your browser.
+
 JSON-RPC takes 1,200 calls a minute on each connection. The node is a single server, so run [your own](/docs/quick-start) for anything that must stay up.
 
 ## btcli

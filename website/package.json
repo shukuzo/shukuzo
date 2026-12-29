@@ -8,6 +8,7 @@
     "preview": "astro preview"
   },
   "dependencies": {
+    "@uwdata/flechette": "^2.9.0",
     "astro": "^7.4.11"
   }
 }

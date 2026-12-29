@@ -8,14 +8,6 @@
   --docs-gap: clamp(2rem, 4.5vw, 5rem);
   /* The narrow screens' bar under the masthead. */
   --docs-bar: 3.25rem;
-  /* Flat tints of the ink: code and notes, controls on them, the search
-     results' sheet. */
-  --tint: color-mix(in srgb, var(--ink) 6%, var(--field));
-  --tint-strong: color-mix(in srgb, var(--ink) 13%, var(--field));
-  --tint-panel: color-mix(in srgb, var(--ink) 5%, var(--field));
-  /* Hairlines: under a table's head, and between its rows. */
-  --rule: color-mix(in srgb, var(--ink) 60%, var(--field));
-  --rule-faint: color-mix(in srgb, var(--ink) 18%, var(--field));
 }
 
 /* The navigation sheet holds the page still behind it. */
@@ -772,6 +764,10 @@ html:not(.js) .page-tools button {
   cursor: pointer;
   -webkit-user-select: none;
   user-select: none;
+}
+.prose .run {
+  min-width: 0;
+  text-decoration: none;
 }
 .prose .copy:hover,
 .prose .copy[data-done] {

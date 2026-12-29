@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      '@uwdata/flechette':
+        specifier: ^2.9.0
+        version: 2.9.0
       astro:
         specifier: ^7.4.11
         version: 7.4.11(yaml@2.9.1)
@@ -565,6 +568,12 @@ packages:
 
   '@ungap/structured-clone@1.4.0':
     resolution: {integrity: sha512-1mEZtMKPM09vDmQt5y7YvmN2+DFTP7Tg0EWXdic8/C6VRnpb33e4ghisCIE3WZjsE2N8mf+QV1Zqh7ZFYLWInQ==}
+
+  '@uwdata/flechette@2.9.0':
+    resolution: {integrity: sha512-lv2yrgMrB3Vp29w+l6FWaDYyNldNqpwm33hXF+4/HIQ5DgjMIVy9Rngn4UVkmhcryIelGE4pI2HntcCaW5K2GA==}
+
+  '@uwdata/wk-geojson@0.0.1':
+    resolution: {integrity: sha512-4RpnKbdrphwzP+BwgzuGRqA/s03oT1rzHAKdU43Ozn8J1BCTwS+2iAGQ7YQAnrCkCi213WtQ7VYaFjVtvZotPQ==}
 
   am-i-vibing@0.5.0:
     resolution: {integrity: sha512-KLcsDhqf1XRrJmJr+9I/C0EX2K+sGrAGZFgkmd84c8TJO9zJBu+/kFInjazu1KfJWFhWDKdRWkpBzEs7s35DVA==}
@@ -1731,6 +1740,12 @@ snapshots:
   '@types/unist@3.0.3': {}
 
   '@ungap/structured-clone@1.4.0': {}
+
+  '@uwdata/flechette@2.9.0':
+    dependencies:
+      '@uwdata/wk-geojson': 0.0.1
+
+  '@uwdata/wk-geojson@0.0.1': {}
 
   am-i-vibing@0.5.0:
     dependencies:

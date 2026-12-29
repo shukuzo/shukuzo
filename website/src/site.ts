@@ -16,6 +16,7 @@ export const siteNav = [
   { href: '/docs/how-it-works', label: 'How it works' },
   { href: '/#numbers', label: 'Comparison' },
   { href: '/docs', label: 'Docs', phone: true },
+  { href: '/playground', label: 'Playground', phone: true },
   { href: repo, label: 'Source' },
-  { href: discord, label: 'Discord', phone: true },
+  { href: discord, label: 'Discord' },
 ];

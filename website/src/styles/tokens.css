@@ -26,6 +26,14 @@
      chalk. */
   --solid-share: 80%;
   --solid-soft: color-mix(in srgb, var(--field) var(--solid-share), var(--ink));
+  /* Flat tints of the ink: code and notes, controls on them, the search
+     results' sheet. */
+  --tint: color-mix(in srgb, var(--ink) 6%, var(--field));
+  --tint-strong: color-mix(in srgb, var(--ink) 13%, var(--field));
+  --tint-panel: color-mix(in srgb, var(--ink) 5%, var(--field));
+  /* Hairlines: under a table's head, and between its rows. */
+  --rule: color-mix(in srgb, var(--ink) 60%, var(--field));
+  --rule-faint: color-mix(in srgb, var(--ink) 18%, var(--field));
   /* On paper: text 15.8:1, soft text 6.5:1. On night: chalk 14.5:1, soft
      chalk 7.6:1. */
   --text-ink: var(--text-dark);
