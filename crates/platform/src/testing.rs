@@ -204,14 +204,13 @@ pub fn is_hardened() -> bool {
     }
 }
 
-/// Whether none of [`crate::process::harden_child`] or [`crate::process::die_first`] hold yet.
+/// Whether [`crate::process::harden_child`] does not hold yet.
 pub fn is_unhardened() -> bool {
     cfg_select! {
         target_os = "linux" => {
             let own = "a process knows its own state";
             process::dumpable_behavior().expect(own) != DumpableBehavior::NotDumpable
                 && process::parent_process_death_signal().expect(own) != Some(Signal::KILL)
-                && read(&file(process::getpid(), "oom_score_adj")).expect(own) != "1000\n"
         }
         target_os = "macos" => process::getrlimit(Resource::Core).current != Some(0),
     }
