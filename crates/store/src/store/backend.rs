@@ -244,7 +244,7 @@ impl Drop for PreparedReimport<'_, '_> {
                 }
             }
             drop((files, read));
-            crate::prune::unlink(self.store, unrecorded)?;
+            let _ = crate::prune::unlink(self.store, unrecorded)?;
             crate::store::sync_directory(
                 &self.store.core.writes,
                 &self.store.core.shared.directory,

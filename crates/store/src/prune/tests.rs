@@ -2064,8 +2064,79 @@ fn a_history_keeps_its_native_files_until_it_drops() {
     assert!(retired.iter().all(|file| file.exists()));
     assert_eq!(read(&last), expected);
     drop(last);
+    let syncs_before = store.core().writes.directory_syncs.get();
     crate::prune::retired(&store, &store.core().files.write()).unwrap();
     assert!(!retired.iter().any(|file| file.exists()));
+    assert_eq!(store.core().writes.directory_syncs.get(), syncs_before);
+}
+
+/// Retiring one row of a packed file keeps the file while another catalogue row still names it,
+/// even if the weak pin table was cleared, and unlinks it once the last row leaves.
+#[test]
+fn retired_packed_file_stays_while_second_catalogue_row_names_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = open(directory.path(), None);
+    let first_kind = changes_of_a();
+    let second_kind =
+        Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(b"b").into_owned())));
+    let shared = file(&store, &first_kind, 4000..=4095);
+    let first_key = (first_kind, 4000);
+    let second_key = (second_kind, 4000);
+    let path = directory.path().join(shared.name());
+    let record =
+        store.core().published.load().published.catalogue.get(&first_key).unwrap().record().clone();
+    // Share the same physical file across two catalogue rows.
+    {
+        let _files = store.core().files.write();
+        let write = store.core().db.begin_write().unwrap();
+        let mut published = store.core().facts();
+        published.insert(store.core(), &second_key, &record).unwrap();
+        let _ = crate::store::tests::advance(&write, crate::store::FILES)
+            .unwrap()
+            .insert(second_key.clone(), record.clone())
+            .unwrap();
+        store.commit_flushed(write, published).unwrap();
+    }
+    // Remove and retire the owner row; clear weak pins so `unlink` must consult `catalogue`.
+    let files = store.core().files.write();
+    let write = store.core().db.begin_write().unwrap();
+    let mut published = store.core().facts();
+    published.remove(&first_key);
+    let _ = crate::store::tests::advance(&write, crate::store::FILES)
+        .unwrap()
+        .remove(first_key.clone())
+        .unwrap();
+    store.commit_flushed(write, published).unwrap();
+    store.core().shared.pins.lock().clear();
+    store
+        .core()
+        .shared
+        .retired
+        .lock()
+        .extend([crate::pin::RetiredRow { hash: shared.hash(), owner: first_key }]);
+    crate::prune::retired(&store, &files).unwrap();
+    assert!(path.exists(), "second catalogue row must keep the shared packed file");
+
+    // Once the second row also leaves, `retired` unlinks the file without a directory sync.
+    let write = store.core().db.begin_write().unwrap();
+    let mut published = store.core().facts();
+    published.remove(&second_key);
+    let _ = crate::store::tests::advance(&write, crate::store::FILES)
+        .unwrap()
+        .remove(second_key.clone())
+        .unwrap();
+    store.commit_flushed(write, published).unwrap();
+    store.core().shared.pins.lock().clear();
+    store
+        .core()
+        .shared
+        .retired
+        .lock()
+        .extend([crate::pin::RetiredRow { hash: shared.hash(), owner: second_key }]);
+    let syncs_before = store.core().writes.directory_syncs.get();
+    crate::prune::retired(&store, &files).unwrap();
+    assert!(!path.exists());
+    assert_eq!(store.core().writes.directory_syncs.get(), syncs_before);
 }
 
 /// A leased body stays below the body count until its reader releases it.
