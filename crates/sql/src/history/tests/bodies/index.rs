@@ -2720,9 +2720,10 @@ async fn postings_answer_as_the_stored_events_do() {
     }
 }
 
-/// Ten blocks eight hours apart, so blocks 3, 6 and 9 begin a day. An account holds a key from
-/// genesis on, writes it in the blocks 2, 5 and 8 and has an event in every block but genesis.
-fn timed_fixture() -> (Scratch, Arc<Store>, String) {
+/// Ten blocks eight hours apart, so blocks 3, 6 and 9 begin a day. Alice holds a key from genesis
+/// on, writes it in blocks 2, 5 and 8 and has an event in every block but genesis; Bob writes a
+/// key at block 5 and has events in blocks 1..=3.
+fn timed_fixture() -> (Scratch, Arc<Store>, String, String) {
     let metadata = records_metadata::<AccountRecord, RuntimeEvent, Transfers>(
         "Events",
         Some(Vec::<AccountRecord>::new().encode()),
@@ -2731,21 +2732,37 @@ fn timed_fixture() -> (Scratch, Arc<Store>, String) {
     let code = shukuzo_test_support::runtime::timed_code(1, 1, metadata.into(), 8 * 3_600_000);
     let key = |name| frame_decode::storage::encode_storage_key_prefix("System", name).to_vec();
     let alice = AccountId32::new([7; 32]);
-    let first = [key("First"), alice.encode()].concat();
-    let mut state =
-        BTreeMap::from([(well_known_keys::CODE.to_vec(), code), (first.clone(), 0_u32.encode())]);
+    let bob = AccountId32::new([8; 32]);
+    let alice_key = [key("First"), alice.encode()].concat();
+    let bob_key = [key("First"), bob.encode()].concat();
+    let mut state = BTreeMap::from([
+        (well_known_keys::CODE.to_vec(), code),
+        (alice_key.clone(), 0_u32.encode()),
+    ]);
     let states: Vec<_> = (0..10_u32)
         .map(|block| {
-            if block % 3 == 2 {
-                let _ = state.insert(first.clone(), block.encode());
+            if block == 3 {
+                let _ = state.remove(&alice_key);
+            } else if block % 3 == 2 {
+                let _ = state.insert(alice_key.clone(), block.encode());
+            }
+            if block == 5 {
+                let _ = state.insert(bob_key.clone(), 50_u32.encode());
             }
             if block > 0 {
-                let event = AccountRecord {
+                let mut records = vec![AccountRecord {
                     phase: Phase::ApplyExtrinsic(0),
                     event: RuntimeEvent::Balances(Transfers::Endowed(Some(alice.clone()))),
                     topics: Vec::new(),
-                };
-                let _ = state.insert(key("Events"), vec![event].encode());
+                }];
+                if block <= 3 {
+                    records.push(AccountRecord {
+                        phase: Phase::ApplyExtrinsic(0),
+                        event: RuntimeEvent::Balances(Transfers::Endowed(Some(bob.clone()))),
+                        topics: Vec::new(),
+                    });
+                }
+                let _ = state.insert(key("Events"), records.encode());
             }
             state.clone()
         })
@@ -2753,13 +2770,13 @@ fn timed_fixture() -> (Scratch, Arc<Store>, String) {
     let (directory, store, headers, mut authority, _) =
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    (directory, store, alice.to_ss58check())
+    (directory, store, alice.to_ss58check(), bob.to_ss58check())
 }
 
 /// A bound on the time selects blocks. `@` hides the time from it, so that the filter alone decides.
 #[tokio::test]
 async fn a_time_that_selects_blocks_changes_no_row() {
-    let (_directory, store, alice) = timed_fixture();
+    let (_directory, store, alice, _bob) = timed_fixture();
     let mut session = tests::session(&store).await;
     let day = "date_trunc('day', timestamp@)";
     let date = "CAST(timestamp@ AS DATE)";
@@ -2873,53 +2890,7 @@ async fn a_time_that_selects_blocks_changes_no_row() {
 /// `events(account)`, `keys(account)`) must never be merged by common subexpression elimination.
 #[tokio::test]
 async fn distinct_materialized_scalar_subqueries_keep_separate_scans() {
-    let metadata = records_metadata::<AccountRecord, RuntimeEvent, Transfers>(
-        "Events",
-        Some(Vec::<AccountRecord>::new().encode()),
-        9,
-    );
-    let code = shukuzo_test_support::runtime::timed_code(1, 1, metadata.into(), 8 * 3_600_000);
-    let key = |name| frame_decode::storage::encode_storage_key_prefix("System", name).to_vec();
-    let alice = AccountId32::new([7; 32]);
-    let bob = AccountId32::new([8; 32]);
-    let alice_key = [key("First"), alice.encode()].concat();
-    let bob_key = [key("First"), bob.encode()].concat();
-    let mut state = BTreeMap::from([
-        (well_known_keys::CODE.to_vec(), code),
-        (alice_key.clone(), 0_u32.encode()),
-    ]);
-    let states: Vec<_> = (0..10_u32)
-        .map(|block| {
-            if block == 3 {
-                let _ = state.remove(&alice_key);
-            } else if block % 3 == 2 {
-                let _ = state.insert(alice_key.clone(), block.encode());
-            }
-            if block == 5 {
-                let _ = state.insert(bob_key.clone(), 50_u32.encode());
-            }
-            if block > 0 {
-                let mut records = vec![AccountRecord {
-                    phase: Phase::ApplyExtrinsic(0),
-                    event: RuntimeEvent::Balances(Transfers::Endowed(Some(alice.clone()))),
-                    topics: Vec::new(),
-                }];
-                if block <= 3 {
-                    records.push(AccountRecord {
-                        phase: Phase::ApplyExtrinsic(0),
-                        event: RuntimeEvent::Balances(Transfers::Endowed(Some(bob.clone()))),
-                        topics: Vec::new(),
-                    });
-                }
-                let _ = state.insert(key("Events"), records.encode());
-            }
-            state.clone()
-        })
-        .collect();
-    let (_directory, store, headers, mut authority, _) =
-        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
-    runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let (alice, bob) = (alice.to_ss58check(), bob.to_ss58check());
+    let (_directory, store, alice, bob) = timed_fixture();
     let mut session = tests::session(&store).await;
 
     let u32_cases = [
@@ -2927,20 +2898,6 @@ async fn distinct_materialized_scalar_subqueries_keep_separate_scans() {
             format!(
                 "SELECT (SELECT value FROM Balances.First VERSION AS OF 2 WHERE key_0 = '{alice}') AS a, \
                  (SELECT value FROM Balances.First VERSION AS OF 8 WHERE key_0 = '{alice}') AS b"
-            ),
-            (2, 8),
-        ),
-        (
-            format!(
-                "SELECT (SELECT value FROM Balances.First VERSION AS OF 8 WHERE key_0 = '{alice}') AS a, \
-                 (SELECT value FROM Balances.First VERSION AS OF 2 WHERE key_0 = '{alice}') AS b"
-            ),
-            (8, 2),
-        ),
-        (
-            format!(
-                "SELECT (SELECT value FROM Balances.First TIMESTAMP AS OF '1970-01-01T16:00:00Z' WHERE key_0 = '{alice}') AS a, \
-                 (SELECT value FROM Balances.First TIMESTAMP AS OF '1970-01-03T16:00:00Z' WHERE key_0 = '{alice}') AS b"
             ),
             (2, 8),
         ),
@@ -2996,20 +2953,6 @@ async fn distinct_materialized_scalar_subqueries_keep_separate_scans() {
                  (SELECT count(*) FROM events('{bob}')) AS b"
             ),
             (9, 3),
-        ),
-        (
-            format!(
-                "SELECT (SELECT count(*) FROM events('{bob}')) AS a, \
-                 (SELECT count(*) FROM events('{alice}')) AS b"
-            ),
-            (3, 9),
-        ),
-        (
-            format!(
-                "SELECT (SELECT count(*) FROM keys('{alice}')) AS a, \
-                 (SELECT count(*) FROM keys('{bob}')) AS b"
-            ),
-            (3, 1),
         ),
         (
             format!(

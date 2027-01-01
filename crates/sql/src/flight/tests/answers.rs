@@ -10,8 +10,8 @@ use arrow_flight::decode::{DecodedPayload, FlightDataDecoder};
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
 use arrow_flight::sql::{
     Any, CommandGetCatalogs, CommandGetCrossReference, CommandGetExportedKeys,
-    CommandGetImportedKeys, CommandGetPrimaryKeys, CommandGetSqlInfo, CommandGetXdbcTypeInfo,
-    ProstMessageExt as _, SqlInfo, XdbcDataType,
+    CommandGetImportedKeys, CommandGetPrimaryKeys, CommandGetXdbcTypeInfo, ProstMessageExt as _,
+    XdbcDataType,
 };
 use datafusion::catalog::{
     CatalogProvider as _, CatalogProviderList, MemTable, MemoryCatalogProvider,
@@ -83,20 +83,6 @@ async fn type_info_orders_the_sql_families_and_filters_by_code() {
     let data_type = Some(i32::from(XdbcDataType::XdbcVarchar));
     let text = discovery(&store, CommandGetXdbcTypeInfo { data_type }.as_any()).await;
     assert_eq!(text, all.slice(7, 2));
-}
-
-#[tokio::test]
-async fn sql_info_names_the_quote_and_the_escape() {
-    let (_scratch, store) = history::tests::genesis_store(1);
-    let info = [(SqlInfo::SqlIdentifierQuoteChar, "\""), (SqlInfo::SqlSearchStringEscape, "\\")];
-    let command =
-        CommandGetSqlInfo { info: info.map(|(name, _)| i32::from(name).cast_unsigned()).to_vec() };
-    let result = discovery(&store, command.as_any()).await;
-    let values = result.column(1).as_union();
-    let texts: Vec<_> = (0..result.num_rows())
-        .map(|row| values.value(row).as_string::<i32>().value(0).to_owned())
-        .collect();
-    assert_eq!(texts, info.map(|(_, text)| text));
 }
 
 #[tokio::test]

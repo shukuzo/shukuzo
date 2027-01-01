@@ -317,7 +317,10 @@ impl Postings {
                 index.cursor_in(range, &seek.prefix, Direction::Forward, usize::MAX, charge)?;
             // Bound: each pass takes one group of the range.
             while let Some(group) = cursor.group(&index, charge) {
-                charge.reserve(&mut groups, 1)?;
+                if groups.len() == groups.capacity() {
+                    let extra = groups.capacity().max(16);
+                    charge.reserve(&mut groups, extra)?;
+                }
                 groups.push(group?);
             }
             read += cursor.read_bytes();

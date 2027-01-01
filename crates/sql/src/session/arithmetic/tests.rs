@@ -63,7 +63,7 @@ async fn integer_arithmetic_below_a_union_reaches_the_steps_above() {
     ] {
         let batch = session.execute(sql, Vec::new()).await.unwrap();
         assert_eq!(batch.num_rows(), rows, "{sql}");
-        assert!(batch.schema().field(0).is_nullable(), "{sql}");
+        assert!(!batch.schema().field(0).is_nullable(), "{sql}");
     }
     let head = Head::new(Arc::clone(&store));
     let state = head.state();
@@ -94,7 +94,7 @@ async fn integer_arithmetic_below_a_union_reaches_the_steps_above() {
             total += count;
         }
         assert_eq!(total, rows, "{sql}");
-        assert!(physical.schema().field(0).is_nullable(), "{sql}");
+        assert!(!physical.schema().field(0).is_nullable(), "{sql}");
     }
 }
 

@@ -1034,7 +1034,6 @@ struct ScanReplacer<'state> {
     statement: &'state Statement,
     cursor: std::vec::IntoIter<PlannedScan>,
     depths: Vec<usize>,
-    next_scan: usize,
 }
 
 impl TreeNodeRewriter for ScanReplacer<'_> {
@@ -1047,8 +1046,7 @@ impl TreeNodeRewriter for ScanReplacer<'_> {
                 .is_some_and(|provider| provider.downcast_ref::<CatalogScan>().is_some())
         {
             let prepared = self.cursor.next().expect("every catalog scan was collected in pass 1");
-            let id = self.next_scan;
-            self.next_scan += 1;
+            let id = self.cursor.len();
             let built = build_scan_plan(self.statement, scan, prepared, id)?;
             self.depths.push(self.cursor.len());
             return Ok(Transformed::new(built, true, TreeNodeRecursion::Jump));
@@ -1072,7 +1070,7 @@ fn replace_scans(
     plan: LogicalPlan,
     cursor: std::vec::IntoIter<PlannedScan>,
 ) -> Result<LogicalPlan> {
-    let mut replacer = ScanReplacer { statement, cursor, depths: Vec::new(), next_scan: 0 };
+    let mut replacer = ScanReplacer { statement, cursor, depths: Vec::new() };
     Ok(plan.rewrite_with_subqueries(&mut replacer)?.data)
 }
 
