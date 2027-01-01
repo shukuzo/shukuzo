@@ -2219,3 +2219,37 @@ fn the_request_bound_saturates_at_u32() {
     let endpoint = Endpoint::try_new(&config, &address).unwrap();
     assert_eq!(u32::try_from(endpoint.max_body), Ok(u32::MAX));
 }
+
+#[test]
+fn cors_matches_exact_and_wildcard_port_origins() {
+    let _ = Cors::try_new(Some(&[String::from("https://bad\r\n.example")])).unwrap_err();
+    let listed = Cors::try_new(Some(&[
+        String::from("http://localhost:*"),
+        String::from("https://polkadot.js.org"),
+    ]))
+    .unwrap();
+    for (origin, expected) in [
+        ("http://localhost:5173", Some("http://localhost:5173")),
+        ("http://localhost", Some("http://localhost")),
+        ("https://polkadot.js.org", Some("https://polkadot.js.org")),
+        ("http://localhost:0", None),
+        ("http://localhost:99999", None),
+        ("http://localhost:+5173", None),
+        ("http://localhost.evil.example:5173", None),
+        ("https://localhost:5173", None),
+        ("https://polkadot.js.org:8443", None),
+    ] {
+        let value = http::HeaderValue::from_static(origin);
+        assert_eq!(
+            listed.allow(Some(&value)),
+            expected.map(http::HeaderValue::from_static),
+            "{origin}"
+        );
+    }
+    assert_eq!(listed.allow(None), None);
+    assert_eq!(
+        Cors::Any.allow(Some(&http::HeaderValue::from_static("https://any.example"))),
+        Some(http::HeaderValue::from_static("*"))
+    );
+    assert_eq!(Cors::Any.allow(None), None);
+}

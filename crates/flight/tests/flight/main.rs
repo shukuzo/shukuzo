@@ -15,6 +15,7 @@ use http_body_util::BodyExt as _;
 use prost::Message as _;
 use shukuzo_allocator::Allocator;
 use shukuzo_node::boundary::flight::{Caller, FlightLanes, FlightLease};
+use shukuzo_node::rpc::server::Cors;
 use shukuzo_node::{service, sockets};
 use shukuzo_sql::boundary::{AnswerFrame, QueryPayload, ReadGate, Task, Terminal};
 use shukuzo_sql::flight::{self, Answers, DeclarationKey, Metrics, Server};
@@ -65,6 +66,7 @@ fn main() -> ExitCode {
         answered_streams_keep_the_connection_for_a_later_request().await;
         immediate_follow_up_after_end_or_cancel_sees_released_grant().await;
         a_web_answer_carries_its_trailers_in_the_body().await;
+        cors_preflight_and_web_headers_follow_rpc_cors().await;
         every_client_of_many_is_answered().await;
         a_statement_renews_the_declarations_of_the_workers().await;
         a_statement_makes_room_for_a_client_that_waits_for_a_block().await;
@@ -166,6 +168,31 @@ async fn start(
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
         shukuzo_flight::flight::serve_serving(vec![listener], server, first_request).await;
+    });
+    (address, task)
+}
+
+async fn start_with_cors(
+    server: Server,
+    first_request: Duration,
+    cors: Cors,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let places = Arc::new(sockets::Sockets::new(32, first_request));
+    let [budget, inputs] =
+        [64 << 20, 32 << 20].map(|bytes| Arc::new(flight::Budget::try_new(bytes).unwrap()));
+    let task = tokio::spawn(async move {
+        shukuzo_flight::flight::serve_shared(
+            vec![listener],
+            server,
+            first_request,
+            places,
+            budget,
+            inputs,
+            cors,
+        )
+        .await;
     });
     (address, task)
 }
@@ -676,22 +703,51 @@ async fn immediate_follow_up_after_end_or_cancel_sees_released_grant() {
     let _ = supervisor_task.await;
 }
 
+/// Sends `ticket` as a gRPC-Web `DoGet`, optionally carrying an `Origin` header.
+async fn web_from(
+    channel: &mut tonic::transport::Channel,
+    ticket: &Ticket,
+    origin: Option<&str>,
+) -> http::Response<tonic::body::Body> {
+    let mut message = vec![0];
+    message.extend_from_slice(&u32::try_from(ticket.encoded_len()).unwrap().to_be_bytes());
+    ticket.encode(&mut message).unwrap();
+    let mut builder = http::Request::post("/arrow.flight.protocol.FlightService/DoGet")
+        .header("content-type", "application/grpc-web");
+    if let Some(origin) = origin {
+        builder = builder.header(http::header::ORIGIN, origin);
+    }
+    let request =
+        builder.body(tonic::body::Body::new(http_body_util::Full::from(message))).unwrap();
+    core::future::poll_fn(|cx| channel.poll_ready(cx)).await.unwrap();
+    let answer = channel.call(request).await.unwrap();
+    assert_eq!(answer.headers()["content-type"], "application/grpc-web+proto");
+    answer
+}
+
 /// Sends `ticket` as a gRPC-Web `DoGet`.
 async fn web(
     channel: &mut tonic::transport::Channel,
     ticket: &Ticket,
 ) -> http::Response<tonic::body::Body> {
-    let mut message = vec![0];
-    message.extend_from_slice(&u32::try_from(ticket.encoded_len()).unwrap().to_be_bytes());
-    ticket.encode(&mut message).unwrap();
-    let request = http::Request::post("/arrow.flight.protocol.FlightService/DoGet")
-        .header("content-type", "application/grpc-web")
-        .body(tonic::body::Body::new(http_body_util::Full::from(message)))
-        .unwrap();
+    web_from(channel, ticket, None).await
+}
+
+/// Sends a browser CORS `OPTIONS` preflight for Flight SQL `DoGet`.
+async fn preflight(
+    channel: &mut tonic::transport::Channel,
+    origin: Option<&str>,
+) -> http::Response<tonic::body::Body> {
+    let mut builder = http::Request::builder()
+        .method(http::Method::OPTIONS)
+        .uri("/arrow.flight.protocol.FlightService/DoGet")
+        .header(http::header::ACCESS_CONTROL_REQUEST_METHOD, "POST");
+    if let Some(origin) = origin {
+        builder = builder.header(http::header::ORIGIN, origin);
+    }
+    let request = builder.body(tonic::body::Body::empty()).unwrap();
     core::future::poll_fn(|cx| channel.poll_ready(cx)).await.unwrap();
-    let answer = channel.call(request).await.unwrap();
-    assert_eq!(answer.headers()["content-type"], "application/grpc-web+proto");
-    answer
+    channel.call(request).await.unwrap()
 }
 
 /// The trailers in the last message of a gRPC-Web answer and whether data messages preceded them.
@@ -750,6 +806,122 @@ async fn a_web_answer_carries_its_trailers_in_the_body() {
     drop(channel);
     task.abort();
     let _ = task.await;
+    drop(loopback);
+    let _ = supervisor.await;
+}
+
+async fn check_cors_policy(address: SocketAddr, cases: &[(Option<&str>, Option<&str>)]) {
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
+    let mut channel = endpoint.connect().await.unwrap();
+    let ok_ticket = Ticket::new(sql_descriptor("SELECT 1").cmd);
+    let bad_ticket = Ticket::new(b"not-a-protobuf-any".to_vec());
+
+    for &(origin, expected_allow) in cases {
+        let options = preflight(&mut channel, origin).await;
+        assert_eq!(options.status(), http::StatusCode::NO_CONTENT);
+        assert_eq!(
+            options.headers()[http::header::VARY],
+            "origin, access-control-request-method, access-control-request-headers"
+        );
+        match expected_allow {
+            Some(expected) => {
+                assert_eq!(options.headers()[http::header::ACCESS_CONTROL_ALLOW_ORIGIN], expected);
+                assert_eq!(options.headers()[http::header::ACCESS_CONTROL_ALLOW_METHODS], "POST");
+                assert_eq!(
+                    options.headers()[http::header::ACCESS_CONTROL_ALLOW_HEADERS],
+                    "content-type, x-grpc-web, x-user-agent, shukuzo-at, grpc-accept-encoding, grpc-timeout"
+                );
+                assert_eq!(options.headers()[http::header::ACCESS_CONTROL_MAX_AGE], "86400");
+            }
+            None => {
+                for header in [
+                    http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                    http::header::ACCESS_CONTROL_ALLOW_METHODS,
+                    http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    http::header::ACCESS_CONTROL_MAX_AGE,
+                ] {
+                    assert!(
+                        options.headers().get(&header).is_none(),
+                        "{header}: {:?}",
+                        options.headers()
+                    );
+                }
+            }
+        }
+        assert!(options.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        let post = web_from(&mut channel, &ok_ticket, origin).await;
+        assert_eq!(post.status(), http::StatusCode::OK);
+        match expected_allow {
+            Some(expected) => {
+                assert_eq!(post.headers()[http::header::VARY], "origin");
+                assert_eq!(post.headers()[http::header::ACCESS_CONTROL_ALLOW_ORIGIN], expected);
+                assert_eq!(
+                    post.headers()[http::header::ACCESS_CONTROL_EXPOSE_HEADERS],
+                    "grpc-status, grpc-message, shukuzo-cost"
+                );
+            }
+            None => {
+                for header in [
+                    http::header::VARY,
+                    http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                    http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                ] {
+                    assert!(
+                        post.headers().get(&header).is_none(),
+                        "{header}: {:?}",
+                        post.headers()
+                    );
+                }
+            }
+        }
+        let (has_data, trailers) = web_trailers(post).await;
+        assert!(has_data && trailers.contains("grpc-status: 0\r\n"), "{trailers}");
+
+        // Early header-only refusal keeps CORS expose headers so browsers can read grpc-status.
+        if let Some(expected) = expected_allow {
+            let refused = web_from(&mut channel, &bad_ticket, origin).await;
+            assert_eq!(refused.headers()[http::header::VARY], "origin");
+            assert_eq!(refused.headers()[http::header::ACCESS_CONTROL_ALLOW_ORIGIN], expected);
+            assert_eq!(
+                refused.headers()[http::header::ACCESS_CONTROL_EXPOSE_HEADERS],
+                "grpc-status, grpc-message, shukuzo-cost"
+            );
+            assert!(refused.headers().contains_key("grpc-status"), "{:?}", refused.headers());
+            let _ = refused.into_body().collect().await.unwrap();
+        }
+    }
+}
+
+async fn cors_preflight_and_web_headers_follow_rpc_cors() {
+    let (_directory, store) = store();
+    let (server, supervisor, loopback) = server_over(store, None).await;
+    let (any_address, any_task) =
+        start_with_cors(server.clone(), sockets::FIRST_REQUEST, Cors::Any).await;
+    let listed = Cors::try_new(Some(&[
+        String::from("https://allowed.example"),
+        String::from("http://localhost:*"),
+    ]))
+    .unwrap();
+    let (listed_address, listed_task) =
+        start_with_cors(server, sockets::FIRST_REQUEST, listed).await;
+
+    check_cors_policy(any_address, &[(Some("https://any.example"), Some("*")), (None, None)]).await;
+    check_cors_policy(
+        listed_address,
+        &[
+            (Some("https://allowed.example"), Some("https://allowed.example")),
+            (Some("http://localhost:5173"), Some("http://localhost:5173")),
+            (Some("https://blocked.example"), None),
+            (None, None),
+        ],
+    )
+    .await;
+
+    any_task.abort();
+    listed_task.abort();
+    let _ = any_task.await;
+    let _ = listed_task.await;
     drop(loopback);
     let _ = supervisor.await;
 }

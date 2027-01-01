@@ -127,10 +127,71 @@ pub(crate) struct Endpoint {
     whitelist: Vec<IpNetwork>,
 }
 
-/// tower-http's CORS policy: the listed origins, or every origin (`--rpc-cors all`).
-pub(crate) enum Cors {
-    Listed(Vec<http::HeaderValue>),
+/// Browser origins permitted by `--rpc-cors` on JSON-RPC and Flight SQL listeners.
+#[derive(Debug, Clone)]
+pub enum Cors {
+    /// Only origins matching one of these entries (a trailing `:*` matches any port).
+    Listed(Arc<[http::HeaderValue]>),
+    /// Every origin (`--rpc-cors all`, `--dev`, or external default).
     Any,
+}
+
+impl Cors {
+    /// Parses an `--rpc-cors` origin list (`None` permits every origin).
+    pub fn try_new(origins: Option<&[String]>) -> Result<Self, http::header::InvalidHeaderValue> {
+        match origins {
+            Some(origins) => origins
+                .iter()
+                .map(|origin| http::HeaderValue::try_from(origin.as_str()))
+                .collect::<Result<Vec<_>, _>>()
+                .map(|listed| Self::Listed(Arc::from(listed))),
+            None => Ok(Self::Any),
+        }
+    }
+
+    /// Whether `origin` is permitted by this policy.
+    pub fn permits(&self, origin: &http::HeaderValue) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Listed(allowed) => {
+                allowed.iter().any(|pattern| matches_origin(pattern.as_bytes(), origin.as_bytes()))
+            }
+        }
+    }
+
+    /// The `access-control-allow-origin` value for `origin`, if present and permitted.
+    pub fn allow(&self, origin: Option<&http::HeaderValue>) -> Option<http::HeaderValue> {
+        let origin = origin?;
+        match self {
+            Self::Any => Some(http::HeaderValue::from_static("*")),
+            Self::Listed(_) => {
+                if self.permits(origin) {
+                    Some(origin.clone())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+fn matches_origin(pattern: &[u8], origin: &[u8]) -> bool {
+    if pattern == origin {
+        return true;
+    }
+    let Some(prefix) = pattern.strip_suffix(b":*") else { return false };
+    if origin == prefix {
+        return true;
+    }
+    let Some(port) = origin.strip_prefix(prefix).and_then(|rest| rest.strip_prefix(b":")) else {
+        return false;
+    };
+    !port.is_empty()
+        && port.iter().all(u8::is_ascii_digit)
+        && core::str::from_utf8(port)
+            .ok()
+            .and_then(|digits| digits.parse::<core::num::NonZeroU16>().ok())
+            .is_some()
 }
 
 /// Which CORS headers an answer carries.
@@ -203,15 +264,7 @@ pub(crate) type Entries = Vec<(&'static str, Entry)>;
 
 impl Endpoint {
     fn try_new(config: &RpcConfiguration, address: &SocketAddr) -> Result<Arc<Self>, BoxError> {
-        let cors = match &config.cors {
-            Some(origins) => Cors::Listed(
-                origins
-                    .iter()
-                    .map(|origin| http::HeaderValue::try_from(origin.as_str()))
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-            None => Cors::Any,
-        };
+        let cors = Cors::try_new(config.cors.as_deref())?;
         Ok(Arc::new(Self {
             port: address.port(),
             hosts: matches!(cors, Cors::Listed(_)),
@@ -239,12 +292,7 @@ impl Endpoint {
     /// an HTTP answer, never a WebSocket, so the SDK's server, whose CORS layer only adds headers,
     /// lets any page a browser shows open a session; a native client states no origin.
     fn upgrades(&self, head: &framing::Head) -> bool {
-        match &self.cors {
-            Cors::Any => true,
-            Cors::Listed(origins) => {
-                head.origin.as_ref().is_none_or(|origin| origins.contains(origin))
-            }
-        }
+        head.origin.as_ref().is_none_or(|origin| self.cors.permits(origin))
     }
 
     /// The headers tower-http's CORS layer adds (0.5.2 `cors/mod.rs`): a preflight's own answer,
@@ -252,10 +300,10 @@ impl Endpoint {
     fn cors(&self, head: &framing::Head, buffer: &mut Vec<u8>, headers: CorsHeaders) {
         let origin = match &self.cors {
             Cors::Any => Some(&b"*"[..]),
-            Cors::Listed(origins) => head
+            Cors::Listed(_) => head
                 .origin
                 .as_ref()
-                .filter(|origin| origins.contains(origin))
+                .filter(|origin| self.cors.permits(origin))
                 .map(http::HeaderValue::as_bytes),
         };
         let any = matches!(self.cors, Cors::Any);

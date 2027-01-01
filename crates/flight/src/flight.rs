@@ -27,6 +27,7 @@ use shukuzo_node::boundary::wire::{
     FlightEnding, FlightExit, WireBlockchainError, WireError, WireRefusal,
 };
 use shukuzo_node::listener::{self, SendCap, Sent};
+use shukuzo_node::rpc::server::Cors;
 use shukuzo_node::service::{self, AdmittedFlight, FlightAdmitter};
 use shukuzo_node::sockets::{self, Sockets, idle};
 use shukuzo_sql::boundary::{
@@ -1050,6 +1051,7 @@ struct Requests {
     budget: Arc<Budget>,
     /// The account of all requests, which leaves the answers their part of `budget`.
     inputs: Arc<Budget>,
+    cors: Cors,
 }
 
 /// Reads one request, and gives tonic each message once all of it has arrived.
@@ -1130,6 +1132,41 @@ impl AsRef<[u8]> for Piece {
 }
 
 const GRPC_WEB: &str = "application/grpc-web+proto";
+const PREFLIGHT_VARY: &str =
+    "origin, access-control-request-method, access-control-request-headers";
+const ALLOW_HEADERS: &str =
+    "content-type, x-grpc-web, x-user-agent, shukuzo-at, grpc-accept-encoding, grpc-timeout";
+const EXPOSE_HEADERS: &str = "grpc-status, grpc-message, shukuzo-cost";
+
+fn preflight_response(origin: Option<http::HeaderValue>) -> http::Response<()> {
+    let mut head = http::Response::new(());
+    *head.status_mut() = http::StatusCode::NO_CONTENT;
+    let headers = head.headers_mut();
+    let _ = headers.insert(http::header::VARY, http::HeaderValue::from_static(PREFLIGHT_VARY));
+    if let Some(allowed) = origin {
+        let _ = headers.insert(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed);
+        let _ = headers.insert(
+            http::header::ACCESS_CONTROL_ALLOW_METHODS,
+            http::HeaderValue::from_static("POST"),
+        );
+        let _ = headers.insert(
+            http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+            http::HeaderValue::from_static(ALLOW_HEADERS),
+        );
+        let _ = headers
+            .insert(http::header::ACCESS_CONTROL_MAX_AGE, http::HeaderValue::from_static("86400"));
+    }
+    head
+}
+
+fn add_cors_headers(headers: &mut http::HeaderMap, allowed: http::HeaderValue) {
+    let _ = headers.insert(http::header::VARY, http::HeaderValue::from_static("origin"));
+    let _ = headers.insert(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed);
+    let _ = headers.insert(
+        http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        http::HeaderValue::from_static(EXPOSE_HEADERS),
+    );
+}
 
 /// The message that carries the trailers of a gRPC-Web answer, which its first byte marks.
 fn web_trailers(trailers: &http::HeaderMap) -> Bytes {
@@ -1450,6 +1487,7 @@ impl Requests {
         first_request: Duration,
         budget: Arc<Budget>,
         inputs: Arc<Budget>,
+        cors: Cors,
     ) -> Self {
         Self {
             service: FlightServiceServer::new(server.clone())
@@ -1459,6 +1497,7 @@ impl Requests {
             first_request,
             budget,
             inputs,
+            cors,
         }
     }
 
@@ -1481,6 +1520,12 @@ impl Requests {
         mut respond: SendResponse<Bytes>,
         peer: &IpAddr,
     ) {
+        let origin = self.cors.allow(request.headers().get(http::header::ORIGIN));
+        if request.method() == http::Method::OPTIONS {
+            // reason: the peer closed or reset the stream before the preflight reply went out.
+            drop(respond.send_response(preflight_response(origin), true).ok());
+            return;
+        }
         let client = Some(client(peer, request.headers()));
         let web = request.headers().get(http::header::CONTENT_TYPE).is_some_and(|content| {
             [GRPC_WEB.as_bytes(), b"application/grpc-web"].contains(&content.as_bytes())
@@ -1519,6 +1564,9 @@ impl Requests {
         if web {
             let content = http::HeaderValue::from_static(GRPC_WEB);
             let _ = response.headers_mut().insert(http::header::CONTENT_TYPE, content);
+        }
+        if let Some(allowed) = origin {
+            add_cors_headers(response.headers_mut(), allowed);
         }
         let (head, body) = response.into_parts();
         Answer { body, remaining: Bytes::new(), web, budget, call }
@@ -1620,7 +1668,7 @@ pub async fn serve_serving(listeners: Vec<TcpListener>, server: Server, first_re
     let sockets = Arc::new(Sockets::new(connections, first_request));
     let [budget, inputs] = [MEMORY, MEMORY / 2]
         .map(|bytes| Arc::new(Budget::try_new(bytes).expect("the default memory is positive")));
-    serve_shared(listeners, server, first_request, sockets, budget, inputs).await;
+    serve_shared(listeners, server, first_request, sockets, budget, inputs, Cors::Any).await;
 }
 
 /// Serves Flight SQL on `listeners` inside the serving process.
@@ -1638,8 +1686,9 @@ pub async fn serve_shared(
     sockets: Arc<Sockets>,
     budget: Arc<Budget>,
     inputs: Arc<Budget>,
+    cors: Cors,
 ) {
-    let requests = Requests::new(server, first_request, budget, inputs);
+    let requests = Requests::new(server, first_request, budget, inputs, cors);
     let mut listeners = accepting(listeners);
     // Bound: each pass serves one accepted connection.
     while let Some((io, peer, place)) = accept(&mut listeners, &sockets).await {
@@ -1724,6 +1773,7 @@ mod tests {
     };
     use shukuzo_node::boundary::{self, BoundaryError};
     use shukuzo_node::listener::{self, Sent};
+    use shukuzo_node::rpc::server::Cors;
     use shukuzo_node::sockets::{self, Sockets};
     use shukuzo_sql::boundary::{AnswerFrame, FlightFrame, QueryPayload, Task, Terminal};
     use shukuzo_sql::flight::{
@@ -1783,7 +1833,7 @@ mod tests {
     /// Serves requests that may hold all of `budget`.
     fn requests(server: Server, budget: &Arc<Budget>) -> Requests {
         let inputs = self::budget(budget.limit());
-        Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(budget), inputs)
+        Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(budget), inputs, Cors::Any)
     }
 
     fn answer(data: Bytes, web: bool, budget: &Arc<Budget>) -> Answer {
@@ -1897,6 +1947,7 @@ mod tests {
             Arc::clone(&places),
             Arc::clone(budget),
             Arc::clone(inputs),
+            Cors::Any,
         );
         (places, tokio::spawn(serving))
     }
@@ -2202,6 +2253,7 @@ mod tests {
             sockets::FIRST_REQUEST,
             Arc::clone(&budget),
             Arc::clone(&inputs),
+            Cors::Any,
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -3509,5 +3561,48 @@ mod tests {
             "the write/flush timer must wake an idle connection to release its send charge",
         );
         drop(peer);
+    }
+
+    #[tokio::test]
+    async fn preflight_answers_without_call_budget() {
+        let listed = Cors::try_new(Some(&[String::from("https://allowed.example")])).unwrap();
+        // Preflight succeeds with no worker and a budget holding only `CONNECTION` (`CALL_BYTES`
+        // cannot be admitted).
+        let (lanes, _servers) = flight_lanes(1);
+        let server = remote_server(lanes, flight::STACK_BYTES, None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let [total, inputs] = [crate::flight::CONNECTION, crate::flight::CONNECTION].map(budget);
+        let places = Arc::new(Sockets::new(4, sockets::FIRST_REQUEST));
+        let serving = tokio::spawn(crate::flight::serve_shared(
+            vec![listener],
+            server,
+            sockets::FIRST_REQUEST,
+            places,
+            total,
+            inputs,
+            listed,
+        ));
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut send, connection) = h2::client::handshake(stream).await.unwrap();
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let request = http::Request::builder()
+            .method(http::Method::OPTIONS)
+            .uri("/arrow.flight.protocol.FlightService/DoGet")
+            .header(http::header::ORIGIN, "https://allowed.example")
+            .body(())
+            .unwrap();
+        let (reply, _) = send.send_request(request, true).unwrap();
+        let reply = reply.await.unwrap();
+        assert_eq!(reply.status(), http::StatusCode::NO_CONTENT);
+        assert_eq!(
+            reply.headers()[http::header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://allowed.example"
+        );
+        drop(send);
+        driver.abort();
+        serving.abort();
     }
 }

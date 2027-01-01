@@ -515,11 +515,17 @@ fn serving_runtime(budget: &ServingRuntimeBudget) -> Result<tokio::runtime::Runt
     Ok(runtime)
 }
 
+struct FlightServing {
+    listeners: Vec<TcpListener>,
+    server: flight::Server,
+    cors: shukuzo_node::rpc::server::Cors,
+}
+
 /// Owned serving-child resources declared in teardown drop order.
 #[clippy::has_significant_drop]
 struct ServingChild {
     rpc_prepared: Option<serving::Prepared<()>>,
-    flight: Option<(Vec<TcpListener>, flight::Server)>,
+    flight: Option<FlightServing>,
     prometheus: Option<std::net::TcpListener>,
     task_manager: sc_service::TaskManager,
     wakeup: Option<shukuzo_node::rpc::remote::client::WakeupThread>,
@@ -594,7 +600,7 @@ impl PreparedServing {
 
     fn spawn_servers(&mut self) -> tokio::task::JoinSet<ServingError> {
         let mut servers = tokio::task::JoinSet::new();
-        if let Some((listeners, server)) = self.child.flight.take() {
+        if let Some(FlightServing { listeners, server, cors }) = self.child.flight.take() {
             let sockets = Arc::clone(&self.child.sockets);
             let budget = Arc::clone(&self.child.memory);
             let inputs = Arc::clone(&self.inputs);
@@ -607,6 +613,7 @@ impl PreparedServing {
                         sockets,
                         budget,
                         inputs,
+                        cors,
                     )
                     .await;
                     ServingError::ServerEnded("Flight SQL")
@@ -865,9 +872,11 @@ fn build_serving_child(
         Some(LentFlight { listeners, lanes }) => {
             let metrics = flight::Metrics::register(&registry)
                 .map_err(|error| ServingError::Server(Box::new(error)))?;
+            let cors = shukuzo_node::rpc::server::Cors::try_new(config.rpc.cors.as_deref())
+                .map_err(|error| ServingError::Server(Box::new(error)))?;
             let stack_bytes = flight::STACK_BYTES;
             let server = shukuzo_flight::flight::remote_server(lanes, stack_bytes, Some(metrics));
-            Some((listeners, server))
+            Some(FlightServing { listeners, server, cors })
         }
     };
     Ok(ServingChild {
@@ -2798,15 +2807,53 @@ mod tests {
         assert!(edge.stack_bytes() <= config.query_memory / 4);
     }
 
+    fn assert_flight_cors(flight_address: core::net::SocketAddr, allowed: &str, blocked: &str) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            let endpoint =
+                tonic::transport::Endpoint::from_shared(format!("http://{flight_address}"))
+                    .unwrap();
+            let mut channel = endpoint.connect().await.unwrap();
+            for (origin, expected) in [(allowed, Some(allowed)), (blocked, None)] {
+                let request = tonic::codegen::http::Request::builder()
+                    .method(tonic::codegen::http::Method::OPTIONS)
+                    .uri("/arrow.flight.protocol.FlightService/DoGet")
+                    .header(tonic::codegen::http::header::ORIGIN, origin)
+                    .header(tonic::codegen::http::header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .body(tonic::body::Body::empty())
+                    .unwrap();
+                core::future::poll_fn(|cx| tonic::codegen::Service::poll_ready(&mut channel, cx))
+                    .await
+                    .unwrap();
+                let reply = tonic::codegen::Service::call(&mut channel, request).await.unwrap();
+                assert_eq!(reply.status(), tonic::codegen::http::StatusCode::NO_CONTENT);
+                assert_eq!(
+                    reply
+                        .headers()
+                        .get(tonic::codegen::http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                        .and_then(|value| value.to_str().ok()),
+                    expected,
+                    "origin {origin}: {:?}",
+                    reply.headers()
+                );
+            }
+        });
+    }
+
     #[test]
     fn serving_child_stays_alive_serving_adopted_listeners_until_fatal() {
         let (rpc_listener, rpc_address) = nonblocking_listener();
+        let (flight_listener, flight_address) = nonblocking_listener();
         let (prometheus_listener, prometheus_address) = nonblocking_listener();
-        let ServingFixture { inherited, fast_node, control_node, writer } = serving_child_fixture(
-            &test_serving_config(Some(vec![String::from("http://allowed.example")])),
-            vec![rpc_listener],
-            Some(prometheus_listener),
-        );
+        let (_flight_node, flight_child) = std::os::unix::net::UnixStream::pair().unwrap();
+        let ServingFixture { mut inherited, fast_node, control_node, writer } =
+            serving_child_fixture(
+                &test_serving_config(Some(vec![String::from("http://allowed.example")])),
+                vec![rpc_listener],
+                Some(prometheus_listener),
+            );
+        inherited.flight = vec![flight_listener];
+        inherited.flight_sockets = vec![flight_child];
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
@@ -2857,6 +2904,7 @@ mod tests {
                 && !blocked_reply.to_ascii_lowercase().contains("access-control-allow-origin"),
             "disallowed CORS origin must not receive access-control-allow-origin: {blocked_reply}"
         );
+        assert_flight_cors(flight_address, "http://allowed.example", "http://blocked.example");
 
         // Answer one MetricsGather on the fast lane, then close fast_node to trigger fatal exit.
         let metrics_server = std::thread::spawn(move || {
