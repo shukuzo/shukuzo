@@ -288,7 +288,7 @@ fn readonly_descriptor_rejects_write_mapping() {
                 assert!(matches!(reopened_map.unwrap_err(), Errno::ACCESS | Errno::PERM));
             }
             Err(error) => {
-                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+                assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}");
             }
         }
     }
