@@ -126,10 +126,10 @@ fn a_stopped_call_ends_beside_the_calls_of_other_threads() {
             .map_err(Box::new)
     };
     let stop = Arc::new(shukuzo_wasm_memory::Stop::of_calls());
+    assert_eq!(call("Core_version", CallContext::Offchain).unwrap(), b"answer");
     std::thread::scope(|scope| {
         let spinning = scope.spawn(|| {
             shukuzo_executor::stopped_by(Arc::clone(&stop), || {
-                assert_eq!(call("Core_version", CallContext::Offchain).unwrap(), b"answer");
                 call("spin", CallContext::Offchain).unwrap_err()
             })
         });

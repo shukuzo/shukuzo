@@ -853,15 +853,6 @@ async fn status_metrics_preserve_sdk_descriptors_and_global_registrations() {
     }
 }
 
-/// The node serves exactly the set an SDK node mounts through `gen_rpc_module` under the same
-/// sc-cli pruning flags, from which the store's pruning is parsed too, with `rpc_methods`,
-/// `substrate-frame-rpc-system`, `shukuzo_status`, and the Ethereum manifest's served methods
-/// added: `archive_v1` under `--state-pruning archive-canonical` over
-/// a genesis first hard fork, as on an SDK archive node; not without pruning flags, over a genesis
-/// first hard fork or a later one, nor under `--state-pruning N`, as an SDK node without archive
-/// state pruning leaves it out. Both payment queries and the Subtensor queries
-/// are served. Unsafe methods follow sc-cli's
-/// `--rpc-methods`, the replaced `state_queryStorage` refusing as the SDK's refuses unless
 async fn probe_method(node: &Node, method: &str, subscription: bool) -> Value {
     if subscription {
         return node.call(method, json!([])).await;
@@ -874,6 +865,15 @@ async fn probe_method(node: &Node, method: &str, subscription: bool) -> Value {
     serde_json::from_str(&answer).unwrap()
 }
 
+/// The node serves exactly the set an SDK node mounts through `gen_rpc_module` under the same
+/// sc-cli pruning flags, from which the store's pruning is parsed too, with `rpc_methods`,
+/// `substrate-frame-rpc-system`, `shukuzo_status`, and the Ethereum manifest's served methods
+/// added: `archive_v1` under `--state-pruning archive-canonical` over
+/// a genesis first hard fork, as on an SDK archive node; not without pruning flags, over a genesis
+/// first hard fork or a later one, nor under `--state-pruning N`, as an SDK node without archive
+/// state pruning leaves it out. Both payment queries and the Subtensor queries
+/// are served. Unsafe methods follow sc-cli's
+/// `--rpc-methods`, the replaced `state_queryStorage` refusing as the SDK's refuses unless
 /// `--enable-query-storage-rpc` opens it, and the
 /// replaced `state_queryStorageAt` answering as the SDK's safe method answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

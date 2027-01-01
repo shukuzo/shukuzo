@@ -408,7 +408,7 @@ impl Files {
     }
 
     /// Refuses `provider` for the run over its file of `range`, for `reason`: what the ranges have
-    /// of it goes.
+    /// of it goes. A retained local file drops only its own range and blames no peer.
     pub(crate) fn refuse(
         &mut self,
         range: u32,
@@ -416,6 +416,14 @@ impl Files {
         reason: &(dyn error::Error + 'static),
     ) -> io::Result<()> {
         Receiving::Refused { peer: &format!("{provider}"), range, reason }.emit();
+        if *provider == self.service.local_peer_id() {
+            if let Some(followed) = self.ranges.get_mut(&range)
+                && followed.provider().as_ref() == Some(provider)
+            {
+                followed.clear()?;
+            }
+            return Ok(());
+        }
         self.providers.entry(*provider).or_insert(Provider::UNASKED).standing = Standing::Refused;
         for followed in self.ranges.values_mut() {
             if followed.provider().as_ref() == Some(provider) {

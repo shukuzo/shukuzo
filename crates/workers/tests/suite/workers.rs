@@ -288,7 +288,7 @@ pub(crate) fn walk_small_6g(mut socket: UnixStream) {
         let non_hook = after.saturating_sub(before).saturating_sub(SMALL_BATCH_BYTES);
         // The reserve is for one block. On macOS the address index has blocks of its own, and maps one
         // where the heap enters another 2 GiB of addresses, which may be the batch that maps the other.
-        if non_hook > 0 && !entered {
+        if non_hook > 0 && (!cfg!(target_os = "macos") || !entered) {
             assert!(
                 non_hook + shukuzo_allocator::GRANT_BYTES <= reserve,
                 "64-byte unhooked rise {non_hook} plus alignment exceeded reserve {reserve} at batch {batch} (count {before})"
@@ -435,14 +435,11 @@ pub(crate) fn inherited() {
     let null = fs::metadata("/dev/null").unwrap().rdev();
     let mut sockets = 0;
     let mut counts = 0;
-    for entry in fs::read_dir("/dev/fd").unwrap() {
-        let entry = entry.unwrap();
+    let entries: Vec<_> = fs::read_dir("/dev/fd").unwrap().map(|entry| entry.unwrap()).collect();
+    for entry in entries {
         let descriptor: i32 = entry.file_name().to_str().unwrap().parse().unwrap();
         // The listing's own descriptor is closed by now.
         let Ok(file) = fs::metadata(entry.path()) else { continue };
-        if file.is_dir() {
-            continue;
-        }
         if descriptor <= 2 {
             assert_eq!(file.rdev(), null, "worker descriptor {descriptor} must be /dev/null");
         } else if file.file_type().is_socket() {
@@ -916,7 +913,7 @@ pub(crate) fn check_reload_error_releases_memory() {
             saw_failure.recv().await.unwrap();
             // During the retry pause, the loader's reserved memory must already be back in the pool.
             let more = hold.granted_bytes() + (64 << 20);
-            assert_eq!(hold.up(more, more).await, more);
+            assert_eq!(hold.try_up(more, more), more);
             assert_eq!(hold.down(64 << 20).unwrap(), 64 << 20);
             crate::renew(&pool, 2).await;
             drop((hold, pool));

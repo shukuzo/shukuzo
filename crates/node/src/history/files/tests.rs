@@ -311,6 +311,29 @@ async fn a_file_is_checked_before_the_rest_is_asked_for() {
     }
 }
 
+/// Refusing one corrupted retained file clears only that range and leaves other kept ranges intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refusing_one_retained_file_keeps_other_retained_ranges() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let received = directory.path().join("received");
+    fs::create_dir_all(&received).unwrap();
+    fs::write(received.join("0"), b"corrupt").unwrap();
+    fs::write(received.join("1"), b"valid").unwrap();
+    let peer = shukuzo_test_support::network::polled_peer(&GENESIS);
+    let mut files = open(directory.path(), &peer).await;
+    let local = peer.network().local_peer_id();
+    assert!(files.complete(0).is_some());
+    assert!(files.complete(1).is_some());
+
+    let reason = std::io::Error::other("corrupt range 0");
+    files.refuse(0, &local, &reason).unwrap();
+    assert!(files.complete(0).is_none());
+    assert!(files.complete(1).is_some());
+    assert!(!received.join("0").exists());
+    assert!(received.join("1").exists());
+    assert!(!files.providers.contains_key(&local));
+}
+
 /// A range no provider is left for is looked up, once in each interval.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_range_without_a_provider_is_looked_up() {

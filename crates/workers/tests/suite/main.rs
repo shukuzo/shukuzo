@@ -112,7 +112,7 @@ extern "C" fn abort_at_start() {
 }
 
 fn load(mut socket: UnixStream) -> io::Result<Declaration> {
-    assert!(!testing::is_hardened() && testing::is_idle_class());
+    assert!(testing::is_unhardened() && testing::is_idle_class());
     let mut key = [0];
     socket.read_exact(&mut key)?;
     let [key] = key;

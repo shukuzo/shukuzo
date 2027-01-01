@@ -194,8 +194,7 @@ impl Requests {
             let mut rows = write.open_table(REQUESTS)?;
             // BLOCK is [0]; [0, 0] is its exclusive successor among protocol byte strings.
             // Stream its rows without retaining an allocation for every historical identity.
-            let start = RequestKey { protocol: BLOCK, peer: &[], request: &[] };
-            let end = RequestKey { protocol: &[0, 0], peer: &[], request: &[] };
+            let (start, end) = block_bounds();
             for row in rows.extract_from_if(start..end, |key, (number, _)| {
                 if failed.is_some() {
                     return false;
@@ -233,7 +232,7 @@ impl Requests {
             let count = match rows.get(key)? {
                 Some(row) => row.value().1,
                 None => {
-                    if rows.len()? >= capacity {
+                    if capacity < u64::MAX && blocks_at_capacity(&rows, capacity)? {
                         return Ok(false);
                     }
                     0
@@ -250,6 +249,32 @@ impl Requests {
         crate::sync::commit(write, &self.writes)?;
         Ok(true)
     }
+}
+
+fn blocks_at_capacity(
+    rows: &redb::Table<'_, RequestKey<'static>, (u32, u8)>,
+    capacity: u64,
+) -> Result<bool, StoreError> {
+    if rows.len()? < capacity {
+        return Ok(false);
+    }
+    let (start, end) = block_bounds();
+    let mut blocks: u64 = 0;
+    for row in rows.range(start..end)? {
+        let _ = row?;
+        blocks += 1;
+        if blocks >= capacity {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn block_bounds() -> (RequestKey<'static>, RequestKey<'static>) {
+    (
+        RequestKey { protocol: BLOCK, peer: &[], request: &[] },
+        RequestKey { protocol: &[0, 0], peer: &[], request: &[] },
+    )
 }
 
 #[cfg(test)]

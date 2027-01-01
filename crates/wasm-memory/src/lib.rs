@@ -965,19 +965,28 @@ mod tests {
         let module = Module::new(&engine, wasm).unwrap();
         let pre =
             Linker::<Bound<(), crate::Growing>>::new(&engine).instantiate_pre(&module).unwrap();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
         let mut sizes = vec![PAGE, 3 * PAGE, PAGE].into_iter();
         let admit = crate::Growing::admitted(move |bytes| {
+            recorded.lock().push(bytes);
             assert_eq!(Some(bytes), sizes.next());
-            assert_ne!(sizes.len(), 0, "the size is given back");
+            assert_ne!(sizes.len(), 0, "rollback_observed");
             true
         });
         let mut store = BoundStore::instantiate(&pre, "memory", admit, ()).unwrap();
         let grow = store.export("grow").unwrap().into_func().unwrap();
         let grow = store.func_typed::<(), i32>(grow).unwrap();
-        let _ = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        let caught = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             crate::Growing::grow(&mut store.context(), |()| 3 * PAGE as u64);
         }))
         .unwrap_err();
+        assert!(
+            caught
+                .downcast_ref::<String>()
+                .is_some_and(|message| message.contains("rollback_observed"))
+        );
+        assert_eq!(*seen.lock(), vec![PAGE, 3 * PAGE, PAGE]);
         assert_eq!(store.call(&grow, ()).unwrap(), -1);
         assert_eq!(store.memory().unwrap().len(), PAGE);
     }

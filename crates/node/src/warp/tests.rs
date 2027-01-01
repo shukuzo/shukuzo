@@ -1613,9 +1613,7 @@ fn conversion_matches_sdk(
             Err(BlockResponseError::ExtractionFailed(_)),
         ) => true,
         (Ok(expected), Err(BlockResponseError::ExtractionFailed(_)))
-            if expected.iter().filter_map(|block| block.header.as_ref()).any(
-                |header| !matches!(request.from, FromBlock::Number(from) if from == header.number),
-            ) =>
+            if crate::request::consecutive(request, &expected).is_err() =>
         {
             true
         }

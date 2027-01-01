@@ -269,4 +269,10 @@ fn readonly_descriptor_rejects_write_mapping() {
         )
     };
     assert!(matches!(attempt.unwrap_err(), Errno::ACCESS | Errno::PERM));
+    #[cfg(target_os = "linux")]
+    {
+        let path = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&page_fd));
+        let reopened = std::fs::OpenOptions::new().read(true).write(true).open(&path);
+        assert!(reopened.is_err(), "sealing must reject reopening {path} read-write");
+    }
 }

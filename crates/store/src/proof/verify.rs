@@ -48,8 +48,7 @@ pub fn verify<N, Source: BufRead>(
     if genesis != chain.genesis().hash() {
         return Err(StoreError::GenesisMismatch { found: genesis });
     }
-    let (_specification, _extension, _query): (H256, H256, Option<String>) =
-        next(codec, &mut budget.charge(0)?)?;
+    let (_, _, _): (H256, H256, Option<String>) = next(codec, &mut budget.charge(0)?)?;
     let mut charge = budget.charge(0)?;
     let headers = finality(codec, chain, &mut charge)?;
     let kind: u8 = next(codec, &mut charge)?;

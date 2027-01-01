@@ -3931,6 +3931,10 @@ impl Store {
     /// The number of the finalized block `hash`, or none for a block above the finalized head or
     /// one the store does not know.
     pub fn finalized_number(&self, hash: &H256) -> Result<Option<u32>, StoreError> {
+        let published = self.core.published.load();
+        if published.published.committed.is_none() {
+            return Ok(None);
+        }
         if *hash == self.chain().genesis_hash() {
             return Ok(Some(0));
         }
@@ -3940,7 +3944,7 @@ impl Store {
         if let Some(block) = self.headers.lock().get(hash) {
             return Ok(Some(block.number()));
         }
-        self.core.published.load().finalized_number(hash)
+        published.finalized_number(hash)
     }
 
     /// The identity of the code that runs at the unfinalized block `hash`, if the node has its state

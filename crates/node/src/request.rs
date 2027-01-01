@@ -576,7 +576,7 @@ pub(crate) const HIGHEST: u32 = u32::MAX / 2;
 
 /// Checks that the headers of `blocks` start at the block `request` is from and go on in its
 /// direction without a gap, none above `HIGHEST`.
-fn consecutive(
+pub(crate) fn consecutive(
     request: &BlockRequest<Block>,
     blocks: &[BlockData<Block>],
 ) -> Result<(), BlockResponseError> {

@@ -109,17 +109,32 @@ impl InPoolTransaction for RemoteTransaction {
     }
 }
 
-/// Iterator over ready transactions returned by `RemotePool::ready`.
-#[derive(Debug)]
+/// Iterator over ready transactions returned by `RemotePool::ready`, holding the publication's
+/// memory charge until the iterator drops.
 pub struct RemoteReadyIterator {
-    inner: std::vec::IntoIter<Arc<RemoteTransaction>>,
+    inventory: Option<Arc<PoolInventory>>,
+    index: usize,
+}
+
+impl fmt::Debug for RemoteReadyIterator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let remaining = self
+            .inventory
+            .as_ref()
+            .map(|inventory| inventory.ready.len().saturating_sub(self.index))
+            .unwrap_or(0);
+        f.debug_struct("RemoteReadyIterator").field("remaining", &remaining).finish()
+    }
 }
 
 impl Iterator for RemoteReadyIterator {
     type Item = Arc<RemoteTransaction>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next()
+        let inventory = self.inventory.as_ref()?;
+        let item = inventory.ready.get(self.index).cloned()?;
+        self.index += 1;
+        Some(item)
     }
 }
 
@@ -499,11 +514,7 @@ fn no_room(_refused: MemoryError) -> BoundaryError {
 fn ready_iterator(
     inventory: Result<Arc<PoolInventory>, BoundaryError>,
 ) -> Box<dyn ReadyTransactions<Item = Arc<RemoteTransaction>> + Send> {
-    let ready = match inventory {
-        Ok(inventory) => inventory.ready.clone(),
-        Err(_) => Vec::new(),
-    };
-    Box::new(RemoteReadyIterator { inner: ready.into_iter() })
+    Box::new(RemoteReadyIterator { inventory: inventory.ok(), index: 0 })
 }
 
 fn requested_watch_index(watches: &[(H256, u64)], target: &H256) -> Result<u64, BoundaryError> {
