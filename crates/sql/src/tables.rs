@@ -1034,6 +1034,7 @@ struct ScanReplacer<'state> {
     statement: &'state Statement,
     cursor: std::vec::IntoIter<PlannedScan>,
     depths: Vec<usize>,
+    next_scan: usize,
 }
 
 impl TreeNodeRewriter for ScanReplacer<'_> {
@@ -1046,7 +1047,9 @@ impl TreeNodeRewriter for ScanReplacer<'_> {
                 .is_some_and(|provider| provider.downcast_ref::<CatalogScan>().is_some())
         {
             let prepared = self.cursor.next().expect("every catalog scan was collected in pass 1");
-            let built = build_scan_plan(self.statement, scan, prepared)?;
+            let id = self.next_scan;
+            self.next_scan += 1;
+            let built = build_scan_plan(self.statement, scan, prepared, id)?;
             self.depths.push(self.cursor.len());
             return Ok(Transformed::new(built, true, TreeNodeRecursion::Jump));
         }
@@ -1069,7 +1072,7 @@ fn replace_scans(
     plan: LogicalPlan,
     cursor: std::vec::IntoIter<PlannedScan>,
 ) -> Result<LogicalPlan> {
-    let mut replacer = ScanReplacer { statement, cursor, depths: Vec::new() };
+    let mut replacer = ScanReplacer { statement, cursor, depths: Vec::new(), next_scan: 0 };
     Ok(plan.rewrite_with_subqueries(&mut replacer)?.data)
 }
 
@@ -1505,18 +1508,25 @@ fn build_scan_plan(
     statement: &Statement,
     scan: &TableScan,
     prepared: PlannedScan,
+    id: usize,
 ) -> Result<LogicalPlan> {
     let provider = build_provider(statement, scan, prepared)?;
-    let inner_plan = if let Some(view) = provider.downcast_ref::<ViewTable>() {
-        view.logical_plan().clone()
-    } else {
-        LogicalPlanBuilder::scan(
-            scan.table_name.clone(),
-            datasource::provider_as_source(provider),
-            None,
-        )?
-        .build()?
+    // DataFusion's TableScan equality ignores `source`, so distinct materialized scans need
+    // distinct internal names under the outer alias or CSE merges scalar subqueries across them.
+    let source = match provider.downcast_ref::<ViewTable>().map(ViewTable::logical_plan) {
+        Some(LogicalPlan::TableScan(inner))
+            if inner.projection.is_none() && inner.filters.is_empty() && inner.fetch.is_none() =>
+        {
+            Arc::clone(&inner.source)
+        }
+        Some(_) => {
+            return Err(DataFusionError::Internal(String::from(
+                "materialized view must be a bare TableScan",
+            )));
+        }
+        None => datasource::provider_as_source(provider),
     };
+    let inner_plan = LogicalPlanBuilder::scan(format!("scan_{id}"), source, None)?.build()?;
     let mut builder = LogicalPlanBuilder::from(inner_plan).alias(scan.table_name.clone())?;
     if let Some(indices) = &scan.projection
         && !indices.is_empty()
