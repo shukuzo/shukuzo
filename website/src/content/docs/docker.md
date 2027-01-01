@@ -42,7 +42,7 @@ Then re-run the `docker run` command. It reuses the existing volume.
 
 ## The image
 
-Built for `linux/amd64` and `linux/arm64` on distroless `cc` (glibc, no shell), running as UID 65532. A bind-mounted host directory at `/data` must belong to UID 65532.
+Built for `linux/amd64` and `linux/arm64` on distroless `cc` (glibc, no shell), running as UID 65532. For a bind-mounted host directory at `/data`, pass `--user "$(id -u):$(id -g)"` (or `user: "1000:1000"` in Docker Compose) to match the directory's owner without changing host ownership, or give the directory to UID 65532.
 
 To build from source, build the binary ([Build](/docs/build)) and run `docker build -t shukuzo .`.
 

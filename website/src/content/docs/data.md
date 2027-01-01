@@ -71,7 +71,7 @@ shukuzo --base-path WORKING_BASE \
 2. Put the copied `chains/bittensor/` contents back under any base path with the service account's ownership and private-key permissions.
 3. Start the node with that base path (and `--chain` if not Finney).
 
-The store records no path, so any base path works. A chain spec that changes the store's genesis or a past hard fork is refused ([Chain spec and store](/docs/troubleshooting#chain-spec-and-store)).
+The store records no path, so any base path works. To stand up an additional node from a copy of a stopped node rather than restoring the same node, copy `store/` only (omit `network/` and `keystore/`) so the new node generates its own peer ID. A chain spec that changes the store's genesis or a past hard fork is refused ([Chain spec and store](/docs/troubleshooting#chain-spec-and-store)).
 
 ## Disk use
 
