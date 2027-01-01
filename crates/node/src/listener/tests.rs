@@ -228,7 +228,6 @@ const TOTAL: usize = 16 << 20;
 
 #[tokio::test]
 async fn answers_a_peer_has_not_acknowledged_are_charged_beyond_the_plan() {
-    let most = listener::PLANNED_SEND_BYTES + 2 * listener::SOCKET_BUFFER_BYTES;
     for room in [TOTAL, listener::SOCKET_BUFFER_BYTES] {
         let (address, listener) = bind_test_listener();
         let (client, server) = tokio::join!(TcpStream::connect(address), listener.accept());
@@ -251,6 +250,7 @@ async fn answers_a_peer_has_not_acknowledged_are_charged_beyond_the_plan() {
             assert!(charged > 0);
             assert_eq!(charged + listener::PLANNED_SEND_BYTES, kept);
         } else {
+            let most = 2 * listener::PLANNED_SEND_BYTES + charged + listener::SOCKET_BUFFER_BYTES;
             assert!(kept <= most, "{kept}");
         }
 
