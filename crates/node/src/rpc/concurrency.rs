@@ -152,8 +152,12 @@ pub(crate) struct Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
+        // Release permits in reverse acquisition order (`calls` before `runtime`) before leaving
+        // `placed`, so a waiter woken by `runtime` finds `calls` already free instead of stopping
+        // an unrelated running call in the gap between permits.
+        // Bound: `permits` holds at most three entries (runtime, pool, and connection slot).
+        while self.permits.pop().is_some() {}
         self.pool.placed.lock().retain(|entry| !Arc::ptr_eq(&entry.stop, &self.stop));
-        self.permits.clear();
         self.pool.freed.notify_waiters();
     }
 }
