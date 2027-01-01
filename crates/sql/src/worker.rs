@@ -399,14 +399,26 @@ fn encoded<Batches: futures::Stream<Item = Result<RecordBatch, FlightError>> + S
 }
 
 fn send_batches<
-    Batches: futures::Stream<Item = Result<RecordBatch, FlightError>> + Send + 'static,
+    Batches: futures::Stream<Item = Result<RecordBatch, FlightError>> + Send + Unpin + 'static,
 >(
     results: &mut Results,
     rt: &tokio::runtime::Runtime,
     schema: arrow::datatypes::SchemaRef,
-    batches: Batches,
+    mut batches: Batches,
 ) -> Result<(), Status> {
-    let mut encoded = encoded(schema, batches);
+    // Poll until the first non-empty batch (or end of stream) before emitting the schema frame so
+    // errors and serving preemptions before any row is produced happen before the client sees any
+    // frame.
+    // Bound: each pass consumes one batch from the finite statement stream.
+    let first = loop {
+        match rt.block_on(batches.next()) {
+            Some(Ok(batch)) if batch.num_rows() == 0 => {}
+            Some(Ok(batch)) => break Some(batch),
+            Some(Err(error)) => return Err(Status::from(error)),
+            None => break None,
+        }
+    };
+    let mut encoded = encoded(schema, stream::iter(first.map(Ok)).chain(batches));
     // Bound: one IPC message per pass until the finite statement stream ends.
     while let Some(item) = rt.block_on(encoded.next()) {
         send_flight_data(results, &item.map_err(Status::from)?)?;

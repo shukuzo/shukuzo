@@ -218,7 +218,7 @@ async fn renew(pool: &Pool<u8>, key: u8) {
 }
 
 async fn take_any(pool: &Pool<u8>) -> (Call, u8, Pid, Zygote) {
-    let call = pool.acquire().await.unwrap();
+    let call = pool.acquire(None).await.unwrap();
     let request = Arc::clone(&call.request);
     let ([key], worker, parent) = tokio::task::spawn_blocking(move || {
         let mut socket = request.socket();
@@ -305,7 +305,7 @@ async fn calls(pool: Pool<u8>, mode: &str) {
         assert!(matches!(released.try_recv(), Err(TryRecvError::Empty)));
     }
     tokio::select! {
-        call = pool.acquire() => panic!("admitted before request drop: {}", call.is_some()),
+        call = pool.acquire(None) => panic!("admitted before request drop: {}", call.is_some()),
         () = tokio::time::sleep(core::time::Duration::from_millis(30)) => {}
     }
     let free_while_held = pool.free_bytes();
@@ -392,7 +392,7 @@ fn check_per_core_saturation() {
             }
             // All PER_CORE places are occupied; a 33rd acquire must wait.
             tokio::select! {
-                call = pool.acquire() => panic!("exceeded PER_CORE: {}", call.is_some()),
+                call = pool.acquire(None) => panic!("exceeded PER_CORE: {}", call.is_some()),
                 () = tokio::time::sleep(core::time::Duration::from_millis(40)) => {}
             }
             let one = held.pop().unwrap();
@@ -400,7 +400,7 @@ fn check_per_core_saturation() {
             drop(one.status);
             // Holding the node-side Request still occupies the place.
             tokio::select! {
-                call = pool.acquire() => panic!("admitted before request drop: {}", call.is_some()),
+                call = pool.acquire(None) => panic!("admitted before request drop: {}", call.is_some()),
                 () = tokio::time::sleep(core::time::Duration::from_millis(40)) => {}
             }
             drop(one.request);
@@ -526,7 +526,7 @@ fn check_workers_dead_at_start() {
     Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let test = async {
             for _ in 0..calls {
-                let call = pool.acquire().await.unwrap();
+                let call = pool.acquire(None).await.unwrap();
                 assert_eq!(call.status.await.unwrap().status.signal(), Some(libc::SIGABRT));
             }
             // Room for forks that nothing asked for.

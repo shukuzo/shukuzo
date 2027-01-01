@@ -14,8 +14,7 @@ use futures::TryStreamExt as _;
 use http_body_util::BodyExt as _;
 use prost::Message as _;
 use shukuzo_allocator::Allocator;
-use shukuzo_node::boundary::flight::{FlightLanes, FlightLease};
-use shukuzo_node::boundary::wire::FlightExecRequest;
+use shukuzo_node::boundary::flight::{Caller, FlightLanes, FlightLease};
 use shukuzo_node::{service, sockets};
 use shukuzo_sql::boundary::{AnswerFrame, QueryPayload, ReadGate, Task, Terminal};
 use shukuzo_sql::flight::{self, Answers, DeclarationKey, Metrics, Server};
@@ -637,8 +636,8 @@ async fn immediate_follow_up_after_end_or_cancel_sees_released_grant() {
     let lane_task = service::spawn_flight_lane(node, Arc::clone(&admit));
     let lanes = Arc::new(FlightLanes::try_new(vec![lane], None, Arc::new(|_| {})).unwrap());
     let start = async |task: &Task| {
-        let request = FlightExecRequest { head: None };
-        let FlightLease { worker, ending, .. } = lanes.open(None, &request).await.unwrap();
+        let FlightLease { worker, ending, .. } =
+            lanes.open(&Caller::New(None), None).await.unwrap();
         let mut answers = Answers::new(worker, Arc::default());
         answers.send(task).await.unwrap();
         (answers.read().await.unwrap(), answers, ending)
@@ -656,8 +655,8 @@ async fn immediate_follow_up_after_end_or_cancel_sees_released_grant() {
         );
         drop(cancelled);
         // The node has ended the statement once the lane serves the next one.
-        let unknown = FlightExecRequest { head: Some(flight::BlockTarget::Number(999_999)) };
-        drop(lanes.open(None, &unknown).await.unwrap_err());
+        let unknown = flight::BlockTarget::Number(999_999);
+        drop(lanes.open(&Caller::New(None), Some(&unknown)).await.unwrap_err());
         let free = pool_check.free_bytes();
         assert!(
             free >= cancel_idle_free,
@@ -695,8 +694,8 @@ async fn web(
     answer
 }
 
-/// The trailers in the last message of a gRPC-Web answer, which starts with a schema.
-async fn web_trailers(answer: http::Response<tonic::body::Body>) -> String {
+/// The trailers in the last message of a gRPC-Web answer and whether data messages preceded them.
+async fn web_trailers(answer: http::Response<tonic::body::Body>) -> (bool, String) {
     let body = answer.into_body().collect().await.unwrap();
     assert!(body.trailers().is_none());
     let body = body.to_bytes();
@@ -709,10 +708,12 @@ async fn web_trailers(answer: http::Response<tonic::body::Body>) -> String {
         rest = next;
     }
     assert_eq!(rest, b"");
-    let [(0, _schema), .., (0x80, trailers)] = frames[..] else {
-        panic!("no trailers after the schema: {frames:?}")
+    let (trailers, has_data) = match frames[..] {
+        [(0, _schema), .., (0x80, trailers)] => (trailers, true),
+        [(0x80, trailers)] => (trailers, false),
+        _ => panic!("unexpected gRPC-Web frame sequence: {frames:?}"),
     };
-    String::from_utf8(trailers.to_vec()).unwrap()
+    (has_data, String::from_utf8(trailers.to_vec()).unwrap())
 }
 
 async fn a_web_answer_carries_its_trailers_in_the_body() {
@@ -721,13 +722,29 @@ async fn a_web_answer_carries_its_trailers_in_the_body() {
     let (address, task) = start(server, sockets::FIRST_REQUEST).await;
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
     let mut channel = endpoint.connect().await.unwrap();
-    for (divisor, status, detail) in [
-        ("i", "grpc-status: 0\r\n", "shukuzo-cost: "),
-        ("i - 1", "grpc-status: 3\r\n", "grpc-message: "),
+    for (sql, expect_data, status, detail) in [
+        (
+            "SELECT 1 / i FROM generate_series(1, 2) AS series(i)",
+            true,
+            "grpc-status: 0\r\n",
+            "shukuzo-cost: ",
+        ),
+        (
+            "SELECT 1 / (i - 1) FROM generate_series(1, 2) AS series(i)",
+            false,
+            "grpc-status: 3\r\n",
+            "grpc-message: ",
+        ),
+        (
+            "SELECT 1 / (i - 9000) FROM generate_series(1, 9000) AS series(i)",
+            true,
+            "grpc-status: 3\r\n",
+            "grpc-message: ",
+        ),
     ] {
-        let sql = format!("SELECT 1 / ({divisor}) FROM generate_series(1, 2) AS series(i)");
-        let answer = web(&mut channel, &Ticket::new(sql_descriptor(&sql).cmd)).await;
-        let trailers = web_trailers(answer).await;
+        let answer = web(&mut channel, &Ticket::new(sql_descriptor(sql).cmd)).await;
+        let (has_data, trailers) = web_trailers(answer).await;
+        assert_eq!(has_data, expect_data, "{sql}: {trailers}");
         assert!(trailers.contains(status) && trailers.contains(detail), "{trailers}");
     }
     drop(channel);

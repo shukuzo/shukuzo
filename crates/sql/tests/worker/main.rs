@@ -242,7 +242,7 @@ impl flight::StatementBackend for WorkerBackend {
         let backend = self.clone();
         let at = at.copied();
         Box::pin(async move {
-            let Some(call) = backend.pool.acquire().await else {
+            let Some(call) = backend.pool.acquire(None).await else {
                 return Err(Status::unavailable("query worker pool is closed"));
             };
             let publication = backend.capture(at.as_ref()).await?;
@@ -305,7 +305,7 @@ impl flight::StatementBackend for WorkerBackend {
         let backend = self.clone();
         let at = at.copied();
         let stream = futures::stream::once(async move {
-            let Some(call) = backend.pool.acquire().await else {
+            let Some(call) = backend.pool.acquire(None).await else {
                 return Err(Status::unavailable("query worker pool is closed"));
             };
             let publication = backend.capture(at.as_ref()).await?;

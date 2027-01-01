@@ -330,6 +330,8 @@ impl Request {
 /// Dropping `status` terminates the worker. Keep `request` while serving a read; `released`
 /// resolves once both sides have dropped `request` and returned every pool byte.
 pub struct Call {
+    /// Monotonic admission order assigned by the pool, preserved across preemption retries.
+    pub admitted: u64,
     /// The node's share of the slot.
     pub request: Arc<Request>,
     /// Gives the worker's socket back once its last word on the call is read. Dropped before that,
@@ -341,9 +343,14 @@ pub struct Call {
     pub released: oneshot::Receiver<()>,
 }
 
+struct Acquire {
+    admitted: Option<u64>,
+    reply: oneshot::Sender<Call>,
+}
+
 /// Requests from the node's Flight service and finalized head observer.
 pub struct Pool<K> {
-    requests: mpsc::Sender<oneshot::Sender<Call>>,
+    requests: mpsc::Sender<Acquire>,
     key: watch::Sender<K>,
     memory: Arc<Memory>,
 }
@@ -525,7 +532,8 @@ impl ServingReservation {
                 notified.await;
                 continue;
             }
-            match self.reservation.memory.preempt_one(needed, deficit).await {
+            let missing = needed.saturating_sub(self.granted_bytes());
+            match self.reservation.memory.preempt_one(missing, deficit).await {
                 PreemptOutcome::Preempted | PreemptOutcome::Draining => {
                     notified.await;
                 }
@@ -555,10 +563,11 @@ impl ServingReservation {
 }
 
 impl<K: PartialEq> Pool<K> {
-    /// Await an admitted worker. Dropping the future withdraws the request.
-    pub async fn acquire(&self) -> Option<Call> {
-        let (send, receive) = oneshot::channel();
-        self.requests.send(send).await.ok()?;
+    /// Await an admitted worker. Passing a prior admission number preserves admission order across
+    /// preemption retries when it is in `1..=latest`; dropping the future withdraws the request.
+    pub async fn acquire(&self, admitted: Option<u64>) -> Option<Call> {
+        let (reply, receive) = oneshot::channel();
+        self.requests.send(Acquire { admitted, reply }).await.ok()?;
         receive.await.ok()
     }
 
@@ -576,8 +585,8 @@ impl<K: PartialEq> Pool<K> {
 
 /// Drive until the last pool handle is dropped or `stop` becomes `true`.
 pub struct Supervisor<K> {
-    requests: mpsc::Receiver<oneshot::Sender<Call>>,
-    pending: Option<oneshot::Sender<Call>>,
+    requests: mpsc::Receiver<Acquire>,
+    pending: Option<Acquire>,
     key: watch::Receiver<K>,
     max_workers: usize,
     permits: Arc<Semaphore>,
@@ -1071,9 +1080,9 @@ async fn reported(retiring: &mut [Parent], serving: &mut Option<Parent>) -> (Pid
     .await
 }
 
-async fn closed_sender(pending: &mut Option<oneshot::Sender<Call>>) {
+async fn closed_sender(pending: &mut Option<Acquire>) {
     match pending {
-        Some(sender) => sender.closed().await,
+        Some(pending) => pending.reply.closed().await,
         None => future::pending().await,
     }
 }
@@ -1630,12 +1639,7 @@ impl<W: Write> Generations<'_, W> {
         parent.pipe.write_u32_le(slot).await.unwrap_or(());
     }
 
-    fn admit(
-        &mut self,
-        index: usize,
-        caller: oneshot::Sender<Call>,
-        guard: Reservation,
-    ) -> io::Result<()> {
+    fn admit(&mut self, index: usize, caller: Acquire, guard: Reservation) -> io::Result<()> {
         let worker =
             self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
         let (released_tx, released_rx) = oneshot::channel();
@@ -1648,11 +1652,15 @@ impl<W: Write> Generations<'_, W> {
         let (send, status) = oneshot::channel();
         worker.request = Some(Arc::clone(&request));
         let (returned, word) = oneshot::channel();
-        worker.state =
-            Phase::Serving { send, admitted: self.memory.next_admission(), returned: Some(word) };
-        let call = Call { request, returned, status, released: released_rx };
+        let latest = self.memory.admitted();
+        let admitted = match caller.admitted {
+            Some(prior) if (1..=latest).contains(&prior) => prior,
+            _ => self.memory.next_admission(),
+        };
+        worker.state = Phase::Serving { send, admitted, returned: Some(word) };
+        let call = Call { admitted, request, returned, status, released: released_rx };
         // reason: losing the caller drops its receiver and cancels the slot.
-        caller.send(call).unwrap_or(());
+        caller.reply.send(call).unwrap_or(());
         Ok(())
     }
 
@@ -1687,11 +1695,7 @@ impl<W: Write> Generations<'_, W> {
             }
             Phase::Preempting { send, refusal } => {
                 let preempted = status.signal() == Some(libc::SIGKILL);
-                let refusal = if preempted {
-                    Some(exited.refusal.unwrap_or(refusal))
-                } else {
-                    exited.refusal
-                };
+                let refusal = if preempted { Some(refusal) } else { exited.refusal };
                 request.release_all();
                 (send, Ending { status, refusal, preempted })
             }
@@ -2027,7 +2031,7 @@ impl<K> Supervisor<K> {
     }
 
     async fn try_admit_pending<W: Write>(
-        pending: &mut Option<oneshot::Sender<Call>>,
+        pending: &mut Option<Acquire>,
         generations: &mut Generations<'_, W>,
     ) -> io::Result<bool> {
         if pending.is_none() {
@@ -2079,7 +2083,7 @@ impl<K> Supervisor<K> {
             {
                 return Ok(Some(lost));
             }
-            if self.pending.as_ref().is_some_and(oneshot::Sender::is_closed) {
+            if self.pending.as_ref().is_some_and(|pending| pending.reply.is_closed()) {
                 self.pending = None;
             }
             let notified = self.memory.freed.notified();
@@ -2116,7 +2120,7 @@ impl<K> Supervisor<K> {
                 }
                 request = self.requests.recv(), if self.pending.is_none() => {
                     let Some(request) = request else { return Ok(None) };
-                    if !request.is_closed() {
+                    if !request.reply.is_closed() {
                         self.pending = Some(request);
                     }
                 }
@@ -2460,5 +2464,90 @@ mod tests {
             generations.workers.first().unwrap().as_ref().unwrap().state,
             crate::pool::Phase::Stopping
         ));
+    }
+
+    #[tokio::test]
+    async fn preemption_reports_serving_delta_above_current_grant() {
+        let (preempt_tx, mut preempt_rx) = mpsc::channel(4);
+        let (memory, hold) = setup_serving(100 << 20, Some(preempt_tx));
+        // Hold 50 MiB of the 100 MiB pool so serving (at 16 MiB) must preempt to reach 80 MiB.
+        let crate::pool::Reserve::Taken(sql_guard) = memory.try_reserve(50 << 20) else {
+            panic!("sql fit");
+        };
+        let target = 80 << 20;
+        let expected_delta = target - hold.granted_bytes();
+        let responder = tokio::spawn(async move {
+            let ask = preempt_rx.recv().await.unwrap();
+            assert_eq!(ask.needed, expected_delta);
+            drop(sql_guard);
+            ask.reply.send(PreemptOutcome::Preempted).unwrap();
+        });
+        let granted = hold.up_within(target, target, Duration::from_secs(2)).await;
+        responder.await.unwrap();
+        assert_eq!(granted, target);
+    }
+
+    #[tokio::test]
+    async fn admit_preserves_valid_prior_admission_and_clamps_out_of_range() {
+        let memory = Memory::try_new(&test_limits(512 << 20), None).unwrap();
+        let make_worker = || {
+            let (calls, _calls_peer) = shukuzo_platform::socket::pair().unwrap();
+            let calls = Arc::new(crate::socket::DontWaitSocket::try_new(calls).unwrap());
+            let (grants, _grants_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            grants.set_nonblocking(true).unwrap();
+            let grants = tokio::net::UnixStream::from_std(grants).unwrap();
+            let permits = Arc::new(tokio::sync::Semaphore::new(4));
+            let permit = Arc::new(permits.try_acquire_owned().unwrap());
+            let crate::pool::Reserve::Taken(warm_hold) = memory.try_reserve(16 << 20) else {
+                panic!("warm fit");
+            };
+            crate::pool::Worker {
+                zygote: rustix::process::getpid(),
+                calls,
+                grants,
+                request: None,
+                passed: None,
+                warm_hold,
+                permit,
+                state: crate::pool::Phase::Warm,
+                refusal: None,
+                ask: None,
+                grant_buf: [0; shukuzo_allocator::MESSAGE_BYTES],
+                grant_len: 0,
+                grants_open: true,
+            }
+        };
+        let mut output = Vec::new();
+        let mut generations = crate::pool::Generations {
+            serving: None,
+            retiring: Vec::new(),
+            load: None,
+            load_ask: None,
+            workers: (0..4).map(|_| Some(make_worker())).collect(),
+            cursor: 0,
+            forks_ahead: true,
+            ending: tokio::task::JoinSet::new(),
+            abnormal: crate::pool::Abnormal::default(),
+            output: &mut output,
+            memory: Arc::clone(&memory),
+        };
+        let mut admit = |slot: usize, prior: Option<u64>| {
+            let crate::pool::Reserve::Taken(guard) = memory.try_reserve(8 << 20) else {
+                panic!("admit fit");
+            };
+            let (reply, mut rx) = oneshot::channel();
+            generations
+                .admit(slot, crate::pool::Acquire { admitted: prior, reply }, guard)
+                .unwrap();
+            rx.try_recv().unwrap()
+        };
+        let first = admit(0, None);
+        assert_eq!(first.admitted, 1);
+        let zero = admit(1, Some(0));
+        assert_eq!(zero.admitted, 2);
+        let future = admit(2, Some(999));
+        assert_eq!(future.admitted, 3);
+        let retried = admit(3, Some(1));
+        assert_eq!(retried.admitted, 1);
     }
 }

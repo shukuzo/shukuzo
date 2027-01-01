@@ -69,6 +69,7 @@ Commits wait on frozen and borrowed generations.
 | `shukuzo_sql_statement_seconds` | histogram | Seconds per served SQL statement |
 | `shukuzo_flight_call_seconds{call}` | histogram | Seconds per Flight SQL call |
 | `shukuzo_sql_stack_refusals_total` | counter | Statements refused after hitting the worker stack limit |
+| `shukuzo_sql_preemptions_total` | counter | Statement preemptions for serving memory, including internal retries |
 | `rpc_transaction_{validation,in_block,finalized,dropped,invalid,error}_time` | histogram | Seconds per stage of a submitted transaction, one histogram per stage |
 
 ## Start

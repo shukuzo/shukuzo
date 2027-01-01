@@ -107,10 +107,12 @@ pub struct Metrics {
     do_action: Histogram,
     list_actions: Histogram,
     stack_refusals: Counter<U64>,
+    preemptions: Counter<U64>,
 }
 
 impl Metrics {
-    /// Registers the statement, Flight call, and worker stack refusal metrics in `registry`.
+    /// Registers the statement, Flight call, worker stack refusal, and preemption metrics in
+    /// `registry`.
     pub fn register(registry: &Registry) -> Result<Self, PrometheusError> {
         let calls = shukuzo_store::metrics::histograms(
             registry,
@@ -123,6 +125,11 @@ impl Metrics {
             "Statements refused after hitting the worker stack guard page",
         ))?;
         registry.register(Box::new(stack_refusals.clone()))?;
+        let preemptions = Counter::with_opts(Opts::new(
+            "shukuzo_sql_preemptions_total",
+            "Statement preemptions for serving memory, including internal retries",
+        ))?;
+        registry.register(Box::new(preemptions.clone()))?;
         Ok(Self {
             statement: shukuzo_store::metrics::histogram(
                 registry,
@@ -136,7 +143,13 @@ impl Metrics {
             do_action: calls.with_label_values(&["do_action"]),
             list_actions: calls.with_label_values(&["list_actions"]),
             stack_refusals,
+            preemptions,
         })
+    }
+
+    /// Records one statement preemption for serving memory, including internal retries.
+    pub fn record_preemption(&self) {
+        self.preemptions.inc();
     }
 }
 
@@ -385,24 +398,35 @@ impl Server {
     }
 }
 
-fn memory_status(reason: &str, requester: &str, refusal: Option<&Refusal>) -> Status {
-    match refusal {
-        Some(Refusal { held, needed, free, budget }) => Status::resource_exhausted(format!(
+fn memory_status(
+    code: tonic::Code,
+    reason: &str,
+    requester: &str,
+    refusal: Option<&Refusal>,
+) -> Status {
+    let message = match refusal {
+        Some(Refusal { held, needed, free, budget }) => format!(
             "{reason}: the statement holds {held} bytes and {requester} {needed} more; \
              {free} of the {budget}-byte budget are free"
-        )),
-        None => Status::resource_exhausted(reason),
-    }
+        ),
+        None => String::from(reason),
+    };
+    Status::new(code, message)
 }
 
 /// Formats a worker memory preemption refusal with its four-figure ledger.
 pub fn preempted_status(refusal: Option<&Refusal>) -> Status {
-    memory_status("query preempted for serving memory", "serving needs", refusal)
+    memory_status(
+        tonic::Code::Unavailable,
+        "query preempted for serving memory",
+        "serving needs",
+        refusal,
+    )
 }
 
 /// Formats a refusal of query memory with its four-figure ledger.
 pub fn exhausted_status(refusal: Option<&Refusal>) -> Status {
-    memory_status("query memory exhausted", "needs", refusal)
+    memory_status(tonic::Code::ResourceExhausted, "query memory exhausted", "needs", refusal)
 }
 
 /// Maps a worker POSIX exit code and optional refusal ledger to its Flight gRPC status.

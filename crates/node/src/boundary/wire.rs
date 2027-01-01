@@ -1259,6 +1259,8 @@ impl Operation for MetricsGatherRequest {
 pub struct FlightExecRequest {
     /// Optional requested block; `None` selects the latest finalized head.
     pub head: Option<BlockId<Block>>,
+    /// Original admission number carried across a pre-first-frame preemption retry.
+    pub admitted: Option<u64>,
 }
 
 /// Reply 1 payload for `FlightExec`, always followed by the worker `UnixStream` FD via `SCM_RIGHTS`.
@@ -1266,6 +1268,8 @@ pub struct FlightExecRequest {
 pub struct FlightExecReply {
     /// Selected finalized head `(number, hash)`.
     pub head: (u32, H256),
+    /// Node-assigned admission number for this statement.
+    pub admitted: u64,
 }
 
 /// Wire mirror of `shukuzo_workers::pool::Refusal` carrying the four ledger figures at first refusal.

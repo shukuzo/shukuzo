@@ -22,9 +22,9 @@ use h2::{Ping, PingPong, Reason, SendStream};
 use http_body::{Body as _, Frame};
 use http_body_util::{BodyExt as _, StreamBody};
 use shukuzo_node::boundary::BoundaryError;
-use shukuzo_node::boundary::flight::{FlightLanes, FlightLease, FlightOutcome};
+use shukuzo_node::boundary::flight::{Caller, FlightLanes, FlightLease, FlightOutcome};
 use shukuzo_node::boundary::wire::{
-    FlightEnding, FlightExecRequest, FlightExit, WireBlockchainError, WireError, WireRefusal,
+    FlightEnding, FlightExit, WireBlockchainError, WireError, WireRefusal,
 };
 use shukuzo_node::listener::{self, SendCap, Sent};
 use shukuzo_node::service::{self, AdmittedFlight, FlightAdmitter};
@@ -83,6 +83,8 @@ const FRAME_HEADER_BYTES: usize = 9;
 const WAITING: usize = shukuzo_workers::budget::SMALL_RESERVE_BYTES;
 /// Request and reply bytes a server without a shared budget may hold, half of them requests.
 const MEMORY: usize = 512 << 20;
+/// Maximum pre-first-frame internal retries when a statement worker is preempted for serving memory.
+const PREEMPTION_RETRIES: usize = 3;
 const FLIGHT_INFO: &str = "/arrow.flight.protocol.FlightService/GetFlightInfo";
 const DO_GET: &str = "/arrow.flight.protocol.FlightService/DoGet";
 
@@ -183,7 +185,7 @@ pub fn admitter(
     blocking: tokio::runtime::Handle,
 ) -> FlightAdmitter {
     let publications = Arc::new(Publications::new(store, pool.clone(), reads));
-    Arc::new(move |requested, mut cancel_rx| {
+    Arc::new(move |request, mut cancel_rx| {
         let publications = Arc::clone(&publications);
         let pool = pool.clone();
         let blocking = blocking.clone();
@@ -194,7 +196,7 @@ pub fn admitter(
                 })?;
             let call = tokio::select! {
                 biased;
-                acquired = pool.acquire() => match acquired {
+                acquired = pool.acquire(request.admitted) => match acquired {
                     Some(call) => call,
                     None => {
                         return Err(WireError::Blockchain(WireBlockchainError::Backend(
@@ -208,7 +210,7 @@ pub fn admitter(
             let publication = tokio::select! {
                 biased;
                 _ = &mut cancel_rx => Err(WireError::FlightCancelled),
-                publication = published(publications, requested.as_ref(), &blocking) => publication,
+                publication = published(publications, request.head.as_ref(), &blocking) => publication,
             };
             let publication = match publication {
                 Ok(publication) => publication,
@@ -221,6 +223,7 @@ pub fn admitter(
                 }
             };
             let head = publication.head();
+            let admitted = call.admitted;
             let worker_socket = Arc::clone(&call.request);
             let returned = call.returned;
             let served = shukuzo_sql::boundary::serve_flight_call(
@@ -239,7 +242,7 @@ pub fn admitter(
                 serve_done,
                 cancel_rx,
             ));
-            Ok(AdmittedFlight { head, worker: OwnedFd::from(client_stream), ending })
+            Ok(AdmittedFlight { head, admitted, worker: OwnedFd::from(client_stream), ending })
         })
     })
 }
@@ -288,6 +291,12 @@ fn wire_refusal(refusal: &WireRefusal) -> Refusal {
     }
 }
 
+fn record_preemption(metrics: Option<&Metrics>) {
+    if let Some(metrics) = metrics {
+        metrics.record_preemption();
+    }
+}
+
 fn ending_status(ending: &FlightEnding, stack_bytes: usize, metrics: Option<&Metrics>) -> Status {
     let refusal = ending.refusal.as_ref().map(wire_refusal);
     match ending.exit {
@@ -295,7 +304,10 @@ fn ending_status(ending: &FlightEnding, stack_bytes: usize, metrics: Option<&Met
             flight::exited_status(code, refusal.as_ref(), stack_bytes, metrics)
         }
         FlightExit::Signaled(signal) => flight::signaled_status(signal),
-        FlightExit::Preempted => flight::preempted_status(refusal.as_ref()),
+        FlightExit::Preempted => {
+            record_preemption(metrics);
+            flight::preempted_status(refusal.as_ref())
+        }
         FlightExit::Stopped => flight::stopped_status(),
     }
 }
@@ -316,27 +328,78 @@ struct Statement {
     metrics: Option<Arc<Metrics>>,
 }
 
+const _: () =
+    assert!(size_of::<Statement>() <= 256, "statement state boxed in First::Data stays compact");
+
+enum First {
+    Data { data: Box<FlightData>, rest: Box<Statement> },
+    Terminal { terminal: Terminal, head: H256 },
+}
+
+fn terminal_stream_end(terminal: &Terminal) -> Result<(), Status> {
+    match *terminal {
+        Terminal::Done => Ok(()),
+        Terminal::Cost { blocks, bytes, peak } => Err(flight::trailers_status(blocks, bytes, peak)),
+        Terminal::Refusal { code: _, message: _ }
+        | Terminal::Schema(_)
+        | Terminal::Prepared { dataset: _, parameters: _ } => {
+            Err(Status::internal("unexpected terminal frame on DoGet"))
+        }
+    }
+}
+
 impl BoundaryBackend {
-    /// Waits for a worker and gives it `task`.
-    fn start(
+    /// Opens a worker, sends `task`, and reads its first frame, retrying pre-first-frame serving
+    /// preemptions up to [`PREEMPTION_RETRIES`] times while preserving the statement's line place
+    /// and pool admission order.
+    async fn open_first(
         &self,
-        at: Option<&BlockTarget>,
-        task: Task,
+        target: Option<&BlockTarget>,
+        task: &Task,
         call: Arc<Call>,
         metrics: Option<Arc<Metrics>>,
-    ) -> impl Future<Output = Result<Statement, Status>> + Send + use<> {
-        let backend = self.clone();
-        let request = FlightExecRequest { head: at.copied() };
-        async move {
-            let lease = backend.lanes.open(call.client.as_ref(), &request).await;
-            let FlightLease { head, worker, ending } = lease.map_err(boundary_error_status)?;
-            let answers = Answers::new(worker, call);
-            let stack_bytes = backend.stack_bytes;
-            let mut statement = Statement { head: head.1, answers, ending, stack_bytes, metrics };
-            match statement.answers.send(&task).await {
-                Ok(()) => Ok(statement),
-                Err(error) => Err(statement.failed(error).await),
+    ) -> Result<First, Status> {
+        let mut caller = Caller::New(call.client);
+        let mut retries: usize = 0;
+        // Bound: runs at most `1 + PREEMPTION_RETRIES` attempts before returning.
+        loop {
+            let FlightLease { head: leased_head, admitted, place, worker, ending } =
+                self.lanes.open(&caller, target).await.map_err(boundary_error_status)?;
+            let mut statement = Statement {
+                head: leased_head.1,
+                answers: Answers::new(worker, Arc::clone(&call)),
+                ending,
+                stack_bytes: self.stack_bytes,
+                metrics: metrics.clone(),
+            };
+            let first = match statement.answers.send(task).await {
+                Ok(()) => statement.read().await,
+                Err(error) => Err(error),
+            };
+            let error = match first {
+                Ok(ControlFlow::Continue(data)) => {
+                    return Ok(First::Data { data, rest: Box::new(statement) });
+                }
+                Ok(ControlFlow::Break(terminal)) => {
+                    let reply_head = statement.head;
+                    let terminal = statement.answered(terminal).await?;
+                    return Ok(First::Terminal { terminal, head: reply_head });
+                }
+                Err(error) => error,
+            };
+            if !matches!(error, Failure::Closed) {
+                return Err(flight::failure_status(error));
             }
+            drop(statement.answers);
+            let ended = statement.ending.wait().await.map_err(boundary_error_status)?;
+            if ended.exit != FlightExit::Preempted || retries >= PREEMPTION_RETRIES {
+                return Err(ending_status(&ended, self.stack_bytes, metrics.as_deref()));
+            }
+            record_preemption(metrics.as_deref());
+            // Release any reply charge while waiting in line for the retry worker.
+            call.reply.resize_async(0).await?;
+            caller = Caller::Retry { place, admitted };
+            retries += 1;
         }
     }
 }
@@ -359,10 +422,13 @@ impl Statement {
     async fn answered(self, terminal: Terminal) -> Result<Terminal, Status> {
         drop(self.answers);
         let ended = self.ending.wait().await.map_err(boundary_error_status)?;
+        if ended.exit == FlightExit::Preempted {
+            record_preemption(self.metrics.as_deref());
+        }
         let Terminal::Refusal { code, message } = terminal else { return Ok(terminal) };
-        Err(match ended.refusal.as_ref().map(wire_refusal) {
-            Some(refusal) => flight::exhausted_status(Some(&refusal)),
-            None => Status::new(Code::from_i32(code), message),
+        Err(match (ended.exit, ended.refusal.as_ref().map(wire_refusal)) {
+            (FlightExit::Preempted, _) | (_, None) => Status::new(Code::from_i32(code), message),
+            (_, Some(refusal)) => flight::exhausted_status(Some(&refusal)),
         })
     }
 
@@ -378,34 +444,14 @@ impl Statement {
         }
     }
 
-    async fn single(mut self) -> Result<(Terminal, H256), Status> {
-        let head = self.head;
-        match self.read().await {
-            Ok(ControlFlow::Break(terminal)) => Ok((self.answered(terminal).await?, head)),
-            Ok(ControlFlow::Continue(_)) => {
-                Err(Status::internal("unexpected FlightData frame on metadata call"))
-            }
-            Err(error) => Err(self.failed(error).await),
-        }
-    }
-
     async fn next(mut self) -> Result<Option<(FlightData, Self)>, Status> {
         let terminal = match self.read().await {
             Ok(ControlFlow::Continue(data)) => return Ok(Some((*data, self))),
             Ok(ControlFlow::Break(terminal)) => self.answered(terminal).await?,
             Err(error) => return Err(self.failed(error).await),
         };
-        match terminal {
-            Terminal::Done => Ok(None),
-            Terminal::Cost { blocks, bytes, peak } => {
-                Err(flight::trailers_status(blocks, bytes, peak))
-            }
-            Terminal::Refusal { code: _, message: _ }
-            | Terminal::Schema(_)
-            | Terminal::Prepared { dataset: _, parameters: _ } => {
-                Err(Status::internal("unexpected terminal frame on DoGet"))
-            }
-        }
+        terminal_stream_end(&terminal)?;
+        Ok(None)
     }
 }
 
@@ -417,7 +463,17 @@ impl StatementBackend for BoundaryBackend {
         call: Arc<Call>,
         metrics: Option<Arc<Metrics>>,
     ) -> SingleFuture {
-        Box::pin(self.start(at, task, call, metrics).and_then(Statement::single))
+        let backend = self.clone();
+        let target = at.copied();
+        Box::pin(async move {
+            let first = backend.open_first(target.as_ref(), &task, call, metrics).await?;
+            match first {
+                First::Terminal { terminal, head } => Ok((terminal, head)),
+                First::Data { data: _, rest: _ } => {
+                    Err(Status::internal("unexpected FlightData frame on metadata call"))
+                }
+            }
+        })
     }
 
     fn execute(
@@ -428,17 +484,29 @@ impl StatementBackend for BoundaryBackend {
         metrics: Option<Arc<Metrics>>,
         timers: (Option<HistogramTimer>, Option<HistogramTimer>),
     ) -> DataStream {
-        let started = self.start(at, Task::Execute { query }, call, metrics);
+        let backend = self.clone();
+        let target = at.copied();
+        let task = Task::Execute { query };
         Box::pin(
-            started
-                .map_ok(|statement| {
-                    // The timers record their time when the statement ends.
-                    stream::try_unfold((statement, timers), async |(running, timed)| {
-                        let next = running.next().await?;
-                        Ok(next.map(|(data, rest)| (data, (rest, timed))))
-                    })
-                })
-                .try_flatten_stream(),
+            async move {
+                let first = backend.open_first(target.as_ref(), &task, call, metrics).await?;
+                let initial = match first {
+                    First::Data { data, rest } => Some((Some(*data), *rest, timers)),
+                    First::Terminal { terminal, head: _ } => {
+                        terminal_stream_end(&terminal)?;
+                        None
+                    }
+                };
+                Ok(stream::try_unfold(initial, async |current| {
+                    let Some((pending, running, timed)) = current else { return Ok(None) };
+                    if let Some(data) = pending {
+                        return Ok(Some((data, Some((None, running, timed)))));
+                    }
+                    let next = running.next().await?;
+                    Ok(next.map(|(data, rest)| (data, Some((None, rest, timed)))))
+                }))
+            }
+            .try_flatten_stream(),
         )
     }
 }
@@ -2074,7 +2142,7 @@ mod tests {
             for refusal in [None, None, Some(refusal), Some(refusal)] {
                 let _ = boundary::read_request(&node, &mut Default::default()).unwrap().unwrap();
                 let (worker_node, worker_serving) = UnixStream::pair().unwrap();
-                let head = FlightExecReply { head: (1, H256::repeat_byte(1)) };
+                let head = FlightExecReply { head: (1, H256::repeat_byte(1)), admitted: 1 };
                 boundary::reply_flight_open(&mut frames, Ok((&head, worker_serving.as_fd())))
                     .unwrap();
                 let mut worker = Wire::new(worker_node);
@@ -2384,7 +2452,7 @@ mod tests {
                             Err(_) => continue,
                         }
                         let (worker_node, worker_serving) = UnixStream::pair().unwrap();
-                        let head = FlightExecReply { head: (1, H256::repeat_byte(1)) };
+                        let head = FlightExecReply { head: (1, H256::repeat_byte(1)), admitted: 1 };
                         boundary::reply_flight_open(
                             &mut frames,
                             Ok((&head, worker_serving.as_fd())),
@@ -2598,42 +2666,52 @@ mod tests {
             let _ = cancelled_flag.fetch_add(1, Ordering::SeqCst);
             boundary::reply_flight_open(&mut frames, Err(&WireError::FlightCancelled)).unwrap();
 
-            // 3. Preempted + 4-figure WireRefusal -> ResourceExhausted, also when the worker ended
-            // before its task came.
-            for alive in [true, false] {
-                let Some(wire::Request::FlightExec(_)) =
-                    boundary::read_request(&socket, &mut Default::default()).unwrap()
-                else {
-                    panic!("expected Preempted FlightExec");
-                };
-                let (worker_node, worker_serving) = UnixStream::pair().unwrap();
-                if !alive {
-                    worker_node.shutdown(std::net::Shutdown::Both).unwrap();
+            // 3. Preempted + 4-figure WireRefusal -> retried up to PREEMPTION_RETRIES preserving
+            // `admitted`, then surfaces Unavailable with all attempts counted, also when the worker
+            // ended before its task came.
+            for (case_admitted, alive) in [(41, true), (42, false)] {
+                for attempt in 0..=crate::flight::PREEMPTION_RETRIES {
+                    let Some(wire::Request::FlightExec(exec)) =
+                        boundary::read_request(&socket, &mut Default::default()).unwrap()
+                    else {
+                        panic!("expected Preempted FlightExec");
+                    };
+                    assert_eq!(
+                        exec.admitted,
+                        if attempt == 0 { None } else { Some(case_admitted) }
+                    );
+                    let (worker_node, worker_serving) = UnixStream::pair().unwrap();
+                    if !alive {
+                        worker_node.shutdown(std::net::Shutdown::Both).unwrap();
+                    }
+                    boundary::reply_flight_open(
+                        &mut frames,
+                        Ok((
+                            &FlightExecReply {
+                                head: (10, H256::repeat_byte(0x10)),
+                                admitted: case_admitted,
+                            },
+                            worker_serving.as_fd(),
+                        )),
+                    )
+                    .unwrap();
+                    assert_eq!(read_task(&worker_node).is_some(), alive);
+                    drop(worker_serving);
+                    drop(worker_node);
+                    boundary::reply_flight_ending(
+                        &mut frames,
+                        &FlightEnding {
+                            exit: FlightExit::Preempted,
+                            refusal: Some(WireRefusal {
+                                held: 256 << 20,
+                                needed: 128 << 20,
+                                free: 32 << 20,
+                                budget: 1 << 30,
+                            }),
+                        },
+                    )
+                    .unwrap();
                 }
-                boundary::reply_flight_open(
-                    &mut frames,
-                    Ok((
-                        &FlightExecReply { head: (10, H256::repeat_byte(0x10)) },
-                        worker_serving.as_fd(),
-                    )),
-                )
-                .unwrap();
-                assert_eq!(read_task(&worker_node).is_some(), alive);
-                drop(worker_serving);
-                drop(worker_node);
-                boundary::reply_flight_ending(
-                    &mut frames,
-                    &FlightEnding {
-                        exit: FlightExit::Preempted,
-                        refusal: Some(WireRefusal {
-                            held: 256 << 20,
-                            needed: 128 << 20,
-                            free: 32 << 20,
-                            budget: 1 << 30,
-                        }),
-                    },
-                )
-                .unwrap();
             }
 
             // 4. Stack limit exit -> InvalidArgument + stack_refusals counter.
@@ -2646,7 +2724,7 @@ mod tests {
             boundary::reply_flight_open(
                 &mut frames,
                 Ok((
-                    &FlightExecReply { head: (11, H256::repeat_byte(0x11)) },
+                    &FlightExecReply { head: (11, H256::repeat_byte(0x11)), admitted: 11 },
                     worker_serving.as_fd(),
                 )),
             )
@@ -2673,7 +2751,7 @@ mod tests {
             boundary::reply_flight_open(
                 &mut frames,
                 Ok((
-                    &FlightExecReply { head: (12, H256::repeat_byte(0x12)) },
+                    &FlightExecReply { head: (12, H256::repeat_byte(0x12)), admitted: 12 },
                     worker_serving.as_fd(),
                 )),
             )
@@ -2700,7 +2778,7 @@ mod tests {
             boundary::reply_flight_open(
                 &mut frames,
                 Ok((
-                    &FlightExecReply { head: (12, H256::repeat_byte(0x12)) },
+                    &FlightExecReply { head: (12, H256::repeat_byte(0x12)), admitted: 13 },
                     worker_serving.as_fd(),
                 )),
             )
@@ -2754,10 +2832,11 @@ mod tests {
         })
         .await;
 
-        // 3. Preempted + 4-figure WireRefusal -> ResourceExhausted with preemption wording.
+        // 3. Preempted + 4-figure WireRefusal -> Unavailable after exhausting retries, counting
+        // every preemption attempt in `shukuzo_sql_preemptions_total`.
         for _ in [true, false] {
             let preempted = server.get_schema(sql_descriptor("SELECT 3")).await.unwrap_err();
-            assert_eq!(preempted.code(), Code::ResourceExhausted);
+            assert_eq!(preempted.code(), Code::Unavailable);
             assert!(preempted.message().contains("preempted"), "{preempted}");
             for figure in [
                 (128_u64 << 20).to_string(),
@@ -2768,6 +2847,15 @@ mod tests {
                 assert!(preempted.message().contains(&figure), "{preempted}");
             }
         }
+        let preemptions = registry
+            .gather()
+            .into_iter()
+            .find(|family| family.get_name() == "shukuzo_sql_preemptions_total")
+            .unwrap()
+            .get_metric()[0]
+            .get_counter()
+            .get_value();
+        assert_eq!(preemptions as u64, 2 * (crate::flight::PREEMPTION_RETRIES as u64 + 1));
 
         // 4. Stack exit -> InvalidArgument + stack_refusals counter incremented.
         let stack = server.get_schema(sql_descriptor("SELECT 4")).await.unwrap_err();
@@ -2877,7 +2965,7 @@ mod tests {
             boundary::reply_flight_open(
                 &mut frames,
                 Ok((
-                    &FlightExecReply { head: (1, H256::repeat_byte(0x01)) },
+                    &FlightExecReply { head: (1, H256::repeat_byte(0x01)), admitted: 1 },
                     worker_serving.as_fd(),
                 )),
             )
@@ -2925,6 +3013,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preemption_retries_only_before_first_frame_and_counts_every_preemption() {
+        let (lanes, flight_servers) = flight_lanes(1);
+        let flight_socket = flight_servers.into_iter().next().unwrap();
+
+        let node_thread = thread::spawn(move || {
+            let socket = Arc::new(flight_socket);
+            let mut frames = Frames::new(Arc::clone(&socket), |sock| sock);
+
+            // 1. DoGet preempted twice before its first frame, then succeeds on attempt 3 with its
+            // original `admitted` preserved.
+            for attempt in 0..3 {
+                let Some(wire::Request::FlightExec(exec)) =
+                    boundary::read_request(&socket, &mut Default::default()).unwrap()
+                else {
+                    panic!("expected DoGet FlightExec");
+                };
+                assert_eq!(exec.admitted, if attempt == 0 { None } else { Some(55) });
+                let (worker_node, worker_serving) = UnixStream::pair().unwrap();
+                boundary::reply_flight_open(
+                    &mut frames,
+                    Ok((
+                        &FlightExecReply { head: (2, H256::repeat_byte(0x02)), admitted: 55 },
+                        worker_serving.as_fd(),
+                    )),
+                )
+                .unwrap();
+                let mut worker = Wire::new(worker_node);
+                assert!(matches!(read_task(worker.socket()), Some(Task::Execute { query: _ })));
+                drop(worker_serving);
+                if attempt < 2 {
+                    drop(worker);
+                    boundary::reply_flight_ending(
+                        &mut frames,
+                        &FlightEnding { exit: FlightExit::Preempted, refusal: None },
+                    )
+                    .unwrap();
+                } else {
+                    send_answer(
+                        &mut worker,
+                        &AnswerFrame::FlightData(FlightFrame::from_flight_data(&FlightData {
+                            data_header: Bytes::from_static(b"ok"),
+                            data_body: Bytes::from_static(b"rows"),
+                            ..Default::default()
+                        })),
+                    )
+                    .unwrap();
+                    send_answer(&mut worker, &AnswerFrame::End(Terminal::Done)).unwrap();
+                    drop(worker);
+                    boundary::reply_flight_ending(
+                        &mut frames,
+                        &FlightEnding { exit: FlightExit::Exited(0), refusal: None },
+                    )
+                    .unwrap();
+                }
+            }
+
+            // 2. DoGet preempted AFTER its first frame must NOT retry and must surface Unavailable.
+            let Some(wire::Request::FlightExec(exec)) =
+                boundary::read_request(&socket, &mut Default::default()).unwrap()
+            else {
+                panic!("expected mid-stream DoGet FlightExec");
+            };
+            assert_eq!(exec.admitted, None);
+            let (worker_node, worker_serving) = UnixStream::pair().unwrap();
+            boundary::reply_flight_open(
+                &mut frames,
+                Ok((
+                    &FlightExecReply { head: (3, H256::repeat_byte(0x03)), admitted: 56 },
+                    worker_serving.as_fd(),
+                )),
+            )
+            .unwrap();
+            let mut worker = Wire::new(worker_node);
+            assert!(matches!(read_task(worker.socket()), Some(Task::Execute { query: _ })));
+            drop(worker_serving);
+            send_answer(
+                &mut worker,
+                &AnswerFrame::FlightData(FlightFrame::from_flight_data(&FlightData {
+                    data_header: Bytes::from_static(b"first"),
+                    data_body: Bytes::from_static(b"chunk"),
+                    ..Default::default()
+                })),
+            )
+            .unwrap();
+            drop(worker);
+            boundary::reply_flight_ending(
+                &mut frames,
+                &FlightEnding { exit: FlightExit::Preempted, refusal: None },
+            )
+            .unwrap();
+
+            // 3. Terminal::Refusal followed by serving preemption keeps the worker's own status
+            // instead of misreporting `query memory exhausted`, and still counts the preemption.
+            let Some(wire::Request::FlightExec(_)) =
+                boundary::read_request(&socket, &mut Default::default()).unwrap()
+            else {
+                panic!("expected refusal-then-preempted FlightExec");
+            };
+            let (worker_node, worker_serving) = UnixStream::pair().unwrap();
+            boundary::reply_flight_open(
+                &mut frames,
+                Ok((
+                    &FlightExecReply { head: (4, H256::repeat_byte(0x04)), admitted: 57 },
+                    worker_serving.as_fd(),
+                )),
+            )
+            .unwrap();
+            let mut worker = Wire::new(worker_node);
+            assert!(matches!(read_task(worker.socket()), Some(Task::Describe { query: _ })));
+            drop(worker_serving);
+            send_answer(
+                &mut worker,
+                &AnswerFrame::End(Terminal::Refusal {
+                    code: Code::InvalidArgument.into(),
+                    message: String::from("bad syntax"),
+                }),
+            )
+            .unwrap();
+            drop(worker);
+            boundary::reply_flight_ending(
+                &mut frames,
+                &FlightEnding {
+                    exit: FlightExit::Preempted,
+                    refusal: Some(WireRefusal { held: 100, needed: 50, free: 10, budget: 1000 }),
+                },
+            )
+            .unwrap();
+            assert!(boundary::read_request(&socket, &mut Default::default()).unwrap().is_none());
+        });
+
+        let registry = Registry::new();
+        let metrics = Metrics::register(&registry).unwrap();
+        let server = remote_server(lanes, flight::STACK_BYTES, Some(metrics));
+
+        let mut ok_stream =
+            server.do_get(Request::new(sql_ticket("SELECT 1"))).await.unwrap().into_inner();
+        let frame = ok_stream.next().await.unwrap().unwrap();
+        assert_eq!(frame.data_header.as_ref(), b"ok");
+        assert!(ok_stream.next().await.is_none());
+
+        let mut cut_stream =
+            server.do_get(Request::new(sql_ticket("SELECT 2"))).await.unwrap().into_inner();
+        let first = cut_stream.next().await.unwrap().unwrap();
+        assert_eq!(first.data_header.as_ref(), b"first");
+        let failure = cut_stream.next().await.unwrap().unwrap_err();
+        assert_eq!(failure.code(), Code::Unavailable);
+
+        let syntax = server.get_schema(sql_descriptor("SELECT BAD")).await.unwrap_err();
+        assert_eq!(syntax.code(), Code::InvalidArgument);
+        assert_eq!(syntax.message(), "bad syntax");
+
+        drop(server);
+        node_thread.join().unwrap();
+        let preemptions = registry
+            .gather()
+            .into_iter()
+            .find(|family| family.get_name() == "shukuzo_sql_preemptions_total")
+            .unwrap()
+            .get_metric()[0]
+            .get_counter()
+            .get_value();
+        assert_eq!(preemptions as u64, 4);
+    }
+
+    #[tokio::test]
     async fn cancelling_do_get_mid_stream_sends_cancel_and_reuses_slot() {
         let (lanes, flight_servers) = flight_lanes(1);
         let flight_socket = flight_servers.into_iter().next().unwrap();
@@ -2944,7 +3197,7 @@ mod tests {
             boundary::reply_flight_open(
                 &mut frames,
                 Ok((
-                    &FlightExecReply { head: (2, H256::repeat_byte(0x02)) },
+                    &FlightExecReply { head: (2, H256::repeat_byte(0x02)), admitted: 2 },
                     worker_serving.as_fd(),
                 )),
             )
@@ -3029,10 +3282,11 @@ mod tests {
             tokio::runtime::Handle::current(),
         );
         let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        let error = match admit(None, cancel_rx).await {
-            Ok(_) => panic!("closed pool must not admit a statement"),
-            Err(error) => error,
-        };
+        let error =
+            match admit(wire::FlightExecRequest { head: None, admitted: None }, cancel_rx).await {
+                Ok(_) => panic!("closed pool must not admit a statement"),
+                Err(error) => error,
+            };
         let status = crate::flight::boundary_error_status(BoundaryError::Remote(error));
         assert_eq!(status.code(), Code::Unavailable, "{status}");
         assert!(status.message().contains("closed"), "{status}");

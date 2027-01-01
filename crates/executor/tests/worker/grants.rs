@@ -173,7 +173,7 @@ fn checkpoints(request: &Request) {
 }
 
 async fn run(pool: &Pool<()>, command: u8) -> pool::Ending {
-    let call = pool.acquire().await.unwrap();
+    let call = pool.acquire(None).await.unwrap();
     let request = call.request;
     tokio::task::spawn_blocking(move || {
         request.socket().write_all(&[command]).unwrap();

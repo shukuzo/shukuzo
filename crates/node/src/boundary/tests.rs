@@ -16,13 +16,13 @@ use shukuzo_store::frame::{FrameError, Frames};
 use sp_runtime::generic::BlockId;
 use sp_runtime::transaction_validity::TransactionSource;
 
-use crate::boundary::flight::{FlightLanes, FlightLease};
+use crate::boundary::flight::{Caller, FlightLanes, FlightLease};
 use crate::boundary::wire::{
-    AuxGetRequest, FlightEnding, FlightExecReply, FlightExecRequest, FlightExit,
-    MetricsGatherRequest, Operation as _, PoolRemoveRequest, PoolSnapshotRequest,
-    PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, ReadAt, Request, ServiceCallReply,
-    ServiceCallRequest, StateCodeRequest, StateGetBatchRequest, StateGetRequest, WireError,
-    WirePoolError, WireRefusal, WireTransactionSource,
+    AuxGetRequest, FlightEnding, FlightExecReply, FlightExit, MetricsGatherRequest, Operation as _,
+    PoolRemoveRequest, PoolSnapshotRequest, PoolStatusesRequest, PoolSubmitReply,
+    PoolSubmitRequest, ReadAt, Request, ServiceCallReply, ServiceCallRequest, StateCodeRequest,
+    StateGetBatchRequest, StateGetRequest, WireError, WirePoolError, WireRefusal,
+    WireTransactionSource,
 };
 use crate::boundary::{
     self, BoundaryClient, BoundaryError, BoundaryPool, CallLane, LaneCounts, OnFatal,
@@ -422,7 +422,8 @@ fn a_compiled_form_comes_as_a_descriptor_once_it_is_ready() {
 }
 
 async fn open(lanes: &Arc<FlightLanes>, block: u32) -> Result<FlightLease, BoundaryError> {
-    lanes.open(None, &FlightExecRequest { head: Some(BlockId::Number(block)) }).await
+    let head = BlockId::Number(block);
+    lanes.open(&Caller::New(None), Some(&head)).await
 }
 
 /// The node's end of a Flight lane, whose steps are the test's own.
@@ -455,7 +456,8 @@ impl LaneNode {
     }
 
     fn lend(&mut self, block: u32, statement: &UnixStream) {
-        let reply = FlightExecReply { head: (block, sp_core::H256::repeat_byte(0x99)) };
+        let reply =
+            FlightExecReply { head: (block, sp_core::H256::repeat_byte(0x99)), admitted: 1 };
         boundary::reply_flight_open(&mut self.frames, Ok((&reply, statement.as_fd()))).unwrap();
     }
 
@@ -520,7 +522,8 @@ async fn a_flight_lane_serves_on_however_a_statement_ended() {
         asked.recv().await.unwrap();
         asking.abort();
     }
-    let FlightLease { head, mut worker, ending } = open(&lanes, 4).await.unwrap();
+    let FlightLease { head, admitted: _, place: _, mut worker, ending } =
+        open(&lanes, 4).await.unwrap();
     assert_eq!(head, (4, sp_core::H256::repeat_byte(0x99)));
     let mut rows = [0; 4];
     let _ = tokio::io::AsyncReadExt::read_exact(&mut worker, &mut rows).await.unwrap();
@@ -702,7 +705,7 @@ async fn descriptor_exhaustion_fails_one_statement_and_no_lane() {
     let node = thread::spawn(move || {
         let mut node = LaneNode::new(node);
         node.request(1);
-        let reply = FlightExecReply { head: (1, sp_core::H256::repeat_byte(0x11)) };
+        let reply = FlightExecReply { head: (1, sp_core::H256::repeat_byte(0x11)), admitted: 1 };
         reply.encode_to(&mut node.frames);
         node.frames.finish_streamed::<WireError>(Ok(())).unwrap();
         let (_worker, statement) = UnixStream::pair().unwrap();

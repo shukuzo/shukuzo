@@ -99,6 +99,8 @@ const MAX_FLIGHT_REQUEST_BYTES: usize = 1 << 10;
 pub struct AdmittedFlight {
     /// Selected finalized head `(number, hash)` sent in Reply 1.
     pub head: (u32, H256),
+    /// Node-assigned admission number sent in Reply 1.
+    pub admitted: u64,
     /// Framed statement `UnixStream` descriptor delivered via `SCM_RIGHTS` in Reply 1.
     pub worker: OwnedFd,
     /// Future resolving with Reply 2 (`FlightEnding`) when the worker terminates, or
@@ -113,7 +115,7 @@ pub struct AdmittedFlight {
 /// active future finish releasing any acquired worker slot before returning.
 pub type FlightAdmitter = Arc<
     dyn Fn(
-            Option<BlockId<Block>>,
+            FlightExecRequest,
             tokio::sync::oneshot::Receiver<()>,
         ) -> Pin<Box<dyn Future<Output = Result<AdmittedFlight, WireError>> + Send>>
         + Send
@@ -857,7 +859,7 @@ async fn run_flight_lease(
         return frame::write_framed_async(stream, &error.encode(), ReplyKind::Error).await;
     };
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-    let mut admit = admitter(op.head, cancel_rx);
+    let mut admit = admitter(*op, cancel_rx);
     let admitted = tokio::select! {
         outcome = &mut admit => match outcome {
             Ok(admitted) => admitted,
@@ -880,7 +882,7 @@ async fn run_flight_lease(
         }
     };
 
-    let reply = FlightExecReply { head: admitted.head };
+    let reply = FlightExecReply { head: admitted.head, admitted: admitted.admitted };
     if let Err(error) = frame::write_framed_async(stream, &reply.encode(), ReplyKind::Reply).await {
         drop(admitted.worker);
         drop(cancel_tx);
@@ -2002,13 +2004,13 @@ mod tests {
     };
     use crate::boundary::wire::{
         self, AuxGetRequest, BlockChangesRequest, BlockHashRequest, BlockImportRecord,
-        BlockNumberRequest, ChainEventKind, ChainEventsRequest, FlightEnding, FlightExecRequest,
-        FlightExit, HaveStateRequest, HeaderRequest, MetricsGatherRequest, PoolReadyRequest,
-        PoolRemoveRequest, PoolSnapshotRequest, PoolStatusesRequest, PoolSubmitRequest,
-        ServiceCallReply, ServiceCallRequest, StateAvailability, StateCodeRequest,
-        StateGetBatchRequest, StatePageRequest, StateProofRequest, StorageChangesRequest,
-        TransitionKeysRequest, TxStatus, TxStatusOutcome, WireBlockOrigin, WireBlockchainError,
-        WireError, WireRefusal, WireTransactionSource,
+        BlockNumberRequest, ChainEventKind, ChainEventsRequest, FlightEnding, FlightExit,
+        HaveStateRequest, HeaderRequest, MetricsGatherRequest, PoolReadyRequest, PoolRemoveRequest,
+        PoolSnapshotRequest, PoolStatusesRequest, PoolSubmitRequest, ServiceCallReply,
+        ServiceCallRequest, StateAvailability, StateCodeRequest, StateGetBatchRequest,
+        StatePageRequest, StateProofRequest, StorageChangesRequest, TransitionKeysRequest,
+        TxStatus, TxStatusOutcome, WireBlockOrigin, WireBlockchainError, WireError, WireRefusal,
+        WireTransactionSource,
     };
     use crate::boundary::{
         self, BoundaryClient, BoundaryError, BoundaryPool, LaneCounts, OnFatal, UnsafeGate,
@@ -3091,18 +3093,20 @@ mod tests {
         lanes: &Arc<FlightLanes>,
         block: Option<u32>,
     ) -> Result<FlightLease, BoundaryError> {
-        lanes.open(None, &FlightExecRequest { head: block.map(BlockId::Number) }).await
+        let head = block.map(BlockId::Number);
+        lanes.open(&boundary::flight::Caller::New(None), head.as_ref()).await
     }
 
     /// Darwin empties a socket in flight that no process holds whenever another such socket closes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn statement_sockets_arrive_beside_others_in_flight() {
-        let admitter: FlightAdmitter = Arc::new(|_head, _cancel| {
+        let admitter: FlightAdmitter = Arc::new(|_request, _cancel| {
             Box::pin(async {
                 let (mut worker, statement) = UnixStream::pair().unwrap();
                 worker.write_all(b"rows").unwrap();
                 Ok(AdmittedFlight {
                     head: (1, H256::zero()),
+                    admitted: 1,
                     worker: OwnedFd::from(statement),
                     ending: Box::pin(async {
                         Ok(FlightEnding { exit: FlightExit::Exited(0), refusal: None })
@@ -3143,12 +3147,12 @@ mod tests {
         let active_cancelled_flag = Arc::clone(&active_cancelled);
 
         let (queued_tx, mut queued_rx) = tokio::sync::mpsc::unbounded_channel();
-        let admitter: FlightAdmitter = Arc::new(move |head, cancel_rx| {
+        let admitter: FlightAdmitter = Arc::new(move |request, cancel_rx| {
             let withdrawn_flag = Arc::clone(&withdrawn_flag);
             let active_cancelled_flag = Arc::clone(&active_cancelled_flag);
             let queued_tx = queued_tx.clone();
             Box::pin(async move {
-                match head {
+                match request.head {
                     None => Err(WireError::EmptyPublication),
                     Some(BlockId::Number(9)) => {
                         let _guard = WithdrawGuard(withdrawn_flag);
@@ -3170,6 +3174,7 @@ mod tests {
                         });
                         Ok(AdmittedFlight {
                             head: (10, base),
+                            admitted: 10,
                             worker: OwnedFd::from(worker_end),
                             ending,
                         })
@@ -3178,6 +3183,7 @@ mod tests {
                         let (_worker_peer, worker_end) = UnixStream::pair().unwrap();
                         Ok(AdmittedFlight {
                             head: (11, base),
+                            admitted: 11,
                             worker: OwnedFd::from(worker_end),
                             ending: Box::pin(async {
                                 Ok(FlightEnding {
@@ -3196,6 +3202,7 @@ mod tests {
                         let (_worker_peer, worker_end) = UnixStream::pair().unwrap();
                         Ok(AdmittedFlight {
                             head: (12, base),
+                            admitted: 12,
                             worker: OwnedFd::from(worker_end),
                             ending: Box::pin(async {
                                 Ok(FlightEnding { exit: FlightExit::Stopped, refusal: None })
@@ -3206,6 +3213,7 @@ mod tests {
                         let (_worker_peer, worker_end) = UnixStream::pair().unwrap();
                         Ok(AdmittedFlight {
                             head: (13, base),
+                            admitted: 13,
                             worker: OwnedFd::from(worker_end),
                             ending: Box::pin(async {
                                 Ok(FlightEnding { exit: FlightExit::Exited(0), refusal: None })
@@ -3234,7 +3242,8 @@ mod tests {
         assert!(*withdrawn.lock(), "pending Flight admission future must be dropped on cancel");
 
         // One that leaves with its worker ends it.
-        let FlightLease { head, mut worker, ending } = open(&lanes, Some(10)).await.unwrap();
+        let FlightLease { head, admitted: _, place: _, mut worker, ending } =
+            open(&lanes, Some(10)).await.unwrap();
         assert_eq!(head, (10, base));
         let mut rows = [0_u8; 4];
         let _ = worker.read_exact(&mut rows).await.unwrap();

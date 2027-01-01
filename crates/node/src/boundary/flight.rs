@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use parity_scale_codec::{Decode, Encode as _};
 use parking_lot::Mutex;
+use shukuzo_core::block::Block;
 use shukuzo_store::frame::{self, FrameError};
+use sp_runtime::generic::BlockId;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::UnixStream;
 use tokio::net::unix::{ReadHalf, WriteHalf};
@@ -38,9 +40,23 @@ pub struct FlightLanes {
 
 /// A statement's client and its number in the order that all came.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct Place {
+pub struct Place {
     client: Option<IpAddr>,
     number: u64,
+}
+
+/// Whether a statement enters the line for the first time or returns after preemption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    /// A new statement of this client address.
+    New(Option<IpAddr>),
+    /// A preempted statement re-entering at its original line place and pool admission order.
+    Retry {
+        /// Original place in the serving line.
+        place: Place,
+        /// Original pool admission number.
+        admitted: u64,
+    },
 }
 
 /// Candidate running statement ordered by relief priority: active share of a due statement,
@@ -84,6 +100,10 @@ struct Working {
 pub struct FlightLease {
     /// The block the statement reads.
     pub head: (u32, sp_core::H256),
+    /// Node-assigned admission number for this statement.
+    pub admitted: u64,
+    /// The statement's original place in the line, preserved across pre-first-frame retries.
+    pub place: Place,
     /// The worker's end of the statement.
     pub worker: UnixStream,
     /// How the statement ended, once the worker is done or the node has ended it.
@@ -125,17 +145,22 @@ impl FlightLanes {
         Ok(Self { line, block: block.unwrap_or(Duration::MAX), on_fatal })
     }
 
-    /// Waits for a worker for a statement of `client`. Dropping the call cancels the statement.
+    /// Waits for a worker for `caller` at `head`. Dropping the call cancels the statement.
     pub async fn open(
         self: &Arc<Self>,
-        client: Option<&IpAddr>,
-        request: &FlightExecRequest,
+        caller: &Caller,
+        head: Option<&BlockId<Block>>,
     ) -> Result<FlightLease, BoundaryError> {
+        let admitted = match *caller {
+            Caller::New(_) => None,
+            Caller::Retry { place: _, admitted } => Some(admitted),
+        };
+        let request = FlightExecRequest { head: head.copied(), admitted };
         let (opened, mut lease) = oneshot::channel();
-        let waiting = Waiting { request: *request, opened };
+        let waiting = Waiting { request, opened };
         let (place, mut left) = self
             .arrange(|line| {
-                let place = line.join(client, waiting);
+                let place = line.join(caller, waiting);
                 let left = line
                     .waited
                     .get(&place.client)
@@ -201,8 +226,8 @@ impl FlightLanes {
         request: &FlightExecRequest,
         asks: oneshot::Receiver<Infallible>,
     ) {
-        let worked = match exchange(self, &mut lane, place, request, asks).await {
-            Ok(worked) => worked,
+        let exchanged = match exchange(self, &mut lane, place, request, asks).await {
+            Ok(exchanged) => exchanged,
             Err(error) => {
                 *self.line.lock() = None;
                 return (self.on_fatal)(&BoundaryError::Frame(error));
@@ -210,18 +235,28 @@ impl FlightLanes {
         };
         let _ = self.arrange(|line| {
             line.idle.push(lane);
-            if worked {
+            if exchanged.worked {
                 line.finish_working(place);
             }
             Some(())
         });
+        if let Some(Delivery { ended, last }) = exchanged.outcome {
+            // reason: nobody waits for the end of a cancelled statement; sent after `finish_working`
+            // so a retrying caller cannot re-enter `waiting` while `place` is still in `working`.
+            ended.send(last).unwrap_or(());
+        }
     }
 }
 
 impl Line {
-    fn join(&mut self, client: Option<&IpAddr>, waiting: Waiting) -> Place {
-        self.came += 1;
-        let place = Place { client: client.copied(), number: self.came };
+    fn join(&mut self, caller: &Caller, waiting: Waiting) -> Place {
+        let place = match *caller {
+            Caller::New(client) => {
+                self.came += 1;
+                Place { client, number: self.came }
+            }
+            Caller::Retry { place, admitted: _ } => place,
+        };
         drop(self.waiting.insert(place, waiting));
         if self.workers(&place) == 0
             && let btree_map::Entry::Vacant(slot) = self.waited.entry(place.client)
@@ -364,21 +399,34 @@ fn registered(socket: std::os::unix::net::UnixStream) -> Result<UnixStream, Fram
     UnixStream::from_std(socket).map_err(FrameError::from_io)
 }
 
-/// Runs one statement on `lane` and returns whether it entered `Line::working`.
+type Outcome = Result<FlightEnding, BoundaryError>;
+
+struct Delivery {
+    ended: oneshot::Sender<Outcome>,
+    last: Outcome,
+}
+
+struct Exchanged {
+    worked: bool,
+    outcome: Option<Delivery>,
+}
+
+/// Runs one statement on `lane` and returns whether it entered `Line::working` along with any
+/// pending `FlightOutcome` reply to deliver after `finish_working`.
 async fn exchange(
     lanes: &Arc<FlightLanes>,
     lane: &mut UnixStream,
     place: &Place,
     request: &FlightExecRequest,
     mut asks: oneshot::Receiver<Infallible>,
-) -> Result<bool, FrameError> {
+) -> Result<Exchanged, FrameError> {
     let (mut replies, mut requests) = lane.split();
     let request = Request::FlightExec(*request).encode();
     frame::write_request_async(&mut requests, &request, boundary::MAX_REQUEST_BYTES).await?;
     let taken_back = async { drop((&mut asks).await) };
     let answered = answer(&mut replies, &mut requests, taken_back).await?;
-    let head = match answered {
-        Ok(FlightExecReply { head }) => head,
+    let (head, admitted) = match answered {
+        Ok(FlightExecReply { head, admitted }) => (head, admitted),
         Err(error) => {
             let waiting = lanes.arrange(|line| {
                 // A request that was taken back leaves its statement in the line.
@@ -391,7 +439,7 @@ async fn exchange(
                 // reason: nobody waits for a cancelled statement.
                 waiting.opened.send(Err(BoundaryError::Remote(error))).unwrap_or(());
             }
-            return Ok(false);
+            return Ok(Exchanged { worked: false, outcome: None });
         }
     };
     let received = frame::receive_descriptor_async(replies.as_ref())
@@ -399,7 +447,9 @@ async fn exchange(
         .and_then(|worker| registered(std::os::unix::net::UnixStream::from(worker)));
     let (mut ended, ending) = oneshot::channel();
     let lease = match received {
-        Ok(worker) => Ok(FlightLease { head, worker, ending: FlightOutcome(ending) }),
+        Ok(worker) => {
+            Ok(FlightLease { head, admitted, place: *place, worker, ending: FlightOutcome(ending) })
+        }
         Err(FrameError::Io(error)) if crate::listener::is_descriptor_exhaustion(&error) => {
             // The statement has nobody who reads it, and is cancelled.
             drop(ending);
@@ -433,9 +483,7 @@ async fn exchange(
         (Err(WireError::FlightCancelled), Some(error)) => Err(error),
         (last, _) => last.map_err(BoundaryError::Remote),
     };
-    // reason: nobody waits for the end of a cancelled statement.
-    ended.send(last).unwrap_or(());
-    Ok(worked)
+    Ok(Exchanged { worked, outcome: Some(Delivery { ended, last }) })
 }
 
 /// Reads the node's next answer. The statement is cancelled once `cancelled` is done.
@@ -474,7 +522,7 @@ mod tests {
     use tokio::sync::oneshot::error::TryRecvError;
     use tokio::time::{self, Instant};
 
-    use crate::boundary::flight::{FlightLanes, Line, Place, Waiting, Working};
+    use crate::boundary::flight::{Caller, FlightLanes, Line, Place, Waiting, Working};
     use crate::boundary::wire::{
         FlightEnding, FlightExecReply, FlightExecRequest, FlightExit, Request, WireError,
     };
@@ -489,9 +537,9 @@ mod tests {
 
     impl Line {
         fn wait(&mut self, client: u8) -> Place {
-            let request = FlightExecRequest { head: None };
+            let request = FlightExecRequest { head: None, admitted: None };
             let waiting = Waiting { request, opened: oneshot::channel().0 };
-            self.join(Some(&address(client)), waiting)
+            self.join(&Caller::New(Some(address(client))), waiting)
         }
 
         fn work(&mut self, client: u8) -> (Place, oneshot::Receiver<BoundaryError>) {
@@ -661,7 +709,7 @@ mod tests {
             // socket is `node_b`, and keep `node_a` asking for client 1's second statement).
             let mut frames_b = Frames::new(Arc::clone(&node_b), |sock| sock);
             let (worker_node, worker_serving) = UnixStream::pair().unwrap();
-            let head = FlightExecReply { head: (1, sp_core::H256::repeat_byte(1)) };
+            let head = FlightExecReply { head: (1, sp_core::H256::repeat_byte(1)), admitted: 1 };
             boundary::reply_flight_open(&mut frames_b, Ok((&head, worker_serving.as_fd())))
                 .unwrap();
             drop(worker_serving);
@@ -693,16 +741,15 @@ mod tests {
             boundary::reply_flight_ending(&mut frames_b, &ending).unwrap();
         });
 
-        let request = FlightExecRequest { head: None };
         let client_one = address(1);
         let client_two = address(2);
         let mut first = tokio::spawn({
             let lanes = Arc::clone(&lanes);
-            async move { lanes.open(Some(&client_one), &request).await }
+            async move { lanes.open(&Caller::New(Some(client_one)), None).await }
         });
         let mut second = tokio::spawn({
             let lanes = Arc::clone(&lanes);
-            async move { lanes.open(Some(&client_one), &request).await }
+            async move { lanes.open(&Caller::New(Some(client_one)), None).await }
         });
         both_seen_rx.await.unwrap();
         let (lease, other) = tokio::select! {
@@ -711,7 +758,7 @@ mod tests {
         };
         let third = tokio::spawn({
             let lanes = Arc::clone(&lanes);
-            async move { lanes.open(Some(&client_two), &request).await }
+            async move { lanes.open(&Caller::New(Some(client_two)), None).await }
         });
         cancelled_rx.await.unwrap();
         assert!(matches!(
@@ -723,6 +770,68 @@ mod tests {
             Err(BoundaryError::Remote(WireError::EmptyPublication))
         ));
         drop(lease);
+        tokio::task::spawn_blocking(move || node.join().unwrap()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_preserves_original_place_after_finish_working() {
+        let mut line = Line::default();
+        let (first, _first_end) = line.work(1);
+        let second = line.wait(1);
+        let other = line.wait(2);
+        line.finish_working(&first);
+        let request = FlightExecRequest { head: None, admitted: Some(1) };
+        let retried = line.join(
+            &Caller::Retry { place: first, admitted: 1 },
+            Waiting { request, opened: oneshot::channel().0 },
+        );
+        assert_eq!(retried, first);
+        assert!(retried.number < second.number);
+        assert!(retried.number < other.number);
+        // Same worker count (0): original place wins over client 1's later waiter and client 2.
+        assert_eq!(line.next_unasked(), Some(first));
+        assert!(line.waited.contains_key(&first.client));
+
+        // Immediate retry on `ending.wait()` never collides with `line.working`.
+        let (lane, node) = UnixStream::pair().unwrap();
+        let lanes = Arc::new(FlightLanes::try_new(vec![lane], None, Arc::new(|_| {})).unwrap());
+        let node = thread::spawn(move || {
+            let node = Arc::new(node);
+            let mut frames = Frames::new(Arc::clone(&node), |sock| sock);
+            for (expected_admitted, exit) in
+                [(None, FlightExit::Preempted), (Some(7), FlightExit::Exited(0))]
+            {
+                let Some(Request::FlightExec(exec)) =
+                    boundary::read_request(&node, &mut Default::default()).unwrap()
+                else {
+                    panic!("expected FlightExec");
+                };
+                assert_eq!(exec.admitted, expected_admitted);
+                let (worker_node, worker_serving) = UnixStream::pair().unwrap();
+                let reply =
+                    FlightExecReply { head: (1, sp_core::H256::repeat_byte(1)), admitted: 7 };
+                boundary::reply_flight_open(&mut frames, Ok((&reply, worker_serving.as_fd())))
+                    .unwrap();
+                drop((worker_serving, worker_node));
+                boundary::reply_flight_ending(&mut frames, &FlightEnding { exit, refusal: None })
+                    .unwrap();
+            }
+        });
+        let client = address(9);
+        let first = lanes.open(&Caller::New(Some(client)), None).await.unwrap();
+        let place = first.place;
+        let admitted = first.admitted;
+        drop(first.worker);
+        assert_eq!(first.ending.wait().await.unwrap().exit, FlightExit::Preempted);
+        // Immediately after `ending.wait()`, `place` must already be removed from `working`.
+        assert!(!lanes.line.lock().as_ref().unwrap().working.contains_key(&place));
+        let second = lanes.open(&Caller::Retry { place, admitted }, None).await.unwrap();
+        assert_eq!(second.place, place);
+        assert_eq!(second.admitted, admitted);
+        drop(second.worker);
+        assert_eq!(second.ending.wait().await.unwrap().exit, FlightExit::Exited(0));
+        assert!(!lanes.line.lock().as_ref().unwrap().working.contains_key(&place));
+        drop(lanes);
         tokio::task::spawn_blocking(move || node.join().unwrap()).await.unwrap();
     }
 }
