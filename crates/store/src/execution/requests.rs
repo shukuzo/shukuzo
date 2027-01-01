@@ -12,7 +12,7 @@ use crate::store::FileBackend;
 use crate::store::admission::Roots;
 use crate::{Store, StoreError};
 
-/// The most live duplicate identities the store's request ledger keeps. Every row belongs to
+/// The most live duplicate block identities the store's request ledger keeps. Every row belongs to
 /// one SDK protocol, peer and request identity; retries of the same tuple reuse its row.
 /// A block request that needs another row is refused at the cap, across restarts, until finality
 /// retires some; a state request never is, and its row stays.
