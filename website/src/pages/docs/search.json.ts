@@ -5,13 +5,19 @@ import { href } from '../../lib/docs-nav';
 import { documentation } from '../../lib/docs-text';
 
 const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
-const plain = (html: string) =>
-  html
-    .replace(/<button[\s\S]*?<\/button>/g, '')
-    // Each line of a code block is a word apart from the next.
-    .replace(/<span class="line\b/g, ' $&')
-    .replace(/<\/?(?:p|li|ul|ol|div|pre|h\d|table|thead|tbody|tr|td|th|blockquote|br)\b[^>]*>/g, ' ')
-    .replace(/<[^>]+>/g, '')
+const plain = (html: string) => {
+  let text = html;
+  let prev;
+  do {
+    prev = text;
+    text = text
+      .replace(/<button\b[\s\S]*?<\/button\b[^>]*>/gi, '')
+      // Each line of a code block is a word apart from the next.
+      .replace(/<span class="line\b/gi, ' $&')
+      .replace(/<\/?(?:p|li|ul|ol|div|pre|h\d|table|thead|tbody|tr|td|th|blockquote|br)\b[^>]*>/gi, ' ')
+      .replace(/<[^>]+>/g, '');
+  } while (text !== prev);
+  return text
     .replace(/&(#x[0-9a-f]+|#\d+|\w+);/gi, (whole, name: string) =>
       name[0] === '#'
         ? String.fromCodePoint(name[1].toLowerCase() === 'x' ? parseInt(name.slice(2), 16) : +name.slice(1))
@@ -19,6 +25,7 @@ const plain = (html: string) =>
     )
     .replace(/\s+/g, ' ')
     .trim();
+};
 
 export async function GET() {
   const index = (await documentation()).map(({ slug, group, entry }) => {
