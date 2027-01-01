@@ -45,6 +45,7 @@ A [Caddy](https://caddyserver.com) site that serves JSON-RPC and Flight SQL on o
 ```text
 node.example.org {
 	@flight header Content-Type application/grpc*
+	reverse_proxy /arrow.flight.protocol.FlightService/* h2c://127.0.0.1:8815
 	reverse_proxy @flight h2c://127.0.0.1:8815
 	reverse_proxy 127.0.0.1:9944 {
 		header_up Host {upstream_hostport}
@@ -52,7 +53,7 @@ node.example.org {
 }
 ```
 
-Start the node with `--rpc-methods safe`, because every request reaches it from localhost, and add authentication to the site unless anyone may use it. Clients, `shukuzo query` and `shukuzo status` among them, then connect to `https://node.example.org`.
+Routing `/arrow.flight.protocol.FlightService/*` alongside `@flight` sends browser `OPTIONS` preflights to port 8815. Start the node with `--rpc-methods safe`, because every request reaches it from localhost, and add authentication to the site unless anyone may use it. For browser clients, pass `--rpc-cors https://app.example.org` (localhost listeners only allow local origins by default) and let `OPTIONS` preflights bypass authentication. Clients, `shukuzo query` and `shukuzo status` among them, then connect to `https://node.example.org`.
 
 ## When a port is in use
 

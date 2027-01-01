@@ -99,6 +99,8 @@ shukuzo query --format json \
   "SELECT block, encode(hash, 'hex') AS hash FROM blocks ORDER BY block DESC LIMIT 5"
 ```
 
+For Flight SQL clients, browser gRPC-Web and query limits, see [SQL](/docs/sql#other-flight-sql-clients).
+
 ## 5. Stop the node
 
 Press Ctrl-C or send SIGTERM. The node waits up to 60 seconds for tasks, closes the store and prints `Stopped`. A second signal skips the wait, closes the store and exits 130 ([Service](/docs/service#stop-the-node)).

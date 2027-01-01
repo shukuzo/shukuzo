@@ -111,7 +111,7 @@ Arrow Flight SQL clients connect over plain gRPC:
 
 Parameters are `$1`, `$2`, … or `?` in the order they stand, never both in one statement. Prepared statements are stateless, so clients must pass back the handle returned by `DoPut` (JDBC 17+, ADBC 12+, arrow-rs 52+). The `shukuzo-at` request header pins a finalized block by number or 0x-prefixed hash. `shukuzo.status` is in schema metadata and `shukuzo-cost` in gRPC trailers.
 
-The same port answers gRPC-Web (`application/grpc-web+proto`), so a browser can query it through an HTTP/2 proxy with TLS. The last message of an answer, marked `0x80`, carries the trailers. An answer that ends without it is incomplete. An error before the first message has its status in the response headers instead.
+The same port answers gRPC-Web (`application/grpc-web+proto`) and `OPTIONS` preflights under `--rpc-cors`, so a browser can query it through an HTTP/2 proxy with TLS. The last message of an answer, marked `0x80`, carries the trailers. An answer that ends without it is incomplete. An error before the first message has its status in the response headers instead.
 
 To run a query in one round trip instead of `GetFlightInfo` followed by `DoGet`, send `CommandStatementQuery` (or `CommandPreparedStatementQuery`) packed in `google.protobuf.Any` directly as the `DoGet` ticket, with `shukuzo-at` in request metadata if needed:
 
@@ -124,7 +124,9 @@ let ticket = Ticket::new(
 let stream = client.do_get(ticket).await?;
 ```
 
-Statements run in isolated worker processes starting at 24 MiB and drawing from the shared `--query-memory` budget (auto-sized when omitted). One that needs more than is free waits for others to finish. When all workers are busy, the next free one goes to the client address that has the fewest. Once a client without one has waited for a block time, a statement that has run at least as long ends with `Unavailable` and can be sent again. Behind a proxy on the node's machine, the client address is the last one in `X-Forwarded-For`. Connections allow 128 concurrent HTTP/2 streams, 4 MiB requests, 8 MiB result messages, 10 s for a request to arrive and 10 s for a stalled result stream (`DeadlineExceeded`).
+Statements run in isolated worker processes starting at 24 MiB and drawing from the shared `--query-memory` budget (auto-sized when omitted). One that needs more than is free waits for others to finish. When all workers are busy, the next free one goes to the client address that has the fewest. Once a client without one has waited for a block time, a statement that has run at least as long ends with `Unavailable` and can be sent again. Behind a proxy on the node's machine, the client address is the last one in `X-Forwarded-For`. Connections allow 128 concurrent HTTP/2 streams, 4 MiB requests (with no separate statement token cap), 8 MiB result messages, 10 s for a request to arrive and 10 s for a stalled result stream (`DeadlineExceeded`).
+
+Each scan runs on one core by design, so clients scanning a long block range can split it across concurrent queries. A hash `JOIN` builds the side estimated to be smaller (or the left side when there is no estimate or the join cannot swap) and pushes its keys into the other side's scan, as an `IN` list up to 8,192 distinct keys and 512 KiB. Put the more selective side on the left when row counts are unknown.
 
 ## Querying a stopped store
 
