@@ -480,40 +480,38 @@ impl Branch {
         Self::count(bits & below(nibble))
     }
 
-    fn child(&self, nibble: u8) -> Option<NodeRef<'_>> {
-        if self.nested & bit(nibble) != 0 {
-            let branch = self
-                .branches
-                .get(Self::slot(self.nested, nibble))
-                .expect("a nested child has its branch");
-            return Some(NodeRef::Branch(branch));
-        }
+    fn branch(&self, nibble: u8) -> &Arc<Self> {
+        self.branches.get(Self::slot(self.nested, nibble)).expect("a nested child has its branch")
+    }
+
+    fn leaf(&self, nibble: u8) -> Option<&Leaf> {
         if self.present & bit(nibble) == 0 {
             return None;
         }
-        let reference = self
-            .leaves
-            .get(Self::slot(self.present & !self.nested, nibble))
-            .expect("a present child that is no branch has its reference");
-        Some(NodeRef::Leaf(reference))
+        Some(
+            self.leaves
+                .get(Self::slot(self.present & !self.nested, nibble))
+                .expect("a present child that is no branch has its reference"),
+        )
+    }
+
+    fn child(&self, nibble: u8) -> Option<NodeRef<'_>> {
+        if self.nested & bit(nibble) != 0 {
+            return Some(NodeRef::Branch(self.branch(nibble)));
+        }
+        self.leaf(nibble).map(NodeRef::Leaf)
+    }
+
+    fn collapsed(&self) -> Node {
+        let rows = u8::try_from(self.rows).expect("a collapsed row count fits in COLLAPSE_ROWS");
+        Node::Leaf(Leaf { reference: self.reference, rows })
     }
 
     fn child_owned(&self, nibble: u8) -> Option<Node> {
         if self.nested & bit(nibble) != 0 {
-            let branch = self
-                .branches
-                .get(Self::slot(self.nested, nibble))
-                .expect("a nested child has its branch");
-            return Some(Node::Branch(Arc::clone(branch)));
+            return Some(Node::Branch(Arc::clone(self.branch(nibble))));
         }
-        if self.present & bit(nibble) == 0 {
-            return None;
-        }
-        let leaf = self
-            .leaves
-            .get(Self::slot(self.present & !self.nested, nibble))
-            .expect("a present child that is no branch has its reference");
-        Some(Node::Leaf(*leaf))
+        self.leaf(nibble).copied().map(Node::Leaf)
     }
 
     /// The branch of `partial`, `value` and the children `child` yields by nibble, at `position`.
@@ -672,11 +670,7 @@ impl Made {
     /// Converts an inner child into a stored `Node`, collapsing branches admitted by `mode`.
     fn child_node(self, mode: HeadTrie) -> Option<Node> {
         match self {
-            Self::Branch(branch) if mode.collapses(branch.rows) => {
-                let rows =
-                    u8::try_from(branch.rows).expect("a collapsed row count fits in COLLAPSE_ROWS");
-                Some(Node::Leaf(Leaf { reference: branch.reference, rows }))
-            }
+            Self::Branch(branch) if mode.collapses(branch.rows) => Some(branch.collapsed()),
             Self::Empty => None,
             Self::Leaf(leaf) => Some(Node::Leaf(Leaf { reference: leaf.reference, rows: 1 })),
             Self::Branch(branch) => Some(Node::Branch(branch)),
@@ -1285,9 +1279,7 @@ impl<R: Rows> Walk<'_, R> {
                         match (created, old_branch) {
                             (Some(created), _) => created.child_node(self.mode),
                             (None, Some(branch)) if self.mode.collapses(branch.rows) => {
-                                let rows = u8::try_from(branch.rows)
-                                    .expect("a collapsed row count fits in COLLAPSE_ROWS");
-                                Some(Node::Leaf(Leaf { reference: branch.reference, rows }))
+                                Some(branch.collapsed())
                             }
                             (None, Some(branch)) => Some(Node::Branch(Arc::clone(branch))),
                             (None, None) => old_leaf.copied().map(Node::Leaf),
@@ -1329,11 +1321,7 @@ impl<R: Rows> Walk<'_, R> {
                     (leaf_count, 0),
                     |child| match lower.child(child)? {
                         NodeRef::Leaf(leaf) => Some(Node::Leaf(*leaf)),
-                        NodeRef::Branch(branch) => {
-                            let rows = u8::try_from(branch.rows)
-                                .expect("a collapsed row count fits in COLLAPSE_ROWS");
-                            Some(Node::Leaf(Leaf { reference: branch.reference, rows }))
-                        }
+                        NodeRef::Branch(branch) => Some(branch.collapsed()),
                     },
                     at.position,
                 )
@@ -1498,10 +1486,7 @@ impl Trie {
         match node_in(self.top.as_ref().map(Node::as_ref), 0, hash, &path, prefix, count, rows)? {
             Lookup::Done(found) => Ok(found),
             Lookup::Collapsed(start) => {
-                let subtree = rows.collect(&path, start)?;
-                let expanded =
-                    subtrie(subtree.into_iter().map(Ok), start, Position::Inner, HeadTrie::Full)?
-                        .node();
+                let expanded = expand(rows, &path, start)?;
                 match node_in(
                     expanded.as_ref().map(Node::as_ref),
                     start,
@@ -1529,10 +1514,7 @@ impl Trie {
         match closest_in(self.top.as_ref().map(Node::as_ref), 0, key, count, rows)? {
             Lookup::Done(found) => Ok(found),
             Lookup::Collapsed(start) => {
-                let subtree = rows.collect(key, start)?;
-                let expanded =
-                    subtrie(subtree.into_iter().map(Ok), start, Position::Inner, HeadTrie::Full)?
-                        .node();
+                let expanded = expand(rows, key, start)?;
                 match closest_in(expanded.as_ref().map(Node::as_ref), start, key, count, rows)? {
                     Lookup::Done(found) => Ok(found),
                     Lookup::Collapsed(_) => Err(StoreError::MissingRecord),
@@ -1680,6 +1662,11 @@ impl Trie {
 enum Lookup<T> {
     Done(Option<T>),
     Collapsed(usize),
+}
+
+fn expand<R: Rows>(rows: &R, path: &[u8], start: usize) -> Result<Option<Node>, StoreError> {
+    let subtree = rows.collect(path, start)?;
+    Ok(subtrie(subtree.into_iter().map(Ok), start, Position::Inner, HeadTrie::Full)?.node())
 }
 
 /// The node or hashed value at `hash` under `node` starting at `start` nibbles.

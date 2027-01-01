@@ -366,12 +366,17 @@ impl OpenFiles {
         // Bound: each pass closes one file.
         while rows.len() >= self.most {
             // reason: a stale read date only changes which open file closes first.
-            let Some(oldest) = rows.iter().min_by_key(|row| row.read.load(Ordering::Relaxed))
+            let Some((index, _)) =
+                rows.iter().enumerate().min_by_key(|(_, row)| row.read.load(Ordering::Relaxed))
             else {
                 break;
             };
-            let oldest = Arc::clone(oldest);
-            Self::close(rows, &oldest);
+            let Some(last) = rows.pop() else { break };
+            let oldest = match rows.get_mut(index) {
+                Some(slot) => core::mem::replace(slot, last),
+                None => last,
+            };
+            oldest.file.store(None);
         }
         self.count.set(crate::cast::widen_usize_to_u64(rows.len()));
     }
