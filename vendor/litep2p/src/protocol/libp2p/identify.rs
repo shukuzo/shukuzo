@@ -362,12 +362,9 @@ impl Identify {
         let local_peer_id = self.local_peer_id;
         let endpoint = self.peers.get(&peer).cloned();
         let mut own_addresses = self.service.listen_addresses();
-        own_addresses.extend(self.service.public_addresses().inner.borrow().iter().map(|address| {
-            address
-                .iter()
-                .filter(|part| !matches!(part, multiaddr::Protocol::P2p(_)))
-                .collect::<Multiaddr>()
-        }));
+        own_addresses.extend(
+            self.service.public_addresses().inner.borrow().iter().map(without_peer_id),
+        );
 
         self.pending_outbound.push(Box::pin(async move {
             let payload =
@@ -437,12 +434,8 @@ impl Identify {
                         }
                         // A peer that dialed the node names the address it was given, which is
                         // the node's only if the node listens on it.
-                        Some(Endpoint::Listener { .. }) => own_addresses.contains(
-                            &address
-                                .iter()
-                                .filter(|part| !matches!(part, multiaddr::Protocol::P2p(_)))
-                                .collect::<Multiaddr>(),
-                        ),
+                        Some(Endpoint::Listener { .. }) =>
+                            own_addresses.contains(&without_peer_id(&address)),
                         None => false,
                     };
                     if !is_own {
@@ -516,6 +509,10 @@ impl Identify {
             }
         }
     }
+}
+
+fn without_peer_id(address: &Multiaddr) -> Multiaddr {
+    address.iter().filter(|part| !matches!(part, multiaddr::Protocol::P2p(_))).collect()
 }
 
 #[cfg(test)]

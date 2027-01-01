@@ -435,11 +435,17 @@ pub(crate) fn inherited() {
     let null = fs::metadata("/dev/null").unwrap().rdev();
     let mut sockets = 0;
     let mut counts = 0;
-    let entries: Vec<_> = fs::read_dir("/dev/fd").unwrap().map(|entry| entry.unwrap()).collect();
-    for entry in entries {
-        let descriptor: i32 = entry.file_name().to_str().unwrap().parse().unwrap();
+    let entries: Vec<(i32, std::path::PathBuf)> = fs::read_dir("/dev/fd")
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let descriptor = entry.file_name().to_str().unwrap().parse().unwrap();
+            (descriptor, entry.path())
+        })
+        .collect();
+    for (descriptor, path) in entries {
         // The listing's own descriptor is closed by now.
-        let Ok(file) = fs::metadata(entry.path()) else { continue };
+        let Ok(file) = fs::metadata(path) else { continue };
         if descriptor <= 2 {
             assert_eq!(file.rdev(), null, "worker descriptor {descriptor} must be /dev/null");
         } else if file.file_type().is_socket() {

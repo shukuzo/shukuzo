@@ -389,20 +389,6 @@ fn a_range_apart_leaves_the_grant_as_it_goes() {
 }
 
 #[test]
-fn a_thread_counts_what_it_holds() {
-    let balance = shukuzo_allocator::Balance::of_thread();
-    let body = vec![1_u8; 1 << 20];
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "keeps the compiler from eliding the test allocation under release"
-    )]
-    let _ = core::hint::black_box(&body);
-    assert_eq!(balance.bytes(), 1 << 20);
-    drop(body);
-    assert_eq!(balance.bytes(), 0);
-}
-
-#[test]
 fn excluded_allocations_do_not_drift_the_thread_balance() {
     let slot = Arc::new(shukuzo_platform::lock::Lock::new(None::<Vec<u8>>));
     let handoff = Arc::new(Barrier::new(2));

@@ -167,7 +167,7 @@ pub fn free_send_buffer<S: AsFd>(socket: S) -> io::Result<()> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "testing"))]
 pub(crate) fn get(socket: BorrowedFd<'_>, level: i32, option: i32) -> io::Result<u32> {
     let mut value: u32 = 0;
     let mut size = libc::socklen_t::try_from(size_of::<u32>()).map_err(Error::other)?;

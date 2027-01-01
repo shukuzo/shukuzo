@@ -37,7 +37,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use futures::{future::BoxFuture, FutureExt, Sink, Stream};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit},
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant, Interval},
 };
 use unsigned_varint::{decode, encode};
@@ -48,7 +48,7 @@ use std::{
     hash::Hash,
     io::ErrorKind,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -208,48 +208,30 @@ const FIRST_READ: usize = 4096;
 const TURN: Duration = Duration::from_secs(15);
 
 /// Room for the unfinished messages of all inbound substreams, in bytes.
-static ROOM: Semaphore = Semaphore::const_new(yamux::CONNECTION_WINDOW);
-
-/// Room of one message, either shared globally or held for a notification protocol.
-enum Permit {
-    Shared(SemaphorePermit<'static>),
-    Owned(OwnedSemaphorePermit, Arc<Semaphore>),
-}
+static ROOM: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(yamux::CONNECTION_WINDOW)));
 
 /// Room of one message, given back when it is complete (or transferred with a notification).
 struct Room {
-    permit: Permit,
+    permit: OwnedSemaphorePermit,
     turn: Interval,
 }
 
 impl Room {
-    async fn take(size: usize) -> Self {
-        let bytes = size.min(yamux::CONNECTION_WINDOW) as u32;
-        Self {
-            permit: Permit::Shared(ROOM.acquire_many(bytes).await.expect("semaphore is never closed")),
-            turn: tokio::time::interval_at(Instant::now() + TURN, TURN),
-        }
-    }
-
-    async fn take_owned(room: Arc<Semaphore>, size: usize) -> Self {
-        let bytes = size.try_into().expect("a notification is below 4 GiB; qed");
-        let permit = Arc::clone(&room)
+    async fn take(room: Arc<Semaphore>, size: usize) -> Self {
+        let bytes = size.try_into().expect("a message is below 4 GiB; qed");
+        let permit = room
             .acquire_many_owned(bytes)
             .await
             .expect("the semaphore is never closed; qed");
         Self {
-            permit: Permit::Owned(permit, room),
+            permit,
             turn: tokio::time::interval_at(Instant::now() + TURN, TURN),
         }
     }
-
-    fn available_permits(&self) -> usize {
-        match &self.permit {
-            Permit::Shared(_) => ROOM.available_permits(),
-            Permit::Owned(_, room) => room.available_permits(),
-        }
-    }
 }
+
+type FramedPoll = Poll<Option<Result<(BytesMut, Option<OwnedSemaphorePermit>), SubstreamError>>>;
 
 /// How much of a message may be read.
 enum Share {
@@ -301,11 +283,17 @@ impl Message {
                 Share::Boundary => match notif_room {
                     Some(room) =>
                         self.share =
-                            Share::Requested(Room::take_owned(Arc::clone(room), self.size).boxed()),
+                            Share::Requested(Room::take(Arc::clone(room), self.size).boxed()),
                     None if self.filled == self.size => return Poll::Ready(()),
                     None => match direction {
                         Direction::Inbound =>
-                            self.share = Share::Requested(Room::take(self.size).boxed()),
+                            self.share = Share::Requested(
+                                Room::take(
+                                    Arc::clone(&ROOM),
+                                    self.size.min(yamux::CONNECTION_WINDOW),
+                                )
+                                .boxed(),
+                            ),
                         Direction::Outbound(_) => self.grow(self.size),
                     },
                 },
@@ -326,7 +314,7 @@ impl Message {
             return false;
         };
         while room.turn.poll_tick(cx).is_ready() {
-            if room.available_permits() == 0 {
+            if room.permit.semaphore().available_permits() == 0 {
                 return true;
             }
         }
@@ -541,7 +529,7 @@ impl Substream {
                         let buffer = std::mem::take(&mut message.buffer);
                         let permit = match std::mem::replace(&mut self.incoming, Incoming::NEXT) {
                             Incoming::Message(Message {
-                                share: Share::Room(Room { permit: Permit::Owned(permit, _), .. }),
+                                share: Share::Room(Room { permit, .. }),
                                 ..
                             }) => permit,
                             _ => unreachable!("notification room was acquired"),
@@ -586,7 +574,7 @@ impl Substream {
         max_size: Option<usize>,
         notif_room: Option<&Arc<Semaphore>>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<(BytesMut, Option<OwnedSemaphorePermit>), SubstreamError>>> {
+    ) -> FramedPoll {
         loop {
             match &mut self.incoming {
                 Incoming::Length { bytes, filled } => {
@@ -639,9 +627,9 @@ impl Substream {
                         let buffer = std::mem::take(&mut message.buffer);
                         let permit = match std::mem::replace(&mut self.incoming, Incoming::NEXT) {
                             Incoming::Message(Message {
-                                share: Share::Room(Room { permit: Permit::Owned(permit, _), .. }),
+                                share: Share::Room(Room { permit, .. }),
                                 ..
-                            }) => Some(permit),
+                            }) if notif_room.is_some() => Some(permit),
                             _ => None,
                         };
                         return Poll::Ready(Some(Ok((buffer, permit))));
@@ -652,18 +640,13 @@ impl Substream {
         }
     }
 
-    fn refuse_framed(
-        &mut self,
-    ) -> Poll<Option<Result<(BytesMut, Option<OwnedSemaphorePermit>), SubstreamError>>> {
+    fn refuse_framed(&mut self) -> FramedPoll {
         let error = SubstreamError::ReadFailure(Some(self.substream_id));
         self.end_framed(Some(error))
     }
 
     /// Give back what the unfinished message holds.
-    fn end_framed(
-        &mut self,
-        error: Option<SubstreamError>,
-    ) -> Poll<Option<Result<(BytesMut, Option<OwnedSemaphorePermit>), SubstreamError>>> {
+    fn end_framed(&mut self, error: Option<SubstreamError>) -> FramedPoll {
         self.incoming = Incoming::Ended;
         Poll::Ready(error.map(Err))
     }

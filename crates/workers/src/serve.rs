@@ -337,12 +337,6 @@ fn socket_pairs(count: usize) -> io::Result<(Vec<UnixStream>, Vec<UnixStream>)> 
     Ok((node, child))
 }
 
-fn open_shared_page(
-    writer: Option<&Arc<SharedPageWriter>>,
-) -> io::Result<Option<(OwnedFd, OwnedFd)>> {
-    writer.map(|page| page.open_readonly()).transpose()
-}
-
 struct PendingReady {
     bootstrap: tokio::net::UnixStream,
     boundary: BoundaryEnds,
@@ -647,7 +641,7 @@ async fn spawn_generation(
     let (fast_node, fast_child) = socket_pairs(config.fast_connections)?;
     let (control_node, control_child) = socket_pairs(config.control_connections)?;
     let (flight_node, flight_child) = socket_pairs(config.flight_connections)?;
-    let page_fds = open_shared_page(shared_page)?;
+    let page_fds = shared_page.map(|page| page.open_readonly()).transpose()?;
     let (bootstrap_node, bootstrap_child) = UnixStream::pair()?;
     bootstrap_node.set_nonblocking(true)?;
     let mut bootstrap = tokio::net::UnixStream::from_std(bootstrap_node)?;

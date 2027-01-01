@@ -2,10 +2,10 @@
 
 #[cfg(target_os = "macos")]
 use std::ffi::{CString, OsString};
+use std::io;
 #[cfg(target_os = "linux")]
-use std::io::Read as _;
-use std::io::{self, Error};
-use std::os::fd::{AsFd, AsRawFd as _};
+use std::io::{Error, Read as _};
+use std::os::fd::AsFd;
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStringExt as _;
 
@@ -242,19 +242,7 @@ pub fn is_idle_class() -> bool {
 
 /// What [`crate::socket::limit_unsent`] set for a socket.
 pub fn unsent_limit<S: AsFd>(socket: S) -> io::Result<u32> {
-    let mut bytes: u32 = 0;
-    let mut size = libc::socklen_t::try_from(size_of::<u32>()).expect("four bytes are few");
-    // SAFETY: the option is a number of `size` bytes, which `bytes` holds.
-    let status = unsafe {
-        libc::getsockopt(
-            socket.as_fd().as_raw_fd(),
-            libc::IPPROTO_TCP,
-            crate::socket::TCP_NOTSENT_LOWAT,
-            (&raw mut bytes).cast(),
-            &raw mut size,
-        )
-    };
-    if status == 0_i32 { Ok(bytes) } else { Err(Error::last_os_error()) }
+    crate::socket::get(socket.as_fd(), libc::IPPROTO_TCP, crate::socket::TCP_NOTSENT_LOWAT)
 }
 
 /// Which socket buffer sizes are held to values set by hand (`SO_BUF_LOCK`).

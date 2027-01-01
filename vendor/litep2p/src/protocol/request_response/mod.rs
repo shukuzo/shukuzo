@@ -686,37 +686,35 @@ impl RequestResponseProtocol {
 
                     return Err(RequestResponseError::NotConnected);
                 }
-                DialOptions::Dial if self.pending_dials.contains_key(&peer) => {
+                DialOptions::Dial => {
+                    if !self.pending_dials.contains_key(&peer) {
+                        match self.service.dial(&peer) {
+                            Ok(_) => tracing::trace!(
+                                target: LOG_TARGET,
+                                ?peer,
+                                protocol = %self.protocol,
+                                ?request_id,
+                                "started dialing peer",
+                            ),
+                            Err(error) => {
+                                tracing::debug!(
+                                    target: LOG_TARGET,
+                                    ?peer,
+                                    protocol = %self.protocol,
+                                    ?error,
+                                    "failed to dial peer"
+                                );
+
+                                return Err(RequestResponseError::Rejected(
+                                    RejectReason::DialFailed(Some(error)),
+                                ));
+                            }
+                        }
+                    }
+
                     self.pending_dials.entry(peer).or_default().push(context);
                     return Ok(());
                 }
-                DialOptions::Dial => match self.service.dial(&peer) {
-                    Ok(_) => {
-                        tracing::trace!(
-                            target: LOG_TARGET,
-                            ?peer,
-                            protocol = %self.protocol,
-                            ?request_id,
-                            "started dialing peer",
-                        );
-
-                        self.pending_dials.entry(peer).or_default().push(context);
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        tracing::debug!(
-                            target: LOG_TARGET,
-                            ?peer,
-                            protocol = %self.protocol,
-                            ?error,
-                            "failed to dial peer"
-                        );
-
-                        return Err(RequestResponseError::Rejected(RejectReason::DialFailed(
-                            Some(error),
-                        )));
-                    }
-                },
             }
         }
 

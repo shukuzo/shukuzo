@@ -809,7 +809,7 @@ impl Kademlia {
     }
 
     /// Handle next query action.
-    fn on_query_action(&mut self, action: QueryAction) -> Result<(), (QueryId, PeerId)> {
+    fn on_query_action(&mut self, action: QueryAction) {
         match action {
             QueryAction::SendMessage { query, peer, .. } => {
                 if self
@@ -819,7 +819,6 @@ impl Kademlia {
                     // Announce the error to the query engine.
                     self.engine.register_response_failure(query, peer);
                 }
-                Ok(())
             }
             QueryAction::FindNodeQuerySucceeded {
                 target,
@@ -839,7 +838,6 @@ impl Kademlia {
                     query_id: query,
                     peers: peers.into_iter().map(|info| (info.peer, info.addresses())).collect(),
                 });
-                Ok(())
             }
             QueryAction::PutRecordToFoundNodes { record, peers } => {
                 tracing::trace!(
@@ -866,8 +864,6 @@ impl Kademlia {
                         );
                     }
                 }
-
-                Ok(())
             }
             QueryAction::AddProviderToFoundNodes {
                 provided_key,
@@ -883,7 +879,7 @@ impl Kademlia {
                 // Either may have ended during the lookup.
                 let provider = self.local_provider();
                 if provider.addresses.is_empty() || !self.provided.contains(&provided_key) {
-                    return Ok(());
+                    return;
                 }
                 let message = KademliaMessage::add_provider(provided_key.clone(), provider);
 
@@ -902,18 +898,14 @@ impl Kademlia {
                         )
                     }
                 }
-
-                Ok(())
             }
             QueryAction::AddProviderFailed { query } => {
                 tracing::debug!(target: LOG_TARGET, ?query, "no peer to announce a provider to");
 
                 self.next_announcement = tokio::time::Instant::now() + ANNOUNCEMENT_RETRY;
-                Ok(())
             }
             QueryAction::GetRecordQueryDone { query_id } => {
                 self.events.push_back(KademliaEvent::GetRecordSuccess { query_id });
-                Ok(())
             }
             QueryAction::GetProvidersQueryDone {
                 query_id,
@@ -932,19 +924,16 @@ impl Kademlia {
                     provided_key,
                     providers,
                 });
-                Ok(())
             }
             QueryAction::QueryFailed { query } => {
                 tracing::debug!(target: LOG_TARGET, ?query, "query failed");
 
                 self.events.push_back(KademliaEvent::QueryFailed { query_id: query });
-                Ok(())
             }
             QueryAction::GetRecordPartialResult { query_id, record } => {
                 self.events.push_back(KademliaEvent::GetRecordPartialResult { query_id, record });
-                Ok(())
             }
-            QueryAction::QuerySucceeded { .. } => Ok(()),
+            QueryAction::QuerySucceeded { .. } => {}
         }
     }
 
@@ -957,9 +946,7 @@ impl Kademlia {
             // poll `QueryEngine` for next actions.
             while self.events.is_empty() {
                 let Some(action) = self.engine.next_action() else { break };
-                if let Err((query, peer)) = self.on_query_action(action) {
-                    self.disconnect_peer(peer, Some(query)).await;
-                }
+                self.on_query_action(action);
             }
 
             // Nothing that makes a new event is done while one waits for its reader, except for the
@@ -1344,7 +1331,7 @@ mod tests {
             provided_key: RecordKey::from(vec![1]),
             providers: vec![provider],
         };
-        kademlia.on_query_action(action).unwrap();
+        kademlia.on_query_action(action);
 
         let Some(KademliaEvent::GetProvidersSuccess { providers, .. }) =
             kademlia.events.pop_front()
@@ -1403,7 +1390,7 @@ mod tests {
             );
         }
         while let Some(action) = kademlia.engine.next_action() {
-            kademlia.on_query_action(action).unwrap();
+            kademlia.on_query_action(action);
         }
         assert_eq!(kademlia.pending_dials[&peer].len(), 2);
 
@@ -1545,7 +1532,7 @@ mod tests {
                     ConnectionType::NotConnected,
                 )],
             };
-            kademlia.on_query_action(action).unwrap();
+            kademlia.on_query_action(action);
             assert_eq!(
                 kademlia.pending_dials.contains_key(&peer),
                 provided && reachable
@@ -1599,12 +1586,12 @@ mod tests {
                 query_id: QueryId(1),
                 record,
             };
-            assert!(kademlia.on_query_action(action).is_ok());
+            kademlia.on_query_action(action);
         }
 
         let query_id = QueryId(1);
         let action = QueryAction::GetRecordQueryDone { query_id };
-        assert!(kademlia.on_query_action(action).is_ok());
+        kademlia.on_query_action(action);
 
         // Check the local storage should not get updated.
         assert!(kademlia.store.get(&key).is_none());
@@ -1647,14 +1634,12 @@ mod tests {
                 query_id: QueryId(1),
                 record,
             };
-            assert!(kademlia.on_query_action(action).is_ok());
+            kademlia.on_query_action(action);
         }
 
-        kademlia
-            .on_query_action(QueryAction::GetRecordQueryDone {
-                query_id: QueryId(1),
-            })
-            .unwrap();
+        kademlia.on_query_action(QueryAction::GetRecordQueryDone {
+            query_id: QueryId(1),
+        });
 
         // Check the local storage should not get updated.
         assert!(kademlia.store.get(&key).is_none());
