@@ -1,4 +1,5 @@
 mod output;
+mod pace;
 
 use core::time::Duration;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};

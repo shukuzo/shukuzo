@@ -6,14 +6,13 @@ import { documentation } from '../../lib/docs-text';
 
 const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
 const plain = (html: string) => {
-  let text = html;
+  // Each line of a code block is a word apart from the next.
+  let text = html.replace(/<span class="line\b/gi, ' $&');
   let prev;
   do {
     prev = text;
     text = text
       .replace(/<button\b[\s\S]*?<\/button\b[^>]*>/gi, '')
-      // Each line of a code block is a word apart from the next.
-      .replace(/<span class="line\b/gi, ' $&')
       .replace(/<\/?(?:p|li|ul|ol|div|pre|h\d|table|thead|tbody|tr|td|th|blockquote|br)\b[^>]*>/gi, ' ')
       .replace(/<[^>]+>/g, '');
   } while (text !== prev);

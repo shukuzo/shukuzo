@@ -272,19 +272,24 @@ fn readonly_descriptor_rejects_write_mapping() {
     #[cfg(target_os = "linux")]
     {
         let path = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&page_fd));
-        if let Ok(reopened) = std::fs::OpenOptions::new().read(true).write(true).open(&path) {
-            // SAFETY: probing read-write mmap against a sealed memfd expects EACCES/EPERM.
-            let reopened_map = unsafe {
-                mm::mmap(
-                    core::ptr::null_mut(),
-                    shared_page::PAGE_BYTES,
-                    ProtFlags::READ | ProtFlags::WRITE,
-                    MapFlags::SHARED,
-                    &reopened,
-                    0,
-                )
-            };
-            assert!(matches!(reopened_map.unwrap_err(), Errno::ACCESS | Errno::PERM));
+        match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(reopened) => {
+                // SAFETY: probing read-write mmap against a sealed memfd expects EACCES/EPERM.
+                let reopened_map = unsafe {
+                    mm::mmap(
+                        core::ptr::null_mut(),
+                        shared_page::PAGE_BYTES,
+                        ProtFlags::READ | ProtFlags::WRITE,
+                        MapFlags::SHARED,
+                        &reopened,
+                        0,
+                    )
+                };
+                assert!(matches!(reopened_map.unwrap_err(), Errno::ACCESS | Errno::PERM));
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+            }
         }
     }
 }

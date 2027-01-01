@@ -200,11 +200,6 @@ impl<TInner> Negotiated<TInner> {
                     return Poll::Ready(Err(NegotiationError::Failed));
                 }
 
-                State::Invalid => {
-                    return Poll::Ready(Err(NegotiationError::ProtocolError(
-                        ProtocolError::IoError(io::Error::from(io::ErrorKind::BrokenPipe)),
-                    )));
-                }
                 _ => panic!("Negotiated: Invalid state"),
             }
         }

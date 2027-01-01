@@ -343,4 +343,38 @@ pub(crate) mod tests {
         };
         assert_eq!(found, key(3));
     }
+
+    /// Comparing block `u32::MAX` with itself needs no transition history and yields no keys.
+    #[test]
+    fn self_diff_at_max_block_needs_no_transitions() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let mut facts = store.core().facts();
+        facts.committed = None;
+        let published = Arc::new(store.core().opened(facts).unwrap());
+        let state = BlockTrie::try_new(
+            crate::state::FinalizedView {
+                core: Arc::clone(store.core()),
+                published,
+                hold: None,
+                at: Some(crate::block::Key { number: u32::MAX, hash: [0; 32] }),
+                root: H256::zero(),
+                merkle: None,
+                code: None,
+            },
+            Arc::clone(store.chain()),
+            Arc::clone(store.runtimes()),
+            None,
+            &mut Charge::default(),
+        )
+        .unwrap();
+        let keys = state.transition_keys(&state, u32::MAX).unwrap().unwrap();
+        assert_eq!(
+            keys.page(None, &[], None, 1 << 20_u32, &mut Charge::default()).unwrap(),
+            (Vec::new(), false)
+        );
+    }
 }

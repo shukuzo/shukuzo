@@ -584,6 +584,46 @@ impl Quiescent {
     }
 }
 
+/// Classification of one complete plain `HEADERS` block for HPACK dynamic-table accounting.
+enum HeaderBlock {
+    /// Resized the dynamic table to 0 after acknowledging `SETTINGS(HEADER_TABLE_SIZE = 0)`.
+    Zeroed,
+    /// Contains only indexed or non-indexed representations; inserts nothing into the table.
+    Unindexed,
+    /// May insert into the dynamic table.
+    Indexed,
+}
+
+/// Advances `bytes` past an HPACK prefix integer of `prefix` bits and returns its value.
+fn hpack_int(bytes: &mut &[u8], prefix: u8) -> Option<usize> {
+    let (&first, rest) = bytes.split_first()?;
+    *bytes = rest;
+    let mask = 1_u8.checked_shl(u32::from(prefix))? - 1;
+    let mut value = usize::from(first & mask);
+    if value < usize::from(mask) {
+        return Some(value);
+    }
+    let mut shift: u32 = 0;
+    // Bound: each pass consumes one continuation byte from `bytes`.
+    while let Some((&byte, tail)) = bytes.split_first() {
+        *bytes = tail;
+        let part = usize::from(byte & 0x7F).checked_shl(shift)?;
+        value = value.checked_add(part)?;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn hpack_string(bytes: &mut &[u8]) -> Option<()> {
+    let len = hpack_int(bytes, 7)?;
+    let (_, rest) = bytes.split_at_checked(len)?;
+    *bytes = rest;
+    Some(())
+}
+
 /// State of `h2`'s HPACK dynamic table for this connection.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DynamicTable {
@@ -645,6 +685,36 @@ impl Frames {
         CONNECTION + clamped
     }
 
+    fn inspect_headers(&self, mut block: &[u8]) -> HeaderBlock {
+        let mut can_resize = self.table == DynamicTable::SettingsAcked;
+        // Bound: each pass consumes one HPACK representation from `block`.
+        while let Some(&first) = block.first() {
+            if first & 0x80 != 0 {
+                can_resize = false;
+                if hpack_int(&mut block, 7).is_none() {
+                    return HeaderBlock::Indexed;
+                }
+            } else if first & 0x40 != 0 {
+                return HeaderBlock::Indexed;
+            } else if first & 0x20 != 0 {
+                let Some(size) = hpack_int(&mut block, 5) else { return HeaderBlock::Indexed };
+                if can_resize && size == 0 {
+                    return HeaderBlock::Zeroed;
+                }
+            } else {
+                can_resize = false;
+                let Some(index) = hpack_int(&mut block, 4) else { return HeaderBlock::Indexed };
+                if index == 0 && hpack_string(&mut block).is_none() {
+                    return HeaderBlock::Indexed;
+                }
+                if hpack_string(&mut block).is_none() {
+                    return HeaderBlock::Indexed;
+                }
+            }
+        }
+        HeaderBlock::Unindexed
+    }
+
     fn consume_payload(&mut self, bytes: &mut &[u8]) -> bool {
         if self.payload == Payload::CheckZero {
             self.payload = Payload::Headers;
@@ -663,12 +733,32 @@ impl Frames {
         pinned
     }
 
-    fn consume_headers_frame(&mut self, len: usize, flags: u8, stream: u32) -> bool {
+    fn consume_headers_frame(
+        &mut self,
+        bytes: &mut &[u8],
+        len: usize,
+        flags: u8,
+        stream: u32,
+    ) -> bool {
         let plain = !self.in_headers && stream != 0 && flags & 0x28 == 0;
         let end_headers = flags & 0x04 != 0;
         self.in_headers = !end_headers;
         if self.table == DynamicTable::Zeroed {
             return false;
+        }
+        let inline = plain && end_headers && len > 0;
+        if inline && let Some((block, rest)) = bytes.split_at_checked(len) {
+            *bytes = rest;
+            self.payload_left = 0;
+            return match self.inspect_headers(block) {
+                HeaderBlock::Zeroed => {
+                    self.table = DynamicTable::Zeroed;
+                    self.retained = 0;
+                    false
+                }
+                HeaderBlock::Unindexed => false,
+                HeaderBlock::Indexed => true,
+            };
         }
         if plain && self.table == DynamicTable::SettingsAcked && len > 0 {
             self.payload = Payload::CheckZero;
@@ -709,7 +799,7 @@ impl Frames {
                 }
                 false
             }
-            1 => self.consume_headers_frame(len, flags, stream),
+            1 => self.consume_headers_frame(bytes, len, flags, stream),
             9 => {
                 self.in_headers = flags & 0x04 == 0;
                 if self.table == DynamicTable::Zeroed {

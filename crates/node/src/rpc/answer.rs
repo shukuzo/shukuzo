@@ -1481,13 +1481,26 @@ impl AsRef<[u8]> for Writer<[Extensions; 0]> {
     }
 }
 
+/// The first value whose hex digit is a letter.
+const LETTERS: u8 = 10;
+
+/// The hex digit of `half`, by arithmetic instead of a table: the compiler makes vector
+/// instructions of it.
+fn digit(half: u8) -> u8 {
+    let letter = u8::from(half >= LETTERS);
+    b'0' + half + letter * (b'a' - b'0' - LETTERS)
+}
+
 /// Appends `value` to `buffer` as lowercase hex, two digits per byte.
 pub(crate) fn hex(buffer: &mut Vec<u8>, value: &[u8]) {
     let start = buffer.len();
     buffer.resize(start + 2 * value.len(), 0);
     let (_, digits) =
         buffer.split_at_mut_checked(start).expect("start is the length before the resize");
-    hex::encode_to_slice(value, digits).expect("the resize made two digits of room for each byte");
+    // reason: the resize made two digits of room for each byte.
+    for (pair, byte) in digits.as_chunks_mut().0.iter_mut().zip(value) {
+        *pair = [digit(byte >> 4_u32), digit(byte & 0x0F)];
+    }
 }
 
 pub(crate) fn length<T: serde::Serialize>(value: &T) -> Result<usize, RpcError> {

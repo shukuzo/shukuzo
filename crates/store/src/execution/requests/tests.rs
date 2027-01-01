@@ -102,7 +102,7 @@ fn stalled_progress_bounds_new_request_identities() {
     let reserve = |requests: &Requests, identity: u64, at| {
         let encoded = identity.to_be_bytes();
         let key = RequestKey { protocol: requests::BLOCK, peer: b"peer", request: &encoded };
-        requests.reserve_key(&key, at, CAPACITY).unwrap()
+        requests.reserve_key(&key, at, Some(CAPACITY)).unwrap()
     };
     for number in 0..CAPACITY {
         assert!(reserve(&requests, number, 0));

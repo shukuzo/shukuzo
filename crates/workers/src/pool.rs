@@ -1652,9 +1652,10 @@ impl<W: Write> Generations<'_, W> {
         let (send, status) = oneshot::channel();
         worker.request = Some(Arc::clone(&request));
         let (returned, word) = oneshot::channel();
+        let latest = self.memory.admitted();
         let admitted = match caller.admitted {
-            Some(prior) => prior,
-            None => self.memory.next_admission(),
+            Some(prior) if (1..=latest).contains(&prior) => prior,
+            _ => self.memory.next_admission(),
         };
         worker.state = Phase::Serving { send, admitted, returned: Some(word) };
         let call = Call { admitted, request, returned, status, released: released_rx };
@@ -2401,9 +2402,7 @@ mod tests {
         assert!(format!("{error}").contains("required to start serving"), "{error}");
     }
 
-    #[tokio::test]
-    async fn reclaim_stops_a_loading_generation_before_a_spare_worker() {
-        let memory = Memory::try_new(&test_limits(256 << 20), None).unwrap();
+    fn test_worker(memory: &Arc<Memory>, warm_bytes: usize) -> crate::pool::Worker {
         let (calls, _calls_peer) = shukuzo_platform::socket::pair().unwrap();
         let calls = Arc::new(crate::socket::DontWaitSocket::try_new(calls).unwrap());
         let (grants, _grants_peer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -2411,10 +2410,10 @@ mod tests {
         let grants = tokio::net::UnixStream::from_std(grants).unwrap();
         let permits = Arc::new(tokio::sync::Semaphore::new(2));
         let permit = Arc::new(permits.try_acquire_owned().unwrap());
-        let crate::pool::Reserve::Taken(warm_hold) = memory.try_reserve(32 << 20) else {
+        let crate::pool::Reserve::Taken(warm_hold) = memory.try_reserve(warm_bytes) else {
             panic!("warm fit");
         };
-        let worker = crate::pool::Worker {
+        crate::pool::Worker {
             zygote: rustix::process::getpid(),
             calls,
             grants,
@@ -2428,7 +2427,13 @@ mod tests {
             grant_buf: [0; shukuzo_allocator::MESSAGE_BYTES],
             grant_len: 0,
             grants_open: true,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn reclaim_stops_a_loading_generation_before_a_spare_worker() {
+        let memory = Memory::try_new(&test_limits(256 << 20), None).unwrap();
+        let worker = test_worker(&memory, 32 << 20);
         let crate::pool::Reserve::Taken(load_hold) = memory.try_reserve(64 << 20) else {
             panic!("load fit");
         };
@@ -2463,6 +2468,39 @@ mod tests {
             generations.workers.first().unwrap().as_ref().unwrap().state,
             crate::pool::Phase::Stopping
         ));
+    }
+
+    #[tokio::test]
+    async fn admit_preserves_valid_prior_admission_and_clamps_out_of_range() {
+        let memory = Memory::try_new(&test_limits(512 << 20), None).unwrap();
+        let mut output = Vec::new();
+        let mut generations = crate::pool::Generations {
+            serving: None,
+            retiring: Vec::new(),
+            load: None,
+            load_ask: None,
+            workers: (0..4).map(|_| Some(test_worker(&memory, 16 << 20))).collect(),
+            cursor: 0,
+            forks_ahead: true,
+            ending: tokio::task::JoinSet::new(),
+            abnormal: crate::pool::Abnormal::default(),
+            output: &mut output,
+            memory: Arc::clone(&memory),
+        };
+        let mut admit = |slot: usize, prior: Option<u64>| {
+            let crate::pool::Reserve::Taken(guard) = memory.try_reserve(8 << 20) else {
+                panic!("admit fit");
+            };
+            let (reply, mut rx) = oneshot::channel();
+            generations
+                .admit(slot, crate::pool::Acquire { admitted: prior, reply }, guard)
+                .unwrap();
+            rx.try_recv().unwrap()
+        };
+        assert_eq!(admit(0, None).admitted, 1);
+        assert_eq!(admit(1, Some(0)).admitted, 2);
+        assert_eq!(admit(2, Some(999)).admitted, 3);
+        assert_eq!(admit(3, Some(1)).admitted, 1);
     }
 
     #[tokio::test]

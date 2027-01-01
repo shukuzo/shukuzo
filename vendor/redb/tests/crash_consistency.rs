@@ -329,6 +329,25 @@ fn open_reports_a_changed_system_page() {
         clean[page] ^= 0xff;
     }
     assert!(clean_reported > 0);
+
+    // Requesting checksum verification on a clean stop detects interior system page changes.
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut verified_reported = false;
+    for page in (4096..clean.len()).step_by(4096) {
+        clean[page + 64] ^= 0xff;
+        std::fs::write(file.path(), &clean).unwrap();
+        let outcome = Database::builder().open_read_only_with_recovery(file.path(), true);
+        clean[page + 64] ^= 0xff;
+        match outcome {
+            Ok(_) => {}
+            Err(DatabaseError::Storage(StorageError::Corrupted(_))) => {
+                verified_reported = true;
+                break;
+            }
+            Err(error) => panic!("verified page {page}+64: {error}"),
+        }
+    }
+    assert!(verified_reported);
 }
 
 #[test]
