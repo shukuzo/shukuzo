@@ -254,7 +254,7 @@ fn a_signed_account_cut_short_is_refused() {
                 Err(ExtrinsicError::InvalidComponent(ref error))
                     if matches!(crate::support::decode::cause(error), DecodeError::UnexpectedEnd)
             ),
-            "{address:?}: {refused:?}"
+            "{address:?}: expected UnexpectedEnd"
         );
     }
     let unfixed = body(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));

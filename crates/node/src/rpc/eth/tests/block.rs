@@ -24,9 +24,9 @@ mod receipts;
 mod simulation;
 mod transactions;
 
-pub(crate) fn transaction(nonce: u64) -> LegacyTransaction {
+pub(crate) fn transaction(sequence: u64) -> LegacyTransaction {
     LegacyTransaction {
-        nonce: nonce.into(),
+        nonce: sequence.into(),
         gas_price: 10.into(),
         gas_limit: 21_000.into(),
         action: TransactionAction::Call(H160::repeat_byte(4)),

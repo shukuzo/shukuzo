@@ -222,10 +222,10 @@ async fn joined_events_decode_only_the_blocks_an_account_signed_in() {
             .set("datafusion.optimizer.enable_dynamic_filter_pushdown", &pushdown.to_string())
             .unwrap();
         options.optimizer.hash_join_inlist_pushdown_max_distinct_values = distinct;
-        for (account, blocks) in SIGNERS {
+        for (signer, blocks) in SIGNERS {
             let expected: Vec<_> = blocks.iter().map(|&block| (block, 1, 1)).collect();
-            let (rows, decoded) = answer(&session, &statement(account)).await;
-            let case = format!("account {account}, pushdown {pushdown}, {distinct} distinct");
+            let (rows, decoded) = answer(&session, &statement(signer)).await;
+            let case = format!("signer {signer}, pushdown {pushdown}, {distinct} distinct");
             assert_eq!(rows, expected, "{case}");
             let admitted = match (blocks.first().zip(blocks.last()), pushdown, distinct) {
                 (None, _, _) => Some(0),

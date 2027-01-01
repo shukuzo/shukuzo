@@ -5938,21 +5938,21 @@ pub(crate) mod tests {
         // reason: every block rewrites and deletes keys of both tries, and the blocks cross the
         // first file range's end, whose closing moves the flat tables past the bootstrap block.
         for index in 0..6_u8 {
-            let salt = [index];
+            let tag = [index];
             let main: StorageCollection = top
                 .iter()
-                .filter(|key| crate::state::backend::tests::choice(key, &salt, 3) == 0)
-                .map(|key| match crate::state::backend::tests::choice(key, &salt, 4) {
+                .filter(|key| crate::state::backend::tests::choice(key, &tag, 3) == 0)
+                .map(|key| match crate::state::backend::tests::choice(key, &tag, 4) {
                     0 => (key.clone(), None),
-                    _ => (key.clone(), Some(value(key, &salt))),
+                    _ => (key.clone(), Some(value(key, &tag))),
                 })
                 .collect();
             let children: StorageCollection = child_keys
                 .iter()
-                .filter(|key| crate::state::backend::tests::choice(key, &salt, 2) == 0)
-                .map(|key| match crate::state::backend::tests::choice(key, &salt, 3) {
+                .filter(|key| crate::state::backend::tests::choice(key, &tag, 2) == 0)
+                .map(|key| match crate::state::backend::tests::choice(key, &tag, 3) {
                     0 => (key.clone(), None),
-                    _ => (key.clone(), Some(value(key, &salt))),
+                    _ => (key.clone(), Some(value(key, &tag))),
                 })
                 .collect();
             sdk.insert(

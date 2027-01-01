@@ -465,9 +465,9 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
     ) -> Result<Option<AccessGuard<'_, V>>> {
         #[cfg(feature = "logging")]
         trace!(
-            "Btree(root={:?}): Inserting {:?} with value of length {}",
+            "Btree(root={:?}): Inserting key of length {} with value of length {}",
             &self.root,
-            key,
+            K::as_bytes(key).as_ref().len(),
             V::as_bytes(value).as_ref().len()
         );
         let mut operation: MutateHelper<'_, '_, K, V> = MutateHelper::new(

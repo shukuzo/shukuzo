@@ -1249,12 +1249,12 @@ async fn hash_reads_only_named_bodies() {
 
 #[tokio::test]
 async fn rare_event_seeks_in_both_directions() {
-    let (_directory, store, _, account) = equal_events_fixture(6);
-    let account = format!("events(X'{}')", hex::encode(<[u8; 32]>::from(account)));
+    let (_directory, store, _, holder) = equal_events_fixture(6);
+    let holder = format!("events(X'{}')", hex::encode(<[u8; 32]>::from(holder)));
     for (table, filter) in [
         ("events", "AND pallet = 'Balances' AND name = 'Endowed'"),
-        (&account, "AND pallet = 'Balances' AND name = 'Endowed'"),
-        (&account, "AND (name LIKE 'Endow%' OR event > 7)"),
+        (&holder, "AND pallet = 'Balances' AND name = 'Endowed'"),
+        (&holder, "AND (name LIKE 'Endow%' OR event > 7)"),
         ("events.Balances.Endowed", ""),
     ] {
         for (order, block) in [("DESC", 4096), ("ASC", 4094)] {
@@ -2018,8 +2018,8 @@ async fn statement_control_counts_events_blocks_read_across_equal_runs() {
 async fn reversed_event_ordinals() {
     let (_directory, store, _, alice) = equal_events_fixture(8);
     let session = tests::session(&store).await;
-    let account = hex::encode(<[u8; 32]>::from(alice));
-    for source in [String::from("events"), format!("events(X'{account}')")] {
+    let holder = hex::encode(<[u8; 32]>::from(alice));
+    for source in [String::from("events"), format!("events(X'{holder}')")] {
         let sql = format!(
             "SELECT block, event FROM {source} WHERE block BETWEEN 4093 AND 4096 ORDER BY block DESC, event DESC LIMIT 3"
         );
@@ -2585,7 +2585,7 @@ fn transfers_store(last_code: Vec<u8>) -> (Scratch, Arc<Store>) {
 async fn a_filter_on_an_account_reads_the_blocks_that_name_it() {
     let (_directory, store) = transfers_store(events_code());
     let [alice, bob, carol, dave] =
-        FOUR.map(|account| account.to_ss58check_with_version(42_u16.into()));
+        FOUR.map(|holder| holder.to_ss58check_with_version(42_u16.into()));
     for (table, filter, blocks, rows) in [
         ("Transfer", format!("value.\"from\" = '{alice}'"), 3, 2),
         ("Transfer", format!("'{carol}' = value.\"to\" AND value.amount = 1"), 2, 1),
@@ -2617,22 +2617,22 @@ async fn a_filter_on_an_account_reads_the_blocks_that_name_it() {
 #[tokio::test]
 async fn a_filter_on_an_account_reads_runtimes_that_lack_one() {
     let (_directory, store) = transfers_store(one_account_map_code());
-    let [_, bob, _, dave] = FOUR.map(|account| account.to_ss58check_with_version(42_u16.into()));
+    let [_, bob, _, dave] = FOUR.map(|holder| holder.to_ss58check_with_version(42_u16.into()));
     // The code in the state of 4095 is the one that executed 4096.
-    for (account, blocks, read) in [(bob, [4095, 4096].as_slice(), 3), (dave, [].as_slice(), 1)] {
+    for (holder, blocks, read) in [(bob, [4095, 4096].as_slice(), 3), (dave, [].as_slice(), 1)] {
         for order in ["ASC", "DESC"] {
             let session = tests::session(&store).await;
             let rows = tests::ordered_rows(
                 &session,
                 &format!(
-                    "SELECT block FROM events.Balances.Transfer WHERE block BETWEEN 4093 AND 4096 AND value.\"from\" = '{account}' ORDER BY block {order}"
+                    "SELECT block FROM events.Balances.Transfer WHERE block BETWEEN 4093 AND 4096 AND value.\"from\" = '{holder}' ORDER BY block {order}"
                 ),
             )
             .await;
             let mut found = rows.column(0).as_primitive::<UInt32Type>().values().to_vec();
             found.sort_unstable();
-            assert_eq!(found, blocks, "{account} {order}");
-            assert_eq!(session.control().blocks_read(), read, "{account} {order}");
+            assert_eq!(found, blocks, "{holder} {order}");
+            assert_eq!(session.control().blocks_read(), read, "{holder} {order}");
         }
     }
 }
@@ -2676,12 +2676,12 @@ async fn a_filter_on_an_account_ends_where_history_does() {
 #[tokio::test]
 async fn postings_answer_as_the_stored_events_do() {
     let (_directory, store, _, alice) = equal_events_fixture(8);
-    let account = hex::encode(<[u8; 32]>::from(alice));
+    let holder = hex::encode(<[u8; 32]>::from(alice));
     for (table, columns, filter) in [
         ("events.Balances.Endowed", "block, event", ""),
         ("events", "block, event, pallet, name", "AND pallet = 'Balances' AND name = 'Endowed'"),
-        (&format!("events(X'{account}')"), "block, event, pallet, name", ""),
-        (&format!("events(X'{account}')"), "block, event", "AND event > 0"),
+        (&format!("events(X'{holder}')"), "block, event, pallet, name", ""),
+        (&format!("events(X'{holder}')"), "block, event", "AND event > 0"),
     ] {
         for tail in ["ORDER BY block, event", "ORDER BY block DESC, event DESC LIMIT 3"] {
             let answer = async |columns: &str| {
@@ -2722,7 +2722,7 @@ async fn postings_answer_as_the_stored_events_do() {
 
 /// Ten blocks eight hours apart, so blocks 3, 6 and 9 begin a day. An account holds a key from
 /// genesis on, writes it in the blocks 2, 5 and 8 and has an event in every block but genesis.
-fn timed_account() -> (Scratch, Arc<Store>, String) {
+fn timed_fixture() -> (Scratch, Arc<Store>, String) {
     let metadata = records_metadata::<AccountRecord, RuntimeEvent, Transfers>(
         "Events",
         Some(Vec::<AccountRecord>::new().encode()),
@@ -2759,7 +2759,7 @@ fn timed_account() -> (Scratch, Arc<Store>, String) {
 /// A bound on the time selects blocks. `@` hides the time from it, so that the filter alone decides.
 #[tokio::test]
 async fn a_time_that_selects_blocks_changes_no_row() {
-    let (_directory, store, alice) = timed_account();
+    let (_directory, store, alice) = timed_fixture();
     let mut session = tests::session(&store).await;
     let day = "date_trunc('day', timestamp@)";
     let date = "CAST(timestamp@ AS DATE)";

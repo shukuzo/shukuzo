@@ -619,15 +619,15 @@ pub(crate) mod tests {
     }
 
     /// A value whose length crosses the V1 inline threshold for some keys and not for others.
-    pub(crate) fn value(key: &[u8], salt: &[u8]) -> Vec<u8> {
+    pub(crate) fn value(key: &[u8], tag: &[u8]) -> Vec<u8> {
         let lengths = [0, 1, 31, 32, 33, 40, 100];
-        let seed = [key, salt].concat();
+        let seed = [key, tag].concat();
         let length = lengths[usize::from(bytes(&seed, 1)[0]) % lengths.len()];
         bytes(&[&seed[..], b"value"].concat(), length)
     }
 
-    pub(crate) fn choice(key: &[u8], salt: &[u8], modulus: u8) -> u8 {
-        bytes(&[key, salt].concat(), 1)[0] % modulus
+    pub(crate) fn choice(key: &[u8], tag: &[u8], modulus: u8) -> u8 {
+        bytes(&[key, tag].concat(), 1)[0] % modulus
     }
 
     /// Keys under 32-byte entry prefixes, two of which share 31 bytes, with suffixes that are
@@ -1266,14 +1266,14 @@ pub(crate) mod tests {
         for version in [StateVersion::V0, StateVersion::V1] {
             let top = &keys[&None];
             let mut deltas = vec![Vec::new()];
-            for salt in [b"one".as_slice(), b"two"] {
+            for tag in [b"one".as_slice(), b"two"] {
                 deltas.push(
                     top.iter()
-                        .filter(|key| key.len() >= 32 || choice(key, salt, 4) == 0)
-                        .filter_map(|key| match choice(key, salt, 5) {
+                        .filter(|key| key.len() >= 32 || choice(key, tag, 4) == 0)
+                        .filter_map(|key| match choice(key, tag, 5) {
                             0 => Some((key.clone(), None)),
-                            1 => Some((key.clone(), Some(value(key, salt)))),
-                            2 => Some(([&key[..], salt].concat(), Some(value(key, b"new")))),
+                            1 => Some((key.clone(), Some(value(key, tag)))),
+                            2 => Some(([&key[..], tag].concat(), Some(value(key, b"new")))),
                             _ => None,
                         })
                         .collect::<Vec<_>>(),
@@ -2013,25 +2013,25 @@ pub(crate) mod tests {
     /// inline threshold; one child's keyspace begins with a main-trie entry.
     fn trie_states(capacity: u64) -> TrieStates {
         let children = [ChildInfo::new_default(b"child"), ChildInfo::new_default(&[0x10; 40])];
-        let entry = |indices: core::ops::Range<u32>, salt: Option<&[u8]>| {
+        let entry = |indices: core::ops::Range<u32>, tag: Option<&[u8]>| {
             indices
                 .map(move |index| {
                     let key = big(index);
-                    let value = salt.map(|salt| value(&key, salt));
+                    let value = tag.map(|tag| value(&key, tag));
                     (key, value)
                 })
                 .collect::<Vec<_>>()
         };
-        let child_changes = |salt: &[u8]| {
+        let child_changes = |tag: &[u8]| {
             children
                 .iter()
                 .map(|child| {
                     let changes = child_keys(child)
                         .into_iter()
-                        .filter_map(|key| match choice(&key, salt, 3) {
+                        .filter_map(|key| match choice(&key, tag, 3) {
                             0 => Some((key, None)),
                             1 => {
-                                let value = value(&key, salt);
+                                let value = value(&key, tag);
                                 Some((key, Some(value)))
                             }
                             _ => None,
@@ -3592,20 +3592,16 @@ pub(crate) mod tests {
                 let mut deltas = Vec::new();
                 for number in first + 1..=last {
                     let offset = number - first;
-                    let salt = number.to_le_bytes();
+                    let tag = number.to_le_bytes();
                     let mut delta = BTreeMap::new();
                     let mut members = present.last().unwrap().clone();
                     for &index in &members {
-                        let _ = delta.insert(
-                            key(index),
-                            Some(bytes(&[&key(index), &salt[..]].concat(), 80)),
-                        );
+                        let _ = delta
+                            .insert(key(index), Some(bytes(&[&key(index), &tag[..]].concat(), 80)));
                     }
                     for index in spread(entries, iterated, number) {
-                        let _ = delta.insert(
-                            key(index),
-                            Some(bytes(&[&key(index), &salt[..]].concat(), 80)),
-                        );
+                        let _ = delta
+                            .insert(key(index), Some(bytes(&[&key(index), &tag[..]].concat(), 80)));
                     }
                     let inserted = 2 * (offset * 37 % (iterated / 2 - 100)) + 1;
                     let deleted = 2 * (offset * 53 % (iterated / 2 - 100));
@@ -3830,18 +3826,18 @@ pub(crate) mod tests {
         }];
         let mut deltas = Vec::new();
         for number in first + 1..=last {
-            let salt = number.to_le_bytes();
+            let tag = number.to_le_bytes();
             // The large entry changes, every branch node with it, only after the first block.
             let delta = if number == first + 2 {
                 (0..KEYS)
                     .map(|index| {
                         let key = key(&large, index);
-                        let value = bytes(&[&key, &salt[..]].concat(), 40);
+                        let value = bytes(&[&key, &tag[..]].concat(), 40);
                         (key, Some(value))
                     })
                     .collect::<StorageCollection>()
             } else {
-                vec![(key(&small, number % 4), Some(bytes(&salt, 40)))]
+                vec![(key(&small, number % 4), Some(bytes(&tag, 40)))]
             };
             sdk.insert(vec![(None, delta.clone())], StateVersion::V1);
             deltas.push(delta);
@@ -3948,8 +3944,8 @@ pub(crate) mod tests {
         }];
         let mut deltas = Vec::new();
         for number in first + 1..=last {
-            let salt = number.to_le_bytes();
-            let value = |key: &[u8], length| Some(bytes(&[key, &salt[..]].concat(), length));
+            let tag = number.to_le_bytes();
+            let value = |key: &[u8], length| Some(bytes(&[key, &tag[..]].concat(), length));
             let mut top = vec![(key(&kept, 0), value(&key(&kept, 0), 40))];
             let mut children = Vec::new();
             match number.checked_sub(created) {

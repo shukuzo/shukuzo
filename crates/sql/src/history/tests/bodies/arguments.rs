@@ -227,13 +227,13 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
     let error = account_binary.expect_err("raw binary must not bind an account key");
     assert_eq!(crate::error::wording(&error).to_string(), "argument cannot convert Binary to Utf8");
     let hex = "09".repeat(32);
-    for account in [
+    for expression in [
         format!("ss58(X'{hex}')"),
         format!("ss58('0x{hex}')"),
         format!("X'{hex}'"),
         format!("from_ss58(ss58(X'{hex}'))"),
     ] {
-        let sql = format!("SELECT Ledger.Accounts({account})");
+        let sql = format!("SELECT Ledger.Accounts({expression})");
         let batch = session.execute(&sql, Vec::new()).await.unwrap();
         let value = batch.column(0).as_primitive::<arrow::datatypes::UInt32Type>();
         assert_eq!(value.iter().collect::<Vec<_>>(), [Some(29)], "{sql}");

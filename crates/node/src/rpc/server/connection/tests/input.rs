@@ -483,7 +483,7 @@ async fn websocket_answer(stream: &mut TcpStream) -> Value {
     websocket_value(stream).await
 }
 
-pub(crate) async fn websocket_value(stream: &mut TcpStream) -> Value {
+async fn websocket_payload(stream: &mut TcpStream) -> Vec<u8> {
     loop {
         let opcode = stream.read_u8().await.unwrap();
         assert_eq!(opcode & 0x80, 0x80, "a final response frame");
@@ -492,7 +492,7 @@ pub(crate) async fn websocket_value(stream: &mut TcpStream) -> Value {
         let mut payload = vec![0; usize::from(length)];
         let _ = stream.read_exact(&mut payload).await.unwrap();
         match opcode & 0xF {
-            1 => return serde_json::from_slice(&payload).unwrap(),
+            1 => return payload,
             9 => {
                 let mut pong = vec![0x8A, length | 0x80, 0, 0, 0, 0];
                 pong.extend_from_slice(&payload);
@@ -501,6 +501,12 @@ pub(crate) async fn websocket_value(stream: &mut TcpStream) -> Value {
             other => panic!("unexpected WebSocket frame {other}: {payload:?}"),
         }
     }
+}
+
+pub(crate) async fn websocket_value(stream: &mut TcpStream) -> Value {
+    let payload = websocket_payload(stream).await;
+    let text = core::str::from_utf8(&payload).unwrap();
+    serde_json::from_str(text).unwrap()
 }
 
 /// A module whose async method `held` counts its entries and answers once a permit is released.

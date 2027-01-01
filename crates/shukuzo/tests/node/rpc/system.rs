@@ -20,20 +20,20 @@ use substrate_frame_rpc_system::{System, SystemApiServer};
 use crate::node;
 use crate::rpc::Node;
 
-const NONCE: u32 = 7;
+const SEQUENCE: u32 = 7;
 
 fn signer() -> sr25519::Pair {
     sr25519::Pair::from_seed(&[13; 32])
 }
 
-pub(crate) fn signed(nonce: u32) -> OpaqueExtrinsic {
+pub(crate) fn signed(sequence: u32) -> OpaqueExtrinsic {
     let key = signer();
     let call = 42_u8;
     UncheckedExtrinsic::<AccountId32, u8, sr25519::Signature, u32>::new_signed(
         call,
         key.public().into(),
-        key.sign(&(call, nonce).encode()),
-        nonce,
+        key.sign(&(call, sequence).encode()),
+        sequence,
     )
     .into()
 }
@@ -41,8 +41,8 @@ pub(crate) fn signed(nonce: u32) -> OpaqueExtrinsic {
 fn start(directory: &std::path::Path) -> Node {
     // reason: validation's input starts with TransactionSource and the encoded extrinsic; its
     // four-byte nonce precedes the one-byte call.
-    let offset = 1 + signed(NONCE).encode().len() - 5;
-    let code = generated::transactions(signer().public().into(), NONCE, offset);
+    let offset = 1 + signed(SEQUENCE).encode().len() - 5;
+    let code = generated::transactions(signer().public().into(), SEQUENCE, offset);
     start_code(directory, code)
 }
 
@@ -107,7 +107,7 @@ async fn account_next_index_matches_sdk_ready_transactions() {
                     node.pool.submit_one(
                         best,
                         TransactionSource::External,
-                        signed(NONCE + pending - 1),
+                        signed(SEQUENCE + pending - 1),
                     ),
                 )
                 .await
@@ -117,7 +117,7 @@ async fn account_next_index_matches_sdk_ready_transactions() {
         for method in ["system_accountNextIndex", "account_nextIndex"] {
             for params in [json!([account]), json!({"account": account})] {
                 let answer = compare(&node, &sdk, method, params).await;
-                assert_eq!(answer["result"], NONCE + pending);
+                assert_eq!(answer["result"], SEQUENCE + pending);
             }
         }
     }
@@ -137,7 +137,7 @@ async fn signed_dry_run_matches_sdk_and_runtime() {
     let node = start(directory.path());
     let sdk = sdk(&node, DenyUnsafe::No);
     let best = node.client.info().best_hash;
-    let extrinsic = signed(NONCE);
+    let extrinsic = signed(SEQUENCE);
     let encoded = format!("0x{}", hex::encode(extrinsic.encode()));
     let result = node
         .client
@@ -207,11 +207,21 @@ async fn send_request(address: core::net::SocketAddr, body: &str) -> tokio::net:
     socket
 }
 
-async fn read_json(mut socket: tokio::net::TcpStream) -> Value {
+const MAX_RESPONSE_BYTES: u64 = 64 << 10;
+
+async fn read_http_body(socket: tokio::net::TcpStream) -> Vec<u8> {
     let mut raw = Vec::new();
-    let _ = tokio::io::AsyncReadExt::read_to_end(&mut socket, &mut raw).await.unwrap();
+    let mut bounded = tokio::io::AsyncReadExt::take(socket, MAX_RESPONSE_BYTES + 1);
+    let _ = tokio::io::AsyncReadExt::read_to_end(&mut bounded, &mut raw).await.unwrap();
+    assert!(raw.len() <= MAX_RESPONSE_BYTES as usize, "test HTTP response exceeded 64 KiB");
     let split = raw.windows(4).position(|window| window == b"\r\n\r\n").unwrap();
-    serde_json::from_slice::<Value>(&raw[split + 4..]).unwrap()
+    raw.split_off(split + 4)
+}
+
+async fn read_json(socket: tokio::net::TcpStream) -> Value {
+    let body = read_http_body(socket).await;
+    let text = core::str::from_utf8(&body).unwrap();
+    serde_json::from_str::<Value>(text).unwrap()
 }
 
 async fn post_json(address: core::net::SocketAddr, body: &str) -> Value {
@@ -372,7 +382,7 @@ async fn runtime_methods_under_exhausted_offchain_slots_never_freeze_serving_thr
         let answer =
             node.wait("blocked runtime RPC finishes after slots free", task).await.unwrap();
         if answer["id"] == 1 {
-            assert_eq!(answer["result"], NONCE);
+            assert_eq!(answer["result"], SEQUENCE);
         }
     }
     node.shutdown().await;

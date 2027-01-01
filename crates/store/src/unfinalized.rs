@@ -1075,13 +1075,13 @@ mod tests {
             })
             .chain([b":code".to_vec(), b"short".to_vec()])
             .collect();
-        // reason: a state holds as `:code` only code this binary prepares, a module per salt.
-        let main_value = |key: &[u8], salt: &[u8]| {
+        // reason: a state holds as `:code` only code this binary prepares, a module per tag.
+        let main_value = |key: &[u8], tag: &[u8]| {
             if key != b":code" {
-                return state::backend::tests::value(key, salt);
+                return state::backend::tests::value(key, tag);
             }
             let spec_version =
-                u32::from_le_bytes(state::backend::tests::bytes(salt, 4).try_into().unwrap());
+                u32::from_le_bytes(state::backend::tests::bytes(tag, 4).try_into().unwrap());
             shukuzo_test_support::runtime::module(&[(
                 "Core_version",
                 parity_scale_codec::Encode::encode(&shukuzo_test_support::runtime::version(
@@ -1093,8 +1093,8 @@ mod tests {
             )])
         };
         let child_keys: Vec<Vec<u8>> = (0_u8..6).map(|index| vec![b'k', index]).collect();
-        let child_value = |child: &ChildInfo, key: &[u8], salt: &[u8]| {
-            state::backend::tests::value(&[child.storage_key(), key].concat(), salt)
+        let child_value = |child: &ChildInfo, key: &[u8], tag: &[u8]| {
+            state::backend::tests::value(&[child.storage_key(), key].concat(), tag)
         };
         let pairs = |sdk: &InMemoryBackend<BlakeTwo256>, child: &ChildInfo| {
             let mut args = IterArgs::default();
@@ -1104,7 +1104,7 @@ mod tests {
         let [kept, falling, rising] = [0x50_u8, 0x60, 0x70].map(|byte| [byte; 32]);
         let big = |entry: &[u8; 32], index: u32| [&entry[..], &index.to_be_bytes()].concat();
         let big_value =
-            |index: u32, salt: u8| vec![(index % 251) as u8 ^ salt; 8 + (index % 48) as usize];
+            |index: u32, tag: u8| vec![(index % 251) as u8 ^ tag; 8 + (index % 48) as usize];
         // Two keys under one entry meet in a branch of that entry.
         let branched = |model: &Model, entry: &[u8; 32]| {
             model
@@ -1279,16 +1279,16 @@ mod tests {
 
                 for seed in 0_u8..32 {
                     for requested in versions {
-                        let salt = [b"case".as_slice(), &[seed]].concat();
+                        let tag = [b"case".as_slice(), &[seed]].concat();
                         let mut main = StorageCollection::new();
                         for key in &main_keys {
                             let current = sdk.storage(key).unwrap();
-                            match state::backend::tests::choice(key, &salt, 6) {
+                            match state::backend::tests::choice(key, &tag, 6) {
                                 0 => {
                                     let _ = seen.insert("no-op main write");
                                     main.push((key.clone(), current));
                                 }
-                                1 => main.push((key.clone(), Some(main_value(key, &salt)))),
+                                1 => main.push((key.clone(), Some(main_value(key, &tag)))),
                                 2 => main.push((key.clone(), None)),
                                 3 => {
                                     let _ = seen.insert("duplicate main writes");
@@ -1327,12 +1327,12 @@ mod tests {
                             (b":again".to_vec(), None),
                             (
                                 [&[0x77; 32][..], &[seed]].concat(),
-                                Some(state::backend::tests::value(&[seed], &salt)),
+                                Some(state::backend::tests::value(&[seed], &tag)),
                             ),
                         ]);
                         // reason: the reordering is stable, so each key keeps its writes' order.
                         main.sort_by_cached_key(|(key, _)| {
-                            state::backend::tests::bytes(&[key.as_slice(), &salt].concat(), 8)
+                            state::backend::tests::bytes(&[key.as_slice(), &tag].concat(), 8)
                         });
 
                         let mut groups = ChildStorageCollection::new();
@@ -1340,7 +1340,7 @@ mod tests {
                         let mut uncomputed_mismatch = false;
                         for child in &children {
                             let current = pairs(&sdk, child);
-                            let mode = state::backend::tests::choice(child.storage_key(), &salt, 6);
+                            let mode = state::backend::tests::choice(child.storage_key(), &tag, 6);
                             let delta: Option<StorageCollection> = match mode {
                                 0 => None,
                                 1 => Some(Vec::new()),
@@ -1355,11 +1355,11 @@ mod tests {
                                     child_keys
                                         .iter()
                                         .filter_map(|key| {
-                                            match state::backend::tests::choice(key, &salt, 3) {
+                                            match state::backend::tests::choice(key, &tag, 3) {
                                                 0 => Some((key.clone(), None)),
                                                 1 => Some((
                                                     key.clone(),
-                                                    Some(child_value(child, key, &salt)),
+                                                    Some(child_value(child, key, &tag)),
                                                 )),
                                                 _ => None,
                                             }
@@ -1392,7 +1392,7 @@ mod tests {
                             };
                             let explicit = match state::backend::tests::choice(
                                 child.storage_key(),
-                                &[&salt[..], b"row"].concat(),
+                                &[&tag[..], b"row"].concat(),
                                 8,
                             ) {
                                 5 => Some(row.clone()),

@@ -1038,8 +1038,8 @@ fn hook_extents(hooks: *mut extent_hooks_t) -> i32 {
 /// Wrap the threads' arena and bound the process to `floor` bytes, before loading a declaration or
 /// spawning serving threads.
 pub fn install(grants: UnixStream, floor: usize) -> io::Result<()> {
-    let mut default: *mut extent_hooks_t = ptr::null_mut();
-    let mut len = size_of::<*mut extent_hooks_t>();
+    let mut default: Option<ptr::NonNull<extent_hooks_t>> = None;
+    let mut len = size_of::<Option<ptr::NonNull<extent_hooks_t>>>();
     let status = ctl(
         c"arena.0.extent_hooks",
         (&raw mut default).cast::<c_void>(),
@@ -1050,13 +1050,14 @@ pub fn install(grants: UnixStream, floor: usize) -> io::Result<()> {
     if status != 0_i32 {
         return Err(Error::from_raw_os_error(status));
     }
-    if default.is_null() {
+    if len != size_of::<Option<ptr::NonNull<extent_hooks_t>>>() {
         return Err(Error::from_raw_os_error(libc::EFAULT));
     }
+    let Some(default) = default else { return Err(Error::from_raw_os_error(libc::EFAULT)) };
     // reason: publishes the default hooks pointer before registration.
-    DEFAULT_HOOKS.store(default, Ordering::Release);
-    // SAFETY: default is non-null and points to jemalloc's static extent_hooks_t table.
-    let mut table = unsafe { *default };
+    DEFAULT_HOOKS.store(default.as_ptr(), Ordering::Release);
+    // SAFETY: `default` is non-null and points to jemalloc's static `extent_hooks_t` table.
+    let mut table = unsafe { default.read() };
     table.alloc = Some(extent_alloc);
     table.dalloc = Some(extent_dalloc);
     let slot = WRAPPED_HOOKS.0.get();

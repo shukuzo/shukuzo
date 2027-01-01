@@ -282,8 +282,8 @@ pub(crate) fn method_names() -> impl Iterator<Item = &'static str> {
     cases().into_iter().map(|case| case.method)
 }
 
-pub(crate) fn returns(salt: u8) -> [Vec<u8>; CASES] {
-    core::array::from_fn(|index| vec![salt, index as u8, 0, 99, 255])
+pub(crate) fn returns(tag: u8) -> [Vec<u8>; CASES] {
+    core::array::from_fn(|index| vec![tag, index as u8, 0, 99, 255])
 }
 
 pub(crate) fn calls(

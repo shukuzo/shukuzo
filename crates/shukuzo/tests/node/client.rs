@@ -1058,7 +1058,7 @@ async fn runtime_call_set_follows_upgrades() {
     let (store, _client, _tasks, _) = upgraded(directory.path());
     let server = crate::setup::SqlServer::start(Arc::clone(&store), None).await;
     let (any, name) = any_proxy_type(subtensor);
-    let account = hex::encode([7; 32]);
+    let key = hex::encode([7; 32]);
 
     for (sql, expected) in [
         (
@@ -1130,11 +1130,11 @@ async fn runtime_call_set_follows_upgrades() {
             Err("takes at most one final named argument, block or timestamp"),
         ),
         (
-            format!("SELECT AccountNonceApi.account_nonce(X'{account}', block, '2026-06-01T00:00:00Z') FROM blocks WHERE block = 1"),
+            format!("SELECT AccountNonceApi.account_nonce(X'{key}', block, '2026-06-01T00:00:00Z') FROM blocks WHERE block = 1"),
             Err("AccountNonceApi.account_nonce declares 1 input and takes one optional named block or timestamp"),
         ),
         (
-            format!("SELECT AccountNonceApi.account_nonce(X'{account}', CAST(NULL AS INT UNSIGNED), '2026-06-01T00:00:00Z')"),
+            format!("SELECT AccountNonceApi.account_nonce(X'{key}', CAST(NULL AS INT UNSIGNED), '2026-06-01T00:00:00Z')"),
             Err("AccountNonceApi.account_nonce declares 1 input and takes one optional named block or timestamp"),
         ),
         (

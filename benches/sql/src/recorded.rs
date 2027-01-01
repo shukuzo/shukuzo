@@ -55,7 +55,7 @@ pub(crate) fn places(head: &Finalized) -> [(&'static str, u32); 5] {
 }
 
 /// The slice's first account by key, one its first state holds, as SQL spells it.
-pub(crate) fn account() -> String {
+pub(crate) fn holder() -> String {
     let state = &shukuzo_test_support::slice::slice().state[&None];
     let (key, _) = state.range(hex::decode(ACCOUNT).unwrap()..).next().unwrap();
     address(&key[48..])

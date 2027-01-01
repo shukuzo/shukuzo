@@ -562,19 +562,19 @@ async fn sql(built: &Built, server: &setup::SqlServer) {
             decoded.len()
         ));
     }
-    let (account_bytes, signing) = accounts
+    let (signer_bytes, signing) = accounts
         .iter()
         .filter(|(_, blocks)| blocks.len() > 1)
         .min_by_key(|(_, blocks)| blocks.len())
         .expect("an account signing in more than one block");
     let mut ss58_buf = [0_u8; shukuzo_core::ss58::MAX_TEXT];
-    let account_ss58 =
-        format.encode(account_bytes.as_slice().try_into().unwrap(), &mut ss58_buf).to_owned();
-    let account = hex::encode(account_bytes);
+    let signer_ss58 =
+        format.encode(signer_bytes.as_slice().try_into().unwrap(), &mut ss58_buf).to_owned();
+    let signer_hex = hex::encode(signer_bytes);
     let indexed: BTreeSet<u32> = query(
         server,
         format!(
-            "SELECT block FROM extrinsics WHERE block BETWEEN {from} AND {head} AND address.\"Id\" = '{account_ss58}'"
+            "SELECT block FROM extrinsics WHERE block BETWEEN {from} AND {head} AND address.\"Id\" = '{signer_ss58}'"
         ),
     )
     .await
@@ -583,12 +583,13 @@ async fn sql(built: &Built, server: &setup::SqlServer) {
     .collect();
     if indexed != *signing {
         failed.push(format!(
-            "the signer lookup for {account} disagrees with the recorded bodies: signing {signing:?}, indexed {indexed:?}"
+            "the signer lookup for {signer_hex} disagrees with the recorded bodies: signing {signing:?}, indexed {indexed:?}"
         ));
     }
     assert!(signing.len() < slice.blocks.len());
 
-    let sql = format!("SELECT block FROM keys(X'{account}') WHERE block BETWEEN {from} AND {head}");
+    let sql =
+        format!("SELECT block FROM keys(X'{signer_hex}') WHERE block BETWEEN {from} AND {head}");
     let refused = server
         .execute(None, &sql)
         .await

@@ -810,32 +810,32 @@ fn sdk_iteration_survives_commit() {
 fn execute<B: Backend<BlakeTwo256>>(
     backend: &B,
     children: &[ChildInfo],
-    salt: &[u8],
+    tag: &[u8],
     version: StateVersion,
 ) -> sp_state_machine::StorageChanges<BlakeTwo256> {
     let mut overlay = OverlayedChanges::<BlakeTwo256>::default();
     let mut ext = Ext::new(&mut overlay, backend, None);
     let top = top();
     for key in &top {
-        match backend::tests::choice(key, salt, 8) {
+        match backend::tests::choice(key, tag, 8) {
             0 => ext.place_storage(key.clone(), None),
-            1 => ext.place_storage(key.clone(), Some(value(key, salt))),
+            1 => ext.place_storage(key.clone(), Some(value(key, tag))),
             // reason: a new key under the key, which a short key's node becomes a branch over.
-            2 => ext.place_storage([key, salt].concat(), Some(value(key, b"new"))),
+            2 => ext.place_storage([key, tag].concat(), Some(value(key, b"new"))),
             _ => {}
         }
     }
-    let prefix = match backend::tests::choice(salt, b"prefix", 3) {
+    let prefix = match backend::tests::choice(tag, b"prefix", 3) {
         0 => vec![0x26; 32],
         1 => vec![0x10; 31],
-        _ => top[usize::from(backend::tests::choice(salt, b"entry", 64))][..32].to_vec(),
+        _ => top[usize::from(backend::tests::choice(tag, b"entry", 64))][..32].to_vec(),
     };
     let _: MultiRemovalResults = ext.clear_prefix(&prefix, None, None);
     let limited = top.last().unwrap()[..32].to_vec();
     let _: MultiRemovalResults = ext.clear_prefix(&limited, Some(3), None);
     for child in children {
         let keys = backend::tests::child_keys(child);
-        match backend::tests::choice(&[salt, child.storage_key()].concat(), b"kill", 5) {
+        match backend::tests::choice(&[tag, child.storage_key()].concat(), b"kill", 5) {
             // reason: a child trie deleted whole leaves no root in the main trie.
             0 => {
                 let _: MultiRemovalResults = ext.kill_child_storage(child, None, None);
@@ -850,25 +850,25 @@ fn execute<B: Backend<BlakeTwo256>>(
             }
             3 => {
                 let _: MultiRemovalResults = ext.kill_child_storage(child, None, None);
-                ext.place_child_storage(child, b"again".to_vec(), Some(value(b"again", salt)));
+                ext.place_child_storage(child, b"again".to_vec(), Some(value(b"again", tag)));
             }
             _ => {}
         }
         for key in &keys {
-            let salt = [salt, child.storage_key()].concat();
-            match backend::tests::choice(key, &salt, 9) {
+            let tag = [tag, child.storage_key()].concat();
+            match backend::tests::choice(key, &tag, 9) {
                 0 => ext.place_child_storage(child, key.clone(), None),
-                1 => ext.place_child_storage(child, key.clone(), Some(value(key, &salt))),
+                1 => ext.place_child_storage(child, key.clone(), Some(value(key, &tag))),
                 2 => ext.place_child_storage(
                     child,
-                    [key, &salt[..]].concat(),
+                    [key, &tag[..]].concat(),
                     Some(value(key, b"new")),
                 ),
                 _ => {}
             }
         }
     }
-    if backend::tests::choice(salt, b"child root", 2) == 0 {
+    if backend::tests::choice(tag, b"child root", 2) == 0 {
         let _ = ext.child_storage_root(&children[0], version);
     }
     let _ = ext.storage_root(version);
@@ -1016,7 +1016,7 @@ fn unfinalized_merge_matches_ext() {
     };
     let mut blocks: Vec<Materialized> = Vec::new();
     let mut references = Vec::new();
-    for (index, (parent, salt, version)) in tree.into_iter().enumerate() {
+    for (index, (parent, tag, version)) in tree.into_iter().enumerate() {
         let (reference, header) = match parent {
             Some(parent) => (&references[parent], &blocks[parent].header),
             None => (&sdk, &second),
@@ -1034,8 +1034,8 @@ fn unfinalized_merge_matches_ext() {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        let expected = execute(&parent_reference, &children, salt, version);
-        let actual = execute(&state, &children, salt, version);
+        let expected = execute(&parent_reference, &children, tag, version);
+        let actual = execute(&state, &children, tag, version);
         assert_eq!(
             (
                 &actual.main_storage_changes,
