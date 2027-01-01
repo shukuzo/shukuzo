@@ -124,6 +124,12 @@ pub fn renice_thread(nice: i32) -> io::Result<()> {
     }
 }
 
+/// Applies the starter's `nice` value to a newly started thread. Only on Linux does a thread start
+/// with the nice value of its starter.
+pub fn keep_nice(nice: i32) {
+    renice_thread(nice).expect("a thread can keep its priority");
+}
+
 /// Runs the process's only thread on what others leave of a processor. On macOS it takes some
 /// hundredths more.
 pub fn enter_idle_class() -> io::Result<()> {

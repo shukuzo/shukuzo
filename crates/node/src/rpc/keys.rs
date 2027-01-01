@@ -408,7 +408,7 @@ impl Keys {
         .map_err(|error| crate::rpc::boundary_state_error(&error))??;
         drop((listed, listed_guard));
         // The brace that ends the response follows the result.
-        writer.make_room(length + 1)?;
+        writer.reserve(length + 1)?;
         writer.append(br#"{"at":"#)?;
         writer.bytes(block.as_bytes())?;
         writer.append(br#","proof":"#)?;

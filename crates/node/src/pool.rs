@@ -191,13 +191,8 @@ pub(crate) struct Incoming {
 }
 
 impl Incoming {
-    /// The encoded bytes of the transaction.
-    fn workspace(data: &OpaqueExtrinsic) -> usize {
-        data.encoded_size()
-    }
-
     fn try_new(data: OpaqueExtrinsic, bytes: &Arc<Budget>) -> Result<Self, Error> {
-        let Ok(charge) = bytes.charge(Self::workspace(&data)) else {
+        let Ok(charge) = bytes.charge(data.encoded_size()) else {
             return Err(Error::ImmediatelyDropped);
         };
         Ok(Self::new(data, charge))
@@ -614,7 +609,7 @@ impl TransactionPool {
         xt: OpaqueExtrinsic,
         watch: WatchMode,
     ) -> Result<PoolSubmitReply, Box<SdkError>> {
-        let Ok(workspace) = self.incoming.charge_wait(Incoming::workspace(&xt)).await else {
+        let Ok(workspace) = self.incoming.charge_wait(xt.encoded_size()).await else {
             return Err(Box::new(SdkError::from(Error::ImmediatelyDropped)));
         };
         let transaction = self

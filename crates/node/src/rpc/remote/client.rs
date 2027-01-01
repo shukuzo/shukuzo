@@ -279,12 +279,6 @@ impl StorageSnapshotError {
     }
 }
 
-impl From<BoundaryError> for StorageSnapshotError {
-    fn from(error: BoundaryError) -> Self {
-        Self::Boundary(error)
-    }
-}
-
 struct CachedRuntimeVersion {
     block: H256,
     update: RuntimeVersionUpdate,
@@ -800,9 +794,7 @@ impl RemoteClient {
             .name(String::from("remote-wakeup"))
             .stack_size(shukuzo_workers::budget::THREAD_STACK_BYTES)
             .spawn(move || {
-                // reason: only on Linux does a thread start with the nice value of its starter.
-                shukuzo_platform::process::renice_thread(nice)
-                    .expect("a thread can keep its priority");
+                shukuzo_platform::process::keep_nice(nice);
                 runtime.block_on(run_wakeup_loop(wakeup, shutdown_receiver))
             })
             .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;

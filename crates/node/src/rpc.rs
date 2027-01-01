@@ -1576,7 +1576,7 @@ impl Changes {
 
     fn write(self, writer: &mut answer::Writer<&[Extensions]>) -> Result<(), RpcError> {
         // The brace that ends the response follows the result.
-        writer.make_room(self.bytes.max(2) + 1)?;
+        writer.reserve(self.bytes.max(2) + 1)?;
         writer.list(self.sets.into_values(), |writer, set| writer.value(&set))
     }
 }

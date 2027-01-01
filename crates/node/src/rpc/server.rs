@@ -859,9 +859,7 @@ fn spawn_threads(
             .name(format!("shukuzo-rpc-{index}"))
             .stack_size(budget::THREAD_STACK_BYTES)
             .spawn(move || {
-                // reason: only on Linux does a thread start with the nice value of its starter.
-                shukuzo_platform::process::renice_thread(nice)
-                    .expect("a thread can keep its priority");
+                shukuzo_platform::process::keep_nice(nice);
                 serve(&worker, receiver, &shared, &stopping);
             })?;
     }

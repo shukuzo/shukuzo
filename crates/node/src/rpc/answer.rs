@@ -1330,7 +1330,7 @@ impl<W: AsRef<[Extensions]>> Writer<W> {
     pub(crate) fn bytes(&mut self, value: &[u8]) -> Result<(), RpcError> {
         let sum = value.len().checked_mul(2).and_then(|bytes| bytes.checked_add(4));
         let Some(length) = sum else { return Err(RpcError::Exceeded { maximum: self.maximum }) };
-        self.make_room(length)?;
+        self.reserve(length)?;
         self.bytes.extend_from_slice(b"\"0x");
         hex(&mut self.bytes, value);
         self.bytes.push(b'"');
@@ -1338,8 +1338,21 @@ impl<W: AsRef<[Extensions]>> Writer<W> {
     }
 
     /// Room for `additional` bytes, taken at once by a method that knows its answer's length.
-    pub(crate) fn make_room(&mut self, additional: usize) -> Result<(), RpcError> {
-        self.reserve(additional)
+    pub(crate) fn reserve(&mut self, additional: usize) -> Result<(), RpcError> {
+        let Some(capacity) = self.capacity(additional)? else { return Ok(()) };
+        let extra = {
+            let mut credit = self.charge.account.credit.lock();
+            self.charge.account.try_admit(
+                &mut credit,
+                capacity,
+                || self.work.as_ref().first().is_some_and(|ext| ext.get::<Permits>().is_some()),
+                Purpose::Answer,
+            )?
+        };
+        if extra > 0 {
+            self.charge.account.wait_blocking(extra)?;
+        }
+        self.grow(capacity)
     }
 
     /// Writes `items` as a JSON list, each by `write`.
@@ -1410,23 +1423,6 @@ impl<W: AsRef<[Extensions]>> Writer<W> {
         Ok(Some(capacity))
     }
 
-    fn reserve(&mut self, additional: usize) -> Result<(), RpcError> {
-        let Some(capacity) = self.capacity(additional)? else { return Ok(()) };
-        let extra = {
-            let mut credit = self.charge.account.credit.lock();
-            self.charge.account.try_admit(
-                &mut credit,
-                capacity,
-                || self.work.as_ref().first().is_some_and(|ext| ext.get::<Permits>().is_some()),
-                Purpose::Answer,
-            )?
-        };
-        if extra > 0 {
-            self.charge.account.wait_blocking(extra)?;
-        }
-        self.grow(capacity)
-    }
-
     fn grow(&mut self, capacity: usize) -> Result<(), RpcError> {
         self.charge.grow(capacity)?;
         if self.bytes.try_reserve_exact(capacity - self.bytes.len()).is_err() {
@@ -1485,26 +1481,13 @@ impl AsRef<[u8]> for Writer<[Extensions; 0]> {
     }
 }
 
-/// The first value whose hex digit is a letter.
-const LETTERS: u8 = 10;
-
-/// The hex digit of `half`, by arithmetic instead of a table: the compiler makes vector
-/// instructions of it.
-fn digit(half: u8) -> u8 {
-    let letter = u8::from(half >= LETTERS);
-    b'0' + half + letter * (b'a' - b'0' - LETTERS)
-}
-
 /// Appends `value` to `buffer` as lowercase hex, two digits per byte.
 pub(crate) fn hex(buffer: &mut Vec<u8>, value: &[u8]) {
     let start = buffer.len();
     buffer.resize(start + 2 * value.len(), 0);
     let (_, digits) =
         buffer.split_at_mut_checked(start).expect("start is the length before the resize");
-    // reason: the resize made two digits of room for each byte.
-    for (pair, byte) in digits.as_chunks_mut().0.iter_mut().zip(value) {
-        *pair = [digit(byte >> 4_u32), digit(byte & 0x0F)];
-    }
+    hex::encode_to_slice(value, digits).expect("the resize made two digits of room for each byte");
 }
 
 pub(crate) fn length<T: serde::Serialize>(value: &T) -> Result<usize, RpcError> {

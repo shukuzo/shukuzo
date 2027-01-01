@@ -322,7 +322,7 @@ impl Output {
     pub(crate) fn write(self, writer: &mut Writer<&[Extensions]>) -> Result<(), RpcError> {
         let Self { rows, bytes, room: _room, start: _, clock: _ } = self;
         // The brace that ends the response follows the result.
-        writer.make_room(bytes + 1)?;
+        writer.reserve(bytes + 1)?;
         writer.list(rows, |writer, row| writer.append(row.get().as_bytes()))
     }
 
