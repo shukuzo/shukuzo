@@ -15,7 +15,7 @@ use shukuzo_store::{ReadView, StoreError, file};
 use crate::block::set::BlockSet;
 use crate::boundary::{
     Answer, BlockHeaders, Blocks, Count, EventFilter, Failure, Handle, NextOrdinals, NextPostings,
-    Reads, Wanted,
+    Reads, TopicCompanion, Wanted,
 };
 
 pub(crate) fn size(rows: NonZeroU32) -> NonZeroUsize {
@@ -247,6 +247,7 @@ struct PostingSeek {
     prefixes: Vec<Vec<u8>>,
     direction: Direction,
     filter: Option<EventFilter>,
+    companion: Option<Box<TopicCompanion>>,
     /// The blocks still to read; `resume` is in the first range of them.
     blocks: BlockSet,
     resume: SeekResume,
@@ -319,6 +320,7 @@ impl Postings {
         prefixes: Vec<Vec<u8>>,
         direction: Direction,
         filter: Option<EventFilter>,
+        companion: Option<Box<TopicCompanion>>,
         budget: &Arc<Budget>,
     ) -> Result<(), Failure> {
         if prefixes.is_empty() {
@@ -332,15 +334,24 @@ impl Postings {
                 return Err(Failure::Malformed);
             }
         }
+        if let Some(companion) = &companion
+            && (prefixes.len() != 1
+                || self.occurrence != Occurrence::Events
+                || companion.prefix.is_empty())
+        {
+            return Err(Failure::Malformed);
+        }
         let prefix_bytes: usize =
             prefixes.iter().map(|prefix| size_of::<Vec<u8>>() + prefix.capacity()).sum();
         let filter_bytes = filter.as_ref().map(Encode::encoded_size).unwrap_or(0);
-        let request = prefix_bytes + filter_bytes + self.blocks.encoded_size();
+        let companion_bytes = companion.as_deref().map(Encode::encoded_size).unwrap_or(0);
+        let request = prefix_bytes + filter_bytes + companion_bytes + self.blocks.encoded_size();
         let charge = budget.charge(request)?;
         self.seek = Some(PostingSeek {
             prefixes,
             direction,
             filter,
+            companion,
             blocks: self.blocks.clone(),
             resume: SeekResume::None,
             request,
@@ -435,19 +446,29 @@ impl Postings {
         if current.blocks.is_empty() {
             return Ok(0);
         }
+        if let Some(companion) = current.companion.clone() {
+            let lookup = LookupView { view, head, budget, direction: current.direction };
+            return self.visit_after(
+                &lookup,
+                limit,
+                charge,
+                |index, prefixes, filter, merge, emitted, charge| {
+                    let [prefix] = prefixes else { return Err(Failure::Malformed) };
+                    let main = MainLeg { index, prefix, filter };
+                    companion_range(&lookup, &main, &companion, merge, emitted, charge, &mut emit)
+                },
+            );
+        }
         if let Some(filter) = current.filter.clone() {
-            let direction = current.direction;
+            let lookup = LookupView { view, head, budget, direction: current.direction };
             let mut emitted = 0;
             return self.page(view, head, budget, charge, |cursor, index, range, charge| {
-                filtered_range(
-                    view,
-                    head,
-                    budget,
+                filtered_page(
+                    &lookup,
                     cursor,
                     index,
                     range,
                     &filter,
-                    direction,
                     limit,
                     &mut emitted,
                     charge,
@@ -456,7 +477,16 @@ impl Postings {
             });
         }
         if current.prefixes.len() > 1 {
-            return self.visit_merged(view, head, budget, limit, charge, emit);
+            let direction = current.direction;
+            let lookup = LookupView { view, head, budget, direction };
+            return self.visit_after(
+                &lookup,
+                limit,
+                charge,
+                |index, prefixes, _filter, merge, emitted, charge| {
+                    merged_range(index, prefixes, direction, merge, emitted, charge, &mut emit)
+                },
+            );
         }
         let mut emitted = 0;
         self.page(view, head, budget, charge, |cursor, index, _range, charge| {
@@ -470,18 +500,24 @@ impl Postings {
         })
     }
 
-    fn visit_merged<F: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>>(
+    fn visit_after<
+        R: FnMut(
+            &import::Index,
+            &[Vec<u8>],
+            Option<&EventFilter>,
+            &MergeWindow<'_>,
+            &mut usize,
+            &mut Charge,
+        ) -> Result<(bool, Option<AfterPosting>, u64), Failure>,
+    >(
         &mut self,
-        view: &ReadView,
-        head: &Finalized,
-        budget: &Arc<Budget>,
+        lookup: &LookupView<'_>,
         limit: usize,
         charge: &mut Charge,
-        mut emit: F,
+        mut read_window: R,
     ) -> Result<u64, Failure> {
-        let Some(current) = &self.seek else { return Err(Failure::InvalidHandle) };
-        let direction = current.direction;
-        let index = self.open(view, head, direction, budget)?;
+        let direction = lookup.direction;
+        let index = self.open(lookup.view, lookup.head, direction, lookup.budget)?;
         let seek = self.seek.as_mut().expect("the cursor has a seek position");
         let mut emitted = 0;
         let mut bytes_read = 0;
@@ -498,17 +534,14 @@ impl Postings {
                 seek.resume = SeekResume::None;
                 continue;
             };
-            let (ended, last, range_bytes) = merged_range(
+            let merge = MergeWindow { window: &window, skip_in_block, limit, initial_last: after };
+            let (ended, last, range_bytes) = read_window(
                 &index,
                 &seek.prefixes,
-                &window,
-                skip_in_block,
-                direction,
-                limit,
+                seek.filter.as_ref(),
+                &merge,
                 &mut emitted,
-                after,
                 charge,
-                &mut emit,
             )?;
             bytes_read += range_bytes;
             if ended {
@@ -605,36 +638,58 @@ fn resume_window(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "multi-prefix merge streams across open cursors, resume state, direction and sink"
-)]
 fn merged_range<F: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>>(
     index: &import::Index,
     prefixes: &[Vec<u8>],
-    window: &Blocks,
-    skip_in_block: Option<(u32, u32)>,
     direction: Direction,
-    limit: usize,
+    merge: &MergeWindow<'_>,
     emitted: &mut usize,
-    initial_last: Option<AfterPosting>,
     charge: &mut Charge,
     emit: &mut F,
 ) -> Result<(bool, Option<AfterPosting>, u64), Failure> {
     let mut cursors = Vec::with_capacity(prefixes.len());
-    let mut slots = Vec::with_capacity(prefixes.len());
     for prefix in prefixes {
-        let mut cursor = index.cursor_in(window.clone(), prefix, direction, usize::MAX, charge)?;
-        let first = next_after(&mut cursor, index, skip_in_block, charge)?;
-        cursors.push(cursor);
-        slots.push(first);
+        cursors.push(index.cursor_in(
+            merge.window.clone(),
+            prefix,
+            direction,
+            usize::MAX,
+            charge,
+        )?);
     }
-    let mut last = initial_last;
+    let mut legs: Vec<_> =
+        cursors.iter_mut().map(|cursor| PostingLeg::plain(cursor, index, direction)).collect();
+    let (ended, last) = merge_legs(&mut legs, merge, direction, emitted, charge, emit)?;
+    drop(legs);
+    let range_bytes = cursors.iter().map(import::Candidates::read_bytes).sum();
+    Ok((ended, last, range_bytes))
+}
+
+fn merge_legs<F: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>>(
+    legs: &mut [PostingLeg<'_>],
+    merge: &MergeWindow<'_>,
+    direction: Direction,
+    emitted: &mut usize,
+    charge: &mut Charge,
+    emit: &mut F,
+) -> Result<(bool, Option<AfterPosting>), Failure> {
+    let mut slots = Vec::with_capacity(legs.len());
+    for leg in legs.iter_mut() {
+        slots.push(leg.next_after(merge.skip_in_block, charge)?);
+    }
+    let mut last = merge.initial_last;
     let mut ended = true;
-    // Bound: each iteration pops at least one posting from a finite cursor until `limit`.
-    while *emitted < limit {
+    // Bound: each iteration pops at least one posting from a finite leg until `limit`.
+    while *emitted < merge.limit {
         let Some(mut chosen) = earliest_posting(&slots, direction) else { break };
-        advance_matching(&mut cursors, &mut slots, index, chosen, charge)?;
+        // reason: `legs` and `slots` hold one entry per merge leg.
+        for (leg, slot) in legs.iter_mut().zip(&mut slots) {
+            if slot.is_some_and(|posting| {
+                posting.block == chosen.block && posting.index == chosen.index
+            }) {
+                *slot = leg.next(charge)?;
+            }
+        }
         chosen.continues = slots.iter().flatten().any(|posting| posting.block == chosen.block);
         last = Some(AfterPosting {
             block: chosen.block,
@@ -643,16 +698,12 @@ fn merged_range<F: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>>(
         });
         emit(chosen, charge)?;
         *emitted += 1;
-        if *emitted >= limit {
+        if *emitted >= merge.limit {
             ended = false;
             break;
         }
     }
-    let mut range_bytes = 0;
-    for cursor in &cursors {
-        range_bytes += cursor.read_bytes();
-    }
-    Ok((ended, last, range_bytes))
+    Ok((ended, last))
 }
 
 fn earliest_posting(
@@ -669,102 +720,377 @@ fn earliest_posting(
     best
 }
 
-fn advance_matching(
-    cursors: &mut [import::Candidates],
-    slots: &mut [Option<import::Posting>],
-    index: &import::Index,
-    chosen: import::Posting,
-    charge: &Charge,
-) -> Result<(), Failure> {
-    // reason: `cursors` and `slots` hold one entry per prefix.
-    for (cursor, slot) in cursors.iter_mut().zip(slots) {
-        if slot
-            .is_some_and(|posting| posting.block == chosen.block && posting.index == chosen.index)
-        {
-            *slot = cursor.posting(index, charge).transpose()?;
+struct LookupView<'view> {
+    view: &'view ReadView,
+    head: &'view Finalized,
+    budget: &'view Arc<Budget>,
+    direction: Direction,
+}
+
+struct MainLeg<'main> {
+    index: &'main import::Index,
+    prefix: &'main [u8],
+    filter: Option<&'main EventFilter>,
+}
+
+struct MergeWindow<'window> {
+    window: &'window Blocks,
+    skip_in_block: Option<(u32, u32)>,
+    limit: usize,
+    initial_last: Option<AfterPosting>,
+}
+
+#[derive(Clone, Copy)]
+enum LegSpec<'filter> {
+    All,
+    Broad { pallets: &'filter [u8], arms: &'filter [[u8; 2]] },
+    Intersect { event_entry: &'filter Entry, tags: &'filter [[u8; 2]] },
+}
+
+impl<'filter> LegSpec<'filter> {
+    fn from_filter(filter: Option<&'filter EventFilter>) -> Self {
+        match filter {
+            None => Self::All,
+            Some(EventFilter::Broad { pallets, arms }) => Self::Broad { pallets, arms },
+            Some(EventFilter::Intersect { event_entry, tags }) => {
+                Self::Intersect { event_entry, tags }
+            }
         }
     }
-    Ok(())
+}
+
+struct LeapfrogFilter<'filter> {
+    names_index: import::Index,
+    tags: &'filter [[u8; 2]],
+    tag_cursors: Vec<import::Candidates>,
+    tag_groups: Vec<Option<Blocks>>,
+    tag_done: Vec<bool>,
+    in_group: bool,
+    member_group: Option<Blocks>,
+}
+
+enum LegFilter<'filter> {
+    All,
+    Broad { pallets: &'filter [u8], arms: &'filter [[u8; 2]] },
+    Tags(&'filter [[u8; 2]]),
+    Leapfrog(Box<LeapfrogFilter<'filter>>),
+}
+
+struct PostingLeg<'leg> {
+    cursor: &'leg mut import::Candidates,
+    index: &'leg import::Index,
+    direction: Direction,
+    filter: LegFilter<'leg>,
+}
+
+impl<'leg> PostingLeg<'leg> {
+    const fn plain(
+        cursor: &'leg mut import::Candidates,
+        index: &'leg import::Index,
+        direction: Direction,
+    ) -> Self {
+        Self { cursor, index, direction, filter: LegFilter::All }
+    }
+
+    fn open(
+        lookup: &LookupView<'_>,
+        cursor: &'leg mut import::Candidates,
+        index: &'leg import::Index,
+        range: &Blocks,
+        spec: &LegSpec<'leg>,
+        charge: &Charge,
+    ) -> Result<Self, Failure> {
+        let filter = match *spec {
+            LegSpec::All => LegFilter::All,
+            LegSpec::Broad { pallets, arms } => LegFilter::Broad { pallets, arms },
+            LegSpec::Intersect { event_entry, tags } => {
+                let names_index = open_names_index(lookup, event_entry, range)?;
+                if let Some(names_index) = names_index {
+                    let mut tag_cursors = Vec::with_capacity(tags.len());
+                    for tag in tags {
+                        let prefix = tag.as_slice().encode();
+                        tag_cursors.push(names_index.cursor_in(
+                            range.clone(),
+                            &prefix,
+                            lookup.direction,
+                            usize::MAX,
+                            charge,
+                        )?);
+                    }
+                    let mut tag_groups = vec![None; tag_cursors.len()];
+                    let mut tag_done = vec![false; tag_cursors.len()];
+                    let first_tag = union_seek(
+                        &mut tag_cursors,
+                        &mut tag_groups,
+                        &mut tag_done,
+                        &names_index,
+                        edge(range, lookup.direction),
+                        lookup.direction,
+                        charge,
+                    )?;
+                    let member_group = match first_tag {
+                        Some(tag) => {
+                            cursor.seek_group(index, edge(&tag, lookup.direction), charge)?
+                        }
+                        None => None,
+                    };
+                    LegFilter::Leapfrog(Box::new(LeapfrogFilter {
+                        names_index,
+                        tags,
+                        tag_cursors,
+                        tag_groups,
+                        tag_done,
+                        in_group: false,
+                        member_group,
+                    }))
+                } else {
+                    LegFilter::Tags(tags)
+                }
+            }
+        };
+        Ok(Self { cursor, index, direction: lookup.direction, filter })
+    }
+
+    fn next(&mut self, charge: &Charge) -> Result<Option<import::Posting>, Failure> {
+        match &mut self.filter {
+            LegFilter::All => Ok(self.cursor.posting(self.index, charge).transpose()?),
+            LegFilter::Broad { pallets, arms } => {
+                // Bound: consumes postings from the finite cursor until a match or exhaustion.
+                while let Some(posting) = self.cursor.posting(self.index, charge) {
+                    let posting = posting?;
+                    if pallets.binary_search(&posting.tags[0]).is_ok()
+                        || arms.binary_search(&posting.tags).is_ok()
+                    {
+                        return Ok(Some(posting));
+                    }
+                }
+                Ok(None)
+            }
+            LegFilter::Tags(tags) => {
+                // Bound: consumes postings from the finite cursor until a match or exhaustion.
+                while let Some(posting) = self.cursor.posting(self.index, charge) {
+                    let posting = posting?;
+                    if tags.binary_search(&posting.tags).is_ok() {
+                        return Ok(Some(posting));
+                    }
+                }
+                Ok(None)
+            }
+            LegFilter::Leapfrog(leapfrog) => {
+                next_leapfrog(self.cursor, self.index, self.direction, leapfrog, charge)
+            }
+        }
+    }
+
+    fn next_after(
+        &mut self,
+        skip_in_block: Option<(u32, u32)>,
+        charge: &Charge,
+    ) -> Result<Option<import::Posting>, Failure> {
+        // Bound: consumes postings from the finite leg until past `skip_in_block` or exhausted.
+        while let Some(posting) = self.next(charge)? {
+            if let Some((block, ordinal)) = skip_in_block
+                && posting.block == block
+                && posting.index <= ordinal
+            {
+                continue;
+            }
+            return Ok(Some(posting));
+        }
+        Ok(None)
+    }
+
+    fn extra_bytes(&self) -> u64 {
+        match &self.filter {
+            LegFilter::Leapfrog(leapfrog) => {
+                leapfrog.tag_cursors.iter().map(import::Candidates::read_bytes).sum()
+            }
+            LegFilter::All | LegFilter::Broad { pallets: _, arms: _ } | LegFilter::Tags(_) => 0,
+        }
+    }
+}
+
+fn drain_group(
+    cursor: &mut import::Candidates,
+    index: &import::Index,
+    tags: &[[u8; 2]],
+    charge: &Charge,
+) -> Result<Option<import::Posting>, Failure> {
+    // Bound: drains the finite postings of one 32-block group until a match or exhaustion.
+    while let Some(posting) = cursor.next_posting_in_group(index, charge)? {
+        if tags.binary_search(&posting.tags).is_ok() {
+            return Ok(Some(posting));
+        }
+    }
+    Ok(None)
+}
+
+fn next_leapfrog(
+    cursor: &mut import::Candidates,
+    index: &import::Index,
+    direction: Direction,
+    leapfrog: &mut LeapfrogFilter<'_>,
+    charge: &Charge,
+) -> Result<Option<import::Posting>, Failure> {
+    // Bound: each pass either drains a finite group or leaps `cursor` strictly past it.
+    loop {
+        if leapfrog.in_group {
+            if let Some(posting) = drain_group(cursor, index, leapfrog.tags, charge)? {
+                return Ok(Some(posting));
+            }
+            leapfrog.in_group = false;
+            leapfrog.member_group = cursor.peek_group(index, charge)?;
+        }
+        let Some(member_group) = leapfrog.member_group.take() else { return Ok(None) };
+        let Some(tag_group) = union_seek(
+            &mut leapfrog.tag_cursors,
+            &mut leapfrog.tag_groups,
+            &mut leapfrog.tag_done,
+            &leapfrog.names_index,
+            edge(&member_group, direction),
+            direction,
+            charge,
+        )?
+        else {
+            return Ok(None);
+        };
+        if *member_group.start() <= *tag_group.end() && *tag_group.start() <= *member_group.end() {
+            leapfrog.in_group = true;
+        } else {
+            leapfrog.member_group =
+                cursor.seek_group(index, edge(&tag_group, direction), charge)?;
+        }
+    }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "filtered event range coordinates view, member cursor, EventFilter, direction and sink"
+    reason = "single-leg filtered page coordinates view, cursor, filter, limit and sink"
 )]
-fn filtered_range<F: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>>(
-    view: &ReadView,
-    head: &Finalized,
-    budget: &Arc<Budget>,
-    member: &mut import::Candidates,
+fn filtered_page<F: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>>(
+    lookup: &LookupView<'_>,
+    cursor: &mut import::Candidates,
     index: &import::Index,
     range: &Blocks,
     filter: &EventFilter,
-    direction: Direction,
     limit: usize,
     emitted: &mut usize,
     charge: &mut Charge,
     emit: &mut F,
 ) -> Result<(bool, u64), Failure> {
-    match filter {
-        EventFilter::Broad { pallets, arms } => {
-            let ended = member_filtered(
-                member,
-                index,
-                limit,
-                emitted,
-                charge,
-                |posting| {
-                    pallets.binary_search(&posting.tags[0]).is_ok()
-                        || arms.binary_search(&posting.tags).is_ok()
-                },
-                emit,
-            )?;
-            Ok((ended, 0))
-        }
-        EventFilter::Intersect { event_entry, tags } => {
-            let names_index = match view.prepare_lookup(
-                head,
-                event_entry.clone(),
-                Occurrence::EventNames,
-                range.clone(),
-                direction,
-                budget,
-            ) {
-                Ok((names, None)) if names.blocks() == *range => Some(names),
-                Ok(_)
-                | Err(
-                    StoreError::UnknownIndex { block: _ }
-                    | StoreError::MissingIndexRows { index: _, block: _ },
-                ) => None,
-                Err(error) => return Err(Failure::from(error)),
-            };
-            if let Some(names_index) = names_index {
-                leapfrog_range(
-                    member,
-                    index,
-                    &names_index,
-                    range,
-                    tags,
-                    direction,
-                    limit,
-                    emitted,
-                    charge,
-                    emit,
-                )
-            } else {
-                let ended = member_filtered(
-                    member,
-                    index,
-                    limit,
-                    emitted,
-                    charge,
-                    |posting| tags.binary_search(&posting.tags).is_ok(),
-                    emit,
-                )?;
-                Ok((ended, 0))
-            }
+    let mut leg = PostingLeg::open(
+        lookup,
+        cursor,
+        index,
+        range,
+        &LegSpec::from_filter(Some(filter)),
+        charge,
+    )?;
+    let mut ended = true;
+    // Bound: each pass emits one matching posting until `limit` or exhaustion.
+    while *emitted < limit {
+        let Some(posting) = leg.next(charge)? else { break };
+        emit(posting, charge)?;
+        *emitted += 1;
+        if *emitted >= limit {
+            ended = false;
+            break;
         }
     }
+    Ok((ended, leg.extra_bytes()))
+}
+
+fn open_names_index(
+    lookup: &LookupView<'_>,
+    event_entry: &Entry,
+    range: &Blocks,
+) -> Result<Option<import::Index>, Failure> {
+    match lookup.view.prepare_lookup(
+        lookup.head,
+        event_entry.clone(),
+        Occurrence::EventNames,
+        range.clone(),
+        lookup.direction,
+        lookup.budget,
+    ) {
+        Ok((names, None)) if names.blocks() == *range => Ok(Some(names)),
+        Ok(_)
+        | Err(
+            StoreError::UnknownIndex { block: _ }
+            | StoreError::MissingIndexRows { index: _, block: _ },
+        ) => Ok(None),
+        Err(error) => Err(Failure::from(error)),
+    }
+}
+
+fn open_companion_index(
+    lookup: &LookupView<'_>,
+    entry: &Entry,
+    window: &Blocks,
+) -> Result<import::Index, Failure> {
+    let (index, refusal) = lookup.view.prepare_lookup(
+        lookup.head,
+        entry.clone(),
+        Occurrence::Events,
+        window.clone(),
+        lookup.direction,
+        lookup.budget,
+    )?;
+    if let Some(refusal) = refusal {
+        return Err(Failure::from(refusal));
+    }
+    if index.blocks() != *window {
+        return Err(Failure::MissingIndexRows {
+            index: Occurrence::Events,
+            block: *window.start(),
+        });
+    }
+    Ok(index)
+}
+
+fn companion_range<F: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>>(
+    lookup: &LookupView<'_>,
+    main: &MainLeg<'_>,
+    companion: &TopicCompanion,
+    merge: &MergeWindow<'_>,
+    emitted: &mut usize,
+    charge: &mut Charge,
+    emit: &mut F,
+) -> Result<(bool, Option<AfterPosting>, u64), Failure> {
+    let window = merge.window;
+    let companion_index = open_companion_index(lookup, &companion.entry, window)?;
+    let mut main_cursor =
+        main.index.cursor_in(window.clone(), main.prefix, lookup.direction, usize::MAX, charge)?;
+    let mut topic_cursor = companion_index.cursor_in(
+        window.clone(),
+        &companion.prefix,
+        lookup.direction,
+        usize::MAX,
+        charge,
+    )?;
+    let companion_tags = [companion.tag];
+    let main_leg = PostingLeg::open(
+        lookup,
+        &mut main_cursor,
+        main.index,
+        window,
+        &LegSpec::from_filter(main.filter),
+        charge,
+    )?;
+    let topic_leg = PostingLeg::open(
+        lookup,
+        &mut topic_cursor,
+        &companion_index,
+        window,
+        &LegSpec::Intersect { event_entry: &companion.event_entry, tags: &companion_tags },
+        charge,
+    )?;
+    let mut legs = [main_leg, topic_leg];
+    let (ended, last) = merge_legs(&mut legs, merge, lookup.direction, emitted, charge, emit)?;
+    let extra_bytes: u64 = legs.iter().map(PostingLeg::extra_bytes).sum();
+    drop(legs);
+    let range_bytes = main_cursor.read_bytes() + topic_cursor.read_bytes() + extra_bytes;
+    Ok((ended, last, range_bytes))
 }
 
 fn valid_filter(filter: &EventFilter) -> bool {
@@ -793,152 +1119,11 @@ fn posting_order(
     block.then_with(|| left.index.cmp(&right.index))
 }
 
-fn next_after(
-    cursor: &mut import::Candidates,
-    index: &import::Index,
-    skip_in_block: Option<(u32, u32)>,
-    charge: &Charge,
-) -> Result<Option<import::Posting>, Failure> {
-    // Bound: consumes postings from the finite cursor until past `skip_in_block` or exhausted.
-    while let Some(posting) = cursor.posting(index, charge) {
-        let posting = posting?;
-        if let Some((block, ordinal)) = skip_in_block
-            && posting.block == block
-            && posting.index <= ordinal
-        {
-            continue;
-        }
-        return Ok(Some(posting));
-    }
-    Ok(None)
-}
-
-fn member_filtered<
-    P: Fn(&import::Posting) -> bool,
-    E: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>,
->(
-    member: &mut import::Candidates,
-    index: &import::Index,
-    limit: usize,
-    emitted: &mut usize,
-    charge: &mut Charge,
-    matches: P,
-    emit: &mut E,
-) -> Result<bool, Failure> {
-    // Bound: consumes postings from the finite cursor until `limit` is reached or exhausted.
-    while *emitted < limit {
-        let Some(posting) = member.posting(index, charge) else { return Ok(true) };
-        let posting = posting?;
-        if matches(&posting) {
-            emit(posting, charge)?;
-            *emitted += 1;
-        }
-    }
-    Ok(false)
-}
-
 fn edge(range: &Blocks, direction: Direction) -> u32 {
     match direction {
         Direction::Forward => *range.start(),
         Direction::Reverse => *range.end(),
     }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "symmetric leapfrog coordinates member and EventNames indexes, tags, direction and sink"
-)]
-fn leapfrog_range<E: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>>(
-    member: &mut import::Candidates,
-    index: &import::Index,
-    names_index: &import::Index,
-    range: &Blocks,
-    tags: &[[u8; 2]],
-    direction: Direction,
-    limit: usize,
-    emitted: &mut usize,
-    charge: &mut Charge,
-    emit: &mut E,
-) -> Result<(bool, u64), Failure> {
-    let mut tag_cursors = Vec::with_capacity(tags.len());
-    for tag in tags {
-        let prefix = tag.as_slice().encode();
-        tag_cursors.push(names_index.cursor_in(
-            range.clone(),
-            &prefix,
-            direction,
-            usize::MAX,
-            charge,
-        )?);
-    }
-    let mut tag_groups: Vec<Option<Blocks>> = vec![None; tag_cursors.len()];
-    let mut tag_done: Vec<bool> = vec![false; tag_cursors.len()];
-    let mut ended = true;
-    let first_tag = union_seek(
-        &mut tag_cursors,
-        &mut tag_groups,
-        &mut tag_done,
-        names_index,
-        edge(range, direction),
-        direction,
-        charge,
-    )?;
-    let mut member_group = match first_tag {
-        Some(tag) => member.seek_group(index, edge(&tag, direction), charge)?,
-        None => None,
-    };
-    // Bound: each pass either drains a finite group or leaps `member` strictly past it.
-    while let Some(mg) = member_group {
-        let Some(tg) = union_seek(
-            &mut tag_cursors,
-            &mut tag_groups,
-            &mut tag_done,
-            names_index,
-            edge(&mg, direction),
-            direction,
-            charge,
-        )?
-        else {
-            break;
-        };
-        if *mg.start() <= *tg.end() && *tg.start() <= *mg.end() {
-            if !drain_matching_group(member, index, tags, limit, emitted, charge, emit)? {
-                ended = false;
-                break;
-            }
-            member_group = member.peek_group(index, charge)?;
-        } else {
-            member_group = member.seek_group(index, edge(&tg, direction), charge)?;
-        }
-    }
-    let mut extra_bytes = 0;
-    for cursor in &tag_cursors {
-        extra_bytes += cursor.read_bytes();
-    }
-    Ok((ended, extra_bytes))
-}
-
-/// Drains postings in `member`'s active group, returning `false` if `limit` was reached.
-fn drain_matching_group<E: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>>(
-    member: &mut import::Candidates,
-    index: &import::Index,
-    tags: &[[u8; 2]],
-    limit: usize,
-    emitted: &mut usize,
-    charge: &mut Charge,
-    emit: &mut E,
-) -> Result<bool, Failure> {
-    // Bound: drains the finite postings of one 32-block group until exhausted or `limit`.
-    while let Some(posting) = member.next_posting_in_group(index, charge)? {
-        if tags.binary_search(&posting.tags).is_ok() {
-            emit(posting, charge)?;
-            *emitted += 1;
-            if *emitted >= limit {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
 }
 
 /// Seeks every non-exhausted tag cursor to reach or pass `target` without reading value pages,

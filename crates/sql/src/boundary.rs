@@ -85,7 +85,8 @@ type Page = Vec<(Vec<u8>, Vec<u8>)>;
 )]
 mod tags;
 pub use tags::{
-    AnswerFrame, EventFilter, Failure, FlightFrame, QueryPayload, Sought, Task, Terminal, Wanted,
+    AnswerFrame, EventFilter, Failure, FlightFrame, QueryPayload, Sought, Task, Terminal,
+    TopicCompanion, Wanted,
 };
 
 /// A reader's handle, local to one statement.
@@ -1003,7 +1004,7 @@ requests! {
     PrepareLookup prepare_lookup(entry: Entry, occurrence: Occurrence, blocks: BlockSet, direction: Direction) -> Lookup;
     Encoding [Clone, Copy] encoding(id: Handle, block: u32) -> import::LookupDeclarations;
     Sources [Clone, Copy] source_names(id: Handle, block: u32) -> (Blocks, Arc<declared::Definition>);
-    Seek seek(id: Handle, prefixes: Vec<Vec<u8>>, direction: Direction, filter: Option<EventFilter>) -> ();
+    Seek seek(id: Handle, prefixes: Vec<Vec<u8>>, direction: Direction, filter: Option<EventFilter>, companion: Option<Box<TopicCompanion>>) -> ();
     NextPostings [Clone, Copy] postings(id: Handle, rows: NonZeroU32) -> (Vec<(Row, bool)>, u64);
     NextOrdinals [Clone, Copy] ordinals(id: Handle, rows: NonZeroU32) -> (Vec<import::Posting>, u64);
     Count [Clone, Copy] count(id: Handle, rows: NonZeroU32) -> (u32, u64);
@@ -1623,11 +1624,11 @@ impl Node {
     }
 
     fn seek(&mut self, request: Seek, _charge: &Charge) -> Answer<Seek> {
-        let Seek { id, prefixes, direction, filter } = request;
+        let Seek { id, prefixes, direction, filter, companion } = request;
         let Some((Capture::Postings(capture), _)) = self.captures.get_mut(&id) else {
             return Err(Failure::InvalidHandle);
         };
-        capture.seek(prefixes, direction, filter, &self.budget)
+        capture.seek(prefixes, direction, filter, companion, &self.budget)
     }
 
     fn postings(&mut self, request: NextPostings, charge: &mut Charge) -> Answer<NextPostings> {

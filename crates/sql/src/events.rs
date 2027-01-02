@@ -101,6 +101,7 @@ pub(crate) struct Run {
     blocks: RangeInclusive<u32>,
     name: StorageName,
     selected: Selected,
+    topic_tag: Option<[u8; 2]>,
 }
 
 pub(crate) struct RecordScan {
@@ -313,7 +314,9 @@ impl Run {
                 }
                 Selected::Absent => unreachable!("absent run returned above"),
             };
-            return prepared.enter(blocks, Some(self.source()), &[], filter, control).map(Some);
+            return prepared
+                .enter_events(blocks, self.source(), filter, self.topic_tag, control)
+                .map(Some);
         }
         let Selected::Arms(tags) = &self.selected else {
             unreachable!("EventNames lookup always selects concrete arms");
@@ -324,7 +327,7 @@ impl Run {
                 .map(Some);
         }
         let members: Vec<Vec<u8>> = tags.iter().map(|tag| tag.as_slice().encode()).collect();
-        prepared.enter(blocks, Some(self.source()), &members, None, control).map(Some)
+        prepared.enter(blocks, Some(self.source()), &members, control).map(Some)
     }
 
     fn new(blocks: RangeInclusive<u32>, outcomes: Outcomes) -> Self {
@@ -333,7 +336,7 @@ impl Run {
             .expect("the event source is declared")
             .pop()
             .expect("the read requires one event entry");
-        Self { blocks, name, selected: Selected::All }
+        Self { blocks, name, selected: Selected::All, topic_tag: None }
     }
 
     fn storage(&self, client: &Client) -> Result<Resolved> {
@@ -1124,18 +1127,24 @@ impl EventsScan {
         }
     }
 
+    fn tracks_topics(&self) -> bool {
+        matches!(&self.mode, ScanMode::Indexed(request) if request.h160_bytes().is_some())
+    }
+
     fn indexed_run(&self, block: u32, prepared: &lookup::Prepared) -> Result<Run> {
         let mut run = self.input.enter(block, self.indexed_rule())?;
-        if let Some(name) = &self.name {
-            run.selected = self.select_run(&run, name, block)?;
+        if self.name.is_some() || self.tracks_topics() {
+            let (selected, topic_tag) = self.run_selection(&run, block)?;
+            run.selected = selected;
+            run.topic_tag = topic_tag;
         }
         if let Some(limit) = self.coalesce_limit(block, run.source(), prepared)? {
-            run.blocks = self.extend_run(run.blocks, &limit, &run.selected);
+            run.blocks = self.extend_run(run.blocks, &limit, &run.selected, run.topic_tag);
         }
         Ok(run)
     }
 
-    fn select_run(&self, run: &Run, name: &calls::Names, block: u32) -> Result<Selected> {
+    fn run_selection(&self, run: &Run, block: u32) -> Result<(Selected, Option<[u8; 2]>)> {
         let storage = run.storage(&self.input.reader.client)?;
         let outer = storage.outer(OuterEnum::Event).map_err(at_block(block))?;
         if !outer.has_pallets() {
@@ -1145,7 +1154,16 @@ impl EventsScan {
                 StoreError::UnsupportedMetadata,
             ));
         }
-        Ok(name.select(outer))
+        let selected = match &self.name {
+            Some(name) => name.select(outer),
+            None => run.selected.clone(),
+        };
+        let topic_tag = if self.tracks_topics() {
+            outer.indices("EVM", "Log").filter(|tag| selected.matches(tag))
+        } else {
+            None
+        };
+        Ok((selected, topic_tag))
     }
 
     fn coalesce_limit(
@@ -1181,6 +1199,7 @@ impl EventsScan {
         mut blocks: RangeInclusive<u32>,
         limit: &RangeInclusive<u32>,
         selected: &Selected,
+        topic_tag: Option<[u8; 2]>,
     ) -> RangeInclusive<u32> {
         let mut cursor = match self.direction {
             Direction::Forward => blocks.end().checked_add(1),
@@ -1189,11 +1208,14 @@ impl EventsScan {
         // Bound: each step advances by at least one block toward the end of `limit`.
         while let Some(next) = cursor.filter(|next| limit.contains(next)) {
             let Ok(mut more) = self.input.enter(next, self.indexed_rule()) else { break };
-            if let Some(name) = &self.name {
-                let Ok(more_selected) = self.select_run(&more, name, next) else { break };
+            if self.name.is_some() || self.tracks_topics() {
+                let Ok((more_selected, more_topic_tag)) = self.run_selection(&more, next) else {
+                    break;
+                };
                 more.selected = more_selected;
+                more.topic_tag = more_topic_tag;
             }
-            if more.selected != *selected {
+            if more.selected != *selected || more.topic_tag != topic_tag {
                 break;
             }
             blocks = match self.direction {

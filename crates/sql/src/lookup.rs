@@ -13,7 +13,7 @@ use shukuzo_store::import::{self, Direction, Occurrence, Posting};
 use shukuzo_store::{StoreError, file};
 
 use crate::block::set::BlockSet;
-use crate::boundary::{self, Client, EventFilter, Failure};
+use crate::boundary::{self, Client, EventFilter, Failure, TopicCompanion};
 use crate::error::{self, Place as _};
 use crate::history::{self, Capture};
 use crate::pruning::Pruning;
@@ -93,6 +93,17 @@ impl Request {
         )
     }
 
+    pub(crate) fn h160_bytes(&self) -> Option<[u8; crate::ss58::H160_BYTES]> {
+        match &self.typed {
+            Some((Entry::Index(path), value))
+                if *path == shukuzo_core::schema::declaration::h160_path() =>
+            {
+                crate::ss58::h160_bytes(value).expect("H160 lookup request carries 20 bytes")
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn index_span(&self, block: u32) -> Result<Option<RangeInclusive<u32>>> {
         let Some((entry, _)) = &self.typed else { return Ok(None) };
         let encoding = self
@@ -148,7 +159,7 @@ impl Prepared {
         control: Option<Arc<StatementControl>>,
     ) -> Result<Option<PostingCursor>> {
         let Some(_) = self.block()? else { return Ok(None) };
-        self.enter(self.remaining.hull(), None, &[], None, control).map(Some)
+        self.enter(self.remaining.hull(), None, &[], control).map(Some)
     }
 
     pub(crate) fn skip(&mut self, mut run: RangeInclusive<u32>, source: Entry) -> Result<()> {
@@ -161,24 +172,26 @@ impl Prepared {
 
     pub(crate) fn enter(
         &mut self,
-        mut run: RangeInclusive<u32>,
+        run: RangeInclusive<u32>,
         source: Option<Entry>,
         members: &[Vec<u8>],
-        filter: Option<EventFilter>,
         control: Option<Arc<StatementControl>>,
     ) -> Result<PostingCursor> {
-        if let Some((entry, _)) = &self.request.typed {
-            run = self.encoding_run(entry, self.request.occurrence, run)?;
-        }
-        let (index, blocks, _) = self.advance(run, source)?;
-        let prefixes = match &self.request.typed {
-            Some((_, value)) => vec![encode(&index, value, *blocks.start())?],
-            None => Vec::from(members),
-        };
-        self.open_cursor(index, blocks, prefixes, filter, control)
+        self.enter_run(run, source, members, None, None, control)
     }
 
-    /// Enters an `Occurrence::EventNames` run intersected with `member` (`Events(account/H160)`)
+    pub(crate) fn enter_events(
+        &mut self,
+        run: RangeInclusive<u32>,
+        source: Entry,
+        filter: Option<EventFilter>,
+        topic_tag: Option<[u8; 2]>,
+        control: Option<Arc<StatementControl>>,
+    ) -> Result<PostingCursor> {
+        self.enter_run(run, Some(source), &[], filter, topic_tag, control)
+    }
+
+    /// Enters an `Occurrence::EventNames` run intersected with `member` (`Events(account/H160/H256)`)
     /// using symmetric node-side leapfrog, falling back cleanly to `EventNames` when `member`'s
     /// index does not cover the run.
     pub(crate) fn enter_intersected(
@@ -204,7 +217,7 @@ impl Prepared {
                 let prefix = encode(&member_index, member_value, *span.start())?;
                 let filter =
                     Some(EventFilter::Intersect { event_entry: source, tags: Vec::from(tags) });
-                return self.open_cursor(member_index, span, vec![prefix], filter, control);
+                return self.open_cursor(member_index, span, vec![prefix], filter, None, control);
             }
             Ok(found) => {
                 drop(Capture { client: Arc::clone(client), id: found.id });
@@ -213,7 +226,87 @@ impl Prepared {
             Err(error) => return Err(failure(error)),
         }
         let prefixes: Vec<Vec<u8>> = tags.iter().map(|tag| tag.as_slice().encode()).collect();
-        self.open_cursor(event_names, span, prefixes, None, control)
+        self.open_cursor(event_names, span, prefixes, None, None, control)
+    }
+
+    fn enter_run(
+        &mut self,
+        mut run: RangeInclusive<u32>,
+        source: Option<Entry>,
+        members: &[Vec<u8>],
+        filter: Option<EventFilter>,
+        topic_tag: Option<[u8; 2]>,
+        control: Option<Arc<StatementControl>>,
+    ) -> Result<PostingCursor> {
+        if let Some((entry, _)) = &self.request.typed {
+            run = self.encoding_run(entry, self.request.occurrence, run)?;
+        }
+        let companion = match (topic_tag, self.request.h160_bytes(), &source) {
+            (Some(tag), Some(addr20), Some(event_entry)) => {
+                self.prepare_companion(&mut run, event_entry, &addr20, tag)?
+            }
+            _ => None,
+        };
+        let (index, blocks, _) = self.advance(run, source)?;
+        let prefixes = match &self.request.typed {
+            Some((_, value)) => vec![encode(&index, value, *blocks.start())?],
+            None => Vec::from(members),
+        };
+        self.open_cursor(index, blocks, prefixes, filter, companion, control)
+    }
+
+    fn prepare_companion(
+        &self,
+        run: &mut RangeInclusive<u32>,
+        event_entry: &Entry,
+        addr20: &[u8; crate::ss58::H160_BYTES],
+        tag: [u8; 2],
+    ) -> Result<Option<TopicCompanion>> {
+        let span = crate::preparation::overlap(run.clone(), &self.remaining.hull())
+            .expect("the run meets this scan");
+        let at = history::first(&span, self.direction);
+        let client = &self.request.client;
+        let path = shukuzo_core::schema::declaration::h256_path();
+        let h256_entry = Entry::Index(path.clone());
+        let encoding = client
+            .lookup_encoding_run(h256_entry.clone(), Occurrence::Events, at)
+            .map_err(failure)?;
+        let file =
+            client.index_span(h256_entry.clone(), Occurrence::Events, at).map_err(failure)?;
+        let window = crate::preparation::overlap(span, &encoding)
+            .and_then(|overlap| crate::preparation::overlap(overlap, &file))
+            .expect("the H256 run and file hold the next block");
+        match client.prepare_lookup(
+            h256_entry.clone(),
+            Occurrence::Events,
+            self.remaining.within(&window),
+            self.direction,
+        ) {
+            Ok(found) => {
+                let capture = Capture { client: Arc::clone(client), id: found.id };
+                let mut padded = [0_u8; crate::ss58::H256_BYTES];
+                *padded
+                    .last_chunk_mut::<{ crate::ss58::H160_BYTES }>()
+                    .expect("20-byte H160 fits at the tail of 32-byte H256") = *addr20;
+                let value =
+                    ScalarValue::FixedSizeBinary(crate::ss58::h256_len(), Some(Vec::from(padded)));
+                let prefix = encode(&capture, &value, *found.blocks.start())?;
+                drop(capture);
+                *run = found.blocks;
+                Ok(Some(TopicCompanion {
+                    entry: h256_entry,
+                    prefix,
+                    event_entry: event_entry.clone(),
+                    tag,
+                }))
+            }
+            Err(Failure::UnknownIndex(_)) => {
+                *run = crate::preparation::overlap(run.clone(), &encoding)
+                    .expect("the undeclared H256 run holds the next block");
+                Ok(None)
+            }
+            Err(error) => Err(failure(error)),
+        }
     }
 
     fn encoding_run(
@@ -237,13 +330,17 @@ impl Prepared {
         blocks: RangeInclusive<u32>,
         prefixes: Vec<Vec<u8>>,
         filter: Option<EventFilter>,
+        companion: Option<TopicCompanion>,
         control: Option<Arc<StatementControl>>,
     ) -> Result<PostingCursor> {
         let prefix = match prefixes.first() {
             Some(first) => first.clone(),
             None => Vec::new(),
         };
-        index.client.seek(index.id, prefixes, self.direction, filter).map_err(failure)?;
+        index
+            .client
+            .seek(index.id, prefixes, self.direction, filter, companion.map(Box::new))
+            .map_err(failure)?;
         Ok(PostingCursor {
             direction: self.direction,
             index,

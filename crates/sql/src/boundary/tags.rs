@@ -22,6 +22,19 @@ pub enum EventFilter {
     },
 }
 
+/// Companion `events/H256` lookup for 12-zero-padded `EVM.Log` topics.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct TopicCompanion {
+    /// The `H256` index entry (`Entry::Index(h256_path())`).
+    pub entry: Entry,
+    /// Encoded `[0u8; 12] || addr20` prefix in `entry`'s `TypeDomain`.
+    pub prefix: Vec<u8>,
+    /// The storage entry holding `System.Events` for this runtime.
+    pub event_entry: Entry,
+    /// The `[pallet, variant]` discriminant of `EVM.Log`.
+    pub tag: [u8; 2],
+}
+
 /// Refusals whose block determines the reader's next step retain it on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub enum Failure {

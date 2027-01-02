@@ -562,12 +562,26 @@ fn payload_type(definition: &Definition) -> Result<Shape> {
 enum MemberKind {
     Account,
     H160,
+    H256,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum IndexedKey {
     Account([u8; ss58::ACCOUNT_BYTES]),
     H160([u8; crate::ss58::H160_BYTES]),
+    H256([u8; crate::ss58::H256_BYTES]),
+}
+
+impl IndexedKey {
+    /// Prefers smaller, more selective indexes (`H160` < `Account` < `H256`) when multiple indexed
+    /// columns appear in the same `WHERE` clause.
+    const fn rank(self) -> u8 {
+        match self {
+            Self::H160(_) => 0,
+            Self::Account(_) => 1,
+            Self::H256(_) => 2,
+        }
+    }
 }
 
 enum TreeCursor<'tree> {
@@ -626,8 +640,12 @@ fn find_field<'tree>(
     None
 }
 
-/// Walks the arm's `Tree` directly so full type paths (`primitive_types::H160`) stay intact.
-fn indexed_member(arm: &Wire<code::declared::Arm>, names: &[&str]) -> Option<MemberKind> {
+/// Walks the arm's `Tree` directly so full type paths (`primitive_types::H160` / `H256`) stay
+/// intact.
+fn resolve_field<'tree>(
+    arm: &'tree Wire<code::declared::Arm>,
+    names: &[&str],
+) -> Option<&'tree Tree> {
     let defs = &arm.definitions;
     let mut cursor = TreeCursor::Fields(&arm.root.fields);
     for &segment in names {
@@ -661,6 +679,10 @@ fn indexed_member(arm: &Wire<code::declared::Arm>, names: &[&str]) -> Option<Mem
         };
     }
     let TreeCursor::Tree(tree) = cursor else { return None };
+    Some(tree)
+}
+
+fn leaf_kind(tree: &Tree, defs: &[Tree]) -> Option<MemberKind> {
     let mut leaf = peel(tree, defs, Peel::KeepWrapper)?;
     if let Tree::Option(inner) = leaf {
         leaf = peel(inner, defs, Peel::KeepWrapper)?;
@@ -675,6 +697,15 @@ fn indexed_member(arm: &Wire<code::declared::Arm>, names: &[&str]) -> Option<Mem
                 ) =>
         {
             Some(MemberKind::H160)
+        }
+        Tree::Wrapper { path, inner }
+            if *path == declaration::h256_path()
+                && matches!(
+                    inner.body(),
+                    Tree::Bytes(Some(len)) if usize::try_from(*len) == Ok(crate::ss58::H256_BYTES)
+                ) =>
+        {
+            Some(MemberKind::H256)
         }
         Tree::Primitive(_)
         | Tree::ModuleError
@@ -693,44 +724,92 @@ fn indexed_member(arm: &Wire<code::declared::Arm>, names: &[&str]) -> Option<Mem
     }
 }
 
-/// The indexed account or H160 values that `filter` compares a payload column with across all
-/// aligned runtime definitions in this run.
+fn indexed_member(arm: &Wire<code::declared::Arm>, names: &[&str]) -> Option<MemberKind> {
+    leaf_kind(resolve_field(arm, names)?, &arm.definitions)
+}
+
+fn indexed_list_member(arm: &Wire<code::declared::Arm>, names: &[&str]) -> Option<MemberKind> {
+    let defs = &arm.definitions;
+    let mut field = peel(resolve_field(arm, names)?, defs, Peel::IncludeWrapper)?;
+    if let Tree::Option(inner) = field {
+        field = peel(inner, defs, Peel::IncludeWrapper)?;
+    }
+    let Tree::List { length: _, element } = field else { return None };
+    leaf_kind(element, defs)
+}
+
+fn peel_casts(mut expr: &Expr) -> &Expr {
+    // Bound: each pass peels one outer cast.
+    while let Expr::Cast(cast) = expr {
+        expr = &cast.expr;
+    }
+    expr
+}
+
+enum ComparisonTarget<'expr> {
+    Scalar(&'expr Expr),
+    Element(&'expr Expr),
+}
+
+fn target_of(expr: &Expr) -> ComparisonTarget<'_> {
+    if let Expr::ScalarFunction(function) = peel_casts(expr)
+        && function.name() == "array_element"
+        && let [list, _] = function.args.as_slice()
+    {
+        return ComparisonTarget::Element(list);
+    }
+    ComparisonTarget::Scalar(expr)
+}
+
+/// The indexed account, H160, or H256 values that `filter` compares a payload column (or element
+/// of a list column) with across all aligned runtime definitions in this run.
 fn compared(
     filter: &Expr,
     arms: &[&Wire<code::declared::Arm>],
     format: Option<ss58::Format>,
 ) -> Option<(IndexedMembers, Exact)> {
-    let (column, literals) = if let Expr::BinaryExpr(binary) = filter
+    let (target, literals) = if let Expr::BinaryExpr(binary) = filter
         && binary.op == Operator::Eq
     {
         let (left, right) = (binary.left.as_ref(), binary.right.as_ref());
-        if matches!(left, Expr::Literal(..)) {
-            (right, core::slice::from_ref(left))
+        if matches!(peel_casts(left), Expr::Literal(..)) {
+            (target_of(right), core::slice::from_ref(left))
         } else {
-            (left, core::slice::from_ref(right))
+            (target_of(left), core::slice::from_ref(right))
         }
     } else if let Expr::InList(list) = filter
         && !list.negated
     {
-        (list.expr.as_ref(), list.list.as_slice())
+        (target_of(list.expr.as_ref()), list.list.as_slice())
+    } else if let Expr::ScalarFunction(function) = filter
+        && function.name() == "array_has"
+        && let [list, literal] = function.args.as_slice()
+    {
+        (ComparisonTarget::Element(list), core::slice::from_ref(literal))
     } else {
         return None;
+    };
+    let (column, list_element) = match target {
+        ComparisonTarget::Scalar(column) => (column, false),
+        ComparisonTarget::Element(column) => (column, true),
     };
     let (root, names) = relation::member(column)?;
     if root.name != "value" {
         return None;
     }
     let (&first, rest) = arms.split_first()?;
-    let kind = indexed_member(first, &names)?;
-    if !rest.iter().all(|arm| indexed_member(arm, &names) == Some(kind)) {
+    let resolve = if list_element { indexed_list_member } else { indexed_member };
+    let kind = resolve(first, &names)?;
+    if !rest.iter().all(|arm| resolve(arm, &names) == Some(kind)) {
         return None;
     }
     let mut members = BTreeSet::new();
     for literal in literals {
-        let Expr::Literal(value, _) = literal else { return None };
+        let Expr::Literal(value, _) = peel_casts(literal) else { return None };
         let key = match kind {
             MemberKind::Account => IndexedKey::Account(format?.decode(value.try_as_str()??).ok()?),
             MemberKind::H160 => IndexedKey::H160(crate::ss58::h160_bytes(value).ok()??),
+            MemberKind::H256 => IndexedKey::H256(crate::ss58::h256_bytes(value).ok()??),
         };
         let _ = members.insert(key);
     }
@@ -772,9 +851,15 @@ struct Boundary {
 /// Indexed members of which every row that passes a filter names one.
 struct IndexedMembers(BTreeSet<IndexedKey>);
 
+impl IndexedMembers {
+    fn rank(&self) -> u8 {
+        self.0.iter().map(|key| key.rank()).max().unwrap_or(u8::MAX)
+    }
+}
+
 impl Admitted for IndexedMembers {
     fn both(self, other: Self) -> Self {
-        if other.0.len() < self.0.len() { other } else { self }
+        if (other.0.len(), other.rank()) < (self.0.len(), self.rank()) { other } else { self }
     }
 
     fn either(mut self, mut other: Self) -> (Self, Exact) {
@@ -910,35 +995,35 @@ impl Runs {
         Ok(())
     }
 
-    /// The one account or H160 address that every row passing `filters` names.
+    /// The one account, H160, or H256 value that every row passing `filters` names.
     pub(crate) fn indexed(&self, filters: &[Expr]) -> Option<(Entry, ScalarValue)> {
         let format = self.client.format();
         let arms: Vec<_> = self.definitions.iter().map(|def| payload_arm(def)).collect();
-        // reason: a filter that names one indexed member decides, whatever the others name.
+        let mut best: Option<IndexedKey> = None;
         for filter in filters {
             let admitted = relation::admitted(filter, |part| compared(part, &arms, format));
             if let Some((IndexedMembers(members), _)) = admitted
                 && members.len() == 1
+                && let Some(key) = members.into_iter().next()
+                && best.is_none_or(|current| key.rank() < current.rank())
             {
-                return members.into_iter().next().map(|key| match key {
-                    IndexedKey::Account(bytes) => (
-                        Entry::Index(declaration::account_path()),
-                        ScalarValue::FixedSizeBinary(
-                            crate::ss58::account_len(),
-                            Some(Vec::from(bytes)),
-                        ),
-                    ),
-                    IndexedKey::H160(bytes) => (
-                        Entry::Index(declaration::h160_path()),
-                        ScalarValue::FixedSizeBinary(
-                            crate::ss58::h160_len(),
-                            Some(Vec::from(bytes)),
-                        ),
-                    ),
-                });
+                best = Some(key);
             }
         }
-        None
+        best.map(|key| match key {
+            IndexedKey::Account(bytes) => (
+                Entry::Index(declaration::account_path()),
+                ScalarValue::FixedSizeBinary(crate::ss58::account_len(), Some(Vec::from(bytes))),
+            ),
+            IndexedKey::H160(bytes) => (
+                Entry::Index(declaration::h160_path()),
+                ScalarValue::FixedSizeBinary(crate::ss58::h160_len(), Some(Vec::from(bytes))),
+            ),
+            IndexedKey::H256(bytes) => (
+                Entry::Index(declaration::h256_path()),
+                ScalarValue::FixedSizeBinary(crate::ss58::h256_len(), Some(Vec::from(bytes))),
+            ),
+        })
     }
 
     pub(crate) const fn aligned(&self) -> &Selection {

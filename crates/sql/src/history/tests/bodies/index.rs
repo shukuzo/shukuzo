@@ -2495,7 +2495,7 @@ async fn indexed_bodies_stream_within_batch_bytes_in_both_directions() {
         let tags = accounts::LargeCall::Ledger(accounts::LargeLedger::Store(Vec::new())).encode();
         let member = tags[..2].encode();
         let mut groups = prepared
-            .enter(range.clone(), Some(Entry::Extrinsics), &[member], None, None)
+            .enter(range.clone(), Some(Entry::Extrinsics), &[member], None)
             .unwrap()
             .grouped(None, core::num::NonZeroUsize::new(8192).unwrap());
         let before = requests.passes();
@@ -3869,7 +3869,13 @@ async fn multi_name_events_leapfrog_and_calls_merge_match_full_scan() {
                                 )
                                 .unwrap();
                             client
-                                .seek(prepared.id, prefixes.clone(), direction, filter.clone())
+                                .seek(
+                                    prepared.id,
+                                    prefixes.clone(),
+                                    direction,
+                                    filter.clone(),
+                                    None,
+                                )
                                 .unwrap();
                             let (rows, _) = client.ordinals(prepared.id, page_all).unwrap();
                             client.release(prepared.id).unwrap();
@@ -3884,7 +3890,7 @@ async fn multi_name_events_leapfrog_and_calls_merge_match_full_scan() {
                             )
                             .unwrap();
                         client
-                            .seek(prepared.id, prefixes.clone(), direction, filter.clone())
+                            .seek(prepared.id, prefixes.clone(), direction, filter.clone(), None)
                             .unwrap();
                         let mut stepped = Vec::new();
                         // Bound: each page yields at least one posting until the range ends.
@@ -3984,4 +3990,515 @@ async fn event_name_limit_stays_within_first_file() {
         assert!(used <= 20, "expected single-file EventNames lookup, made {used} node requests");
     }
     server.join().unwrap().unwrap();
+}
+
+fn evm_topic_code() -> Vec<u8> {
+    let entries = vec![
+        v15::StorageEntryMetadata {
+            name: "Events",
+            modifier: v15::StorageEntryModifier::Default,
+            ty: v15::StorageEntryType::Plain(
+                scale_info::meta_type::<Vec<accounts::EvmTopicRecord>>(),
+            ),
+            default: Vec::<accounts::EvmTopicRecord>::new().encode(),
+            docs: Vec::new(),
+        },
+        v15::StorageEntryMetadata {
+            name: "AccountCodes",
+            modifier: v15::StorageEntryModifier::Optional,
+            ty: v15::StorageEntryType::Map {
+                hashers: vec![v15::StorageHasher::Identity],
+                key: scale_info::meta_type::<sp_core::H160>(),
+                value: scale_info::meta_type::<u32>(),
+            },
+            default: Vec::new(),
+            docs: Vec::new(),
+        },
+        v15::StorageEntryMetadata {
+            name: "AccountStorages",
+            modifier: v15::StorageEntryModifier::Optional,
+            ty: v15::StorageEntryType::Map {
+                hashers: vec![v15::StorageHasher::Identity, v15::StorageHasher::Identity],
+                key: scale_info::meta_type::<(sp_core::H160, sp_core::H256)>(),
+                value: scale_info::meta_type::<u32>(),
+            },
+            default: Vec::new(),
+            docs: Vec::new(),
+        },
+        v15::StorageEntryMetadata {
+            name: "EventTopics",
+            modifier: v15::StorageEntryModifier::Optional,
+            ty: v15::StorageEntryType::Map {
+                hashers: vec![v15::StorageHasher::Identity],
+                key: scale_info::meta_type::<sp_core::H256>(),
+                value: scale_info::meta_type::<u32>(),
+            },
+            default: Vec::new(),
+            docs: Vec::new(),
+        },
+    ];
+    let metadata = v15::RuntimeMetadataV15::new(
+        vec![
+            v15::PalletMetadata {
+                name: "Balances",
+                storage: Some(v15::PalletStorageMetadata { prefix: "System", entries }),
+                calls: None,
+                event: Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<Transfers>() }),
+                constants: Vec::new(),
+                error: None,
+                index: 0,
+                docs: Vec::new(),
+            },
+            v15::PalletMetadata {
+                name: "Ethereum",
+                storage: None,
+                calls: None,
+                event: Some(v15::PalletEventMetadata {
+                    ty: scale_info::meta_type::<accounts::EthereumTopicEvent>(),
+                }),
+                constants: Vec::new(),
+                error: None,
+                index: 1,
+                docs: Vec::new(),
+            },
+            v15::PalletMetadata {
+                name: "EVM",
+                storage: None,
+                calls: None,
+                event: Some(v15::PalletEventMetadata {
+                    ty: scale_info::meta_type::<accounts::EvmTopicEvent>(),
+                }),
+                constants: Vec::new(),
+                error: None,
+                index: 2,
+                docs: Vec::new(),
+            },
+        ],
+        v15::ExtrinsicMetadata {
+            version: 4,
+            address_ty: scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+            call_ty: scale_info::meta_type::<Call>(),
+            signature_ty: scale_info::meta_type::<[u8; 64]>(),
+            extra_ty: scale_info::meta_type::<()>(),
+            signed_extensions: Vec::new(),
+        },
+        scale_info::meta_type::<()>(),
+        Vec::new(),
+        v15::OuterEnums {
+            call_enum_ty: scale_info::meta_type::<Call>(),
+            event_enum_ty: scale_info::meta_type::<accounts::EvmOuterEvent>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
+        },
+        v15::CustomMetadata { map: BTreeMap::new() },
+    );
+    shukuzo_test_support::runtime::metadata_code(1, 1, metadata.into())
+}
+
+fn topic_of(address: sp_core::H160) -> sp_core::H256 {
+    let mut bytes = [0_u8; 32];
+    bytes[12..].copy_from_slice(address.as_bytes());
+    sp_core::H256(bytes)
+}
+
+fn pairs(rows: &arrow::array::RecordBatch) -> Vec<(u32, u32)> {
+    rows.column(0)
+        .as_primitive::<UInt32Type>()
+        .values()
+        .iter()
+        .copied()
+        .zip(rows.column(1).as_primitive::<UInt32Type>().values().iter().copied())
+        .collect()
+}
+
+/// `events('0x...')` merges `events/H160` with 12-zero-padded `EVM.Log` topics from `events/H256`,
+/// deduplicates overlaps, excludes non-`EVM.Log` zero `H256` events, skips `H256` when `EVM.Log`
+/// is excluded, and typed `H256` / topic filters push down with `H160` preferred over `H256`.
+#[tokio::test]
+async fn events_h160_topic_companion_and_h256_pushdown() {
+    let code = evm_topic_code();
+    let events_key = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
+    let evm_a = sp_core::H160::from([0x11; 20]);
+    let evm_b = sp_core::H160::from([0x22; 20]);
+    let evm_c = sp_core::H160::from([0x33; 20]);
+    let evm_zero = sp_core::H160::zero();
+    let transfer_sig = sp_core::H256::from([0xDD; 32]);
+    let tx_hash_a = sp_core::H256::from([0xAA; 32]);
+    let tx_hash_b = sp_core::H256::from([0xBB; 32]);
+    let topic_a = topic_of(evm_a);
+    let topic_c = topic_of(evm_c);
+    let rec = |event| accounts::EvmTopicRecord {
+        phase: Phase::ApplyExtrinsic(0),
+        event,
+        topics: Vec::new(),
+    };
+    let blocks_events = [
+        // Block 4093 (bootstrap kept state): empty events.
+        Vec::new(),
+        // Block 4094 (closed): zero H256 on non-EVM.Log + topic-only match for evm_a.
+        vec![
+            rec(accounts::EvmOuterEvent::Ethereum(accounts::EthereumTopicEvent::Executed {
+                from: evm_b,
+                to: evm_b,
+                transaction_hash: sp_core::H256::zero(),
+            })),
+            rec(accounts::EvmOuterEvent::EVM(accounts::EvmTopicEvent::Log {
+                log: accounts::EvmTopicLog { address: evm_b, topics: vec![transfer_sig, topic_a] },
+            })),
+        ],
+        // Block 4095 (closed): address-only Executed + both address & topic (dedup) + topic-only.
+        vec![
+            rec(accounts::EvmOuterEvent::Ethereum(accounts::EthereumTopicEvent::Executed {
+                from: evm_a,
+                to: evm_b,
+                transaction_hash: tx_hash_a,
+            })),
+            rec(accounts::EvmOuterEvent::EVM(accounts::EvmTopicEvent::Log {
+                log: accounts::EvmTopicLog { address: evm_a, topics: vec![transfer_sig, topic_a] },
+            })),
+            rec(accounts::EvmOuterEvent::EVM(accounts::EvmTopicEvent::Log {
+                log: accounts::EvmTopicLog { address: evm_b, topics: vec![transfer_sig, topic_a] },
+            })),
+        ],
+        // Block 4096 (open): other Executed + EVM.Log with zero H256 topic.
+        vec![
+            rec(accounts::EvmOuterEvent::Ethereum(accounts::EthereumTopicEvent::Executed {
+                from: evm_b,
+                to: evm_c,
+                transaction_hash: tx_hash_b,
+            })),
+            rec(accounts::EvmOuterEvent::EVM(accounts::EvmTopicEvent::Log {
+                log: accounts::EvmTopicLog {
+                    address: evm_c,
+                    topics: vec![transfer_sig, sp_core::H256::zero()],
+                },
+            })),
+        ],
+        // Block 4097 (open): topic-only before address-only in the same block.
+        vec![
+            rec(accounts::EvmOuterEvent::EVM(accounts::EvmTopicEvent::Log {
+                log: accounts::EvmTopicLog { address: evm_b, topics: vec![transfer_sig, topic_a] },
+            })),
+            rec(accounts::EvmOuterEvent::EVM(accounts::EvmTopicEvent::Log {
+                log: accounts::EvmTopicLog { address: evm_a, topics: vec![tx_hash_b] },
+            })),
+        ],
+        // Block 4098 (open): transfer_sig only (neither evm_a address nor topic_a).
+        vec![rec(accounts::EvmOuterEvent::EVM(accounts::EvmTopicEvent::Log {
+            log: accounts::EvmTopicLog { address: evm_c, topics: vec![transfer_sig, topic_c] },
+        }))],
+    ];
+    let states: Vec<_> = blocks_events
+        .into_iter()
+        .map(|records| {
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), code.clone()),
+                (events_key.clone(), records.encode()),
+            ])
+        })
+        .collect();
+    let (directory, store, _, document) =
+        tests::imported_many(states, [const { Vec::new() }; 6], Some(42), &[], true);
+
+    let evm_a_hex = format!("0x{}", hex::encode(evm_a.as_bytes()));
+    let evm_zero_hex = format!("0x{}", hex::encode(evm_zero.as_bytes()));
+    let tx_hash_a_hex = format!("0x{}", hex::encode(tx_hash_a.as_bytes()));
+    let tx_hash_a_upper = format!("0X{}", hex::encode(tx_hash_a.as_bytes()));
+    let tx_hash_a_bin = hex::encode(tx_hash_a.as_bytes());
+    let transfer_sig_hex = format!("0x{}", hex::encode(transfer_sig.as_bytes()));
+    let topic_a_hex = format!("0x{}", hex::encode(topic_a.as_bytes()));
+    let topic_a_upper = format!("0X{}", hex::encode(topic_a.as_bytes()));
+    let topic_a_bin = hex::encode(topic_a.as_bytes());
+
+    let cases = [
+        (
+            format!(
+                "SELECT block, event FROM events('{evm_a_hex}') WHERE block >= 4094 ORDER BY block ASC, event ASC"
+            ),
+            [(4094, 1), (4095, 0), (4095, 1), (4095, 2), (4097, 0), (4097, 1)].as_slice(),
+            0_u64,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events('{evm_a_hex}') WHERE block >= 4094 ORDER BY block DESC, event DESC"
+            ),
+            [(4097, 1), (4097, 0), (4095, 2), (4095, 1), (4095, 0), (4094, 1)].as_slice(),
+            0,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events('{evm_a_hex}') WHERE block >= 4094 ORDER BY block DESC, event DESC LIMIT 4"
+            ),
+            [(4097, 1), (4097, 0), (4095, 2), (4095, 1)].as_slice(),
+            0,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events('{evm_zero_hex}') WHERE block >= 4094 ORDER BY block, event"
+            ),
+            [(4096, 1)].as_slice(),
+            0,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events('{evm_a_hex}') WHERE block >= 4094 AND pallet = 'Ethereum' ORDER BY block, event"
+            ),
+            [(4095, 0)].as_slice(),
+            0,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events('{evm_a_hex}') WHERE block >= 4094 AND pallet = 'EVM' ORDER BY block, event"
+            ),
+            [(4094, 1), (4095, 1), (4095, 2), (4097, 0), (4097, 1)].as_slice(),
+            0,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events('{evm_a_hex}') WHERE block >= 4094 AND pallet = 'EVM' AND name = 'Log' ORDER BY block, event"
+            ),
+            [(4094, 1), (4095, 1), (4095, 2), (4097, 0), (4097, 1)].as_slice(),
+            0,
+        ),
+        // Typed H256 pushdown on Ethereum.Executed.transaction_hash (3 spellings).
+        (
+            format!(
+                "SELECT block, event FROM events.\"Ethereum\".\"Executed\" WHERE block >= 4094 AND value.transaction_hash = '{tx_hash_a_hex}' ORDER BY block"
+            ),
+            [(4095, 0)].as_slice(),
+            1,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events.\"Ethereum\".\"Executed\" WHERE block >= 4094 AND value.transaction_hash = '{tx_hash_a_upper}' ORDER BY block"
+            ),
+            [(4095, 0)].as_slice(),
+            1,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events.\"Ethereum\".\"Executed\" WHERE block >= 4094 AND value.transaction_hash = X'{tx_hash_a_bin}' ORDER BY block"
+            ),
+            [(4095, 0)].as_slice(),
+            1,
+        ),
+        // Typed H256 list pushdown via subscript and array_has (3 spellings).
+        (
+            format!(
+                "SELECT block, event FROM events.\"EVM\".\"Log\" WHERE block >= 4094 AND value.log.topics[2] = '{topic_a_hex}' ORDER BY block, event"
+            ),
+            [(4094, 1), (4095, 1), (4095, 2), (4097, 0)].as_slice(),
+            3,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events.\"EVM\".\"Log\" WHERE block >= 4094 AND array_has(value.log.topics, '{topic_a_hex}') ORDER BY block, event"
+            ),
+            [(4094, 1), (4095, 1), (4095, 2), (4097, 0)].as_slice(),
+            3,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events.\"EVM\".\"Log\" WHERE block >= 4094 AND array_has(value.log.topics, '{topic_a_upper}') ORDER BY block, event"
+            ),
+            [(4094, 1), (4095, 1), (4095, 2), (4097, 0)].as_slice(),
+            3,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events.\"EVM\".\"Log\" WHERE block >= 4094 AND array_has(value.log.topics, X'{topic_a_bin}') ORDER BY block, event"
+            ),
+            [(4094, 1), (4095, 1), (4095, 2), (4097, 0)].as_slice(),
+            3,
+        ),
+        // H160 preferred over H256 regardless of conjunct order: transfer_sig hits all 5 blocks,
+        // while evm_a only hits blocks 4095 and 4097 -> blocks_read == 2.
+        (
+            format!(
+                "SELECT block, event FROM events.\"EVM\".\"Log\" WHERE block >= 4094 AND value.log.topics[1] = '{transfer_sig_hex}' AND value.log.address = '{evm_a_hex}' ORDER BY block, event"
+            ),
+            [(4095, 1)].as_slice(),
+            2,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events.\"EVM\".\"Log\" WHERE block >= 4094 AND value.log.address = '{evm_a_hex}' AND value.log.topics[1] = '{transfer_sig_hex}' ORDER BY block, event"
+            ),
+            [(4095, 1)].as_slice(),
+            2,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events.\"EVM\".\"Log\" WHERE block >= 4094 AND array_has(value.log.topics, '{transfer_sig_hex}') AND value.log.address = '{evm_a_hex}' ORDER BY block, event"
+            ),
+            [(4095, 1)].as_slice(),
+            2,
+        ),
+    ];
+    for (sql, expected, expected_blocks) in &cases {
+        let session = tests::session(&store).await;
+        let rows = tests::ordered_rows(&session, sql).await;
+        assert_eq!(pairs(&rows), *expected, "{sql}");
+        assert_eq!(session.control().blocks_read(), *expected_blocks, "{sql}");
+    }
+
+    // Deduplicated COUNT(*) stays index-only for both regular and zero EVM addresses.
+    for (address, expected_count) in [(&evm_a_hex, 6_i64), (&evm_zero_hex, 1_i64)] {
+        let session = tests::session(&store).await;
+        let sql = format!("SELECT COUNT(*) FROM events('{address}') WHERE block >= 4094");
+        let rows = tests::ordered_rows(&session, &sql).await;
+        assert_eq!(
+            rows.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0),
+            expected_count,
+            "{sql}"
+        );
+        assert_eq!(session.control().blocks_read(), 0, "{sql}");
+    }
+
+    // Boundary-level page-size-1 resume with TopicCompanion across disjoint ranges in both
+    // directions, closing the open tail mid-iteration.
+    {
+        let head = store.authority_set().head().unwrap().clone();
+        let client = crate::boundary::tests::connect(store.read_view(), &head).unwrap();
+        let h160_entry = Entry::Index(shukuzo_core::schema::declaration::h160_path());
+        let h256_entry = Entry::Index(shukuzo_core::schema::declaration::h256_path());
+        let event_entry = Entry::Main(shukuzo_core::merkle::Key::Prefix(
+            frame_decode::storage::encode_storage_key_prefix("System", "Events"),
+        ));
+        let encode_prefix = |entry: Entry, bytes: &[u8]| {
+            let prepared = client
+                .prepare_lookup(
+                    entry,
+                    Occurrence::Events,
+                    BlockSet::from(4094..=4095),
+                    shukuzo_store::import::Direction::Forward,
+                )
+                .unwrap();
+            let encoding = client.encoding(prepared.id, 4094).unwrap().encoding().unwrap();
+            client.release(prepared.id).unwrap();
+            let values =
+                arrow::array::FixedSizeBinaryArray::try_from_iter([bytes].into_iter()).unwrap();
+            encoding.prefixes(&values, 0, None).unwrap()[1].clone().unwrap()
+        };
+        let h160_prefix = encode_prefix(h160_entry.clone(), evm_a.as_bytes());
+        let h256_prefix = encode_prefix(h256_entry.clone(), topic_a.as_bytes());
+        let range_set: BlockSet = [4094..=4095, 4097..=4097].into_iter().collect();
+        let companion = crate::boundary::TopicCompanion {
+            entry: h256_entry,
+            prefix: h256_prefix,
+            event_entry,
+            tag: [2, 0],
+        };
+        let page_one = core::num::NonZeroU32::new(1).unwrap();
+        let page_all = core::num::NonZeroU32::new(64).unwrap();
+        let filters = [
+            (None, 6_usize),
+            (
+                Some(crate::boundary::EventFilter::Intersect {
+                    event_entry: companion.event_entry.clone(),
+                    tags: vec![[2, 0]],
+                }),
+                5_usize,
+            ),
+        ];
+        for (filter, expected_len) in &filters {
+            for direction in [
+                shukuzo_store::import::Direction::Forward,
+                shukuzo_store::import::Direction::Reverse,
+            ] {
+                let expected = {
+                    let prepared = client
+                        .prepare_lookup(
+                            h160_entry.clone(),
+                            Occurrence::Events,
+                            range_set.clone(),
+                            direction,
+                        )
+                        .unwrap();
+                    client
+                        .seek(
+                            prepared.id,
+                            vec![h160_prefix.clone()],
+                            direction,
+                            filter.clone(),
+                            Some(Box::new(companion.clone())),
+                        )
+                        .unwrap();
+                    let (rows, _) = client.ordinals(prepared.id, page_all).unwrap();
+                    client.release(prepared.id).unwrap();
+                    rows
+                };
+                let prepared = client
+                    .prepare_lookup(
+                        h160_entry.clone(),
+                        Occurrence::Events,
+                        range_set.clone(),
+                        direction,
+                    )
+                    .unwrap();
+                client
+                    .seek(
+                        prepared.id,
+                        vec![h160_prefix.clone()],
+                        direction,
+                        filter.clone(),
+                        Some(Box::new(companion.clone())),
+                    )
+                    .unwrap();
+                let mut stepped = Vec::new();
+                // Bound: each page yields at least one posting until the range ends.
+                loop {
+                    let (page, _) = client.ordinals(prepared.id, page_one).unwrap();
+                    if page.is_empty() {
+                        break;
+                    }
+                    stepped.extend(page);
+                    if stepped.len() == 2 {
+                        store.close_all().unwrap();
+                    }
+                }
+                client.release(prepared.id).unwrap();
+                assert_eq!(stepped, expected, "companion resume {direction:?}");
+                assert_eq!(stepped.len(), *expected_len, "companion resume count {direction:?}");
+            }
+        }
+    }
+
+    // Dropping closed `events/H256` proves `MissingIndexRows` is propagated when `EVM.Log` is
+    // eligible, while `WHERE pallet = 'Ethereum'` skips `events/H256` with zero I/O.
+    let head = store.authority_set().head().unwrap().clone();
+    let h256_events = Entry::Index(Path {
+        segments: vec![
+            String::from("events"),
+            String::from("primitive_types"),
+            String::from("H256"),
+        ],
+    });
+    drop(store);
+    assert!(
+        tests::forget(directory.path(), &[Kind::Storage(file::Storage::Changes(h256_events))]) > 0
+    );
+    let reopened = tests::reopen(directory.path(), &document);
+    let s_missing = Session::try_new(&Head::new(Arc::clone(&reopened)), head.clone()).unwrap();
+    let missing_err = tests::first_error(
+        &s_missing,
+        &format!(
+            "SELECT block, event FROM events('{evm_a_hex}') WHERE block BETWEEN 4094 AND 4095"
+        ),
+    )
+    .await;
+    let missing_report = shukuzo_core::error::report(&missing_err);
+    assert!(
+        missing_report.contains("The events index has no rows for block 4094"),
+        "{missing_report}"
+    );
+    let s_eth = Session::try_new(&Head::new(reopened), head).unwrap();
+    let eth_rows = tests::ordered_rows(
+        &s_eth,
+        &format!(
+            "SELECT block, event FROM events('{evm_a_hex}') WHERE block BETWEEN 4094 AND 4095 AND pallet = 'Ethereum' ORDER BY block, event"
+        ),
+    )
+    .await;
+    assert_eq!(pairs(&eth_rows), &[(4095, 0)]);
+    assert_eq!(s_eth.control().blocks_read(), 0);
 }

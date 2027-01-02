@@ -169,6 +169,14 @@ pub(crate) fn h160_len() -> i32 {
     i32::try_from(H160_BYTES).expect("an H160 width fits in i32")
 }
 
+/// Byte width of a 32-byte `primitive_types::H256` hash.
+pub(crate) const H256_BYTES: usize = 32;
+
+/// The length of an `H256` hash, in bytes.
+pub(crate) fn h256_len() -> i32 {
+    i32::try_from(H256_BYTES).expect("an H256 width fits in i32")
+}
+
 /// Parses exact `0x`- or `0X`-prefixed hexadecimal of `width` bytes.
 pub(crate) fn fixed_hex(text: &str, width: usize) -> Result<Vec<u8>> {
     let digits = match text.strip_prefix("0x") {
@@ -188,31 +196,39 @@ pub(crate) fn fixed_hex(text: &str, width: usize) -> Result<Vec<u8>> {
     })
 }
 
-/// Extracts a 20-byte `H160` from a `0x`/`0X`-prefixed string or a 20-byte binary scalar;
-/// returns `Ok(None)` for non-`H160` literals and `Err` for malformed `0x`/`0X` hex text.
-pub(crate) fn h160_bytes(value: &ScalarValue) -> Result<Option<[u8; H160_BYTES]>> {
+fn fixed_bytes<const N: usize>(value: &ScalarValue) -> Result<Option<[u8; N]>> {
     if let Some(Some(text)) = value.try_as_str() {
         if text.starts_with("0x") || text.starts_with("0X") {
-            let bytes = fixed_hex(text, H160_BYTES)?;
-            let array = <[u8; H160_BYTES]>::try_from(bytes.as_slice())
-                .expect("fixed_hex(H160_BYTES) returns 20 bytes");
+            let bytes = fixed_hex(text, N)?;
+            let array =
+                <[u8; N]>::try_from(bytes.as_slice()).expect("fixed_hex returns the requested len");
             return Ok(Some(array));
         }
         return Ok(None);
     }
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "only binary scalar variants carry raw H160 bytes"
+        reason = "only binary scalar variants carry raw fixed-width bytes"
     )]
     match value {
         ScalarValue::FixedSizeBinary(_, Some(bytes))
         | ScalarValue::Binary(Some(bytes))
         | ScalarValue::LargeBinary(Some(bytes))
-        | ScalarValue::BinaryView(Some(bytes)) => {
-            Ok(<[u8; H160_BYTES]>::try_from(bytes.as_slice()).ok())
-        }
+        | ScalarValue::BinaryView(Some(bytes)) => Ok(<[u8; N]>::try_from(bytes.as_slice()).ok()),
         _ => Ok(None),
     }
+}
+
+/// Extracts a 20-byte `H160` from a `0x`/`0X`-prefixed string or a 20-byte binary scalar;
+/// returns `Ok(None)` for non-`H160` literals and `Err` for malformed `0x`/`0X` hex text.
+pub(crate) fn h160_bytes(value: &ScalarValue) -> Result<Option<[u8; H160_BYTES]>> {
+    fixed_bytes(value)
+}
+
+/// Extracts a 32-byte `H256` from a `0x`/`0X`-prefixed string or a 32-byte binary scalar;
+/// returns `Ok(None)` for non-`H256` literals and `Err` for malformed `0x`/`0X` hex text.
+pub(crate) fn h256_bytes(value: &ScalarValue) -> Result<Option<[u8; H256_BYTES]>> {
+    fixed_bytes(value)
 }
 
 /// Checks binary literals and converts hex text and parameters compared with `FixedSizeBinary(n)`.
@@ -432,6 +448,9 @@ impl FunctionRewrite for Comparisons {
         )]
         match expr {
             Expr::InList(list) => list_rewrite(list, schema),
+            Expr::ScalarFunction(function) if function.name() == "array_has" => {
+                array_has_rewrite(function, schema)
+            }
             other => Ok(Transformed::no(other)),
         }
     }
@@ -440,7 +459,31 @@ impl FunctionRewrite for Comparisons {
 impl Comparisons {
     pub(crate) fn needed(expression: &Expr) -> bool {
         matches!(expression, Expr::InList(_))
+            || matches!(
+                expression,
+                Expr::ScalarFunction(function) if function.name() == "array_has"
+            )
     }
+}
+
+fn array_has_rewrite(mut function: ScalarFunction, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    if let [list, element] = function.args.as_mut_slice()
+        && convertible(element, schema)?
+        && let DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) =
+            arithmetic::operand_type(list, schema)?
+        && let DataType::FixedSizeBinary(width) = *item.data_type()
+        && let Ok(length) = usize::try_from(width)
+    {
+        *element = if let Some(bytes) = binary_literal(element) {
+            fixed_width(bytes, length)?;
+            Expr::Literal(ScalarValue::FixedSizeBinary(width, Some(Vec::from(bytes))), None)
+        } else {
+            let value = core::mem::replace(element, Expr::Literal(ScalarValue::Null, None));
+            convert(value, (width, length))?
+        };
+        return Ok(Transformed::yes(Expr::ScalarFunction(function)));
+    }
+    Ok(Transformed::no(Expr::ScalarFunction(function)))
 }
 
 fn list_rewrite(mut input: InList, schema: &DFSchema) -> Result<Transformed<Expr>> {

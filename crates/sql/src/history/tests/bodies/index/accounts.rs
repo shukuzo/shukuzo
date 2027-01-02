@@ -222,3 +222,38 @@ pub(crate) enum MultiCall {
     #[codec(index = 4)]
     Utility(UtilityCall),
 }
+
+#[derive(Encode, TypeInfo)]
+pub(crate) struct EvmTopicLog {
+    pub address: sp_core::H160,
+    pub topics: Vec<sp_core::H256>,
+}
+
+#[derive(Encode, TypeInfo)]
+pub(crate) enum EthereumTopicEvent {
+    Executed { from: sp_core::H160, to: sp_core::H160, transaction_hash: sp_core::H256 },
+}
+
+#[derive(Encode, TypeInfo)]
+pub(crate) enum EvmTopicEvent {
+    Log { log: EvmTopicLog },
+}
+
+#[derive(Encode, TypeInfo)]
+#[expect(dead_code, reason = "Balances remains in Frontier metadata even if not emitted")]
+#[expect(
+    clippy::upper_case_acronyms,
+    reason = "matches Substrate Frontier RuntimeEvent::EVM variant spelling"
+)]
+pub(crate) enum EvmOuterEvent {
+    Balances(Transfers),
+    Ethereum(EthereumTopicEvent),
+    EVM(EvmTopicEvent),
+}
+
+#[derive(Encode, TypeInfo)]
+pub(crate) struct EvmTopicRecord {
+    pub phase: Phase,
+    pub event: EvmOuterEvent,
+    pub topics: Vec<[u8; 32]>,
+}

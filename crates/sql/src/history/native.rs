@@ -716,7 +716,7 @@ pub(crate) fn indexed_rows(
 ) -> Result<Source> {
     let Reading { context, scan, counters, batch_size } = reading;
     let control = context.session_config().get_extension::<StatementControl>();
-    let cursor = postings.enter(blocks, Some(Entry::Extrinsics), members, None, control.clone())?;
+    let cursor = postings.enter(blocks, Some(Entry::Extrinsics), members, control.clone())?;
     Ok(Source::Indexed(Box::new(IndexedRows {
         index,
         client: Arc::clone(cursor.client()),
