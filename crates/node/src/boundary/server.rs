@@ -77,6 +77,9 @@ use crate::service::keystore::Keys;
 /// Maximum serialized payload bytes packed into one paginated reply, leaving frame envelope room.
 const MAX_PAGE_PAYLOAD_BYTES: usize = boundary::FRAME_BYTES - 1024;
 
+/// Maximum Ethereum block bytes scanned in one `EthLogs` boundary step before yielding.
+const ETH_LOGS_SCAN_BYTES: usize = 4 << 20;
+
 /// Maximum chain lifecycle events retained in the node's bounded chain event log.
 const MAX_CHAIN_EVENTS: usize = 4 * boundary::PAGE;
 
@@ -1559,7 +1562,8 @@ fn handle_state_size(
 }
 
 /// Reads the logs blooms of a range in the versions of the one key that holds the Ethereum block.
-/// A block without a stored Ethereum block has no logs. A step ends once it has read a page.
+/// A block without a stored Ethereum block has no logs. A step ends once its reply fills a page
+/// or it has scanned `ETH_LOGS_SCAN_BYTES`.
 fn handle_eth_logs(
     op: &EthLogsRequest,
     store: &Store,
@@ -1593,8 +1597,10 @@ fn handle_eth_logs(
             charge.grow(H256::len_bytes()).map_err(map_memory_error)?;
             reply.blocks.push(finalized_hash(store, number)?);
         }
-        read += block.len();
-        if read > MAX_PAGE_PAYLOAD_BYTES {
+        read = read.saturating_add(block.len());
+        if reply.blocks.len().saturating_mul(H256::len_bytes()) >= MAX_PAGE_PAYLOAD_BYTES
+            || read >= ETH_LOGS_SCAN_BYTES
+        {
             reply.next = number.checked_add(1).filter(|next| next <= &op.last);
             break;
         }
