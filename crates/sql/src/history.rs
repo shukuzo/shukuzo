@@ -203,7 +203,8 @@ impl Drop for Capture {
 
 pub(crate) enum Relation {
     /// The stable block and ordinal fields, which need no typed body declaration.
-    BodyPositions,
+    /// Carries the catalog schema when an exact signer equality will be stripped after pushdown.
+    BodyPositions(Option<SchemaRef>),
     Calls {
         schema: SchemaRef,
         name: datafusion::common::TableReference,
@@ -219,8 +220,10 @@ pub(crate) enum Relation {
 impl Relation {
     fn fields(&self) -> SchemaRef {
         let base = match self {
-            Self::Calls { schema, name: _ } => return Arc::clone(schema),
-            Self::BodyPositions => table::body_fields(&shukuzo_store::schema::extrinsics(
+            Self::Calls { schema, name: _ } | Self::BodyPositions(Some(schema)) => {
+                return Arc::clone(schema);
+            }
+            Self::BodyPositions(None) => table::body_fields(&shukuzo_store::schema::extrinsics(
                 &arrow::datatypes::Field::new("value", DataType::Binary, true),
             )),
             Self::AlignedBodies { aligned, source: _, calls: None } => {
@@ -253,6 +256,7 @@ pub(crate) fn point(
         inputs: vec![Input { typed, read }],
         schema,
         selection: None,
+        signer: None,
         ss58,
         client: Arc::clone(&statement.client),
     };
@@ -289,9 +293,10 @@ pub(crate) fn read(
     blocks: RangeInclusive<u32>,
     relation: &Relation,
     mut postings: Vec<(RangeInclusive<u32>, Option<crate::lookup::Request>)>,
+    signer: Option<(String, Arc<str>)>,
 ) -> Result<LogicalPlan> {
     let typed = match relation {
-        Relation::BodyPositions => None,
+        Relation::BodyPositions(_) => None,
         Relation::Calls { name, schema: _ } => Some(bodies(
             crate::storage::BodySource::new(&statement.client, name, None),
             Some(crate::calls::Read::All),
@@ -317,7 +322,7 @@ pub(crate) fn read(
         };
         inputs.push(Input { typed: typed.clone(), read });
     }
-    scan(statement, &relation.fields(), inputs)
+    scan_with_signer(statement, &relation.fields(), inputs, signer)
 }
 
 fn bodies(
@@ -336,10 +341,20 @@ fn bodies(
 
 /// A scan of `inputs` under `schema`.
 fn scan(statement: &Statement, schema: &SchemaRef, inputs: Vec<Input>) -> Result<LogicalPlan> {
+    scan_with_signer(statement, schema, inputs, None)
+}
+
+fn scan_with_signer(
+    statement: &Statement,
+    schema: &SchemaRef,
+    inputs: Vec<Input>,
+    signer: Option<(String, Arc<str>)>,
+) -> Result<LogicalPlan> {
     let source = Arc::new(HistoryTable {
         inputs,
         schema: Arc::clone(schema),
         selection: None,
+        signer,
         ss58: statement.client.format(),
         client: Arc::clone(&statement.client),
     });
@@ -355,6 +370,8 @@ struct HistoryTable {
     schema: SchemaRef,
     /// The value paths and schema of a narrowed output projection.
     selection: Option<(Option<Paths>, SchemaRef)>,
+    /// Exact signer equality already enforced by `Occurrence::Signers` across every input block.
+    signer: Option<(String, Arc<str>)>,
     ss58: Option<shukuzo_core::ss58::Format>,
     client: Arc<Client>,
 }
@@ -489,7 +506,9 @@ impl HistoryTable {
         for input in &mut inputs {
             if hash.is_some() {
                 input.seek(&self.client, Occurrence::Hashes);
-            } else if name.is_some() || input.calls().is_some() {
+            } else if name.as_ref().is_some_and(crate::calls::Names::all_arms)
+                || input.calls().is_some()
+            {
                 input.seek(&self.client, Occurrence::Calls);
             }
         }
@@ -497,6 +516,7 @@ impl HistoryTable {
             inputs,
             schema,
             selection: self.selection.clone(),
+            signer: self.signer.clone(),
             ss58: self.ss58,
             client: Arc::clone(&self.client),
         });
@@ -526,21 +546,31 @@ impl HistoryTable {
         &self,
         state: &dyn datafusion::catalog::Session,
         filters: &[Expr],
-        name: Option<&crate::calls::Name>,
+        name: Option<&crate::calls::Names>,
     ) -> Result<Option<Arc<Predicate>>> {
         let ranged = self.inputs.iter().all(|input| input.blocks().is_some());
         let bodies = self.extrinsics();
-        Predicate::compile(
-            state,
-            &self.schema,
-            filters
-                .iter()
-                .filter(|filter| !ranged || !predicate::ranged(filter))
-                .filter(|filter| !bodies || !predicate::hashed(filter))
-                .filter(|filter| {
-                    !name.is_some_and(|arm| arm.answers(filter)) && !self.sought_key(filter)
-                }),
-        )
+        let mut kept = Vec::new();
+        for filter in filters
+            .iter()
+            .flat_map(|filter| datafusion::logical_expr::utils::split_conjunction(filter))
+        {
+            let answered_range = ranged && predicate::ranged(filter);
+            if answered_range || (bodies && predicate::hashed(filter)) {
+                continue;
+            }
+            let answered_signer = self
+                .signer
+                .as_ref()
+                .is_some_and(|(path, text)| relation::exact_address_equality(filter, path, text));
+            if answered_signer || name.is_some_and(|arm| arm.answers(filter)) {
+                continue;
+            }
+            if !self.sought_key(filter) {
+                kept.push(filter);
+            }
+        }
+        Predicate::compile(state, &self.schema, kept.into_iter())
     }
 
     /// The inputs that remain after narrowing the statement's block and time bounds.
@@ -591,14 +621,14 @@ impl HistoryTable {
         Ok(blocks.is_empty())
     }
 
-    fn call_name<'filter, I: Iterator<Item = &'filter Expr> + Clone>(
+    fn call_name<'filter, I: Iterator<Item = &'filter Expr>>(
         &self,
         filters: I,
-    ) -> Option<crate::calls::Name> {
+    ) -> Option<crate::calls::Names> {
         if !self.extrinsics() {
             return None;
         }
-        crate::calls::Name::parse(filters)
+        crate::calls::Names::parse(filters)
     }
 
     fn sought_key(&self, filter: &Expr) -> bool {
@@ -698,7 +728,7 @@ pub(crate) struct Scan {
     source: Arc<HistoryTable>,
     value_literal: Option<ArrayRef>,
     hash: Option<sp_core::H256>,
-    name: Option<crate::calls::Name>,
+    name: Option<crate::calls::Names>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     fetch: Option<usize>,
@@ -710,7 +740,7 @@ pub(crate) struct Scan {
 
 impl Scan {
     pub(crate) fn unfiltered_blocks(&self) -> Option<BlockSet> {
-        if self.predicate.is_some() || !self.pruning.is_empty() {
+        if self.predicate.is_some() || self.name.is_some() || !self.pruning.is_empty() {
             return None;
         }
         for input in &self.source.inputs {
@@ -772,7 +802,13 @@ impl Scan {
                 detail.push_str(", filter on keys computed during execution");
             }
         }
-        predicate::describe(&mut detail, self.reverse, self.fetch, self.predicate.as_deref())?;
+        let written = self
+            .predicate
+            .as_deref()
+            .map(|predicate| predicate.written.clone())
+            .into_iter()
+            .chain(self.name.as_ref().map(crate::calls::Names::written));
+        predicate::describe_exprs(&mut detail, self.reverse, self.fetch, written)?;
         Ok(Some(detail))
     }
 
@@ -1015,6 +1051,12 @@ impl Input {
                 blocks: blocks.clone(),
             };
         }
+    }
+
+    fn is_calls(&self) -> bool {
+        self.typed.as_deref().is_some_and(|typed| {
+            matches!(typed.declared, Declared::Bodies { source: _, calls: Some(_) })
+        })
     }
 
     fn calls(&self) -> Option<&crate::calls::Runs> {

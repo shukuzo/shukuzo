@@ -1,6 +1,26 @@
 use bytes::Bytes;
 use parity_scale_codec::{Decode, Encode};
+use shukuzo_core::merkle::Entry;
 use shukuzo_store::import::Occurrence;
+
+/// Node-side tag filter applied to an `Occurrence::Events` posting seek.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub enum EventFilter {
+    /// Intersect `Events(member)` with `EventNames` on `event_entry` for these sorted unique tags.
+    Intersect {
+        /// The storage entry holding `System.Events` for this runtime.
+        event_entry: Entry,
+        /// Sorted unique `[pallet, variant]` tags to match.
+        tags: Vec<[u8; 2]>,
+    },
+    /// Filter `Events(member)` postings in `N` without opening `EventNames` cursors.
+    Broad {
+        /// Sorted unique pallet discriminants matched whole.
+        pallets: Vec<u8>,
+        /// Sorted unique `[pallet, variant]` tags matched individually.
+        arms: Vec<[u8; 2]>,
+    },
+}
 
 /// Refusals whose block determines the reader's next step retain it on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]

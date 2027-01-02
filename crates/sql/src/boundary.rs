@@ -84,7 +84,9 @@ type Page = Vec<(Vec<u8>, Vec<u8>)>;
     reason = "the SCALE derive casts variant indices to bytes and converts their tags"
 )]
 mod tags;
-pub use tags::{AnswerFrame, Failure, FlightFrame, QueryPayload, Sought, Task, Terminal, Wanted};
+pub use tags::{
+    AnswerFrame, EventFilter, Failure, FlightFrame, QueryPayload, Sought, Task, Terminal, Wanted,
+};
 
 /// A reader's handle, local to one statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
@@ -1001,11 +1003,10 @@ requests! {
     PrepareLookup prepare_lookup(entry: Entry, occurrence: Occurrence, blocks: BlockSet, direction: Direction) -> Lookup;
     Encoding [Clone, Copy] encoding(id: Handle, block: u32) -> import::LookupDeclarations;
     Sources [Clone, Copy] source_names(id: Handle, block: u32) -> (Blocks, Arc<declared::Definition>);
-    Seek seek(id: Handle, prefix: Vec<u8>, direction: Direction) -> ();
+    Seek seek(id: Handle, prefixes: Vec<Vec<u8>>, direction: Direction, filter: Option<EventFilter>) -> ();
     NextPostings [Clone, Copy] postings(id: Handle, rows: NonZeroU32) -> (Vec<(Row, bool)>, u64);
     NextOrdinals [Clone, Copy] ordinals(id: Handle, rows: NonZeroU32) -> (Vec<import::Posting>, u64);
     Count [Clone, Copy] count(id: Handle, rows: NonZeroU32) -> (u32, u64);
-    Groups [Clone, Copy] groups(id: Handle) -> (BlockSet, u64);
     StateOpen state_open(block: u32, have: Option<[u8; HASH_BYTES]>) -> Opened;
     StateGet state_get(handle: Handle, child: Option<Vec<u8>>, key: Vec<u8>) -> Option<Vec<u8>>;
     StatePage state_page(handle: Handle, child: Option<Vec<u8>>, prefix: Vec<u8>, start: Vec<u8>, bytes: u32) -> (Page, bool);
@@ -1622,11 +1623,11 @@ impl Node {
     }
 
     fn seek(&mut self, request: Seek, _charge: &Charge) -> Answer<Seek> {
-        let Seek { id, prefix, direction } = request;
+        let Seek { id, prefixes, direction, filter } = request;
         let Some((Capture::Postings(capture), _)) = self.captures.get_mut(&id) else {
             return Err(Failure::InvalidHandle);
         };
-        capture.seek(prefix, direction, &self.budget)
+        capture.seek(prefixes, direction, filter, &self.budget)
     }
 
     fn postings(&mut self, request: NextPostings, charge: &mut Charge) -> Answer<NextPostings> {
@@ -1654,14 +1655,6 @@ impl Node {
             return Err(Failure::InvalidHandle);
         };
         capture.count(&view, &self.head, &self.budget, rows, charge)
-    }
-
-    fn groups(&self, request: Groups, charge: &mut Charge) -> Answer<Groups> {
-        let Groups { id } = request;
-        let Some((Capture::Postings(capture), _)) = self.captures.get(&id) else {
-            return Err(Failure::InvalidHandle);
-        };
-        capture.groups(&self.view(), &self.head, &self.budget, charge)
     }
 
     fn release(&mut self, request: Release, _charge: &Charge) -> Answer<Release> {

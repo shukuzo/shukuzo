@@ -1,5 +1,4 @@
 use core::num::NonZeroUsize;
-use core::ops::RangeInclusive;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
@@ -45,22 +44,23 @@ pub(crate) fn table(
     statement: &Statement,
     entry: Entry,
     value: &ScalarValue,
-    blocks: RangeInclusive<u32>,
+    blocks: BlockSet,
 ) -> Result<ViewTable> {
     let schema = fields();
     if blocks.is_empty() {
         return Ok(ViewTable::new(crate::table::empty(schema)?, None));
     }
+    let hull = blocks.hull();
     let request = Arc::new(Request::new(statement, &entry, Occurrence::Keys, value));
     let operator = Relation { schema, request, predicate: None };
-    let table = Reader::keys(operator, BlockSet::from(blocks.clone()));
+    let table = Reader::keys(operator, blocks);
     let plan = LogicalPlanBuilder::scan(
         NAME,
         datafusion::datasource::provider_as_source(Arc::new(table)),
         None,
     )?
     .build()?;
-    status::table(statement, plan, BTreeSet::from([entry]), blocks)
+    status::table(statement, plan, BTreeSet::from([entry]), hull)
 }
 
 #[derive(Clone)]

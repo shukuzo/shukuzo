@@ -567,9 +567,7 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys(store: &
            AND (block = {low} OR block = {high})
            AND address."Id" = '5Ew3RCEpTDnigdxpJ5uqiKMSFUNKY9ic8Dk1QMCio1YVHfNT'"#
     );
-    let indexed = format!(
-        r#"extrinsics blocks {low}, {high} (2 blocks), index key given, where address."Id" = Utf8("5Ew3RCEpTDnigdxpJ5uqiKMSFUNKY9ic8Dk1QMCio1YVHfNT")"#
-    );
+    let indexed = format!("extrinsics blocks {low}, {high} (2 blocks), index key given");
     explain(store, &sql, &[("reads", &indexed), ("holds", "nothing")]).await;
 
     let sql = format!(

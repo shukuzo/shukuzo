@@ -497,6 +497,16 @@ pub(crate) fn imported(
     snapshots: &[(Entry, u32)],
     close: bool,
 ) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
+    imported_many(states, bodies, format, snapshots, close)
+}
+
+pub(crate) fn imported_many<const N: usize>(
+    states: Vec<BTreeMap<Vec<u8>, Vec<u8>>>,
+    bodies: [Vec<OpaqueExtrinsic>; N],
+    format: Option<u16>,
+    snapshots: &[(Entry, u32)],
+    close: bool,
+) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
     let parent = states[0][well_known_keys::CODE].clone();
     bootstrapped(parent, states, bodies, &Setup { format, snapshots, close })
 }
@@ -832,6 +842,7 @@ async fn dropped_stream_stops_producer() {
         }],
         schema,
         selection: None,
+        signer: None,
         ss58: None,
         client,
     };

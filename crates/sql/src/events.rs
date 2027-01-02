@@ -24,7 +24,7 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
     SortOrderPushdownResult,
 };
-use parity_scale_codec::{Compact, Decode as _};
+use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use shukuzo_core::decode::program::declared::{Binding, Report, Selection};
 use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::decode::program::{Program, ScannedMember, bytes};
@@ -39,7 +39,7 @@ use shukuzo_store::import::{Direction, Occurrence, Posting};
 use shukuzo_store::{StoreError, schema};
 
 use crate::block::set::BlockSet;
-use crate::boundary::Client;
+use crate::boundary::{Client, EventFilter};
 use crate::calls::{self, Selected};
 use crate::error::{self, Place as _};
 use crate::lookup::{self, Request};
@@ -287,7 +287,7 @@ impl Run {
 
     pub(crate) fn scan(&self, reader: &Reader) -> Result<RecordScan> {
         let storage = self.storage(reader.client())?;
-        RecordScan::try_new(storage, self.selected)
+        RecordScan::try_new(storage, self.selected.clone())
             .map_err(|failure| run_error(*self.blocks.start(), *self.blocks.end(), failure))
     }
 
@@ -298,19 +298,33 @@ impl Run {
         control: Option<Arc<StatementControl>>,
     ) -> Result<Option<lookup::PostingCursor>> {
         let blocks = self.blocks.clone();
-        let member = match &self.selected {
-            Selected::Absent => {
-                prepared.skip(blocks, self.source())?;
-                return Ok(None);
-            }
-            Selected::Arm(tags) => Some(tags.as_slice()),
-            Selected::All => None,
-        };
-        let cursor = prepared.enter(blocks, Some(self.source()), member, control)?;
-        match account {
-            Some(request) => cursor.through(request).map(Some),
-            None => Ok(Some(cursor)),
+        if matches!(&self.selected, Selected::Absent) {
+            prepared.skip(blocks, self.source())?;
+            return Ok(None);
         }
+        if prepared.occurrence() == Occurrence::Events {
+            let filter = match &self.selected {
+                Selected::All => None,
+                Selected::Arms(tags) => {
+                    Some(EventFilter::Intersect { event_entry: self.source(), tags: tags.clone() })
+                }
+                Selected::Broad { pallets, arms } => {
+                    Some(EventFilter::Broad { pallets: pallets.clone(), arms: arms.clone() })
+                }
+                Selected::Absent => unreachable!("absent run returned above"),
+            };
+            return prepared.enter(blocks, Some(self.source()), &[], filter, control).map(Some);
+        }
+        let Selected::Arms(tags) = &self.selected else {
+            unreachable!("EventNames lookup always selects concrete arms");
+        };
+        if let Some(member) = account {
+            return prepared
+                .enter_intersected(blocks, self.source(), tags, member, control)
+                .map(Some);
+        }
+        let members: Vec<Vec<u8>> = tags.iter().map(|tag| tag.as_slice().encode()).collect();
+        prepared.enter(blocks, Some(self.source()), &members, None, control).map(Some)
     }
 
     fn new(blocks: RangeInclusive<u32>, outcomes: Outcomes) -> Self {
@@ -458,14 +472,14 @@ pub(crate) fn indexed(
     statement: &Statement,
     entry: Entry,
     value: &ScalarValue,
-    blocks: RangeInclusive<u32>,
+    blocks: BlockSet,
     written: &str,
 ) -> Result<ViewTable> {
     if blocks.is_empty() {
         let fields = fields(&statement.client, statement.client.open().head.number, None)?;
         return Ok(ViewTable::new(table::empty(block::time::fields(&fields))?, None));
     }
-    let reader = Reader::open(statement, blocks.clone(), &written)?;
+    let reader = Reader::open(statement, blocks.hull(), &written)?;
     let request = Request::new(statement, &entry, Occurrence::Events, value);
     let input = Input::try_new(statement, reader, None, RecordFields::Aligned)?;
     let schema = match &input.record {
@@ -480,7 +494,7 @@ pub(crate) fn indexed(
         output: None,
         mode: ScanMode::Indexed(Arc::new(request)),
         schema,
-        blocks: BlockSet::from(blocks),
+        blocks,
     };
     view(statement, table, entries)
 }
@@ -567,7 +581,7 @@ impl Input {
         if let Some(typed) = &self.typed {
             typed.check(block)?;
             run.selected = match typed.indices(block) {
-                Some(tags) => Selected::Arm(tags),
+                Some(tags) => Selected::Arms(vec![tags]),
                 None => Selected::Absent,
             };
         }
@@ -810,18 +824,24 @@ impl TableProvider for EventsTable {
         let order = crate::order::properties(&projected_schema, &["block", "event"]);
         let properties =
             Arc::new(block::time::order(order, &self.input.reader.client, &selected.hull())?);
-        let name = match self.mode {
-            ScanMode::Ordinary => calls::Name::parse(filters.iter()),
-            ScanMode::Indexed(_) => None,
-        };
-        let residual = filters.iter().filter(|filter| {
-            !predicate::ranged(filter) && !name.as_ref().is_some_and(|arm| arm.answers(filter))
-        });
-        let mode = if self.input.typed.is_some() || name.is_some() {
-            let reader = &self.input.reader;
-            ScanMode::Indexed(Request::member(&reader.client, Occurrence::EventNames))
-        } else {
-            self.mode.clone()
+        let name =
+            if self.input.typed.is_none() { calls::Names::parse(filters.iter()) } else { None };
+        let residual = filters
+            .iter()
+            .flat_map(|filter| datafusion::logical_expr::utils::split_conjunction(filter))
+            .filter(|filter| {
+                !predicate::ranged(filter) && !name.as_ref().is_some_and(|arm| arm.answers(filter))
+            });
+        let mode = match &self.mode {
+            ScanMode::Indexed(request) => ScanMode::Indexed(Arc::clone(request)),
+            ScanMode::Ordinary
+                if self.input.typed.is_some()
+                    || name.as_ref().is_some_and(calls::Names::all_arms) =>
+            {
+                let reader = &self.input.reader;
+                ScanMode::Indexed(Request::member(&reader.client, Occurrence::EventNames))
+            }
+            ScanMode::Ordinary => ScanMode::Ordinary,
         };
         let (mut of_postings, mut of_events) = (Vec::new(), Vec::new());
         for filter in residual {
@@ -829,13 +849,11 @@ impl TableProvider for EventsTable {
                 && filter.column_refs().iter().all(|column| posted(&column.name));
             if answered { of_postings.push(filter) } else { of_events.push(filter) }
         }
-        let account = match &self.input.typed {
-            Some(runs) => runs.account(filters)?,
-            None => None,
-        };
+        let account = self.input.typed.as_ref().and_then(|runs| runs.indexed(filters));
         let client = &self.input.reader.client;
-        let account =
-            account.map(|account| Arc::new(Request::account(client, Occurrence::Events, &account)));
+        let account = account.map(|(entry, value)| {
+            Arc::new(Request::typed(client, entry, Occurrence::Events, value))
+        });
         Ok(Arc::new(EventsScan {
             input: Arc::clone(&self.input),
             mode,
@@ -863,7 +881,7 @@ pub(crate) struct EventsScan {
     /// The filters that an event's posting answers, for a scan that reads postings.
     posted: Option<Arc<Predicate>>,
     predicate: Option<Arc<Predicate>>,
-    name: Option<calls::Name>,
+    name: Option<calls::Names>,
     blocks: BlockSet,
     pruning: Pruning,
     direction: Direction,
@@ -1001,10 +1019,8 @@ fn posted(name: &str) -> bool {
 
 impl EventsScan {
     pub(crate) fn unfiltered_blocks(&self) -> Option<&BlockSet> {
-        if self.predicate.is_some()
-            || !self.pruning.is_empty()
-            || matches!(self.mode, ScanMode::Indexed(_))
-        {
+        let filtered = self.predicate.is_some() || self.name.is_some();
+        if filtered || !self.pruning.is_empty() || matches!(self.mode, ScanMode::Indexed(_)) {
             return None;
         }
         Some(&self.blocks)
@@ -1021,10 +1037,17 @@ impl EventsScan {
         if matches!(self.mode, ScanMode::Indexed(_)) {
             detail.push_str(", index key given");
         }
-        predicate::describe(&mut detail, self.direction, self.limit, self.filters())?;
+        let written = self
+            .filters()
+            .map(|predicate| predicate.written.clone())
+            .chain(self.name.as_ref().map(calls::Names::written));
+        predicate::describe_exprs(&mut detail, self.direction, self.limit, written)?;
         if self.index_only() {
             detail.push_str(", index only");
-        } else if self.filters().next().is_none() && self.output.schema.fields().is_empty() {
+        } else if self.name.is_none()
+            && self.filters().next().is_none()
+            && self.output.schema.fields().is_empty()
+        {
             detail.push_str(", no column decoded");
         }
         Ok(Some(detail))
@@ -1094,46 +1117,70 @@ impl EventsScan {
     }
 
     fn indexed_rule(&self) -> error::declared::Rule {
-        if self.name.is_some() || self.input.typed.is_some() {
-            error::declared::Rule::Events
-        } else {
+        if matches!(&self.mode, ScanMode::Indexed(request) if request.is_account()) {
             error::declared::Rule::Account
+        } else {
+            error::declared::Rule::Events
         }
     }
 
     fn indexed_run(&self, block: u32, prepared: &lookup::Prepared) -> Result<Run> {
         let mut run = self.input.enter(block, self.indexed_rule())?;
         if let Some(name) = &self.name {
-            let storage = run.storage(&self.input.reader.client)?;
-            let outer = storage.outer(OuterEnum::Event).map_err(at_block(block))?;
-            if !outer.has_pallets() {
-                return Err(run_error(
-                    *run.blocks.start(),
-                    *run.blocks.end(),
-                    StoreError::UnsupportedMetadata,
-                ));
-            }
-            run.selected = name.select(outer);
-        } else if self.input.typed.is_none()
-            && let Some((span, _)) =
-                self.input.reader.sources().find(|(range, _)| range.contains(&block))
-        {
-            let start = match self.input.first {
-                Some(boundary) => (*span.start()).max(boundary),
-                None => *span.start(),
-            };
-            let step = prepared.step_span(block)?;
-            if let Some(limit) = crate::preparation::overlap(start..=*span.end(), &step) {
-                run.blocks = self.extend_account_run(run.blocks, &limit);
-            }
+            run.selected = self.select_run(&run, name, block)?;
+        }
+        if let Some(limit) = self.coalesce_limit(block, run.source(), prepared)? {
+            run.blocks = self.extend_run(run.blocks, &limit, &run.selected);
         }
         Ok(run)
     }
 
-    fn extend_account_run(
+    fn select_run(&self, run: &Run, name: &calls::Names, block: u32) -> Result<Selected> {
+        let storage = run.storage(&self.input.reader.client)?;
+        let outer = storage.outer(OuterEnum::Event).map_err(at_block(block))?;
+        if !outer.has_pallets() {
+            return Err(run_error(
+                *run.blocks.start(),
+                *run.blocks.end(),
+                StoreError::UnsupportedMetadata,
+            ));
+        }
+        Ok(name.select(outer))
+    }
+
+    fn coalesce_limit(
+        &self,
+        block: u32,
+        source: Entry,
+        prepared: &lookup::Prepared,
+    ) -> Result<Option<RangeInclusive<u32>>> {
+        let Some((span, _)) = self.input.reader.sources().find(|(range, _)| range.contains(&block))
+        else {
+            return Ok(None);
+        };
+        let start = match self.input.first {
+            Some(boundary) => (*span.start()).max(boundary),
+            None => *span.start(),
+        };
+        let step = prepared.step_span(block, source)?;
+        let Some(mut limit) = crate::preparation::overlap(start..=*span.end(), &step) else {
+            return Ok(None);
+        };
+        if let Some(account) = &self.account {
+            let Some(account_span) = account.index_span(block)? else { return Ok(None) };
+            let Some(bounded) = crate::preparation::overlap(limit, &account_span) else {
+                return Ok(None);
+            };
+            limit = bounded;
+        }
+        Ok(Some(limit))
+    }
+
+    fn extend_run(
         &self,
         mut blocks: RangeInclusive<u32>,
         limit: &RangeInclusive<u32>,
+        selected: &Selected,
     ) -> RangeInclusive<u32> {
         let mut cursor = match self.direction {
             Direction::Forward => blocks.end().checked_add(1),
@@ -1141,9 +1188,14 @@ impl EventsScan {
         };
         // Bound: each step advances by at least one block toward the end of `limit`.
         while let Some(next) = cursor.filter(|next| limit.contains(next)) {
-            let Ok(more) = self.input.reader.enter(next, error::declared::Rule::Account) else {
+            let Ok(mut more) = self.input.enter(next, self.indexed_rule()) else { break };
+            if let Some(name) = &self.name {
+                let Ok(more_selected) = self.select_run(&more, name, next) else { break };
+                more.selected = more_selected;
+            }
+            if more.selected != *selected {
                 break;
-            };
+            }
             blocks = match self.direction {
                 Direction::Forward => {
                     cursor = more.blocks.end().checked_add(1);
@@ -1861,8 +1913,7 @@ fn next_indexed_batch(
             }
             let compiled = state.compiled.as_mut().expect("compiled for matched block");
             let mut postings = cursor.page(&compiled.run.blocks)?;
-            let selected = compiled.records.selected;
-            postings.retain(|posting| selected.matches(&posting.tags));
+            postings.retain(|posting| compiled.records.selected.matches(&posting.tags));
             compiled.decoding.retain(&scan.input.reader.client, &mut postings)?;
             state.postings = postings.into_iter();
             continue;

@@ -398,8 +398,9 @@ async fn positions_need_no_envelope_and_the_store_keeps_each_body() {
     let plan = history::read(
         &tests::statement(&session),
         4093..=4094,
-        &history::Relation::BodyPositions,
+        &history::Relation::BodyPositions(None),
         Vec::new(),
+        None,
     )
     .unwrap();
     let view = datafusion::catalog::view::ViewTable::new(plan, None);

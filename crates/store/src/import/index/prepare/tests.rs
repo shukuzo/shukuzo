@@ -1039,7 +1039,14 @@ fn a_cursor_steps_over_the_groups_that_hold_postings() {
         let mut cursor = index
             .cursor_in(blocks.clone(), &member, Direction::Forward, usize::MAX, &admit)
             .unwrap();
-        core::iter::from_fn(|| cursor.group(&index, &admit)).map(Result::unwrap).collect()
+        let mut found = Vec::new();
+        let mut group = cursor.peek_group(&index, &admit).unwrap();
+        while let Some(range) = group {
+            let next = range.end().checked_add(1);
+            found.push(range);
+            group = next.and_then(|target| cursor.seek_group(&index, target, &admit).unwrap());
+        }
+        found
     };
     assert_eq!(groups(3), [3..=3, 5..=5, 10..=10, 20..=20, 30..=30, 31..=31]);
     assert_eq!(groups(99), []);
@@ -1162,4 +1169,122 @@ fn postings_resume_across_open_tail_drain_has_no_duplicates_or_drops() {
         let collected_set: BTreeSet<_> = collected.into_iter().collect();
         assert_eq!(collected_set, expected_set);
     }
+}
+
+/// Zero-value-IO `peek_group`/`seek_group` match the true segment groups across multi-segment
+/// closed files, cross-file jumps, and open-tail blocks in both directions.
+#[test]
+fn group_anchor_seek_and_in_group_postings_match_full_scan() {
+    let code = crate::import::tests::kept::runtime_for(
+        false,
+        &[
+            ("Written", scale_info::meta_type::<AccountId32>()),
+            ("Second", scale_info::meta_type::<AccountId32>()),
+        ],
+    );
+    let mut chain = crate::store::tests::Signed::bootstrapped(vec![(
+        None,
+        vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(code))],
+    )]);
+    chain.headers[0].number = 1;
+    chain.blocks_per_file = 32;
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), None);
+    let mut parent = chain.headers[0].clone();
+    let hits = [5_u32, 35, 70, 72, 100, 130, 133];
+    for number in 2..=135_u32 {
+        let mut writes = vec![(
+            [
+                storage::encode_storage_key_prefix("Kept", "Written").as_slice(),
+                account(number).as_slice(),
+            ]
+            .concat(),
+            Some(number.encode()),
+        )];
+        if hits.contains(&number) {
+            let value =
+                if matches!(number, 5 | 70 | 100 | 133) { None } else { Some(number.encode()) };
+            writes.push((
+                [
+                    storage::encode_storage_key_prefix("Kept", "Written").as_slice(),
+                    account(3).as_slice(),
+                ]
+                .concat(),
+                value,
+            ));
+        }
+        let (mut header, mut block_writes) =
+            chain.child(&store, &parent, (writes[0].0.as_slice(), number.encode()), &[]);
+        block_writes.extend(writes.into_iter().skip(1));
+        header.state_root = store
+            .state_at(parent.hash(), TrieCacheContext::Untrusted)
+            .unwrap()
+            .storage_root(
+                block_writes.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+                sp_storage::StateVersion::V1,
+            )
+            .0;
+        crate::store::tests::import(
+            &store,
+            &header,
+            block_writes,
+            Vec::new(),
+            NewBlockState::Final,
+        )
+        .unwrap();
+        // Drain every 32 blocks through 127 so 2..=31 and 32..=63 are separate closed files,
+        // 64..=127 merges into a 2-segment closed file, and 128..=135 remain in the open tail.
+        if number % 32 == 31 && number <= 127 {
+            store.close_all().unwrap();
+        }
+        parent = header;
+    }
+    let head = store.finalized(None).unwrap().unwrap();
+    let entry = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
+    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
+    let view = store.read_view();
+    let blocks = 3..=135_u32;
+    let member = account(3).encode();
+    let admit = budget.charge(0).unwrap();
+
+    // Forward: cross-file (35 -> 35..=63, 71 -> 71..=95 into merged 64..=127), intra-file binary
+    // seek (99 -> 96..=127), open tail (131 -> 133..=133), and past-end (134 -> None).
+    let (fwd_index, refusal) = view
+        .prepare_lookup(
+            &head,
+            entry.clone(),
+            Occurrence::Keys,
+            blocks.clone(),
+            Direction::Forward,
+            &budget,
+        )
+        .unwrap();
+    assert!(refusal.is_none(), "{refusal:?}");
+    let mut fwd = fwd_index
+        .cursor_in(blocks.clone(), &member, Direction::Forward, usize::MAX, &admit)
+        .unwrap();
+    assert_eq!(fwd.peek_group(&fwd_index, &admit).unwrap(), Some(3..=31));
+    assert_eq!(fwd.seek_group(&fwd_index, 35, &admit).unwrap(), Some(35..=63));
+    assert_eq!(fwd.seek_group(&fwd_index, 71, &admit).unwrap(), Some(71..=95));
+    assert_eq!(fwd.seek_group(&fwd_index, 99, &admit).unwrap(), Some(96..=127));
+    assert_eq!(fwd.seek_group(&fwd_index, 131, &admit).unwrap(), Some(133..=133));
+    assert_eq!(fwd.seek_group(&fwd_index, 134, &admit).unwrap(), None);
+
+    // Reverse: open tail 133..=133, seek_group(132) -> 130..=130, cross-file into merged 64..=127
+    // (110 -> 96..=110), intra-file seek (80 -> 64..=95), cross-file (50 -> 32..=50, 20 -> 3..=20),
+    // and past-start (2 -> None).
+    let (rev_index, refusal) = view
+        .prepare_lookup(&head, entry, Occurrence::Keys, blocks.clone(), Direction::Reverse, &budget)
+        .unwrap();
+    assert!(refusal.is_none(), "{refusal:?}");
+    let mut rev = rev_index
+        .cursor_in(blocks.clone(), &member, Direction::Reverse, usize::MAX, &admit)
+        .unwrap();
+    assert_eq!(rev.peek_group(&rev_index, &admit).unwrap(), Some(133..=133));
+    assert_eq!(rev.seek_group(&rev_index, 132, &admit).unwrap(), Some(130..=130));
+    assert_eq!(rev.seek_group(&rev_index, 110, &admit).unwrap(), Some(96..=110));
+    assert_eq!(rev.seek_group(&rev_index, 80, &admit).unwrap(), Some(64..=95));
+    assert_eq!(rev.seek_group(&rev_index, 50, &admit).unwrap(), Some(32..=50));
+    assert_eq!(rev.seek_group(&rev_index, 20, &admit).unwrap(), Some(3..=20));
+    assert_eq!(rev.seek_group(&rev_index, 2, &admit).unwrap(), None);
 }

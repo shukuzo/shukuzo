@@ -161,9 +161,21 @@ fn account(text: &str, row: usize, format: Format) -> Result<[u8; ss58::ACCOUNT_
     Err(DataFusionError::Plan(format!("from_ss58 at batch row {row}: '{text}': {reason}")))
 }
 
-/// Parses exact `0x`-prefixed hexadecimal of `width` bytes.
+/// Byte width of a 20-byte EVM `primitive_types::H160` address.
+pub(crate) const H160_BYTES: usize = 20;
+
+/// The length of an EVM `H160` address, in bytes.
+pub(crate) fn h160_len() -> i32 {
+    i32::try_from(H160_BYTES).expect("an H160 width fits in i32")
+}
+
+/// Parses exact `0x`- or `0X`-prefixed hexadecimal of `width` bytes.
 pub(crate) fn fixed_hex(text: &str, width: usize) -> Result<Vec<u8>> {
-    let Some(digits) = text.strip_prefix("0x").filter(|digits| digits.len() == width * 2) else {
+    let digits = match text.strip_prefix("0x") {
+        Some(digits) => Some(digits),
+        None => text.strip_prefix("0X"),
+    };
+    let Some(digits) = digits.filter(|digits| digits.len() == width * 2) else {
         return Err(DataFusionError::Plan(format!(
             "fixed binary of {width} bytes requires 0x followed by {} hex digits, got '{text}'",
             width * 2
@@ -174,6 +186,33 @@ pub(crate) fn fixed_hex(text: &str, width: usize) -> Result<Vec<u8>> {
             "invalid hex literal '{text}' for {width}-byte fixed binary: {error}"
         ))
     })
+}
+
+/// Extracts a 20-byte `H160` from a `0x`/`0X`-prefixed string or a 20-byte binary scalar;
+/// returns `Ok(None)` for non-`H160` literals and `Err` for malformed `0x`/`0X` hex text.
+pub(crate) fn h160_bytes(value: &ScalarValue) -> Result<Option<[u8; H160_BYTES]>> {
+    if let Some(Some(text)) = value.try_as_str() {
+        if text.starts_with("0x") || text.starts_with("0X") {
+            let bytes = fixed_hex(text, H160_BYTES)?;
+            let array = <[u8; H160_BYTES]>::try_from(bytes.as_slice())
+                .expect("fixed_hex(H160_BYTES) returns 20 bytes");
+            return Ok(Some(array));
+        }
+        return Ok(None);
+    }
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only binary scalar variants carry raw H160 bytes"
+    )]
+    match value {
+        ScalarValue::FixedSizeBinary(_, Some(bytes))
+        | ScalarValue::Binary(Some(bytes))
+        | ScalarValue::LargeBinary(Some(bytes))
+        | ScalarValue::BinaryView(Some(bytes)) => {
+            Ok(<[u8; H160_BYTES]>::try_from(bytes.as_slice()).ok())
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Checks binary literals and converts hex text and parameters compared with `FixedSizeBinary(n)`.

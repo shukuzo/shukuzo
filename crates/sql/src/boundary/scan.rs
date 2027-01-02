@@ -14,7 +14,7 @@ use shukuzo_store::{ReadView, StoreError, file};
 
 use crate::block::set::BlockSet;
 use crate::boundary::{
-    Answer, BlockHeaders, Blocks, Count, Failure, Groups, Handle, NextOrdinals, NextPostings,
+    Answer, BlockHeaders, Blocks, Count, EventFilter, Failure, Handle, NextOrdinals, NextPostings,
     Reads, Wanted,
 };
 
@@ -230,12 +230,26 @@ fn rows_read(count: usize) -> u64 {
     u64::try_from(count).expect("a row count fits u64")
 }
 
+#[derive(Clone, Copy)]
+struct AfterPosting {
+    block: u32,
+    index: u32,
+    continues: bool,
+}
+
+enum SeekResume {
+    None,
+    Position(import::CandidatePosition),
+    After(AfterPosting),
+}
+
 struct PostingSeek {
-    prefix: Vec<u8>,
+    prefixes: Vec<Vec<u8>>,
     direction: Direction,
-    /// The blocks still to read; `position` is in the first range of them.
+    filter: Option<EventFilter>,
+    /// The blocks still to read; `resume` is in the first range of them.
     blocks: BlockSet,
-    position: Option<import::CandidatePosition>,
+    resume: SeekResume,
     request: usize,
     /// Holds the `request` bytes of this seek and those of its position.
     charge: Charge,
@@ -300,47 +314,35 @@ impl Postings {
         Ok(self.open(view, head, self.direction, budget)?.source_names(block, charge)?)
     }
 
-    /// The blocks left to read, without the groups of them that hold no posting.
-    pub(crate) fn groups(
-        &self,
-        view: &ReadView,
-        head: &Finalized,
-        budget: &Arc<Budget>,
-        charge: &mut Charge,
-    ) -> Answer<Groups> {
-        let seek = self.seek.as_ref().ok_or(Failure::InvalidHandle)?;
-        let index = self.open(view, head, self.direction, budget)?;
-        let mut groups = Vec::new();
-        let mut read = 0;
-        for range in seek.blocks.ranges() {
-            let mut cursor =
-                index.cursor_in(range, &seek.prefix, Direction::Forward, usize::MAX, charge)?;
-            // Bound: each pass takes one group of the range.
-            while let Some(group) = cursor.group(&index, charge) {
-                if groups.len() == groups.capacity() {
-                    let extra = groups.capacity().max(16);
-                    charge.reserve(&mut groups, extra)?;
-                }
-                groups.push(group?);
-            }
-            read += cursor.read_bytes();
-        }
-        Ok((groups.into_iter().collect(), read))
-    }
-
     pub(crate) fn seek(
         &mut self,
-        prefix: Vec<u8>,
+        prefixes: Vec<Vec<u8>>,
         direction: Direction,
+        filter: Option<EventFilter>,
         budget: &Arc<Budget>,
     ) -> Result<(), Failure> {
-        let request = prefix.capacity() + self.blocks.encoded_size();
+        if prefixes.is_empty() {
+            return Err(Failure::Malformed);
+        }
+        if let Some(filter) = &filter {
+            if prefixes.len() != 1 || self.occurrence != Occurrence::Events {
+                return Err(Failure::Malformed);
+            }
+            if !valid_filter(filter) {
+                return Err(Failure::Malformed);
+            }
+        }
+        let prefix_bytes: usize =
+            prefixes.iter().map(|prefix| size_of::<Vec<u8>>() + prefix.capacity()).sum();
+        let filter_bytes = filter.as_ref().map(Encode::encoded_size).unwrap_or(0);
+        let request = prefix_bytes + filter_bytes + self.blocks.encoded_size();
         let charge = budget.charge(request)?;
         self.seek = Some(PostingSeek {
-            prefix,
+            prefixes,
             direction,
+            filter,
             blocks: self.blocks.clone(),
-            position: None,
+            resume: SeekResume::None,
             request,
             charge,
         });
@@ -357,10 +359,10 @@ impl Postings {
     ) -> Answer<NextPostings> {
         let mut rows = Vec::new();
         let mut bytes: usize = 0;
-        let read = self.page(view, head, budget, charge, |cursor, index, charge| {
+        let read = self.page(view, head, budget, charge, |cursor, index, _range, charge| {
             // Bound: each pass adds a row to the request or ends the range.
             while rows.len() < size(limit).get() && bytes < crate::table::BATCH_BYTES {
-                let Some(found) = cursor.advance(index, charge) else { return Ok(true) };
+                let Some(found) = cursor.advance(index, charge) else { return Ok((true, 0)) };
                 let (row, held) = found?;
                 let continues = cursor.continues();
                 bytes = bytes.saturating_add(held.bytes());
@@ -368,7 +370,7 @@ impl Postings {
                 charge.reserve(&mut rows, 1)?;
                 rows.push((row, continues));
             }
-            Ok(false)
+            Ok((false, 0))
         })?;
         Ok((rows, read))
     }
@@ -382,14 +384,17 @@ impl Postings {
         charge: &mut Charge,
     ) -> Answer<NextOrdinals> {
         let mut rows = Vec::new();
-        let read = self.page(view, head, budget, charge, |cursor, index, charge| {
-            // Bound: each pass adds a posting to the request or ends the range.
-            while rows.len() < size(limit).get() {
-                let Some(posting) = cursor.posting(index, charge) else { return Ok(true) };
-                charge.extend(&mut rows, &[posting?])?;
-            }
-            Ok(false)
-        })?;
+        let read = self.visit_postings(
+            view,
+            head,
+            budget,
+            size(limit).get(),
+            charge,
+            |posting, charge| {
+                charge.extend(&mut rows, &[posting])?;
+                Ok(())
+            },
+        )?;
         Ok((rows, read))
     }
 
@@ -402,23 +407,133 @@ impl Postings {
         limit: NonZeroU32,
         charge: &mut Charge,
     ) -> Answer<Count> {
-        let mut count = 0;
-        let read = self.page(view, head, budget, charge, |cursor, index, charge| {
-            // Bound: each pass counts a posting of the request or ends the range.
-            while count < limit.get() {
-                let Some(posting) = cursor.posting(index, charge) else { return Ok(true) };
-                let _ = posting?;
+        let mut count: u32 = 0;
+        let read = self.visit_postings(
+            view,
+            head,
+            budget,
+            size(limit).get(),
+            charge,
+            |_posting, _charge| {
                 count += 1;
-            }
-            Ok(false)
-        })?;
+                Ok(())
+            },
+        )?;
         Ok((count, read))
+    }
+
+    fn visit_postings<F: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>>(
+        &mut self,
+        view: &ReadView,
+        head: &Finalized,
+        budget: &Arc<Budget>,
+        limit: usize,
+        charge: &mut Charge,
+        mut emit: F,
+    ) -> Result<u64, Failure> {
+        let Some(current) = &self.seek else { return Err(Failure::InvalidHandle) };
+        if current.blocks.is_empty() {
+            return Ok(0);
+        }
+        if let Some(filter) = current.filter.clone() {
+            let direction = current.direction;
+            let mut emitted = 0;
+            return self.page(view, head, budget, charge, |cursor, index, range, charge| {
+                filtered_range(
+                    view,
+                    head,
+                    budget,
+                    cursor,
+                    index,
+                    range,
+                    &filter,
+                    direction,
+                    limit,
+                    &mut emitted,
+                    charge,
+                    &mut emit,
+                )
+            });
+        }
+        if current.prefixes.len() > 1 {
+            return self.visit_merged(view, head, budget, limit, charge, emit);
+        }
+        let mut emitted = 0;
+        self.page(view, head, budget, charge, |cursor, index, _range, charge| {
+            // Bound: each pass emits one posting or ends the range.
+            while emitted < limit {
+                let Some(posting) = cursor.posting(index, charge) else { return Ok((true, 0)) };
+                emit(posting?, charge)?;
+                emitted += 1;
+            }
+            Ok((false, 0))
+        })
+    }
+
+    fn visit_merged<F: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>>(
+        &mut self,
+        view: &ReadView,
+        head: &Finalized,
+        budget: &Arc<Budget>,
+        limit: usize,
+        charge: &mut Charge,
+        mut emit: F,
+    ) -> Result<u64, Failure> {
+        let Some(current) = &self.seek else { return Err(Failure::InvalidHandle) };
+        let direction = current.direction;
+        let index = self.open(view, head, direction, budget)?;
+        let seek = self.seek.as_mut().expect("the cursor has a seek position");
+        let mut emitted = 0;
+        let mut bytes_read = 0;
+        // Bound: each pass finishes one range of `seek.blocks` or reaches `limit`.
+        while let Some(range) = seek.blocks.first_range(direction) {
+            let after = match seek.resume {
+                SeekResume::After(after) => Some(after),
+                SeekResume::None => None,
+                SeekResume::Position(_) => return Err(Failure::InvalidHandle),
+            };
+            let (window, skip_in_block) = resume_window(&range, after, direction);
+            let Some(window) = window else {
+                let _ = seek.blocks.take(usize::MAX, &range, direction);
+                seek.resume = SeekResume::None;
+                continue;
+            };
+            let (ended, last, range_bytes) = merged_range(
+                &index,
+                &seek.prefixes,
+                &window,
+                skip_in_block,
+                direction,
+                limit,
+                &mut emitted,
+                after,
+                charge,
+                &mut emit,
+            )?;
+            bytes_read += range_bytes;
+            if ended {
+                let _ = seek.blocks.take(usize::MAX, &range, direction);
+                seek.resume = SeekResume::None;
+                continue;
+            }
+            seek.resume = match last {
+                Some(next) => SeekResume::After(next),
+                None => SeekResume::None,
+            };
+            break;
+        }
+        Ok(bytes_read)
     }
 
     /// Calls `read` with a cursor over one range after the other, while it answers that it read
     /// the range to its end. Answers the bytes read.
     fn page<
-        F: FnMut(&mut import::Candidates, &import::Index, &mut Charge) -> Result<bool, Failure>,
+        F: FnMut(
+            &mut import::Candidates,
+            &import::Index,
+            &Blocks,
+            &mut Charge,
+        ) -> Result<(bool, u64), Failure>,
     >(
         &mut self,
         view: &ReadView,
@@ -434,27 +549,446 @@ impl Postings {
         }
         let index = self.open(view, head, current.direction, budget)?;
         let seek = self.seek.as_mut().expect("the cursor has a seek position");
+        let [prefix] = seek.prefixes.as_slice() else { return Err(Failure::Malformed) };
         // Bound: each pass but the last ends one of the finite ranges.
         while let Some(range) = seek.blocks.first_range(seek.direction) {
             let mut cursor =
-                index.cursor_in(range.clone(), &seek.prefix, seek.direction, usize::MAX, charge)?;
-            if let Some(position) = seek.position.clone() {
-                cursor.resume(position)?;
+                index.cursor_in(range.clone(), prefix, seek.direction, usize::MAX, charge)?;
+            match &seek.resume {
+                SeekResume::Position(position) => cursor.resume(position.clone())?,
+                SeekResume::None => {}
+                SeekResume::After(_) => return Err(Failure::InvalidHandle),
             }
-            let ended = read(&mut cursor, &index, charge)?;
-            bytes_read += cursor.read_bytes();
+            let (ended, extra_bytes) = read(&mut cursor, &index, &range, charge)?;
+            bytes_read += cursor.read_bytes() + extra_bytes;
             if ended {
                 let _ = seek.blocks.take(usize::MAX, &range, seek.direction);
-                seek.position = None;
+                seek.resume = SeekResume::None;
                 continue;
             }
             let next = cursor.into_position();
             seek.charge.resize(seek.request + next.bytes())?;
-            seek.position = Some(next);
+            seek.resume = SeekResume::Position(next);
             break;
         }
         Ok(bytes_read)
     }
+}
+
+fn resume_window(
+    range: &Blocks,
+    after: Option<AfterPosting>,
+    direction: Direction,
+) -> (Option<Blocks>, Option<(u32, u32)>) {
+    match after {
+        None => (Some(range.clone()), None),
+        Some(AfterPosting { block, index: ordinal, continues: true }) => {
+            let window = match direction {
+                Direction::Forward => block..=*range.end(),
+                Direction::Reverse => *range.start()..=block,
+            };
+            (Some(window), Some((block, ordinal)))
+        }
+        Some(AfterPosting { block, index: _, continues: false }) => {
+            let window = match direction {
+                Direction::Forward => block
+                    .checked_add(1)
+                    .filter(|next| next <= range.end())
+                    .map(|next| next..=*range.end()),
+                Direction::Reverse => block
+                    .checked_sub(1)
+                    .filter(|previous| previous >= range.start())
+                    .map(|previous| *range.start()..=previous),
+            };
+            (window, None)
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "multi-prefix merge streams across open cursors, resume state, direction and sink"
+)]
+fn merged_range<F: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>>(
+    index: &import::Index,
+    prefixes: &[Vec<u8>],
+    window: &Blocks,
+    skip_in_block: Option<(u32, u32)>,
+    direction: Direction,
+    limit: usize,
+    emitted: &mut usize,
+    initial_last: Option<AfterPosting>,
+    charge: &mut Charge,
+    emit: &mut F,
+) -> Result<(bool, Option<AfterPosting>, u64), Failure> {
+    let mut cursors = Vec::with_capacity(prefixes.len());
+    let mut slots = Vec::with_capacity(prefixes.len());
+    for prefix in prefixes {
+        let mut cursor = index.cursor_in(window.clone(), prefix, direction, usize::MAX, charge)?;
+        let first = next_after(&mut cursor, index, skip_in_block, charge)?;
+        cursors.push(cursor);
+        slots.push(first);
+    }
+    let mut last = initial_last;
+    let mut ended = true;
+    // Bound: each iteration pops at least one posting from a finite cursor until `limit`.
+    while *emitted < limit {
+        let Some(mut chosen) = earliest_posting(&slots, direction) else { break };
+        advance_matching(&mut cursors, &mut slots, index, chosen, charge)?;
+        chosen.continues = slots.iter().flatten().any(|posting| posting.block == chosen.block);
+        last = Some(AfterPosting {
+            block: chosen.block,
+            index: chosen.index,
+            continues: chosen.continues,
+        });
+        emit(chosen, charge)?;
+        *emitted += 1;
+        if *emitted >= limit {
+            ended = false;
+            break;
+        }
+    }
+    let mut range_bytes = 0;
+    for cursor in &cursors {
+        range_bytes += cursor.read_bytes();
+    }
+    Ok((ended, last, range_bytes))
+}
+
+fn earliest_posting(
+    slots: &[Option<import::Posting>],
+    direction: Direction,
+) -> Option<import::Posting> {
+    let mut best: Option<import::Posting> = None;
+    for &candidate in slots.iter().flatten() {
+        let earlier = best.is_none_or(|found| posting_order(candidate, found, direction).is_lt());
+        if earlier {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+fn advance_matching(
+    cursors: &mut [import::Candidates],
+    slots: &mut [Option<import::Posting>],
+    index: &import::Index,
+    chosen: import::Posting,
+    charge: &Charge,
+) -> Result<(), Failure> {
+    // reason: `cursors` and `slots` hold one entry per prefix.
+    for (cursor, slot) in cursors.iter_mut().zip(slots) {
+        if slot
+            .is_some_and(|posting| posting.block == chosen.block && posting.index == chosen.index)
+        {
+            *slot = cursor.posting(index, charge).transpose()?;
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "filtered event range coordinates view, member cursor, EventFilter, direction and sink"
+)]
+fn filtered_range<F: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>>(
+    view: &ReadView,
+    head: &Finalized,
+    budget: &Arc<Budget>,
+    member: &mut import::Candidates,
+    index: &import::Index,
+    range: &Blocks,
+    filter: &EventFilter,
+    direction: Direction,
+    limit: usize,
+    emitted: &mut usize,
+    charge: &mut Charge,
+    emit: &mut F,
+) -> Result<(bool, u64), Failure> {
+    match filter {
+        EventFilter::Broad { pallets, arms } => {
+            let ended = member_filtered(
+                member,
+                index,
+                limit,
+                emitted,
+                charge,
+                |posting| {
+                    pallets.binary_search(&posting.tags[0]).is_ok()
+                        || arms.binary_search(&posting.tags).is_ok()
+                },
+                emit,
+            )?;
+            Ok((ended, 0))
+        }
+        EventFilter::Intersect { event_entry, tags } => {
+            let names_index = match view.prepare_lookup(
+                head,
+                event_entry.clone(),
+                Occurrence::EventNames,
+                range.clone(),
+                direction,
+                budget,
+            ) {
+                Ok((names, None)) if names.blocks() == *range => Some(names),
+                Ok(_)
+                | Err(
+                    StoreError::UnknownIndex { block: _ }
+                    | StoreError::MissingIndexRows { index: _, block: _ },
+                ) => None,
+                Err(error) => return Err(Failure::from(error)),
+            };
+            if let Some(names_index) = names_index {
+                leapfrog_range(
+                    member,
+                    index,
+                    &names_index,
+                    range,
+                    tags,
+                    direction,
+                    limit,
+                    emitted,
+                    charge,
+                    emit,
+                )
+            } else {
+                let ended = member_filtered(
+                    member,
+                    index,
+                    limit,
+                    emitted,
+                    charge,
+                    |posting| tags.binary_search(&posting.tags).is_ok(),
+                    emit,
+                )?;
+                Ok((ended, 0))
+            }
+        }
+    }
+}
+
+fn valid_filter(filter: &EventFilter) -> bool {
+    match filter {
+        EventFilter::Intersect { event_entry: _, tags } => {
+            !tags.is_empty() && tags.array_windows().all(|[left, right]| left < right)
+        }
+        EventFilter::Broad { pallets, arms } => {
+            let non_empty = !pallets.is_empty() || !arms.is_empty();
+            let pallets_sorted = pallets.array_windows().all(|[left, right]| left < right);
+            let arms_sorted = arms.array_windows().all(|[left, right]| left < right);
+            non_empty && pallets_sorted && arms_sorted
+        }
+    }
+}
+
+fn posting_order(
+    left: import::Posting,
+    right: import::Posting,
+    direction: Direction,
+) -> core::cmp::Ordering {
+    let block = match direction {
+        Direction::Forward => left.block.cmp(&right.block),
+        Direction::Reverse => right.block.cmp(&left.block),
+    };
+    block.then_with(|| left.index.cmp(&right.index))
+}
+
+fn next_after(
+    cursor: &mut import::Candidates,
+    index: &import::Index,
+    skip_in_block: Option<(u32, u32)>,
+    charge: &Charge,
+) -> Result<Option<import::Posting>, Failure> {
+    // Bound: consumes postings from the finite cursor until past `skip_in_block` or exhausted.
+    while let Some(posting) = cursor.posting(index, charge) {
+        let posting = posting?;
+        if let Some((block, ordinal)) = skip_in_block
+            && posting.block == block
+            && posting.index <= ordinal
+        {
+            continue;
+        }
+        return Ok(Some(posting));
+    }
+    Ok(None)
+}
+
+fn member_filtered<
+    P: Fn(&import::Posting) -> bool,
+    E: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>,
+>(
+    member: &mut import::Candidates,
+    index: &import::Index,
+    limit: usize,
+    emitted: &mut usize,
+    charge: &mut Charge,
+    matches: P,
+    emit: &mut E,
+) -> Result<bool, Failure> {
+    // Bound: consumes postings from the finite cursor until `limit` is reached or exhausted.
+    while *emitted < limit {
+        let Some(posting) = member.posting(index, charge) else { return Ok(true) };
+        let posting = posting?;
+        if matches(&posting) {
+            emit(posting, charge)?;
+            *emitted += 1;
+        }
+    }
+    Ok(false)
+}
+
+fn edge(range: &Blocks, direction: Direction) -> u32 {
+    match direction {
+        Direction::Forward => *range.start(),
+        Direction::Reverse => *range.end(),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "symmetric leapfrog coordinates member and EventNames indexes, tags, direction and sink"
+)]
+fn leapfrog_range<E: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>>(
+    member: &mut import::Candidates,
+    index: &import::Index,
+    names_index: &import::Index,
+    range: &Blocks,
+    tags: &[[u8; 2]],
+    direction: Direction,
+    limit: usize,
+    emitted: &mut usize,
+    charge: &mut Charge,
+    emit: &mut E,
+) -> Result<(bool, u64), Failure> {
+    let mut tag_cursors = Vec::with_capacity(tags.len());
+    for tag in tags {
+        let prefix = tag.as_slice().encode();
+        tag_cursors.push(names_index.cursor_in(
+            range.clone(),
+            &prefix,
+            direction,
+            usize::MAX,
+            charge,
+        )?);
+    }
+    let mut tag_groups: Vec<Option<Blocks>> = vec![None; tag_cursors.len()];
+    let mut tag_done: Vec<bool> = vec![false; tag_cursors.len()];
+    let mut ended = true;
+    let first_tag = union_seek(
+        &mut tag_cursors,
+        &mut tag_groups,
+        &mut tag_done,
+        names_index,
+        edge(range, direction),
+        direction,
+        charge,
+    )?;
+    let mut member_group = match first_tag {
+        Some(tag) => member.seek_group(index, edge(&tag, direction), charge)?,
+        None => None,
+    };
+    // Bound: each pass either drains a finite group or leaps `member` strictly past it.
+    while let Some(mg) = member_group {
+        let Some(tg) = union_seek(
+            &mut tag_cursors,
+            &mut tag_groups,
+            &mut tag_done,
+            names_index,
+            edge(&mg, direction),
+            direction,
+            charge,
+        )?
+        else {
+            break;
+        };
+        if *mg.start() <= *tg.end() && *tg.start() <= *mg.end() {
+            if !drain_matching_group(member, index, tags, limit, emitted, charge, emit)? {
+                ended = false;
+                break;
+            }
+            member_group = member.peek_group(index, charge)?;
+        } else {
+            member_group = member.seek_group(index, edge(&tg, direction), charge)?;
+        }
+    }
+    let mut extra_bytes = 0;
+    for cursor in &tag_cursors {
+        extra_bytes += cursor.read_bytes();
+    }
+    Ok((ended, extra_bytes))
+}
+
+/// Drains postings in `member`'s active group, returning `false` if `limit` was reached.
+fn drain_matching_group<E: FnMut(import::Posting, &mut Charge) -> Result<(), Failure>>(
+    member: &mut import::Candidates,
+    index: &import::Index,
+    tags: &[[u8; 2]],
+    limit: usize,
+    emitted: &mut usize,
+    charge: &mut Charge,
+    emit: &mut E,
+) -> Result<bool, Failure> {
+    // Bound: drains the finite postings of one 32-block group until exhausted or `limit`.
+    while let Some(posting) = member.next_posting_in_group(index, charge)? {
+        if tags.binary_search(&posting.tags).is_ok() {
+            emit(posting, charge)?;
+            *emitted += 1;
+            if *emitted >= limit {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Seeks every non-exhausted tag cursor to reach or pass `target` without reading value pages,
+/// returning the earliest resulting group in `direction` across all tags.
+fn union_seek(
+    cursors: &mut [import::Candidates],
+    groups: &mut [Option<Blocks>],
+    done: &mut [bool],
+    names_index: &import::Index,
+    target: u32,
+    direction: Direction,
+    charge: &Charge,
+) -> Result<Option<Blocks>, Failure> {
+    let mut best: Option<Blocks> = None;
+    // reason: `cursors`, `groups` and `done` all have one entry per tag.
+    for ((cursor, slot), finished) in cursors.iter_mut().zip(groups).zip(done) {
+        if *finished {
+            continue;
+        }
+        let needs_seek = match slot.as_ref() {
+            None => true,
+            Some(group) => match direction {
+                Direction::Forward => *group.end() < target,
+                Direction::Reverse => *group.start() > target,
+            },
+        };
+        if needs_seek {
+            *slot = cursor.seek_group(names_index, target, charge)?;
+            if slot.is_none() {
+                *finished = true;
+                continue;
+            }
+        }
+        let Some(group) = slot.as_ref() else { continue };
+        let replace = match (&best, direction) {
+            (None, _) => true,
+            (Some(current), Direction::Forward) => {
+                group.start() < current.start()
+                    || (group.start() == current.start() && group.end() > current.end())
+            }
+            (Some(current), Direction::Reverse) => {
+                group.end() > current.end()
+                    || (group.end() == current.end() && group.start() < current.start())
+            }
+        };
+        if replace {
+            best = Some(group.clone());
+        }
+    }
+    Ok(best)
 }
 
 pub(crate) fn headers(

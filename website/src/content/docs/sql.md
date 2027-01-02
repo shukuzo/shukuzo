@@ -5,7 +5,7 @@ lede: Run SQL against a node's history from the command line, the interactive pr
 spot: query
 ---
 
-[Relations](/docs/relations) lists every table and catalog, and [Functions](/docs/functions) covers storage lookups, account indexes and runtime calls.
+[Relations](/docs/relations) lists every table and catalog, and [Functions](/docs/functions) covers storage lookups, account and 20-byte EVM address indexes (`events('0x...')`, `keys('0x...')`) and runtime calls.
 
 ## Connect to a running node
 

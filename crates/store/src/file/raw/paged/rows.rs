@@ -606,6 +606,73 @@ impl<'file> KeyRows<'file> {
         Ok(self.next_key()?.map(|next| next.block))
     }
 
+    /// Advances an exact-key cursor to the first version at or past `target` in its reading
+    /// direction without touching any value pages.
+    pub(crate) fn seek_block(&mut self, target: u32) -> Result<Option<u32>, StoreError> {
+        let KeyBound::Exact { key: _, direction } = self.bound else {
+            return Err(StoreError::InvalidCursor);
+        };
+        let Some(current) = self.next_key()? else { return Ok(None) };
+        let reached = match direction {
+            Direction::Forward => current.block >= target,
+            Direction::Reverse => current.block <= target,
+        };
+        if reached {
+            return Ok(Some(current.block));
+        }
+        let domain = self.pages.descriptor().domain;
+        let run = self.keyed.run.as_ref().expect("next_key positioned the exact run");
+        self.keyed.next = None;
+        let next = match direction {
+            Direction::Forward => {
+                let bound = target.max(*self.blocks.start());
+                if bound > *self.blocks.end() {
+                    self.skip_run();
+                    return Ok(None);
+                }
+                let index = run.from(u64::from(bound.saturating_sub(domain.first)), domain);
+                if index >= run.count() {
+                    self.skip_run();
+                    return Ok(None);
+                }
+                let (offset, len) = run.version(index, domain);
+                let block = domain.first + offset;
+                if !self.blocks.contains(&block) {
+                    self.skip_run();
+                    return Ok(None);
+                }
+                self.keyed.index = index;
+                Next { index, block, len }
+            }
+            Direction::Reverse => {
+                let bound = target.min(*self.blocks.end());
+                if bound < *self.blocks.start() {
+                    self.skip_run();
+                    return Ok(None);
+                }
+                let Some(diff) = bound.checked_sub(domain.first) else {
+                    self.skip_run();
+                    return Ok(None);
+                };
+                let after = run.from(u64::from(diff) + 1, domain);
+                let Some(index) = after.checked_sub(1) else {
+                    self.skip_run();
+                    return Ok(None);
+                };
+                let (offset, len) = run.version(index, domain);
+                let block = domain.first + offset;
+                if !self.blocks.contains(&block) {
+                    self.skip_run();
+                    return Ok(None);
+                }
+                self.keyed.index = after;
+                Next { index, block, len }
+            }
+        };
+        self.keyed.next = Some(next);
+        Ok(Some(next.block))
+    }
+
     /// Reads the next page of rows within `allowance` bytes, or `None` when exhausted.
     pub fn read(&mut self, allowance: usize) -> Result<Option<Vec<Row>>, StoreError> {
         let Some(required) = self.required()? else { return Ok(None) };

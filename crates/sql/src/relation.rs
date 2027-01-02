@@ -724,6 +724,18 @@ pub(crate) fn address_equality(filters: &[Expr]) -> Option<(String, ScalarValue)
     None
 }
 
+/// Whether `filter` is solely the exact address text equality `path = text`.
+pub(crate) fn exact_address_equality(filter: &Expr, path: &str, text: &str) -> bool {
+    let Some(expr) = equality(filter) else { return false };
+    matches_address_side(&expr.left, &expr.right, path, text)
+        || matches_address_side(&expr.right, &expr.left, path, text)
+}
+
+fn matches_address_side(target: &Expr, other: &Expr, path: &str, text: &str) -> bool {
+    address_side(target, other)
+        .is_some_and(|(found, value)| found == path && value.try_as_str() == Some(Some(text)))
+}
+
 fn find_address_equality(filter: &Expr) -> Option<(String, ScalarValue)> {
     for expr in equalities(filter) {
         if let Some(found) = address_side(&expr.left, &expr.right) {

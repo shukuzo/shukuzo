@@ -41,6 +41,7 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
         inputs: vec![input(4093..=4094), input(4095..=4095)],
         schema: Arc::clone(&schema),
         selection: None,
+        signer: None,
         ss58: None,
         client: Arc::clone(session.client()),
     };
@@ -57,6 +58,7 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
         inputs: vec![input(4093..=4095), input(4094..=4095)],
         schema,
         selection: None,
+        signer: None,
         ss58: None,
         client: Arc::clone(session.client()),
     };

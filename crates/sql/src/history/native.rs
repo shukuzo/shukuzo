@@ -6,9 +6,11 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::vec;
 
-use arrow::array::{BinaryArray, BooleanArray, RecordBatch, UInt32Array};
+use arrow::array::{
+    ArrayRef, AsArray as _, BinaryArray, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array,
+};
 use arrow::buffer::{BooleanBuffer, Buffer, OffsetBuffer};
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::{DataType, Field, SchemaRef};
 use bytes::Bytes;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
@@ -27,6 +29,7 @@ use crate::error::{self, Place as _};
 use crate::history::keys::Target;
 use crate::history::{self, Input, Read, Scan, batches};
 use crate::lookup;
+use crate::predicate::Predicate;
 use crate::session::control::StatementControl;
 
 /// Number of read counters of a scan: bytes, payloads, metadata and cached reads.
@@ -265,6 +268,69 @@ impl IndexedRows {
         Ok(Some(count))
     }
 
+    /// Builds a batch directly from `(block, extrinsic)` postings without reading block bodies,
+    /// evaluating any posting-only `predicate` directly on the postings.
+    pub(crate) fn postings(
+        &mut self,
+        bound: NonZeroUsize,
+        schema: &SchemaRef,
+        predicate: Option<&Predicate>,
+    ) -> Result<Option<RecordBatch>> {
+        let direction = self.cursor.direction();
+        // Bound: each pass consumes a finite page of postings until rows pass `predicate` or end.
+        loop {
+            if self.posted.is_empty() {
+                let page = self.cursor.page(&EVERY_BLOCK)?;
+                let positions = lookup::ordered(&page, direction);
+                self.posted.extend(positions.map(|posting| (posting.block, posting.index)));
+            }
+            let rows = bound.get().min(self.posted.len());
+            if rows == 0 {
+                return Ok(None);
+            }
+            let mut blocks = Vec::with_capacity(rows);
+            let mut ordinals = Vec::with_capacity(rows);
+            for _ in 0..rows {
+                let (block, ordinal) =
+                    self.posted.pop_front().expect("rows bounded by posted.len()");
+                blocks.push(block);
+                ordinals.push(ordinal);
+            }
+            self.counters.rows.add(rows);
+            let needs_time = has_column(schema, "timestamp")
+                || predicate.is_some_and(|predicate| has_column(&predicate.schema, "timestamp"));
+            let times = if needs_time {
+                Some(crate::block::time::gather(
+                    &self.client,
+                    blocks.len(),
+                    blocks.iter().copied().map(Some),
+                )?)
+            } else {
+                None
+            };
+            let block_col: ArrayRef = Arc::new(UInt32Array::from(blocks));
+            let ordinal_col: ArrayRef = Arc::new(UInt32Array::from(ordinals));
+            let output = posting_batch(schema, rows, &block_col, &ordinal_col, times.as_ref())?;
+            let Some(predicate) = predicate else { return Ok(Some(output)) };
+            let input =
+                posting_batch(&predicate.schema, rows, &block_col, &ordinal_col, times.as_ref())?;
+            let mask = predicate.expression.evaluate(&input)?.into_array(rows)?;
+            let mask = mask.as_boolean();
+            let kept = mask.true_count();
+            if kept == 0 {
+                continue;
+            }
+            if schema.fields().is_empty() {
+                return Ok(Some(RecordBatch::try_new_with_options(
+                    Arc::clone(schema),
+                    Vec::new(),
+                    &RecordBatchOptions::new().with_row_count(Some(kept)),
+                )?));
+            }
+            return Ok(Some(arrow::compute::filter_record_batch(&output, mask)?));
+        }
+    }
+
     /// The raw bodies of the next extrinsics, bounded by `BATCH_BYTES` and by `bound` rows or those
     /// of one block; none once all are read.
     pub(crate) fn bodies(&mut self, bound: NonZeroUsize) -> Result<Option<RecordBatch>> {
@@ -314,6 +380,38 @@ impl IndexedRows {
         )?;
         Ok(Some(result))
     }
+}
+
+fn has_column(schema: &SchemaRef, name: &str) -> bool {
+    schema.fields().iter().any(|field| field.name() == name)
+}
+
+fn posting_batch(
+    schema: &SchemaRef,
+    rows: usize,
+    blocks: &ArrayRef,
+    ordinals: &ArrayRef,
+    times: Option<&ArrayRef>,
+) -> Result<RecordBatch> {
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        let column = match field.name().as_str() {
+            "block" => Arc::clone(blocks),
+            "extrinsic" => Arc::clone(ordinals),
+            "timestamp" => Arc::clone(times.expect("timestamp column was gathered")),
+            other => {
+                return Err(error::defect(&format!(
+                    "unexpected index-only extrinsic column {other}"
+                )));
+            }
+        };
+        columns.push(column);
+    }
+    Ok(RecordBatch::try_new_with_options(
+        Arc::clone(schema),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(rows)),
+    )?)
 }
 
 /// Refuses a page with a row whose write block the store does not hold: the imported state writes
@@ -613,12 +711,12 @@ pub(crate) fn indexed_rows(
     index: usize,
     postings: &mut lookup::Prepared,
     blocks: RangeInclusive<u32>,
-    member: Option<&[u8]>,
+    members: &[Vec<u8>],
     reading: Reading<'_>,
 ) -> Result<Source> {
     let Reading { context, scan, counters, batch_size } = reading;
     let control = context.session_config().get_extension::<StatementControl>();
-    let cursor = postings.enter(blocks, Some(Entry::Extrinsics), member, control.clone())?;
+    let cursor = postings.enter(blocks, Some(Entry::Extrinsics), members, None, control.clone())?;
     Ok(Source::Indexed(Box::new(IndexedRows {
         index,
         client: Arc::clone(cursor.client()),

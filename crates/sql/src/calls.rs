@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray as _, BinaryBuilder, UInt32Array};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
-use datafusion::common::{DataFusionError, Result, TableReference};
+use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference};
 use datafusion::logical_expr::{Expr, Operator};
 use either::Either;
 use shukuzo_core::decode::program::declared::{Binding, Selection};
@@ -13,8 +13,9 @@ use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::decode::program::{Program, ScannedMember, bytes};
 use shukuzo_core::extrinsic::table::CallWalk;
 use shukuzo_core::memory::Charge;
+use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::alignment::{FieldMode, Shape};
-use shukuzo_core::schema::declaration::{Tree, Wire};
+use shukuzo_core::schema::declaration::{self, Tree, Wire};
 use shukuzo_core::ss58;
 use shukuzo_store::code;
 use shukuzo_store::code::declared::{Definition, Held, Kind, Unread};
@@ -93,50 +94,386 @@ impl Payload {
     }
 }
 
-#[derive(Clone, Copy)]
+/// Maximum distinct `(pallet, variant)` pairs resolved into index prefix lookups.
+const MAX_TAGS: usize = 64;
+/// Maximum wrapper/recursive dereferences when walking a declaration tree.
+const MAX_TREE_STEPS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Selected {
     All,
-    Arm([u8; 2]),
+    /// Sorted unique `[pallet, variant]` tags (`<= MAX_TAGS`) eligible for index lookups.
+    Arms(Vec<[u8; 2]>),
+    /// Fallback when a `pallet = P` filter has more than `MAX_TAGS` variants in a runtime.
+    Broad {
+        pallets: Vec<u8>,
+        arms: Vec<[u8; 2]>,
+    },
     Absent,
 }
 
 impl Selected {
-    pub(crate) fn matches(self, value: &[u8]) -> bool {
+    pub(crate) fn matches(&self, value: &[u8]) -> bool {
         match self {
             Self::All => true,
-            Self::Arm(tags) => value.starts_with(&tags),
+            Self::Arms(tags) => {
+                value.first_chunk::<2>().is_some_and(|pair| tags.binary_search(pair).is_ok())
+            }
+            Self::Broad { pallets, arms } => {
+                value.first().is_some_and(|tag| pallets.binary_search(tag).is_ok())
+                    || value.first_chunk::<2>().is_some_and(|pair| arms.binary_search(pair).is_ok())
+            }
             Self::Absent => false,
         }
     }
 }
 
-/// Two text equalities on a general calls or events scan.
-#[derive(Debug, Clone)]
-pub(crate) struct Name {
-    pallet: Arc<str>,
-    variant: Arc<str>,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Term {
+    Pallet(Arc<str>),
+    Arm { pallet: Arc<str>, variant: Arc<str> },
 }
 
-impl Name {
-    pub(crate) fn parse<'filter, I: Iterator<Item = &'filter Expr> + Clone>(
-        filters: I,
-    ) -> Option<Self> {
-        let pallet = filters.clone().filter_map(|filter| equality(filter, "pallet")).next()?;
-        let variant = filters.filter_map(|filter| equality(filter, "name")).next()?;
-        Some(Self { pallet: Arc::from(pallet), variant: Arc::from(variant) })
+const _: () =
+    assert!(size_of::<Term>() <= 48, "a pallet or arm term holds at most two shared string slices");
+
+#[derive(Debug, Clone)]
+enum Constraint {
+    Pallets(BTreeSet<Arc<str>>),
+    Variants(BTreeSet<Arc<str>>),
+    Terms(BTreeSet<Term>),
+}
+
+impl Constraint {
+    fn into_terms(self) -> Option<BTreeSet<Term>> {
+        match self {
+            Self::Pallets(pallets) => Some(pallets.into_iter().map(Term::Pallet).collect()),
+            Self::Terms(terms) => Some(terms),
+            Self::Variants(_) => None,
+        }
+    }
+
+    fn and(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Pallets(left), Self::Pallets(right)) => {
+                Some(Self::Pallets(left.intersection(&right).cloned().collect()))
+            }
+            (Self::Variants(left), Self::Variants(right)) => {
+                Some(Self::Variants(left.intersection(&right).cloned().collect()))
+            }
+            (Self::Pallets(pallets), Self::Variants(variants))
+            | (Self::Variants(variants), Self::Pallets(pallets)) => {
+                and_pallets_variants(&pallets, &variants).map(Self::Terms)
+            }
+            (Self::Terms(terms), Self::Pallets(pallets))
+            | (Self::Pallets(pallets), Self::Terms(terms)) => {
+                let kept = terms
+                    .into_iter()
+                    .filter(|term| match term {
+                        Term::Pallet(pallet) | Term::Arm { pallet, variant: _ } => {
+                            pallets.contains(pallet)
+                        }
+                    })
+                    .collect();
+                Some(Self::Terms(kept))
+            }
+            (Self::Terms(terms), Self::Variants(variants))
+            | (Self::Variants(variants), Self::Terms(terms)) => {
+                and_terms_variants(terms, &variants).map(Self::Terms)
+            }
+            (Self::Terms(left), Self::Terms(right)) => {
+                Some(Self::Terms(and_terms_terms(&left, &right)))
+            }
+        }
+    }
+
+    fn or(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Pallets(mut left), Self::Pallets(mut right)) => {
+                left.append(&mut right);
+                if left.len() > MAX_TAGS { None } else { Some(Self::Pallets(left)) }
+            }
+            (Self::Variants(mut left), Self::Variants(mut right)) => {
+                left.append(&mut right);
+                if left.len() > MAX_TAGS { None } else { Some(Self::Variants(left)) }
+            }
+            (left, right) => {
+                let mut terms = left.into_terms()?;
+                terms.extend(right.into_terms()?);
+                if terms.len() > MAX_TAGS { None } else { Some(Self::Terms(terms)) }
+            }
+        }
+    }
+
+    fn satisfied_by(&self, term: &Term) -> bool {
+        match (self, term) {
+            (Self::Pallets(pallets), Term::Pallet(pallet) | Term::Arm { pallet, variant: _ }) => {
+                pallets.contains(pallet)
+            }
+            (Self::Variants(variants), Term::Arm { pallet: _, variant }) => {
+                variants.contains(variant)
+            }
+            (Self::Variants(_), Term::Pallet(_)) => false,
+            (Self::Terms(allowed), Term::Pallet(_)) => allowed.contains(term),
+            (Self::Terms(allowed), Term::Arm { pallet, variant: _ }) => {
+                allowed.contains(term) || allowed.contains(&Term::Pallet(Arc::clone(pallet)))
+            }
+        }
+    }
+}
+
+fn and_pallets_variants(
+    pallets: &BTreeSet<Arc<str>>,
+    variants: &BTreeSet<Arc<str>>,
+) -> Option<BTreeSet<Term>> {
+    if pallets.len().saturating_mul(variants.len()) > MAX_TAGS {
+        return None;
+    }
+    let mut terms = BTreeSet::new();
+    for pallet in pallets {
+        for variant in variants {
+            let _ = terms
+                .insert(Term::Arm { pallet: Arc::clone(pallet), variant: Arc::clone(variant) });
+        }
+    }
+    Some(terms)
+}
+
+fn and_terms_variants(
+    terms: BTreeSet<Term>,
+    variants: &BTreeSet<Arc<str>>,
+) -> Option<BTreeSet<Term>> {
+    let mut combined = BTreeSet::new();
+    for term in terms {
+        match term {
+            Term::Arm { pallet, variant } => {
+                if variants.contains(&variant) {
+                    let _ = combined.insert(Term::Arm { pallet, variant });
+                }
+            }
+            Term::Pallet(pallet) => {
+                if combined.len().saturating_add(variants.len()) > MAX_TAGS {
+                    return None;
+                }
+                for variant in variants {
+                    let _ = combined.insert(Term::Arm {
+                        pallet: Arc::clone(&pallet),
+                        variant: Arc::clone(variant),
+                    });
+                }
+            }
+        }
+    }
+    Some(combined)
+}
+
+fn and_terms_terms(left: &BTreeSet<Term>, right: &BTreeSet<Term>) -> BTreeSet<Term> {
+    let mut combined = BTreeSet::new();
+    for term in left {
+        match term {
+            Term::Pallet(_) if right.contains(term) => {
+                let _ = combined.insert(term.clone());
+            }
+            Term::Pallet(pallet) => insert_pallet_arms(right, pallet, &mut combined),
+            Term::Arm { pallet, variant: _ }
+                if right.contains(term) || right.contains(&Term::Pallet(Arc::clone(pallet))) =>
+            {
+                let _ = combined.insert(term.clone());
+            }
+            Term::Arm { pallet: _, variant: _ } => {}
+        }
+    }
+    combined
+}
+
+fn insert_pallet_arms(right: &BTreeSet<Term>, pallet: &Arc<str>, combined: &mut BTreeSet<Term>) {
+    for candidate in right {
+        if let Term::Arm { pallet: candidate_pallet, variant: _ } = candidate
+            && candidate_pallet == pallet
+        {
+            let _ = combined.insert(candidate.clone());
+        }
+    }
+}
+
+/// Pallet and variant constraints extracted from filters on a general calls or events scan.
+#[derive(Debug, Clone)]
+pub(crate) struct Names {
+    terms: Vec<Term>,
+}
+
+impl Names {
+    pub(crate) fn parse<'filter, I: Iterator<Item = &'filter Expr>>(filters: I) -> Option<Self> {
+        let mut combined: Option<Constraint> = None;
+        for filter in filters {
+            let Some((constraint, _)) = parse_constraint(filter) else { continue };
+            combined = match combined {
+                None => Some(constraint),
+                Some(current) => match current.clone().and(constraint) {
+                    Some(merged) => Some(merged),
+                    None => Some(current),
+                },
+            };
+        }
+        let terms = combined?.into_terms()?;
+        Some(Self { terms: terms.into_iter().collect() })
+    }
+
+    /// Whether every term names an exact `(pallet, variant)` arm (bounded to `MAX_TAGS`).
+    pub(crate) fn all_arms(&self) -> bool {
+        self.terms.iter().all(|term| matches!(term, Term::Arm { pallet: _, variant: _ }))
     }
 
     pub(crate) fn answers(&self, filter: &Expr) -> bool {
-        equality(filter, "pallet") == Some(&self.pallet)
-            || equality(filter, "name") == Some(&self.variant)
+        let Some((constraint, Exact::Yes)) = parse_constraint(filter) else { return false };
+        self.terms.iter().all(|term| constraint.satisfied_by(term))
+    }
+
+    pub(crate) fn written(&self) -> Expr {
+        let terms = self.terms.iter().map(|term| match term {
+            Term::Pallet(pallet) => datafusion::logical_expr::col("pallet")
+                .eq(datafusion::logical_expr::lit(pallet.as_ref())),
+            Term::Arm { pallet, variant } => datafusion::logical_expr::col("pallet")
+                .eq(datafusion::logical_expr::lit(pallet.as_ref()))
+                .and(
+                    datafusion::logical_expr::col("name")
+                        .eq(datafusion::logical_expr::lit(variant.as_ref())),
+                ),
+        });
+        match datafusion::logical_expr::utils::disjunction(terms) {
+            Some(expr) => expr,
+            None => datafusion::logical_expr::lit(false),
+        }
     }
 
     pub(crate) fn select(&self, outer: &Stored) -> Selected {
-        match outer.indices(&self.pallet, &self.variant) {
-            Some(tags) => Selected::Arm(tags),
-            None => Selected::Absent,
+        if self.terms.is_empty() {
+            return Selected::Absent;
+        }
+        let mut arms = Vec::new();
+        let mut broad_pallets = Vec::new();
+        let mut broad_arms = Vec::new();
+        let mut broad = false;
+        for term in &self.terms {
+            match term {
+                Term::Arm { pallet, variant } => {
+                    if let Some(tags) = outer.indices(pallet, variant) {
+                        arms.push(tags);
+                        broad_arms.push(tags);
+                    }
+                }
+                Term::Pallet(pallet) => {
+                    let Some((tag, variants)) = outer.pallet_indices(pallet) else { continue };
+                    broad_pallets.push(tag);
+                    match variants {
+                        Some(list) if !broad => arms.extend(list),
+                        Some(_) | None => broad = true,
+                    }
+                }
+            }
+        }
+        if !broad {
+            arms.sort_unstable();
+            arms.dedup();
+            if arms.len() <= MAX_TAGS {
+                return if arms.is_empty() { Selected::Absent } else { Selected::Arms(arms) };
+            }
+        }
+        broad_pallets.sort_unstable();
+        broad_pallets.dedup();
+        broad_arms.retain(|pair| broad_pallets.binary_search(&pair[0]).is_err());
+        broad_arms.sort_unstable();
+        broad_arms.dedup();
+        if broad_pallets.is_empty() && broad_arms.is_empty() {
+            Selected::Absent
+        } else {
+            Selected::Broad { pallets: broad_pallets, arms: broad_arms }
         }
     }
+}
+
+enum ConstraintStep<'expr> {
+    Visit(&'expr Expr),
+    And,
+    Or,
+}
+
+fn parse_constraint(filter: &Expr) -> Option<(Constraint, Exact)> {
+    let mut stack = vec![ConstraintStep::Visit(filter)];
+    let mut values: Vec<Option<(Constraint, Exact)>> = Vec::new();
+    // Bound: each pop evaluates one expression node or combines two children.
+    while let Some(step) = stack.pop() {
+        match step {
+            ConstraintStep::Visit(Expr::BinaryExpr(binary)) if binary.op == Operator::And => {
+                stack.push(ConstraintStep::And);
+                stack.push(ConstraintStep::Visit(&binary.right));
+                stack.push(ConstraintStep::Visit(&binary.left));
+            }
+            ConstraintStep::Visit(Expr::BinaryExpr(binary)) if binary.op == Operator::Or => {
+                stack.push(ConstraintStep::Or);
+                stack.push(ConstraintStep::Visit(&binary.right));
+                stack.push(ConstraintStep::Visit(&binary.left));
+            }
+            ConstraintStep::Visit(expr) => values.push(leaf_constraint(expr)),
+            ConstraintStep::And => {
+                let right = values.pop().expect("right pushed before And");
+                let left = values.pop().expect("left pushed before And");
+                let merged = match (left, right) {
+                    (Some((left, le)), Some((right, re))) => match left.clone().and(right) {
+                        Some(combined) => Some((combined, le.max(re))),
+                        None => Some((left, Exact::Hull)),
+                    },
+                    (Some((side, _)), None) | (None, Some((side, _))) => Some((side, Exact::Hull)),
+                    (None, None) => None,
+                };
+                values.push(merged);
+            }
+            ConstraintStep::Or => {
+                let right = values.pop().expect("right pushed before Or");
+                let left = values.pop().expect("left pushed before Or");
+                let merged = match (left, right) {
+                    (Some((left, le)), Some((right, re))) => {
+                        left.or(right).map(|combined| (combined, le.max(re)))
+                    }
+                    _ => None,
+                };
+                values.push(merged);
+            }
+        }
+    }
+    values.pop().expect("root expression produces one result")
+}
+
+fn leaf_constraint(expr: &Expr) -> Option<(Constraint, Exact)> {
+    if let Some(pallet) = equality(expr, "pallet") {
+        return Some((Constraint::Pallets(BTreeSet::from([Arc::from(pallet)])), Exact::Yes));
+    }
+    if let Some(variant) = equality(expr, "name") {
+        return Some((Constraint::Variants(BTreeSet::from([Arc::from(variant)])), Exact::Yes));
+    }
+    if let Expr::InList(list) = expr
+        && !list.negated
+        && !list.list.is_empty()
+        && list.list.len() <= MAX_TAGS
+    {
+        let column = if relation::column(&list.expr, "pallet") {
+            true
+        } else if relation::column(&list.expr, "name") {
+            false
+        } else {
+            return None;
+        };
+        let mut names = BTreeSet::new();
+        for item in &list.list {
+            let Expr::Literal(value, _) = item else { return None };
+            let text = value.try_as_str()??;
+            let _ = names.insert(Arc::from(text));
+        }
+        let constraint =
+            if column { Constraint::Pallets(names) } else { Constraint::Variants(names) };
+        return Some((constraint, Exact::Yes));
+    }
+    None
 }
 
 fn equality<'filter>(filter: &'filter Expr, column: &str) -> Option<&'filter str> {
@@ -221,8 +558,148 @@ fn payload_type(definition: &Definition) -> Result<Shape> {
     Shape::bound("value", &tree, &mut Charge::default()).map_err(error::external("payload"))
 }
 
-/// The accounts that `filter` compares an account column of the payload `shape` with.
-fn compared(filter: &Expr, shape: &Shape, format: ss58::Format) -> Option<(Accounts, Exact)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemberKind {
+    Account,
+    H160,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum IndexedKey {
+    Account([u8; ss58::ACCOUNT_BYTES]),
+    H160([u8; crate::ss58::H160_BYTES]),
+}
+
+enum TreeCursor<'tree> {
+    Tree(&'tree Tree),
+    Fields(&'tree [(Option<String>, Tree)]),
+}
+
+#[derive(Clone, Copy)]
+enum Peel {
+    IncludeWrapper,
+    KeepWrapper,
+}
+
+fn peel<'tree>(mut tree: &'tree Tree, defs: &'tree [Tree], mode: Peel) -> Option<&'tree Tree> {
+    // Bound: finite non-cyclic wrapper/named/compact/recursive chain in a validated declaration.
+    for _ in 0..=defs.len().saturating_add(MAX_TREE_STEPS) {
+        match tree {
+            Tree::Named { inner, path: _ } | Tree::Compact(inner) => tree = inner,
+            Tree::Wrapper { inner, path: _ } if matches!(mode, Peel::IncludeWrapper) => {
+                tree = inner;
+            }
+            Tree::Recursive(slot) => tree = defs.get(usize::try_from(*slot).ok()?)?,
+            Tree::Primitive(_)
+            | Tree::Account
+            | Tree::ModuleError
+            | Tree::Bytes(_)
+            | Tree::List { length: _, element: _ }
+            | Tree::Record(_)
+            | Tree::Enum(_)
+            | Tree::Option(_)
+            | Tree::Wrapper { path: _, inner: _ }
+            | Tree::Bits(_)
+            | Tree::OuterCall
+            | Tree::OuterEvent => return Some(tree),
+        }
+    }
+    None
+}
+
+fn find_field<'tree>(
+    fields: &'tree [(Option<String>, Tree)],
+    segment: &str,
+) -> Option<&'tree Tree> {
+    for (position, (name, tree)) in fields.iter().enumerate() {
+        let matched = match name {
+            Some(label) => label == segment,
+            None => {
+                segment.strip_prefix('_').and_then(|digits| digits.parse::<usize>().ok())
+                    == Some(position)
+            }
+        };
+        if matched {
+            return Some(tree);
+        }
+    }
+    None
+}
+
+/// Walks the arm's `Tree` directly so full type paths (`primitive_types::H160`) stay intact.
+fn indexed_member(arm: &Wire<code::declared::Arm>, names: &[&str]) -> Option<MemberKind> {
+    let defs = &arm.definitions;
+    let mut cursor = TreeCursor::Fields(&arm.root.fields);
+    for &segment in names {
+        cursor = match cursor {
+            TreeCursor::Fields(fields) => TreeCursor::Tree(find_field(fields, segment)?),
+            TreeCursor::Tree(tree) => match peel(tree, defs, Peel::IncludeWrapper)? {
+                Tree::Record(fields) => TreeCursor::Tree(find_field(fields, segment)?),
+                Tree::Enum(arms) => {
+                    let matched = arms.iter().find(|variant| variant.name == segment)?;
+                    match matched.fields.as_slice() {
+                        [] => return None,
+                        [(None, single)] => TreeCursor::Tree(single),
+                        [_, ..] => TreeCursor::Fields(&matched.fields),
+                    }
+                }
+                Tree::Option(some) if segment == "Some" => TreeCursor::Tree(some),
+                Tree::Primitive(_)
+                | Tree::Account
+                | Tree::ModuleError
+                | Tree::Bytes(_)
+                | Tree::List { length: _, element: _ }
+                | Tree::Option(_)
+                | Tree::Compact(_)
+                | Tree::Named { path: _, inner: _ }
+                | Tree::Wrapper { path: _, inner: _ }
+                | Tree::Bits(_)
+                | Tree::OuterCall
+                | Tree::OuterEvent
+                | Tree::Recursive(_) => return None,
+            },
+        };
+    }
+    let TreeCursor::Tree(tree) = cursor else { return None };
+    let mut leaf = peel(tree, defs, Peel::KeepWrapper)?;
+    if let Tree::Option(inner) = leaf {
+        leaf = peel(inner, defs, Peel::KeepWrapper)?;
+    }
+    match leaf {
+        Tree::Account => Some(MemberKind::Account),
+        Tree::Wrapper { path, inner }
+            if *path == declaration::h160_path()
+                && matches!(
+                    inner.body(),
+                    Tree::Bytes(Some(len)) if usize::try_from(*len) == Ok(crate::ss58::H160_BYTES)
+                ) =>
+        {
+            Some(MemberKind::H160)
+        }
+        Tree::Primitive(_)
+        | Tree::ModuleError
+        | Tree::Bytes(_)
+        | Tree::List { length: _, element: _ }
+        | Tree::Record(_)
+        | Tree::Enum(_)
+        | Tree::Option(_)
+        | Tree::Compact(_)
+        | Tree::Named { path: _, inner: _ }
+        | Tree::Wrapper { path: _, inner: _ }
+        | Tree::Bits(_)
+        | Tree::OuterCall
+        | Tree::OuterEvent
+        | Tree::Recursive(_) => None,
+    }
+}
+
+/// The indexed account or H160 values that `filter` compares a payload column with across all
+/// aligned runtime definitions in this run.
+fn compared(
+    filter: &Expr,
+    arms: &[&Wire<code::declared::Arm>],
+    format: Option<ss58::Format>,
+) -> Option<(IndexedMembers, Exact)> {
     let (column, literals) = if let Expr::BinaryExpr(binary) = filter
         && binary.op == Operator::Eq
     {
@@ -240,16 +717,24 @@ fn compared(filter: &Expr, shape: &Shape, format: ss58::Format) -> Option<(Accou
         return None;
     };
     let (root, names) = relation::member(column)?;
-    let names: Vec<_> = names.into_iter().map(String::from).collect();
-    if root.name != "value" || !shape.is_account(&names) {
+    if root.name != "value" {
         return None;
     }
-    let mut accounts = BTreeSet::new();
+    let (&first, rest) = arms.split_first()?;
+    let kind = indexed_member(first, &names)?;
+    if !rest.iter().all(|arm| indexed_member(arm, &names) == Some(kind)) {
+        return None;
+    }
+    let mut members = BTreeSet::new();
     for literal in literals {
         let Expr::Literal(value, _) = literal else { return None };
-        let _ = accounts.insert(format.decode(value.try_as_str()??).ok()?);
+        let key = match kind {
+            MemberKind::Account => IndexedKey::Account(format?.decode(value.try_as_str()??).ok()?),
+            MemberKind::H160 => IndexedKey::H160(crate::ss58::h160_bytes(value).ok()??),
+        };
+        let _ = members.insert(key);
     }
-    Some((Accounts(accounts), Exact::Hull))
+    Some((IndexedMembers(members), Exact::Hull))
 }
 
 fn mode(kind: Kind) -> FieldMode {
@@ -261,7 +746,7 @@ pub(crate) struct Runs {
     client: Arc<Client>,
     arm: Arm,
     kind: Kind,
-    target: Arc<Definition>,
+    definitions: Vec<Arc<Definition>>,
     aligned: Selection,
     spans: Vec<Span>,
     boundary: Option<Box<Boundary>>,
@@ -284,10 +769,10 @@ struct Boundary {
     after: String,
 }
 
-/// Accounts of which every row that passes a filter names one.
-struct Accounts(BTreeSet<[u8; ss58::ACCOUNT_BYTES]>);
+/// Indexed members of which every row that passes a filter names one.
+struct IndexedMembers(BTreeSet<IndexedKey>);
 
-impl Admitted for Accounts {
+impl Admitted for IndexedMembers {
     fn both(self, other: Self) -> Self {
         if other.0.len() < self.0.len() { other } else { self }
     }
@@ -326,7 +811,7 @@ impl Runs {
             client: Arc::clone(client),
             arm: arm.clone(),
             kind,
-            target: Arc::clone(target),
+            definitions: vec![Arc::clone(target)],
             aligned: aligned.with_ss58(format),
             spans: Vec::new(),
             boundary: None,
@@ -425,21 +910,35 @@ impl Runs {
         Ok(())
     }
 
-    /// The one account that every row passing `filters` names. A column that is an account in the
-    /// arm's own declaration is one in every run that aligns with it.
-    pub(crate) fn account(&self, filters: &[Expr]) -> Result<Option<[u8; ss58::ACCOUNT_BYTES]>> {
-        let Some(format) = self.client.format() else { return Ok(None) };
-        let shape = payload_type(&self.target)?;
-        // reason: a filter that names one account decides, whatever the others name.
+    /// The one account or H160 address that every row passing `filters` names.
+    pub(crate) fn indexed(&self, filters: &[Expr]) -> Option<(Entry, ScalarValue)> {
+        let format = self.client.format();
+        let arms: Vec<_> = self.definitions.iter().map(|def| payload_arm(def)).collect();
+        // reason: a filter that names one indexed member decides, whatever the others name.
         for filter in filters {
-            let admitted = relation::admitted(filter, |part| compared(part, &shape, format));
-            if let Some((Accounts(accounts), _)) = admitted
-                && accounts.len() == 1
+            let admitted = relation::admitted(filter, |part| compared(part, &arms, format));
+            if let Some((IndexedMembers(members), _)) = admitted
+                && members.len() == 1
             {
-                return Ok(accounts.into_iter().next());
+                return members.into_iter().next().map(|key| match key {
+                    IndexedKey::Account(bytes) => (
+                        Entry::Index(declaration::account_path()),
+                        ScalarValue::FixedSizeBinary(
+                            crate::ss58::account_len(),
+                            Some(Vec::from(bytes)),
+                        ),
+                    ),
+                    IndexedKey::H160(bytes) => (
+                        Entry::Index(declaration::h160_path()),
+                        ScalarValue::FixedSizeBinary(
+                            crate::ss58::h160_len(),
+                            Some(Vec::from(bytes)),
+                        ),
+                    ),
+                });
             }
         }
-        Ok(None)
+        None
     }
 
     pub(crate) const fn aligned(&self) -> &Selection {
@@ -501,6 +1000,9 @@ impl Runs {
                 }));
                 return Ok(());
             }
+        }
+        if !self.definitions.iter().any(|existing| Arc::ptr_eq(existing, definition)) {
+            self.definitions.push(Arc::clone(definition));
         }
         self.spans.push(Span { blocks, indices: Ok(payload_arm(definition).root.indices) });
         Ok(())
@@ -577,7 +1079,7 @@ struct Programs {
 impl Source {
     pub(crate) fn open(
         read: &Read,
-        name: Option<&Name>,
+        name: Option<&Names>,
         outer: (&Stored, Option<&Stored>),
         block: u32,
         output: &(&Fields, Option<&[Vec<usize>]>),
@@ -588,8 +1090,9 @@ impl Source {
         let mut selected = Selected::All;
         let mut payload = None;
         if let Read::Arm(runs) = read {
-            selected =
-                Selected::Arm(runs.indices(block).expect("each input selects a declared call"));
+            selected = Selected::Arms(vec![
+                runs.indices(block).expect("each input selects a declared call"),
+            ]);
             if let Some(predicate) = predicate
                 && predicate.schema.fields().find("value").is_some()
             {

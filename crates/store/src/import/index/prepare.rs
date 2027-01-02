@@ -77,6 +77,48 @@ impl CoverageCursor {
         Self { from: Some(from), blocks, pending: None, direction }
     }
 
+    fn skip_to(&mut self, target: u32) {
+        // Bound: advances past at most `blocks` and one `pending` range.
+        loop {
+            let within = match self.direction {
+                Direction::Forward => target <= *self.blocks.end(),
+                Direction::Reverse => target >= *self.blocks.start(),
+            };
+            if within {
+                self.clamp(target);
+                return;
+            }
+            let Some(next_blocks) = self.pending.take() else {
+                self.from = None;
+                return;
+            };
+            self.from = Some(match self.direction {
+                Direction::Forward => *next_blocks.start(),
+                Direction::Reverse => *next_blocks.end(),
+            });
+            self.blocks = next_blocks;
+        }
+    }
+
+    fn clamp(&mut self, target: u32) {
+        match self.direction {
+            Direction::Forward => {
+                let start = (*self.blocks.start()).max(target);
+                self.blocks = start..=*self.blocks.end();
+                if let Some(from) = self.from {
+                    self.from = Some(from.max(target));
+                }
+            }
+            Direction::Reverse => {
+                let end = (*self.blocks.end()).min(target);
+                self.blocks = *self.blocks.start()..=end;
+                if let Some(from) = self.from {
+                    self.from = Some(from.min(target));
+                }
+            }
+        }
+    }
+
     fn next<'index>(&mut self, index: &'index Index) -> Option<(Piece<'index>, bool)> {
         let switched = if self.from.is_none()
             && let Some(next_blocks) = self.pending.take()
@@ -387,16 +429,132 @@ impl Candidates {
         self.finish(posting)
     }
 
-    /// Advances the cursor to the next group of blocks with a posting, and past the others in it.
-    pub fn group(
+    /// Returns the next group range containing an entry for this exact member without reading
+    /// value pages or advancing past it.
+    pub fn peek_group(
         &mut self,
         index: &Index,
         admission: &Charge,
-    ) -> Option<Result<RangeInclusive<u32>, StoreError>> {
-        let group =
-            self.read(index, admission).map(|found| found.map(|(cursor, _)| cursor.group()));
-        self.items = None;
-        self.finish(group)
+    ) -> Result<Option<RangeInclusive<u32>>, StoreError> {
+        if self.prefix.is_empty() {
+            return Err(StoreError::InvalidCursor);
+        }
+        if self.done {
+            return Ok(None);
+        }
+        if let Some((cursor, _)) = &self.items {
+            return Ok(Some(cursor.group()));
+        }
+        // Bound: each pass inspects the current piece or opens the next finite piece.
+        loop {
+            match self.current.take() {
+                Some(Reading::File { mut rows, domain_first }) => {
+                    if let Some(version) = rows.version()? {
+                        let piece = self.piece.as_ref().expect("a file reading belongs to a piece");
+                        let group = version.max(*piece.start())
+                            ..=crate::import::index::batch::last(version).min(*piece.end());
+                        self.current = Some(Reading::File { rows, domain_first });
+                        return Ok(Some(group));
+                    }
+                    self.completed_bytes =
+                        self.completed_bytes.saturating_add(rows.reads().requested_bytes);
+                    self.working = None;
+                }
+                Some(Reading::Open { tail, start }) if self.open_has_member(index, tail)? => {
+                    let piece = self.piece.as_ref().expect("an open reading belongs to a piece");
+                    self.current = Some(Reading::Open { tail, start });
+                    return Ok(Some(piece.clone()));
+                }
+                Some(Reading::Open { tail: _, start: _ }) | None => {}
+            }
+            crate::import::check(admission)?;
+            if !self.open_piece(index, admission)? {
+                self.done = true;
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Advances an exact-member cursor without reading value pages to the first group overlapping
+    /// or past `target` in the cursor's direction.
+    pub fn seek_group(
+        &mut self,
+        index: &Index,
+        target: u32,
+        admission: &Charge,
+    ) -> Result<Option<RangeInclusive<u32>>, StoreError> {
+        if self.prefix.is_empty() {
+            return Err(StoreError::InvalidCursor);
+        }
+        if self.done {
+            return Ok(None);
+        }
+        let direction = self.files.direction;
+        if let Some((cursor, _)) = &self.items {
+            let group = cursor.group();
+            let reached = match direction {
+                Direction::Forward => *group.end() >= target,
+                Direction::Reverse => *group.start() <= target,
+            };
+            if reached {
+                return Ok(Some(group));
+            }
+            self.items = None;
+        }
+        // Bound: each pass seeks within the current piece, skips a piece, or opens the next piece.
+        loop {
+            if let Some(group) = self.seek_active_piece(index, target, direction)? {
+                return Ok(Some(group));
+            }
+            if self.previous.is_none() {
+                self.files.skip_to(target);
+            }
+            crate::import::check(admission)?;
+            if !self.open_piece(index, admission)? {
+                self.done = true;
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Decodes only the currently positioned group (at most one stored group row) and yields its
+    /// next posting, returning `Ok(None)` once that group is exhausted without advancing into
+    /// later groups or pieces.
+    pub fn next_posting_in_group(
+        &mut self,
+        index: &Index,
+        admission: &Charge,
+    ) -> Result<Option<items::Posting>, StoreError> {
+        if self.prefix.is_empty() {
+            return Err(StoreError::InvalidCursor);
+        }
+        if self.items.is_none() {
+            let found = match self.current.take() {
+                Some(Reading::File { rows, domain_first }) => {
+                    self.read_file(index, admission, rows, domain_first)?
+                }
+                Some(Reading::Open { tail, start }) => {
+                    self.read_open(index, admission, tail, &start)?
+                }
+                None => None,
+            };
+            let Some((row, mut held)) = found else { return Ok(None) };
+            let blocks = self.piece.as_ref().expect("the row belongs to an open piece");
+            self.items = Some((
+                items::Cursor::try_new(
+                    row,
+                    blocks.clone(),
+                    index.coverage.occurrence,
+                    self.files.direction,
+                    &mut held,
+                )?,
+                held,
+            ));
+        }
+        if !self.next_decoded_item(admission)? {
+            return Ok(None);
+        }
+        self.items.as_ref().expect("next_decoded_item kept active items").0.posting().map(Some)
     }
 
     /// Consumes the cursor and returns its stateless logical position for resuming on a fresh
@@ -433,6 +591,97 @@ impl Candidates {
             in_block: last.in_block,
             continues: last.continues,
         })
+    }
+
+    fn seek_active_piece(
+        &mut self,
+        index: &Index,
+        target: u32,
+        direction: Direction,
+    ) -> Result<Option<RangeInclusive<u32>>, StoreError> {
+        match self.current.take() {
+            Some(Reading::File { rows, domain_first }) => {
+                self.seek_file_piece(rows, domain_first, target, direction)
+            }
+            Some(Reading::Open { tail, start }) => {
+                self.seek_open_piece(index, tail, start, target, direction)
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn seek_file_piece(
+        &mut self,
+        mut rows: file::raw::paged::rows::KeyRows<'static>,
+        domain_first: u32,
+        target: u32,
+        direction: Direction,
+    ) -> Result<Option<RangeInclusive<u32>>, StoreError> {
+        let piece = self.piece.as_ref().expect("a file reading belongs to a piece").clone();
+        let past = match direction {
+            Direction::Forward => *piece.end() < target,
+            Direction::Reverse => *piece.start() > target,
+        };
+        if past {
+            self.completed_bytes =
+                self.completed_bytes.saturating_add(rows.reads().requested_bytes);
+            self.working = None;
+            self.previous = None;
+            self.resume = None;
+            self.files.skip_to(target);
+            return Ok(None);
+        }
+        let seek_at = match direction {
+            Direction::Forward => crate::import::index::batch::anchor(domain_first, target),
+            Direction::Reverse => target,
+        };
+        if let Some(version) = rows.seek_block(seek_at)? {
+            let group = version.max(*piece.start())
+                ..=crate::import::index::batch::last(version).min(*piece.end());
+            self.current = Some(Reading::File { rows, domain_first });
+            return Ok(Some(group));
+        }
+        self.completed_bytes = self.completed_bytes.saturating_add(rows.reads().requested_bytes);
+        self.working = None;
+        Ok(None)
+    }
+
+    fn seek_open_piece(
+        &mut self,
+        index: &Index,
+        tail: usize,
+        start: OpenStart,
+        target: u32,
+        direction: Direction,
+    ) -> Result<Option<RangeInclusive<u32>>, StoreError> {
+        let piece = self.piece.as_ref().expect("an open reading belongs to a piece").clone();
+        let block = *piece.start();
+        let past = match direction {
+            Direction::Forward => block < target,
+            Direction::Reverse => block > target,
+        };
+        if past {
+            self.resume = None;
+            self.files.skip_to(target);
+            return Ok(None);
+        }
+        if self.open_has_member(index, tail)? {
+            self.current = Some(Reading::Open { tail, start });
+            return Ok(Some(piece));
+        }
+        Ok(None)
+    }
+
+    fn open_has_member(&self, index: &Index, tail: usize) -> Result<bool, StoreError> {
+        let coverage = &index.coverage;
+        let block = coverage.tail.get(tail).expect("each open piece names its block");
+        let file::Kind::Storage(Storage::Changes(entry)) = &coverage.changes else {
+            return Err(StoreError::InvalidSource);
+        };
+        let Some(Rows::Ready(members)) = block.occurrences().0.get(entry) else {
+            return Err(StoreError::InvalidSource);
+        };
+        Ok(members.contains_key(&self.prefix))
     }
 
     fn row(

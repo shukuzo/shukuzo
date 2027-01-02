@@ -13,7 +13,7 @@ use shukuzo_store::import::{self, Direction, Occurrence, Posting};
 use shukuzo_store::{StoreError, file};
 
 use crate::block::set::BlockSet;
-use crate::boundary::{self, Client, Failure};
+use crate::boundary::{self, Client, EventFilter, Failure};
 use crate::error::{self, Place as _};
 use crate::history::{self, Capture};
 use crate::pruning::Pruning;
@@ -48,6 +48,16 @@ impl Request {
         }
     }
 
+    /// The occurrences of `value` in the typed index `entry`.
+    pub(crate) fn typed(
+        client: &Arc<Client>,
+        entry: Entry,
+        occurrence: Occurrence,
+        value: ScalarValue,
+    ) -> Self {
+        Self { client: Arc::clone(client), occurrence, typed: Some((entry, value)) }
+    }
+
     /// The occurrences of the account whose public key is `account`.
     pub(crate) fn account(
         client: &Arc<Client>,
@@ -56,7 +66,7 @@ impl Request {
     ) -> Self {
         let entry = Entry::Index(shukuzo_core::schema::declaration::account_path());
         let value = ScalarValue::FixedSizeBinary(32, Some(Vec::from(account)));
-        Self { client: Arc::clone(client), occurrence, typed: Some((entry, value)) }
+        Self::typed(client, entry, occurrence, value)
     }
 
     pub(crate) fn member(client: &Arc<Client>, occurrence: Occurrence) -> Arc<Self> {
@@ -71,6 +81,29 @@ impl Request {
         &self.client
     }
 
+    pub(crate) const fn occurrence(&self) -> Occurrence {
+        self.occurrence
+    }
+
+    pub(crate) fn is_account(&self) -> bool {
+        matches!(
+            &self.typed,
+            Some((Entry::Index(path), _))
+                if *path == shukuzo_core::schema::declaration::account_path()
+        )
+    }
+
+    pub(crate) fn index_span(&self, block: u32) -> Result<Option<RangeInclusive<u32>>> {
+        let Some((entry, _)) = &self.typed else { return Ok(None) };
+        let encoding = self
+            .client
+            .lookup_encoding_run(entry.clone(), self.occurrence, block)
+            .map_err(failure)?;
+        let file =
+            self.client.index_span(entry.clone(), self.occurrence, block).map_err(failure)?;
+        Ok(crate::preparation::overlap(encoding, &file))
+    }
+
     fn source_name(&self) -> &'static str {
         match self.occurrence {
             Occurrence::Signers | Occurrence::Hashes | Occurrence::Calls => "extrinsics",
@@ -81,13 +114,20 @@ impl Request {
 }
 
 impl Prepared {
-    pub(crate) fn step_span(&self, block: u32) -> Result<RangeInclusive<u32>> {
+    pub(crate) fn occurrence(&self) -> Occurrence {
+        self.request.occurrence
+    }
+
+    pub(crate) fn step_span(&self, block: u32, source: Entry) -> Result<RangeInclusive<u32>> {
         let remaining = self.remaining.hull();
-        let Some((entry, _)) = &self.request.typed else { return Ok(remaining) };
+        let entry = match &self.request.typed {
+            Some((entry, _)) => entry.clone(),
+            None => source,
+        };
         let file = self
             .request
             .client
-            .index_span(entry.clone(), self.request.occurrence, block)
+            .index_span(entry, self.request.occurrence, block)
             .map_err(failure)?;
         Ok(crate::preparation::overlap(file, &remaining).expect("the file holds the next block"))
     }
@@ -108,10 +148,13 @@ impl Prepared {
         control: Option<Arc<StatementControl>>,
     ) -> Result<Option<PostingCursor>> {
         let Some(_) = self.block()? else { return Ok(None) };
-        self.enter(self.remaining.hull(), None, None, control).map(Some)
+        self.enter(self.remaining.hull(), None, &[], None, control).map(Some)
     }
 
-    pub(crate) fn skip(&mut self, run: RangeInclusive<u32>, source: Entry) -> Result<()> {
+    pub(crate) fn skip(&mut self, mut run: RangeInclusive<u32>, source: Entry) -> Result<()> {
+        if let Some((entry, _)) = &self.request.typed {
+            run = self.encoding_run(entry, self.request.occurrence, run)?;
+        }
         let _ = self.advance(run, Some(source))?;
         self.require()
     }
@@ -120,27 +163,87 @@ impl Prepared {
         &mut self,
         mut run: RangeInclusive<u32>,
         source: Option<Entry>,
-        member: Option<&[u8]>,
+        members: &[Vec<u8>],
+        filter: Option<EventFilter>,
         control: Option<Arc<StatementControl>>,
     ) -> Result<PostingCursor> {
-        if let Some((entry, _)) = &self.request.typed
-            && let Some(at) = self.remaining.first(self.direction)
-        {
-            let encoding = self
-                .request
-                .client
-                .lookup_encoding_run(entry.clone(), self.request.occurrence, at)
-                .map_err(failure)?;
-            run = crate::preparation::overlap(run, &encoding)
-                .expect("the encoding run meets this scan");
+        if let Some((entry, _)) = &self.request.typed {
+            run = self.encoding_run(entry, self.request.occurrence, run)?;
         }
-        let (index, blocks) = self.advance(run, source)?;
-        let request = &self.request;
-        let prefix = match &request.typed {
-            Some((_, value)) => encode(&index, value, *blocks.start())?,
-            None => member.expect("a direct lookup enters with its member").encode(),
+        let (index, blocks, _) = self.advance(run, source)?;
+        let prefixes = match &self.request.typed {
+            Some((_, value)) => vec![encode(&index, value, *blocks.start())?],
+            None => Vec::from(members),
         };
-        index.client.seek(index.id, prefix.clone(), self.direction).map_err(failure)?;
+        self.open_cursor(index, blocks, prefixes, filter, control)
+    }
+
+    /// Enters an `Occurrence::EventNames` run intersected with `member` (`Events(account/H160)`)
+    /// using symmetric node-side leapfrog, falling back cleanly to `EventNames` when `member`'s
+    /// index does not cover the run.
+    pub(crate) fn enter_intersected(
+        &mut self,
+        run: RangeInclusive<u32>,
+        source: Entry,
+        tags: &[[u8; 2]],
+        member: &Request,
+        control: Option<Arc<StatementControl>>,
+    ) -> Result<PostingCursor> {
+        let (member_entry, member_value) = member.typed.as_ref().expect("a member lookup is typed");
+        let run = self.encoding_run(member_entry, member.occurrence, run)?;
+        let (event_names, span, active_blocks) = self.advance(run, Some(source.clone()))?;
+        let client = &self.request.client;
+        match client.prepare_lookup(
+            member_entry.clone(),
+            member.occurrence,
+            active_blocks,
+            self.direction,
+        ) {
+            Ok(found) if found.blocks == span => {
+                let member_index = Capture { client: Arc::clone(client), id: found.id };
+                let prefix = encode(&member_index, member_value, *span.start())?;
+                let filter =
+                    Some(EventFilter::Intersect { event_entry: source, tags: Vec::from(tags) });
+                return self.open_cursor(member_index, span, vec![prefix], filter, control);
+            }
+            Ok(found) => {
+                drop(Capture { client: Arc::clone(client), id: found.id });
+            }
+            Err(Failure::UnknownIndex(_) | Failure::MissingIndexRows { index: _, block: _ }) => {}
+            Err(error) => return Err(failure(error)),
+        }
+        let prefixes: Vec<Vec<u8>> = tags.iter().map(|tag| tag.as_slice().encode()).collect();
+        self.open_cursor(event_names, span, prefixes, None, control)
+    }
+
+    fn encoding_run(
+        &self,
+        entry: &Entry,
+        occurrence: Occurrence,
+        run: RangeInclusive<u32>,
+    ) -> Result<RangeInclusive<u32>> {
+        let Some(at) = self.remaining.first(self.direction) else { return Ok(run) };
+        let encoding = self
+            .request
+            .client
+            .lookup_encoding_run(entry.clone(), occurrence, at)
+            .map_err(failure)?;
+        Ok(crate::preparation::overlap(run, &encoding).expect("the encoding run meets this scan"))
+    }
+
+    fn open_cursor(
+        &self,
+        index: Capture,
+        blocks: RangeInclusive<u32>,
+        prefixes: Vec<Vec<u8>>,
+        filter: Option<EventFilter>,
+        control: Option<Arc<StatementControl>>,
+    ) -> Result<PostingCursor> {
+        let prefix = match prefixes.first() {
+            Some(first) => first.clone(),
+            None => Vec::new(),
+        };
+        index.client.seek(index.id, prefixes, self.direction, filter).map_err(failure)?;
         Ok(PostingCursor {
             direction: self.direction,
             index,
@@ -156,12 +259,13 @@ impl Prepared {
         &mut self,
         run: RangeInclusive<u32>,
         source: Option<Entry>,
-    ) -> Result<(Capture, RangeInclusive<u32>)> {
+    ) -> Result<(Capture, RangeInclusive<u32>, BlockSet)> {
         let span = crate::preparation::overlap(run, &self.remaining.hull())
             .expect("the run meets this scan");
         let (index, blocks) = self.capture(span, source)?;
+        let active = self.remaining.within(&blocks);
         let _ = self.remaining.take(usize::MAX, &blocks, self.direction);
-        Ok((index, blocks))
+        Ok((index, blocks, active))
     }
 
     fn require(&mut self) -> Result<()> {
@@ -309,48 +413,6 @@ impl PostingCursor {
             .map(|(name, _)| (name.pallet.as_str(), name.name.as_str())))
     }
 
-    /// The postings of `request` in the groups of blocks that hold this cursor's, all of one
-    /// runtime, or this cursor where the index of `request` does not cover those blocks.
-    pub(crate) fn through(self, request: &Request) -> Result<Self> {
-        let client = self.client();
-        let (blocks, read) = client.groups(self.index.id).map_err(failure)?;
-        if let Some(control) = &self.control {
-            control.add_bytes_fetched(read);
-        }
-        if blocks.is_empty() {
-            return Ok(self);
-        }
-        let hull = blocks.hull();
-        let (entry, value) = request.typed.as_ref().expect("an account's index is typed");
-        let found = match client.prepare_lookup(
-            entry.clone(),
-            request.occurrence,
-            blocks,
-            self.direction,
-        ) {
-            Ok(found) => found,
-            Err(Failure::UnknownIndex(_) | Failure::MissingIndexRows { index: _, block: _ }) => {
-                return Ok(self);
-            }
-            Err(error) => return Err(failure(error)),
-        };
-        let index = Capture { client: Arc::clone(client), id: found.id };
-        if found.blocks != hull {
-            return Ok(self);
-        }
-        let prefix = encode(&index, value, *hull.start())?;
-        client.seek(index.id, prefix.clone(), self.direction).map_err(failure)?;
-        Ok(Self {
-            direction: self.direction,
-            index,
-            blocks: hull,
-            prefix,
-            names: None,
-            previous: None,
-            control: self.control,
-        })
-    }
-
     /// Reads whole blocks: as many postings as `limit` rows need first, and twice as many each
     /// time those did not do, up to `most`.
     pub(crate) fn grouped(self, limit: Option<usize>, most: NonZeroUsize) -> GroupedCursor {
@@ -429,7 +491,9 @@ impl GroupedCursor {
         let mut page: Vec<Posting> = Vec::with_capacity(held);
         // Bound: consumes the postings of the finite cursor.
         while (page.len() < held || page.last().is_some_and(|posting| posting.continues))
-            && self.next_block()?.is_some_and(|block| blocks.contains(&block))
+            && let Some(next) = self.next_block()?
+            && blocks.contains(&next)
+            && (page.len() < held || page.last().is_some_and(|posting| posting.block == next))
         {
             page.extend(self.pending.next());
         }
@@ -472,9 +536,14 @@ fn literal(value: &ScalarValue, field: &Field) -> Result<ArrayRef> {
     if value.is_null() {
         return Err(DataFusionError::Plan(String::from("a lookup value must be non-null")));
     }
-    let array = if relation::is_binary(&value.data_type()) {
-        let fixed =
-            Field::new(field.name(), arrow::datatypes::DataType::FixedSizeBinary(32), false);
+    let array = if relation::is_binary(&value.data_type())
+        && !matches!(field.data_type(), arrow::datatypes::DataType::FixedSizeBinary(_))
+    {
+        let fixed = Field::new(
+            field.name(),
+            arrow::datatypes::DataType::FixedSizeBinary(crate::ss58::account_len()),
+            false,
+        );
         relation::array(value, &fixed)?
     } else {
         relation::array(value, field)?

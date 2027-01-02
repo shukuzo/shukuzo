@@ -569,7 +569,7 @@ pub(crate) fn materialize(
 ) -> Result<LogicalPlan> {
     let pushed = balance_boolean_chains(push_filters_and_projections(state, plan)?)?;
     let mut collected = Vec::new();
-    collect_scans(state, statement, &pushed, None, &[], &mut collected)?;
+    collect_scans(state, statement, &pushed, ScanUses::default(), &[], &mut collected)?;
     replace_scans(statement, pushed, collected.into_iter())
 }
 
@@ -888,7 +888,8 @@ struct PlannedChanges {
 struct PlannedExtrinsics {
     blocks: RangeInclusive<u32>,
     relation: history::Relation,
-    signer: Option<(String, ScalarValue)>,
+    postings: Vec<(RangeInclusive<u32>, Option<lookup::Request>)>,
+    signer: Option<(String, Arc<str>)>,
 }
 
 struct PlannedPoint {
@@ -901,7 +902,7 @@ struct PlannedLookup {
     events: bool,
     entry: Entry,
     value: ScalarValue,
-    blocks: RangeInclusive<u32>,
+    blocks: block::set::BlockSet,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -947,11 +948,17 @@ const _: () = assert!(
     size_of::<PlannedLookup>() <= 256,
     "planned lookup payload stays bounded behind its box"
 );
+#[derive(Clone, Copy, Default)]
+struct ScanUses<'uses> {
+    parent: Option<&'uses ColumnUses>,
+    output: Option<&'uses ColumnUses>,
+}
+
 fn collect_scans(
     state: &SessionState,
     statement: &Statement,
     plan: &LogicalPlan,
-    parent_uses: Option<&ColumnUses>,
+    uses: ScanUses<'_>,
     parent_filters: &[Expr],
     collected: &mut Vec<PlannedScan>,
 ) -> Result<()> {
@@ -959,25 +966,32 @@ fn collect_scans(
         if let Ok(provider) = datasource::source_as_provider(&scan.source)
             && let Some(catalog_scan) = provider.downcast_ref::<CatalogScan>()
         {
-            let projection = scan_projection(scan, parent_uses);
-            let prepared =
-                plan_scan(state, statement, catalog_scan, scan, parent_filters, projection)?;
+            let projection = scan_projection(scan, uses.parent);
+            let prepared = plan_scan(
+                state,
+                statement,
+                catalog_scan,
+                scan,
+                uses.output,
+                parent_filters,
+                projection,
+            )?;
             collected.push(prepared);
         }
         return Ok(());
     }
     let _ = plan.apply_subqueries(|sub| {
-        collect_scans(state, statement, sub, None, &[], collected)?;
+        collect_scans(state, statement, sub, ScanUses::default(), &[], collected)?;
         Ok(TreeNodeRecursion::Continue)
     })?;
-    collect_child_scans(state, statement, plan, parent_uses, parent_filters, collected)
+    collect_child_scans(state, statement, plan, uses, parent_filters, collected)
 }
 
 fn collect_child_scans(
     state: &SessionState,
     statement: &Statement,
     plan: &LogicalPlan,
-    parent_uses: Option<&ColumnUses>,
+    uses: ScanUses<'_>,
     parent_filters: &[Expr],
     collected: &mut Vec<PlannedScan>,
 ) -> Result<()> {
@@ -987,36 +1001,54 @@ fn collect_child_scans(
     )]
     match plan {
         LogicalPlan::Explain(explain) => {
-            collect_scans(state, statement, &explain.plan, None, &[], collected)
+            collect_scans(state, statement, &explain.plan, ScanUses::default(), &[], collected)
         }
         LogicalPlan::Projection(projection) => {
-            let child_uses = propagate_projection(projection, parent_uses);
-            collect_scans(state, statement, &projection.input, Some(&child_uses), &[], collected)
+            let child = propagate_projection(projection, uses.parent);
+            let next = ScanUses { parent: Some(&child), output: Some(&child) };
+            collect_scans(state, statement, &projection.input, next, &[], collected)
+        }
+        LogicalPlan::Aggregate(aggregate) => {
+            let output = aggregate_uses(aggregate);
+            let next = ScanUses { parent: None, output: Some(&output) };
+            collect_scans(state, statement, &aggregate.input, next, &[], collected)
         }
         LogicalPlan::SubqueryAlias(alias) => {
-            collect_scans(state, statement, &alias.input, parent_uses, parent_filters, collected)
+            collect_scans(state, statement, &alias.input, uses, parent_filters, collected)
         }
         LogicalPlan::Filter(filter) => {
-            let merged = uses_with_exprs(parent_uses, core::slice::from_ref(&filter.predicate));
+            let merged = uses_with_exprs(uses.parent, core::slice::from_ref(&filter.predicate));
             let mut filters = Vec::from(parent_filters);
             filters.push(filter.predicate.clone());
-            collect_scans(state, statement, &filter.input, merged.as_ref(), &filters, collected)
+            let next = ScanUses { parent: merged.as_ref(), output: uses.output };
+            collect_scans(state, statement, &filter.input, next, &filters, collected)
         }
         LogicalPlan::Sort(sort) => {
             let exprs: Vec<&Expr> = sort.expr.iter().map(|item| &item.expr).collect();
-            let merged = uses_with_exprs(parent_uses, exprs);
-            collect_scans(state, statement, &sort.input, merged.as_ref(), parent_filters, collected)
+            let parent = uses_with_exprs(uses.parent, exprs.iter().copied());
+            let output = uses_with_exprs(uses.output, exprs);
+            let next = ScanUses { parent: parent.as_ref(), output: output.as_ref() };
+            collect_scans(state, statement, &sort.input, next, parent_filters, collected)
         }
         LogicalPlan::Limit(limit) => {
-            collect_scans(state, statement, &limit.input, parent_uses, &[], collected)
+            let next = ScanUses { parent: uses.parent, output: uses.parent };
+            collect_scans(state, statement, &limit.input, next, &[], collected)
         }
         other => {
             for child in other.inputs() {
-                collect_scans(state, statement, child, None, &[], collected)?;
+                collect_scans(state, statement, child, ScanUses::default(), &[], collected)?;
             }
             Ok(())
         }
     }
+}
+
+fn aggregate_uses(aggregate: &datafusion::logical_expr::Aggregate) -> ColumnUses {
+    let mut uses = ColumnUses::new();
+    for expr in aggregate.group_expr.iter().chain(&aggregate.aggr_expr) {
+        collect_expr_uses(expr, &mut uses);
+    }
+    uses
 }
 
 fn uses_with_exprs<'expr, Expressions: IntoIterator<Item = &'expr Expr>>(
@@ -1209,6 +1241,7 @@ fn plan_scan(
     statement: &Statement,
     catalog_scan: &CatalogScan,
     scan: &TableScan,
+    output_uses: Option<&ColumnUses>,
     parent_filters: &[Expr],
     projection: storage::Projection,
 ) -> Result<PlannedScan> {
@@ -1233,9 +1266,16 @@ fn plan_scan(
         ScanKind::Events { upper } => {
             plan_events_scan(statement, &catalog_scan.schema, name, *upper, &filters, &projection)
         }
-        ScanKind::Calls { upper } | ScanKind::Extrinsics { upper } => {
-            plan_extrinsics_scan(statement, catalog_scan, name, *upper, &filters, projection)
-        }
+        ScanKind::Calls { upper } | ScanKind::Extrinsics { upper } => plan_extrinsics_scan(
+            statement,
+            catalog_scan,
+            scan,
+            output_uses,
+            name,
+            *upper,
+            &filters,
+            projection,
+        ),
         ScanKind::Point { source, constraints: _ } => {
             plan_point_scan(statement, &catalog_scan.schema, source, &filters)
         }
@@ -1243,19 +1283,75 @@ fn plan_scan(
             plan_changes_scan(statement, &catalog_scan.schema, name, *upper, &filters, projection)
         }
         ScanKind::Lookup { function, value, blocks } => {
-            let events = *function == "events";
-            let entry = Entry::Index(shukuzo_core::schema::declaration::account_path());
-            let blocks =
-                relation::block_bounds(filters.filters, "block", blocks.clone(), UpperBound::Clamp);
-            let blocks = select_blocks(statement, blocks, filters.times)?;
-            Ok(PlannedScan::Lookup(Box::new(PlannedLookup {
-                events,
-                entry,
-                value: value.clone(),
-                blocks,
-            })))
+            plan_lookup_scan(statement, &catalog_scan.schema, function, value, blocks, &filters)
         }
     }
+}
+
+fn plan_lookup_scan(
+    statement: &Statement,
+    schema: &SchemaRef,
+    function: &str,
+    value: &ScalarValue,
+    blocks: &RangeInclusive<u32>,
+    filters: &ScanFilters<'_>,
+) -> Result<PlannedScan> {
+    let events = function == "events";
+    let h160 = crate::ss58::h160_bytes(value)?;
+    let is_h160 = h160.is_some();
+    let (entry, value) = match h160 {
+        Some(bytes) => (
+            Entry::Index(shukuzo_core::schema::declaration::h160_path()),
+            ScalarValue::FixedSizeBinary(crate::ss58::h160_len(), Some(Vec::from(bytes))),
+        ),
+        None => (Entry::Index(shukuzo_core::schema::declaration::account_path()), value.clone()),
+    };
+    let blocks =
+        relation::block_bounds(filters.filters, "block", blocks.clone(), UpperBound::Clamp);
+    let blocks = select_blocks(statement, blocks, filters.times)?;
+    let blocks = if is_h160 && !blocks.is_empty() {
+        let Some(narrowed) = narrow_h160_blocks(statement, &entry, &blocks)? else {
+            return Ok(PlannedScan::Empty { schema: Arc::clone(schema) });
+        };
+        narrowed
+    } else {
+        block::set::BlockSet::from(blocks)
+    };
+    Ok(PlannedScan::Lookup(Box::new(PlannedLookup { events, entry, value, blocks })))
+}
+
+/// Narrows `blocks` to runs declaring `H160` when the chain declares it anywhere; returns
+/// `Ok(None)` when the queried range lies completely outside those runs, and preserves `blocks`
+/// untouched on chains that never declare `H160`.
+fn narrow_h160_blocks(
+    statement: &Statement,
+    entry: &Entry,
+    blocks: &RangeInclusive<u32>,
+) -> Result<Option<block::set::BlockSet>> {
+    let Entry::Index(path) = entry else {
+        return Ok(Some(block::set::BlockSet::from(blocks.clone())));
+    };
+    let head = statement.client.open().head.number;
+    let all = 0..=head;
+    let rows =
+        storage::Rows::changes(&statement.client, Kind::Index, "", &format!("{path}"), &all)?;
+    if !rows.typed(&all).any(|(_, _, row)| matches!(row.definition(), Ok(Some(_)))) {
+        return Ok(Some(block::set::BlockSet::from(blocks.clone())));
+    }
+    let mut kept = Vec::new();
+    for (_, span, row) in rows.typed(blocks) {
+        match row.definition() {
+            Ok(Some(_)) => kept.push(span),
+            Ok(None) => {}
+            Err(reason) => {
+                return Err(error::external("lookup")(
+                    shukuzo_store::StoreError::UnreadDeclaration(Box::new((**reason).clone()))
+                        .index_sources(&span),
+                ));
+            }
+        }
+    }
+    if kept.is_empty() { Ok(None) } else { Ok(Some(kept.into_iter().collect())) }
 }
 
 fn plan_events_scan(
@@ -1329,9 +1425,15 @@ fn history_bounds(
     (last, relation::block_bounds(filters, "block", first..=last, bound))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extrinsics planning needs scan projection, output uses, filters and version cap together"
+)]
 fn plan_extrinsics_scan(
     statement: &Statement,
     catalog_scan: &CatalogScan,
+    scan: &TableScan,
+    output_uses: Option<&ColumnUses>,
     name: &TableReference,
     upper: Option<u32>,
     filters: &ScanFilters<'_>,
@@ -1347,14 +1449,24 @@ fn plan_extrinsics_scan(
     if !statement.declarations_only {
         availability::through(&blocks, last).map_err(error::external("extrinsics"))?;
     }
-    let address = relation::address_equality(filters.filters);
-    if address.is_some()
-        && let Some(columns) = &mut projection.columns
-    {
-        let _ = columns.insert(String::from("address"));
-    }
-    let written = envelope(&projection);
     let is_call = matches!(catalog_scan.kind, ScanKind::Calls { upper: _ });
+    let signer = extrinsics_signer(filters.filters, &catalog_scan.kind);
+    let postings = match &signer {
+        Some(signer) if !statement.declarations_only => {
+            signer_postings(statement, &blocks, signer)?
+        }
+        Some(_) | None => Vec::new(),
+    };
+    let satisfied = satisfied_signer(signer.as_ref(), &postings, &blocks);
+    adjust_signer_projection(
+        scan,
+        output_uses,
+        filters.filters,
+        signer.as_ref(),
+        satisfied.as_ref(),
+        &mut projection,
+    );
+    let written = envelope(&projection);
     if written.is_none() && Catalog::arm(name).is_none() {
         let relation = if is_call {
             history::Relation::Calls {
@@ -1362,23 +1474,18 @@ fn plan_extrinsics_scan(
                 name: name.clone(),
             }
         } else {
-            history::Relation::BodyPositions
+            history::Relation::BodyPositions(
+                satisfied.as_ref().map(|_| Arc::clone(&catalog_scan.schema)),
+            )
         };
         return Ok(PlannedScan::Extrinsics(Box::new(PlannedExtrinsics {
             blocks,
             relation,
-            signer: None,
+            postings,
+            signer: satisfied,
         })));
     }
-    let calls = if !is_call {
-        None
-    } else if Catalog::arm(name).is_some() {
-        let arm = calls::Arm { name: name.clone(), at: cap };
-        let runs = calls::Runs::open(&statement.client, Kind::Call, &arm, &blocks)?;
-        Some(calls::Read::Arm(Arc::new(runs)))
-    } else {
-        Some(calls::Read::All)
-    };
+    let calls = extrinsics_calls(statement, name, cap, &blocks, &catalog_scan.kind)?;
     let (aligned, source) = storage::bodies(
         statement,
         name,
@@ -1388,17 +1495,89 @@ fn plan_extrinsics_scan(
         calls.as_ref(),
     )?;
     let relation = history::Relation::AlignedBodies { aligned: Arc::new(aligned), source, calls };
-    let signer = address.filter(|_| {
-        is_call
-            || !filters
-                .filters
-                .iter()
-                .any(|filter| relation::hash_equality(filter, "hash").is_some())
-    });
     if statement.declarations_only {
         return Ok(PlannedScan::Empty { schema: Arc::clone(&catalog_scan.schema) });
     }
-    Ok(PlannedScan::Extrinsics(Box::new(PlannedExtrinsics { blocks, relation, signer })))
+    Ok(PlannedScan::Extrinsics(Box::new(PlannedExtrinsics {
+        blocks,
+        relation,
+        postings,
+        signer: satisfied,
+    })))
+}
+
+fn extrinsics_signer(filters: &[Expr], kind: &ScanKind) -> Option<(String, ScalarValue)> {
+    let address = relation::address_equality(filters)?;
+    let is_call = matches!(kind, ScanKind::Calls { upper: _ });
+    if is_call || !filters.iter().any(|filter| relation::hash_equality(filter, "hash").is_some()) {
+        Some(address)
+    } else {
+        None
+    }
+}
+
+fn satisfied_signer(
+    signer: Option<&(String, ScalarValue)>,
+    postings: &[(RangeInclusive<u32>, Option<lookup::Request>)],
+    blocks: &RangeInclusive<u32>,
+) -> Option<(String, Arc<str>)> {
+    match (signer, postings) {
+        (Some((path, value)), [(span, Some(_))]) if span == blocks => match value.try_as_str() {
+            Some(Some(text)) => Some((path.clone(), Arc::<str>::from(text))),
+            Some(None) | None => None,
+        },
+        _ => None,
+    }
+}
+
+fn extrinsics_calls(
+    statement: &Statement,
+    name: &TableReference,
+    cap: u32,
+    blocks: &RangeInclusive<u32>,
+    kind: &ScanKind,
+) -> Result<Option<calls::Read>> {
+    if !matches!(kind, ScanKind::Calls { upper: _ }) {
+        return Ok(None);
+    }
+    if Catalog::arm(name).is_some() {
+        let arm = calls::Arm { name: name.clone(), at: cap };
+        let runs = calls::Runs::open(&statement.client, Kind::Call, &arm, blocks)?;
+        Ok(Some(calls::Read::Arm(Arc::new(runs))))
+    } else {
+        Ok(Some(calls::Read::All))
+    }
+}
+
+fn adjust_signer_projection(
+    scan: &TableScan,
+    output_uses: Option<&ColumnUses>,
+    filters: &[Expr],
+    signer: Option<&(String, ScalarValue)>,
+    satisfied: Option<&(String, Arc<str>)>,
+    projection: &mut storage::Projection,
+) {
+    let Some(columns) = &mut projection.columns else { return };
+    let Some((path, text)) = satisfied else {
+        if signer.is_some() {
+            let _ = columns.insert(String::from("address"));
+        }
+        return;
+    };
+    let in_output = match output_uses {
+        Some(uses) => uses.contains_key("address"),
+        None => scan_uses_column(scan, "address"),
+    };
+    let in_residual =
+        filters.iter().flat_map(|filter| utils::split_conjunction(filter)).any(|part| {
+            !relation::exact_address_equality(part, path, text)
+                && part.column_refs().iter().any(|column| column.name == "address")
+        });
+    if !in_output && !in_residual {
+        let _ = columns.remove("address");
+    } else {
+        let _ = columns.insert(String::from("address"));
+    }
 }
 
 fn plan_point_scan(
@@ -1483,7 +1662,8 @@ fn build_provider(
             statement,
             extrinsics.blocks,
             &extrinsics.relation,
-            extrinsics.signer.as_ref(),
+            extrinsics.postings,
+            extrinsics.signer,
         )?),
         PlannedScan::Point(point) => {
             Arc::new(storage::table(statement, point.block, point.aligned, &point.own)?)
@@ -1598,14 +1778,11 @@ fn build_extrinsics(
     statement: &Statement,
     blocks: RangeInclusive<u32>,
     relation: &history::Relation,
-    signer: Option<&(String, ScalarValue)>,
+    postings: Vec<(RangeInclusive<u32>, Option<lookup::Request>)>,
+    signer: Option<(String, Arc<str>)>,
 ) -> Result<ViewTable> {
     let entry = Entry::Extrinsics;
-    let postings = match signer {
-        Some(signer) => signer_postings(statement, &blocks, signer)?,
-        None => Vec::new(),
-    };
-    let plan = history::read(statement, blocks.clone(), relation, postings)?;
+    let plan = history::read(statement, blocks.clone(), relation, postings, signer)?;
     status::table(statement, plan, BTreeSet::from([entry]), blocks)
 }
 
@@ -1640,8 +1817,15 @@ fn signer_postings(
                 signed.push((first..=*part.start() - 1, None));
             }
             next = part.end().checked_add(1);
-            let lookup = lookup::Request::account(&statement.client, Occurrence::Signers, &bytes);
-            signed.push((part, Some(lookup)));
+            if let Some((last, Some(_))) = signed.last_mut()
+                && last.end().checked_add(1) == Some(*part.start())
+            {
+                *last = *last.start()..=*part.end();
+            } else {
+                let lookup =
+                    lookup::Request::account(&statement.client, Occurrence::Signers, &bytes);
+                signed.push((part, Some(lookup)));
+            }
         }
     }
     if !signed.is_empty()

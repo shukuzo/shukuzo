@@ -216,6 +216,19 @@ impl Stored {
         None
     }
 
+    /// Resolves the pallet tag and, when keyed, every variant tag of a named pallet.
+    pub fn pallet_indices(&self, pallet: &str) -> Option<(u8, Option<Vec<[u8; 2]>>)> {
+        for &(tag, label, arms) in &self.0.header.pallets {
+            if self.text(label) != pallet {
+                continue;
+            }
+            let tags =
+                arms.map(|span| self.arms(span).iter().map(|&(arm, _)| [tag, arm]).collect());
+            return Some((tag, tags));
+        }
+        None
+    }
+
     pub(crate) fn decode_graph(&self, charge: &mut Charge) -> Result<Graph, AlignmentError> {
         crate::scale::decode_all_with(
             &self.0.graph,

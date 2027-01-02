@@ -56,6 +56,13 @@ impl Head {
         else {
             return Ok(None);
         };
+        self.session_with_client(client).map(Some)
+    }
+
+    pub(crate) fn session_with_client(
+        &self,
+        client: Arc<Client>,
+    ) -> Result<Session, DataFusionError> {
         let control = Arc::new(StatementControl::default());
         let versions = Arc::new(planner::VersionPlanner::default());
         let declared = Arc::new(Declared::load(&client, &versions, tables::Reading::Named)?);
@@ -73,9 +80,7 @@ impl Head {
                 Arc::new(tables::TableFunction { name, versions: Arc::clone(&versions) }),
             );
         }
-        let session =
-            Session::from_state(state, control, Arc::clone(&self.executor), declared, client);
-        Ok(Some(session))
+        Ok(Session::from_state(state, control, Arc::clone(&self.executor), declared, client))
     }
 
     pub(crate) const fn state_mut(&mut self) -> &mut SessionState {
