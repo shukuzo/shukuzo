@@ -528,6 +528,9 @@ async fn idle_burst(parent: Pid) {
     .expect("zygote did not reach idle burst");
 }
 
+const IDLE_WORKER_SLACK: usize =
+    if shukuzo_platform::memory::COUNTS_ADDRESS_SPACE { 1 << 20 } else { 0 };
+
 pub(crate) fn pre_fork_burst() {
     let limits = Limits { cpus: NonZero::new(3).unwrap(), ..crate::BUDGET };
     let (pool, supervisor) = pool::channel(&limits, 1_u8).unwrap();
@@ -542,7 +545,7 @@ pub(crate) fn pre_fork_burst() {
             let image = testing::counted_bytes(parent.pid);
             for worker in &idle {
                 assert!(
-                    testing::counted_bytes(*worker) <= image,
+                    testing::counted_bytes(*worker) <= image + IDLE_WORKER_SLACK,
                     "a waiting worker costs its image"
                 );
             }
@@ -1359,7 +1362,7 @@ async fn check_large_catalogue_under_held_pool(pool: &Pool<u8>) {
     let image = testing::counted_bytes(parent.pid);
     for sibling in testing::children(parent.pid) {
         if sibling != pid {
-            assert!(testing::counted_bytes(sibling) <= image);
+            assert!(testing::counted_bytes(sibling) <= image + IDLE_WORKER_SLACK);
         }
     }
     crate::finish(call).await;

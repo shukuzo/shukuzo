@@ -1174,7 +1174,9 @@ pub fn freeze() -> io::Result<usize> {
     lock.floor_bytes = floor;
     lock.tracked_bytes = image;
     lock.grew = false;
-    lock.apply_limit(image)?;
+    // macOS fork handlers allocate inside the child under the inherited limit before `arm` runs.
+    let limit = if shukuzo_platform::memory::COUNTS_ADDRESS_SPACE { floor } else { image };
+    lock.apply_limit(limit)?;
     Ok(image)
 }
 
