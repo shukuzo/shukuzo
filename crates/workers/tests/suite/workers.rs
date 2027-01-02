@@ -1,15 +1,15 @@
 use core::num::NonZero;
 use core::time::Duration;
 use core::{hint, ptr};
-use std::fs;
+use std::fs::File;
 use std::io::{Read as _, Write as _};
-use std::os::fd::{AsFd as _, AsRawFd as _};
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+use rustix::fs::{self, Dir, FileType};
 use rustix::io::Errno;
 use rustix::mm::{self, MapFlags, ProtFlags};
 use rustix::process::{self, Pid, Resource, Rlimit, Signal, WaitOptions};
@@ -400,7 +400,8 @@ pub(crate) fn close_grants(calls: &UnixStream) -> ! {
         }
     }
     loop {
-        std::thread::park();
+        // SAFETY: `pause` allocates nothing and blocks until the pool sends `SIGKILL`.
+        let _ = unsafe { libc::pause() };
     }
 }
 
@@ -428,30 +429,48 @@ pub(crate) fn reuse_after_growth(mut socket: &UnixStream) {
     socket.write_all(b"G").unwrap();
 }
 
+pub(crate) fn open_descriptors() -> Vec<(i32, fs::Stat)> {
+    // `fstat` inspects the process's own table directly; macOS `fdescfs` returns spurious `EBADF`
+    // on concurrent `stat("/dev/fd/N")` lookups for sockets.
+    let mut directory = Dir::new(File::open("/dev/fd").unwrap()).unwrap();
+    let own = directory.fd().unwrap().as_raw_fd();
+    let mut descriptors = Vec::new();
+    for entry in &mut directory {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_str().unwrap();
+        if let Ok(fd) = name.parse::<i32>()
+            && fd != own
+        {
+            descriptors.push(fd);
+        }
+    }
+    drop(directory);
+    descriptors
+        .into_iter()
+        .map(|fd| {
+            // SAFETY: `fd` was listed from this single-threaded process's `/dev/fd` (excluding the
+            // closed directory descriptor) and stays open for the duration of `fstat`.
+            let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+            (fd, fs::fstat(borrowed).expect("listed descriptor must stay open"))
+        })
+        .collect()
+}
+
 pub(crate) fn inherited() {
     assert_single_thread();
     assert_child_policy();
     assert!(testing::is_idle_class());
-    let null = fs::metadata("/dev/null").unwrap().rdev();
+    let null = fs::stat("/dev/null").unwrap().st_rdev;
     let mut sockets = 0;
     let mut counts = 0;
-    let entries: Vec<(i32, std::path::PathBuf)> = fs::read_dir("/dev/fd")
-        .unwrap()
-        .map(|entry| {
-            let entry = entry.unwrap();
-            let descriptor = entry.file_name().to_str().unwrap().parse().unwrap();
-            (descriptor, entry.path())
-        })
-        .collect();
-    for (descriptor, path) in entries {
-        // The listing's own descriptor is closed by now.
-        let Ok(file) = fs::metadata(path) else { continue };
+    for (descriptor, stat) in open_descriptors() {
+        let kind = FileType::from_raw_mode(stat.st_mode);
         if descriptor <= 2 {
-            assert_eq!(file.rdev(), null, "worker descriptor {descriptor} must be /dev/null");
-        } else if file.file_type().is_socket() {
+            assert_eq!(stat.st_rdev, null, "worker descriptor {descriptor} must be /dev/null");
+        } else if kind == FileType::Socket {
             sockets += 1;
         } else {
-            assert!(file.is_file(), "unexpected descriptor {descriptor}: {file:?}");
+            assert_eq!(kind, FileType::RegularFile, "unexpected descriptor {descriptor}: {kind:?}");
             counts += 1;
         }
     }

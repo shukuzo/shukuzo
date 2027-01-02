@@ -3,11 +3,9 @@ use core::hint;
 use core::net::SocketAddr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
-use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsFd as _;
-use std::os::unix::fs::MetadataExt as _;
 use std::sync::{Arc, Barrier};
 
 use rustix::event::{PollFd, PollFlags};
@@ -43,11 +41,9 @@ fn assert_serving_isolation() {
     let node = process::getpriority_process(process::getppid()).unwrap();
     let nice = shukuzo_platform::process::thread_nice().unwrap();
     assert_eq!(nice, (node + 10).min(shukuzo_platform::process::MAX_NICE));
-    let left_open = fs::metadata(crate::LEFT_OPEN).unwrap();
-    for entry in fs::read_dir("/dev/fd").unwrap() {
-        // The listing's own descriptor is closed by now.
-        let Ok(file) = fs::metadata(entry.unwrap().path()) else { continue };
-        assert_ne!((file.dev(), file.ino()), (left_open.dev(), left_open.ino()));
+    let left_open = rustix::fs::stat(crate::LEFT_OPEN).unwrap();
+    for (_, stat) in workers::open_descriptors() {
+        assert_ne!((stat.st_dev, stat.st_ino), (left_open.st_dev, left_open.st_ino));
     }
 }
 

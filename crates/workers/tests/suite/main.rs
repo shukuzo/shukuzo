@@ -220,25 +220,33 @@ async fn renew(pool: &Pool<u8>, key: u8) {
 async fn take_any(pool: &Pool<u8>) -> (Call, u8, Pid, Zygote) {
     let call = pool.acquire(None).await.unwrap();
     let request = Arc::clone(&call.request);
-    let ([key], worker, parent) = tokio::task::spawn_blocking(move || {
+    let handshake = tokio::task::spawn_blocking(move || -> io::Result<(u8, Pid, Zygote)> {
         let mut socket = request.socket();
-        socket.write_all(b"o").unwrap();
+        socket.write_all(b"o")?;
         let mut key = [0];
-        socket.read_exact(&mut key).unwrap();
+        socket.read_exact(&mut key)?;
         let mut worker = [0; 4];
-        socket.read_exact(&mut worker).unwrap();
+        socket.read_exact(&mut worker)?;
         let mut parent = [0; 4];
-        socket.read_exact(&mut parent).unwrap();
+        socket.read_exact(&mut parent)?;
         let mut image = [0; 8];
-        socket.read_exact(&mut image).unwrap();
+        socket.read_exact(&mut image)?;
         let zygote = Zygote {
             pid: Pid::from_raw(i32::from_le_bytes(parent)).unwrap(),
             image: usize::try_from(u64::from_le_bytes(image)).unwrap(),
         };
-        (key, Pid::from_raw(i32::from_le_bytes(worker)).unwrap(), zygote)
+        Ok((key[0], Pid::from_raw(i32::from_le_bytes(worker)).unwrap(), zygote))
     })
     .await
     .unwrap();
+    let (key, worker, parent) = match handshake {
+        Ok(values) => values,
+        Err(error) => {
+            let ending =
+                tokio::time::timeout(core::time::Duration::from_secs(5), call.status).await;
+            panic!("worker handshake failed ({error}); ending={ending:?}");
+        }
+    };
     (call, key, worker, parent)
 }
 
