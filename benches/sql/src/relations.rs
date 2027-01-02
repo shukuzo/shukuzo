@@ -16,7 +16,7 @@ pub(crate) fn run() {
     let first = slice.first.0.number;
     let last = head.header().number;
     let accounts = hex::decode(recorded::ACCOUNT).unwrap();
-    let account = recorded::account();
+    let holder = recorded::holder();
     let keys = shukuzo_store::import::keys_after(built.store.first_history_point().unwrap());
     // An account the slice creates from `keys` on: an index's keys are presence changes, so its
     // lookup answers the creation.
@@ -58,7 +58,7 @@ pub(crate) fn run() {
         ("answer System.Account", r#"SELECT key_0, value FROM "System"."Account""#.to_owned()),
         (
             "answer System.Account by key",
-            format!(r#"SELECT key_0, value FROM "System"."Account" WHERE key_0 = '{account}'"#),
+            format!(r#"SELECT key_0, value FROM "System"."Account" WHERE key_0 = '{holder}'"#),
         ),
         (
             "answer System.Number changes of 1 block",

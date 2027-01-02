@@ -1098,7 +1098,7 @@ fn reopen_refuses_drained_above_the_finalized_head() {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
             },
         );
         if accepted {
@@ -1650,8 +1650,8 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
     let head = store.finalized(None).unwrap().unwrap();
     let before = store.blocks(&head, header.number..=header.number, None).unwrap();
 
-    let before_bodies =
-        before.bodies(before.blocks(), &mut shukuzo_core::memory::Charge::default()).unwrap();
+    let before_view = store.read_view();
+    let before_bodies = before_view.bodies(before.blocks()).unwrap();
     assert!(
         before
             .headers(
@@ -1701,10 +1701,7 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
     assert_eq!(*flushed.lock(), (true, true));
     assert_eq!(store.core().published.load().published.appended, revision + 1);
     drop(observing);
-    assert_eq!(
-        before.bodies(before.blocks(), &mut shukuzo_core::memory::Charge::default()).unwrap(),
-        before_bodies
-    );
+    assert_eq!(before_view.bodies(before.blocks()).unwrap(), before_bodies);
     assert!(
         before
             .headers(
@@ -1722,10 +1719,7 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
     );
     let after = store.blocks(&head, header.number..=header.number, None).unwrap();
     assert_eq!(
-        after
-            .bodies(after.blocks(), &mut shukuzo_core::memory::Charge::default())
-            .unwrap()
-            .get(&header.number),
+        store.read_view().bodies(after.blocks()).unwrap().get(&header.number),
         Some(&body.iter().map(Encode::encode).collect::<Vec<_>>())
     );
     assert_eq!(
@@ -1976,7 +1970,7 @@ fn head_closing_packs_entries_by_kind() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            budgets: crate::Budgets::DEFAULT,
         },
     )
     .unwrap();
@@ -2307,6 +2301,54 @@ fn code_history_follows_the_intervals_before_and_after_pruning() {
         );
         crate::availability::tests::assert_intervals(&store);
     }
+}
+
+/// Closing takes a range's indices from what its runtimes are recorded to declare: the last
+/// block's are snapshotted, the sources of all are proven, and a runtime whose metadata call
+/// fails declares none and still closes.
+#[test]
+fn closed_indices_follow_recorded_runtimes() {
+    let chain = Signed::new();
+    let per_file = chain.blocks_per_file;
+    let first = chain.headers[0].number + 2;
+    let version =
+        shukuzo_test_support::runtime::version("kept", 3, 1, &[("Core", 4), ("Metadata", 1)]);
+    let upgrades = [
+        (first, kept_runtime(&["Written", "Second"])),
+        (per_file + 3, kept_runtime(&["Second", "Third"])),
+        (
+            2 * per_file + 3,
+            shukuzo_test_support::runtime::module(&[("Core_version", version.encode())]),
+        ),
+    ];
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), None);
+    let _ = close_behind_finality(
+        &chain,
+        &store,
+        3,
+        |block| {
+            let written = upgrades.iter().filter(|(number, _)| *number == block);
+            written.map(|(_, code)| (well_known_keys::CODE.to_vec(), Some(code.clone()))).collect()
+        },
+        |_, _| {},
+    );
+    let published = store.core().published.load_full();
+    let declared = |blocks| {
+        let close::changes::Indices { last, sources } =
+            close::changes::Indices::try_new(store.chain(), &published, &blocks).unwrap();
+        let held = |name| {
+            let prefix = frame_decode::storage::encode_storage_key_prefix("Kept", name);
+            let entry = Entry::Main(Entry::of(&prefix).into_owned());
+            (last.values().any(|run| run.sources.contains_key(&entry)), sources.contains(&entry))
+        };
+        ["Written", "Third"].map(held)
+    };
+    let [first, second, unread] = upgrades.map(|(number, _)| number + 1);
+    assert_eq!(declared(first..=second - 1), [(true, true), (false, false)]);
+    assert_eq!(declared(first..=second), [(false, true), (true, true)]);
+    assert_eq!(declared(first..=unread), [(false, true), (false, true)]);
+    assert_eq!(declared(unread..=unread), [(false, false); 2]);
 }
 
 /// A store keeping every entry, bootstrapped with `:code` it never changes, keeps the code
@@ -3242,7 +3284,7 @@ fn closing_merge(sources: u32) -> (usize, u64) {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 0 },
+            budgets: crate::Budgets { cache_bytes: 0, ..crate::Budgets::DEFAULT },
         },
     )
     .unwrap();

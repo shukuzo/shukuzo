@@ -87,16 +87,20 @@ impl<R> LengthDelimited<R> {
 
     /// Drops the [`LengthDelimited`] resource, yielding the underlying I/O stream.
     ///
+    /// Fails with [`io::ErrorKind::WriteZero`] if there is data in the write
+    /// buffer, which happens if the stream was closed before it was flushed.
+    ///
     /// # Panic
     ///
-    /// Will panic if called while there is data in the read or write buffer.
-    /// The read buffer is guaranteed to be empty whenever `Stream::poll` yields
-    /// a new `Bytes` frame. The write buffer is guaranteed to be empty after
-    /// flushing.
-    pub fn into_inner(self) -> R {
+    /// Will panic if called while there is data in the read buffer. The read
+    /// buffer is guaranteed to be empty whenever `Stream::poll` yields a new
+    /// `Bytes` frame.
+    pub fn into_inner(self) -> io::Result<R> {
         assert!(self.read_buffer.is_empty());
-        assert!(self.write_buffer.is_empty());
-        self.inner
+        if !self.write_buffer.is_empty() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(self.inner)
     }
 
     /// Converts the [`LengthDelimited`] into a [`LengthDelimitedReader`], dropping the
@@ -305,12 +309,8 @@ impl<R> LengthDelimitedReader<R> {
     ///
     /// # Panic
     ///
-    /// Will panic if called while there is data in the read or write buffer.
-    /// The read buffer is guaranteed to be empty whenever [`Stream::poll_next`]
-    /// yield a new `Message`. The write buffer is guaranteed to be empty whenever
-    /// [`LengthDelimited::poll_write_buffer`] yields [`Poll::Ready`] or after
-    /// the [`Sink`] has been completely flushed via [`Sink::poll_flush`].
-    pub fn into_inner(self) -> R {
+    /// Will panic, and fails, like [`LengthDelimited::into_inner`].
+    pub fn into_inner(self) -> io::Result<R> {
         self.inner.into_inner()
     }
 }

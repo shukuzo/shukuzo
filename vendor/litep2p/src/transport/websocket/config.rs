@@ -21,7 +21,7 @@
 //! WebSocket transport configuration.
 
 use crate::{
-    crypto::noise::{MAX_READ_AHEAD_FACTOR, MAX_WRITE_BUFFER_SIZE},
+    crypto::noise::MAX_READ_AHEAD_FACTOR,
     transport::{CONNECTION_OPEN_TIMEOUT, SUBSTREAM_OPEN_TIMEOUT},
 };
 
@@ -59,16 +59,6 @@ pub struct Config {
     /// per connection.
     pub noise_read_ahead_frame_count: usize,
 
-    /// Noise write buffer size.
-    ///
-    /// Specifes how many Noise frames are tried to be coalesced into a single system call.
-    /// By default the value is set to `2` which means that the `NoiseSocket` will allocate
-    /// `130 KB` for each outgoing connection.
-    ///
-    /// The write buffer size is separate from the read-ahead frame count so by default
-    /// the Noise code will allocate `2 * 65 KB + 5 * 65 KB = 455 KB` per connection.
-    pub noise_write_buffer_size: usize,
-
     /// Connection open timeout.
     ///
     /// How long should litep2p wait for a connection to be opened before the host
@@ -93,7 +83,6 @@ impl Default for Config {
             nodelay: false,
             yamux_config: Default::default(),
             noise_read_ahead_frame_count: MAX_READ_AHEAD_FACTOR,
-            noise_write_buffer_size: MAX_WRITE_BUFFER_SIZE,
             connection_open_timeout: CONNECTION_OPEN_TIMEOUT,
             substream_open_timeout: SUBSTREAM_OPEN_TIMEOUT,
         }

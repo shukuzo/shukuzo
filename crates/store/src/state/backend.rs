@@ -268,7 +268,7 @@ impl FlatStorage {
             &crate::cache::Values,
             &[u8; H256::len_bytes()],
             Option<&[u8]>,
-            &mut Receive,
+            &mut dyn FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
         ) -> Option<Result<T, StoreError>>,
         Receive: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
     >(
@@ -280,11 +280,35 @@ impl FlatStorage {
     ) -> Result<T, StoreError> {
         let _read_guard = self.reads.start();
         let Some(at) = self.hash() else { return receive(None) };
+        shukuzo_allocator::balance_exclude(|| {
+            self.read_cached_excluded(at, child, key, hit, &mut |outcome| {
+                shukuzo_allocator::balance_include(|| receive(outcome))
+            })
+        })
+    }
+
+    fn read_cached_excluded<
+        T,
+        Hit: FnOnce(
+            &crate::cache::Values,
+            &[u8; H256::len_bytes()],
+            Option<&[u8]>,
+            &mut dyn FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
+        ) -> Option<Result<T, StoreError>>,
+        Receive: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
+    >(
+        &self,
+        at: &[u8; H256::len_bytes()],
+        child: Option<&ChildInfo>,
+        key: &[u8],
+        hit: Hit,
+        receive: &mut Receive,
+    ) -> Result<T, StoreError> {
         if let Some(result) = self.with_position(child, key, receive) {
             return result;
         }
         let child_key = child.map(ChildInfo::storage_key);
-        let values = &self.core().values;
+        let values = &self.cache;
         // reason: a client's state exists only where its publication keeps its block, and its
         // lease keeps every removal from passing that block; a cached answer is the block's
         // immutable value.
@@ -595,15 +619,15 @@ pub(crate) mod tests {
     }
 
     /// A value whose length crosses the V1 inline threshold for some keys and not for others.
-    pub(crate) fn value(key: &[u8], salt: &[u8]) -> Vec<u8> {
+    pub(crate) fn value(key: &[u8], tag: &[u8]) -> Vec<u8> {
         let lengths = [0, 1, 31, 32, 33, 40, 100];
-        let seed = [key, salt].concat();
+        let seed = [key, tag].concat();
         let length = lengths[usize::from(bytes(&seed, 1)[0]) % lengths.len()];
         bytes(&[&seed[..], b"value"].concat(), length)
     }
 
-    pub(crate) fn choice(key: &[u8], salt: &[u8], modulus: u8) -> u8 {
-        bytes(&[key, salt].concat(), 1)[0] % modulus
+    pub(crate) fn choice(key: &[u8], tag: &[u8], modulus: u8) -> u8 {
+        bytes(&[key, tag].concat(), 1)[0] % modulus
     }
 
     /// Keys under 32-byte entry prefixes, two of which share 31 bytes, with suffixes that are
@@ -1242,14 +1266,14 @@ pub(crate) mod tests {
         for version in [StateVersion::V0, StateVersion::V1] {
             let top = &keys[&None];
             let mut deltas = vec![Vec::new()];
-            for salt in [b"one".as_slice(), b"two"] {
+            for tag in [b"one".as_slice(), b"two"] {
                 deltas.push(
                     top.iter()
-                        .filter(|key| key.len() >= 32 || choice(key, salt, 4) == 0)
-                        .filter_map(|key| match choice(key, salt, 5) {
+                        .filter(|key| key.len() >= 32 || choice(key, tag, 4) == 0)
+                        .filter_map(|key| match choice(key, tag, 5) {
                             0 => Some((key.clone(), None)),
-                            1 => Some((key.clone(), Some(value(key, salt)))),
-                            2 => Some(([&key[..], salt].concat(), Some(value(key, b"new")))),
+                            1 => Some((key.clone(), Some(value(key, tag)))),
+                            2 => Some(([&key[..], tag].concat(), Some(value(key, b"new")))),
                             _ => None,
                         })
                         .collect::<Vec<_>>(),
@@ -1668,7 +1692,12 @@ pub(crate) mod tests {
         let Some(candidates) = head.transition_keys(&state, parent.number).unwrap() else {
             panic!("complete generation transitions were not selected")
         };
-        let Some(first_key) = candidates.next(None, &[], None).unwrap() else {
+        let Some(first_key) = candidates
+            .page(None, &[], None, 0, &mut shukuzo_core::memory::Charge::default())
+            .unwrap()
+            .0
+            .pop()
+        else {
             panic!("generation transition candidate is missing")
         };
         assert_eq!(first_key, b"written");
@@ -1731,11 +1760,21 @@ pub(crate) mod tests {
         assert!(pairs.next_pair(&head).is_none());
         assert!(pairs.was_complete());
         drop((keys, pairs));
-        let Some(next_key) = candidates.next(None, &[], Some(&first_key)).unwrap() else {
+        let Some(next_key) = candidates
+            .page(None, &[], Some(&first_key), 0, &mut shukuzo_core::memory::Charge::default())
+            .unwrap()
+            .0
+            .pop()
+        else {
             panic!("closing lost the next native transition candidate")
         };
         assert_eq!(next_key, b"z_written");
-        assert!(candidates.next(None, &[], Some(&next_key)).unwrap().is_none());
+        assert_eq!(
+            candidates
+                .page(None, &[], Some(&next_key), 0, &mut shukuzo_core::memory::Charge::default())
+                .unwrap(),
+            (Vec::new(), false)
+        );
         drop((first_key, next_key, candidates));
         drop(head);
         check(&state, &delta, version);
@@ -1805,10 +1844,8 @@ pub(crate) mod tests {
         let held = store.state().unwrap();
         let mut proofs = [store.state().unwrap(), store.state().unwrap()];
         for (capacity, state) in [0, 128 << 10].into_iter().zip(&mut proofs) {
-            state.trie.backend_storage_mut().cache = Arc::new(crate::nodes::SharedCache::new(
-                capacity,
-                crate::SeedableRandomState::fixed(),
-            ));
+            state.trie.backend_storage_mut().cache =
+                Arc::new(crate::cache::Values::new(capacity, crate::SeedableRandomState::fixed()));
         }
         let finalized =
             authority.advance(core::slice::from_ref(&headers[1]), None).unwrap().unwrap();
@@ -1976,25 +2013,25 @@ pub(crate) mod tests {
     /// inline threshold; one child's keyspace begins with a main-trie entry.
     fn trie_states(capacity: u64) -> TrieStates {
         let children = [ChildInfo::new_default(b"child"), ChildInfo::new_default(&[0x10; 40])];
-        let entry = |indices: core::ops::Range<u32>, salt: Option<&[u8]>| {
+        let entry = |indices: core::ops::Range<u32>, tag: Option<&[u8]>| {
             indices
                 .map(move |index| {
                     let key = big(index);
-                    let value = salt.map(|salt| value(&key, salt));
+                    let value = tag.map(|tag| value(&key, tag));
                     (key, value)
                 })
                 .collect::<Vec<_>>()
         };
-        let child_changes = |salt: &[u8]| {
+        let child_changes = |tag: &[u8]| {
             children
                 .iter()
                 .map(|child| {
                     let changes = child_keys(child)
                         .into_iter()
-                        .filter_map(|key| match choice(&key, salt, 3) {
+                        .filter_map(|key| match choice(&key, tag, 3) {
                             0 => Some((key, None)),
                             1 => {
-                                let value = value(&key, salt);
+                                let value = value(&key, tag);
                                 Some((key, Some(value)))
                             }
                             _ => None,
@@ -2140,12 +2177,12 @@ pub(crate) mod tests {
                 .unwrap();
         let parent = crate::state::tests::above(store.state().unwrap(), &[&second]).unwrap();
         let cache =
-            Arc::new(crate::nodes::SharedCache::new(capacity, crate::SeedableRandomState::fixed()));
+            Arc::new(crate::cache::Values::new(capacity, crate::SeedableRandomState::fixed()));
         let mut states = [closed, committed, parent];
         for (state, header) in states.iter_mut().zip(&headers) {
             state.trie.backend_storage_mut().cache = Arc::clone(&cache);
             assert_eq!(state.as_trie_backend().root(), &header.state_root);
-            crate::nodes::tests::clear(&state.flat().cache);
+            state.flat().cache.clear();
         }
         (directory, states.into_iter().zip(references).collect(), children)
     }
@@ -2421,10 +2458,10 @@ pub(crate) mod tests {
             })
             .expect("a hashed leaf below the entry's top");
         let expected = expected.as_ref().unwrap();
-        crate::nodes::tests::clear(&state.flat().cache);
+        state.flat().cache.clear();
         let rebuilt = state.flat().node(None, hash, &(bytes, *nibble)).unwrap().unwrap();
         assert_eq!(rebuilt, *expected);
-        let cached = state.flat().cache.get(hash);
+        let cached = state.flat().cache.node(hash);
         assert!(cached.is_some(), "rebuilt leaf {hash:?} was discarded");
         assert_eq!(BlakeTwo256::hash(&cached.unwrap()), *hash);
         let keys: Vec<_> = sdk
@@ -2465,9 +2502,9 @@ pub(crate) mod tests {
         let read = |key: &H256, _: Prefix<'_>, node: &Option<Vec<u8>>| {
             if key == hash {
                 assert_eq!(node.as_ref(), Some(&rebuilt));
-                assert_eq!(cache.get(hash).as_ref(), Some(&rebuilt));
-                crate::nodes::tests::clear(cache);
-                assert!(cache.get(hash).is_none());
+                assert_eq!(cache.node(hash).as_ref(), Some(&rebuilt));
+                cache.clear();
+                assert!(cache.node(hash).is_none());
                 evicted.store(true, core::sync::atomic::Ordering::Relaxed);
             }
         };
@@ -2475,7 +2512,7 @@ pub(crate) mod tests {
             TrieBackendBuilder::new(Requests { storage: state.flat(), read }, *sdk.root()).build();
         assert_eq!(sp_state_machine::prove_read_on_trie_backend(&proof, &keys).unwrap(), expected);
         assert!(evicted.load(core::sync::atomic::Ordering::Relaxed));
-        crate::nodes::tests::clear(&state.flat().cache);
+        state.flat().cache.clear();
         assert_eq!(prove(), expected);
     }
 
@@ -2490,7 +2527,7 @@ pub(crate) mod tests {
         let store = chain.open(directory.path(), None);
         let mut captured = store.state().unwrap();
         captured.trie.backend_storage_mut().cache =
-            Arc::new(crate::nodes::SharedCache::new(0, crate::SeedableRandomState::fixed()));
+            Arc::new(crate::cache::Values::new(0, crate::SeedableRandomState::fixed()));
         assert!(captured.flat().child_root(&child).unwrap().is_some());
         let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
         sdk.insert(
@@ -2531,7 +2568,7 @@ pub(crate) mod tests {
         crate::store::tests::drain(&store);
         assert_eq!(store.core().published.load().published.drained(), header.number);
         assert!(store.state().unwrap().flat().child_root(&child).unwrap().is_none());
-        crate::nodes::tests::clear(store.nodes());
+        store.core().values.clear();
         let keys: Vec<_> = writes.into_iter().map(|(key, _)| key).collect();
         let actual: Vec<_> =
             keys.iter().map(|key| captured.as_trie_backend().child_storage(&child, key)).collect();
@@ -2571,16 +2608,14 @@ pub(crate) mod tests {
                 StateVersion::V1,
             );
             let mut held = store.state().unwrap();
-            let cache = Arc::new(crate::nodes::SharedCache::new(
-                capacity,
-                crate::SeedableRandomState::fixed(),
-            ));
+            let cache =
+                Arc::new(crate::cache::Values::new(capacity, crate::SeedableRandomState::fixed()));
             held.trie.backend_storage_mut().cache = Arc::clone(&cache);
             assert!(held.flat().unfinalized.is_none());
             let keys = vec![key(0), key(1), key(count / 2), key(count - 1), key(count)];
             let check = |state: &BlockTrie, sdk: &InMemoryBackend<BlakeTwo256>| {
-                crate::nodes::tests::clear(store.nodes());
-                crate::nodes::tests::clear(&cache);
+                store.core().values.clear();
+                cache.clear();
                 assert_eq!(state.as_trie_backend().root(), sdk.root());
                 assert_eq!(
                     sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), &keys)
@@ -2709,7 +2744,7 @@ pub(crate) mod tests {
             (probes(&keys), probes(&children.into_iter().map(|(key, _)| key).collect()));
         for (header, sdk) in [(&chain.headers[0], &sdk), (&header, &next)] {
             let state = state_at(&store, header.hash());
-            crate::nodes::tests::clear(store.nodes());
+            store.core().values.clear();
             assert_eq!(state.as_trie_backend().root(), sdk.root());
             assert_eq!(
                 sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), &keys)
@@ -2738,7 +2773,7 @@ pub(crate) mod tests {
         for capacity in [0, 1, 64 << 20] {
             let (_directory, states, _) = trie_states(capacity);
             for (index, (state, sdk)) in states.iter().enumerate() {
-                crate::nodes::tests::clear(&state.flat().cache);
+                state.flat().cache.clear();
                 let keys =
                     probes(&sdk.keys(IterArgs::default()).unwrap().map(Result::unwrap).collect());
                 let expected = sp_state_machine::prove_read_on_trie_backend(sdk, &keys).unwrap();
@@ -2752,7 +2787,7 @@ pub(crate) mod tests {
                 if capacity < 64 << 20 {
                     continue;
                 }
-                let (cached, _) = crate::nodes::tests::snapshot(&state.flat().cache);
+                let cached = state.flat().cache.nodes();
                 let requests = requested(sdk, &[]);
                 let values = sdk
                     .pairs(IterArgs::default())
@@ -2767,7 +2802,7 @@ pub(crate) mod tests {
                     }
                     // reason: a state's tries answer from memory, never from a rebuild.
                     assert!(
-                        cached.contains(&hash, hash_db::EMPTY_PREFIX)
+                        cached.contains_key(&hash)
                             || state.flat().head().is_some()
                                 && requests.keys().any(|(candidate, prefix, nibble)| {
                                     *candidate == hash
@@ -2850,7 +2885,7 @@ pub(crate) mod tests {
         .unwrap();
         let state = store.state().unwrap();
         let _ = state.flat().merkle().unwrap();
-        crate::nodes::tests::clear(&state.flat().cache);
+        state.flat().cache.clear();
         let executor = shukuzo_test_support::runtime::executor();
         let fetcher = WrappedRuntimeCode(code.as_slice().into());
         let runtime = RuntimeCode {
@@ -2881,17 +2916,17 @@ pub(crate) mod tests {
         assert_eq!(proved, expected);
         let returned = shukuzo_core::scale::decode_all::<Option<Vec<u8>>>(&proved.0).unwrap();
         assert_eq!(returned.as_deref(), Some(code.as_slice()));
-        let (cached, _) = crate::nodes::tests::snapshot(&state.flat().cache);
+        let cached = state.flat().cache.nodes();
         assert!(
-            !cached.contains(&BlakeTwo256::hash(&code), hash_db::EMPTY_PREFIX),
+            !cached.contains_key(&BlakeTwo256::hash(&code)),
             "execution proof must read :code directly instead of rebuilding and caching its value node"
         );
-        crate::nodes::tests::clear(&state.flat().cache);
+        state.flat().cache.clear();
         let node =
             state.flat().node(None, &BlakeTwo256::hash(&code), &(b":code", None)).unwrap().unwrap();
         assert_eq!(node, code);
-        let (cached, _) = crate::nodes::tests::snapshot(&state.flat().cache);
-        assert!(cached.keys().is_empty(), "{:?}", cached.keys());
+        let cached = state.flat().cache.nodes();
+        assert!(cached.is_empty(), "{:?}", cached.keys());
         let keys = [b":code".to_vec()];
         assert_eq!(
             sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap(),
@@ -2950,7 +2985,7 @@ pub(crate) mod tests {
         let state =
             reopened.state_at(chain.headers[0].hash(), TrieCacheContext::Untrusted).unwrap();
         assert!(state.flat().head().is_none());
-        assert!(state.flat().cache.get(&main_root).is_none());
+        assert!(state.flat().cache.node(&main_root).is_none());
         for probe in probes(&keys.into_iter().collect()) {
             assert_eq!(
                 state.child_closest_merkle_value(&child, &probe).unwrap(),
@@ -2958,7 +2993,7 @@ pub(crate) mod tests {
                 "{probe:?}"
             );
         }
-        assert!(state.flat().cache.get(&main_root).is_none());
+        assert!(state.flat().cache.node(&main_root).is_none());
     }
 
     /// The panic payload of `call`, or its result.
@@ -3106,7 +3141,7 @@ pub(crate) mod tests {
             children.values.retain(|_, _| false).unwrap();
             children.graves.retain(|_, _| false).unwrap();
         });
-        crate::nodes::tests::clear(store.nodes());
+        store.core().values.clear();
         assert!(!rows.0.is_empty() && !rows.1.is_empty());
         rows
     }
@@ -3557,20 +3592,16 @@ pub(crate) mod tests {
                 let mut deltas = Vec::new();
                 for number in first + 1..=last {
                     let offset = number - first;
-                    let salt = number.to_le_bytes();
+                    let tag = number.to_le_bytes();
                     let mut delta = BTreeMap::new();
                     let mut members = present.last().unwrap().clone();
                     for &index in &members {
-                        let _ = delta.insert(
-                            key(index),
-                            Some(bytes(&[&key(index), &salt[..]].concat(), 80)),
-                        );
+                        let _ = delta
+                            .insert(key(index), Some(bytes(&[&key(index), &tag[..]].concat(), 80)));
                     }
                     for index in spread(entries, iterated, number) {
-                        let _ = delta.insert(
-                            key(index),
-                            Some(bytes(&[&key(index), &salt[..]].concat(), 80)),
-                        );
+                        let _ = delta
+                            .insert(key(index), Some(bytes(&[&key(index), &tag[..]].concat(), 80)));
                     }
                     let inserted = 2 * (offset * 37 % (iterated / 2 - 100)) + 1;
                     let deleted = 2 * (offset * 53 % (iterated / 2 - 100));
@@ -3795,18 +3826,18 @@ pub(crate) mod tests {
         }];
         let mut deltas = Vec::new();
         for number in first + 1..=last {
-            let salt = number.to_le_bytes();
+            let tag = number.to_le_bytes();
             // The large entry changes, every branch node with it, only after the first block.
             let delta = if number == first + 2 {
                 (0..KEYS)
                     .map(|index| {
                         let key = key(&large, index);
-                        let value = bytes(&[&key, &salt[..]].concat(), 40);
+                        let value = bytes(&[&key, &tag[..]].concat(), 40);
                         (key, Some(value))
                     })
                     .collect::<StorageCollection>()
             } else {
-                vec![(key(&small, number % 4), Some(bytes(&salt, 40)))]
+                vec![(key(&small, number % 4), Some(bytes(&tag, 40)))]
             };
             sdk.insert(vec![(None, delta.clone())], StateVersion::V1);
             deltas.push(delta);
@@ -3913,8 +3944,8 @@ pub(crate) mod tests {
         }];
         let mut deltas = Vec::new();
         for number in first + 1..=last {
-            let salt = number.to_le_bytes();
-            let value = |key: &[u8], length| Some(bytes(&[key, &salt[..]].concat(), length));
+            let tag = number.to_le_bytes();
+            let value = |key: &[u8], length| Some(bytes(&[key, &tag[..]].concat(), length));
             let mut top = vec![(key(&kept, 0), value(&key(&kept, 0), 40))];
             let mut children = Vec::new();
             match number.checked_sub(created) {

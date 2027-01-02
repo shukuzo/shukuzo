@@ -13,7 +13,7 @@ use futures::StreamExt as _;
 use futures::future::{BoxFuture, OptionFuture};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_network::{PeerId, ReputationChange};
-use sc_network_common::sync::message::{BlockAttributes, Direction};
+use sc_network_common::sync::message::{BlockAttributes, Direction, FromBlock};
 use shukuzo_core::block::Header;
 use shukuzo_store::replay::Received;
 use shukuzo_store::{BlockTrie, ErrorKind, Materialized, Store, StoreError};
@@ -22,20 +22,20 @@ use sp_runtime::OpaqueExtrinsic;
 
 use crate::backfill::Reporting;
 use crate::cli::logging::event::Receiving;
-use crate::fetch::{Answer, Fetch, Target, Window};
+use crate::fetch::{Answer, Delivery, Fetch, Target, Window};
 use crate::history::Peers;
 use crate::history::files::Files;
 use crate::history::hashes::Hashes;
 use crate::prepared::RuntimeCalls;
-use crate::request::{Decoded, rep};
+use crate::request::{Decoded, Downloader, rep};
 use crate::warp::{Climb, WarpError, Warping};
 
 /// A served block, its header the one its record names and its body the one the header commits
 /// to, with the GRANDPA justification the store verifies.
-struct Fetched {
-    header: Header,
-    body: Vec<OpaqueExtrinsic>,
-    justification: Option<Vec<u8>>,
+pub(crate) struct Fetched {
+    pub header: Header,
+    pub body: Vec<OpaqueExtrinsic>,
+    pub justification: Option<Vec<u8>>,
 }
 
 const _: () = assert!(
@@ -53,6 +53,7 @@ struct Blocks {
 struct Committing {
     store: Arc<Store>,
     calls: Arc<RuntimeCalls>,
+    downloader: Arc<Downloader>,
     /// The last block committed.
     head: u32,
     /// The reader of the received file of the range the last window was in, with its range and
@@ -91,6 +92,14 @@ pub(crate) struct Top {
     pub justification: Option<Vec<u8>>,
 }
 
+/// The fields a fetched block is asked with.
+const FIELDS: BlockAttributes =
+    BlockAttributes::HEADER.union(BlockAttributes::BODY).union(BlockAttributes::JUSTIFICATION);
+
+/// The most blocks a job commits. Between jobs the climb takes up a file completed meanwhile, so
+/// few executed blocks pass before its rows replace the next ones.
+const JOB_BLOCKS: usize = 8;
+
 type Job = BoxFuture<'static, Result<(Committing, Result<Done, WarpError>), WarpError>>;
 
 /// Commits the blocks above the store's head below the warp target `top`, fetched from `peers`
@@ -100,9 +109,6 @@ type Job = BoxFuture<'static, Result<(Committing, Result<Done, WarpError>), Warp
 /// One job commits one window at a time while the next windows are fetched. A block whose
 /// justification the store refuses refuses its peer and is fetched again from another; a file
 /// whose rows fail a block is deleted and its provider refused, and the block is executed.
-const CLIMB_FIELDS: BlockAttributes =
-    BlockAttributes::HEADER.union(BlockAttributes::BODY).union(BlockAttributes::JUSTIFICATION);
-
 pub(crate) async fn climb(
     store: &Arc<Store>,
     calls: Arc<RuntimeCalls>,
@@ -125,6 +131,7 @@ pub(crate) async fn climb(
     let mut committing = Some(Committing {
         store: Arc::clone(store),
         calls,
+        downloader: Arc::clone(peers.downloader),
         head,
         reader: None,
         received: 0,
@@ -153,18 +160,18 @@ pub(crate) async fn climb(
                 horizon,
                 |key| (key / per_file * per_file + per_file - 1).min(top.number),
                 peers.downloader,
-                CLIMB_FIELDS,
+                FIELDS,
             )
             .await?;
         tokio::select! {
             Some(answer) = fetch.requests.next() => {
-                answered(&mut fetch, answer, CLIMB_FIELDS, peers, hashes)?;
+                answered(&mut fetch, answer, peers, |number| hashes.record(number))?;
             }
             event = peers.events.next() => {
                 let _ = fetch.connect(event)?;
             }
             () = fetch.holds.lapsed() => {}
-            Some(stepped) = files.step() => stepped?,
+            stepped = files.step() => stepped?,
             Some(finished) = OptionFuture::from(job.as_mut()) => {
                 job = None;
                 let (work, done) = finished?;
@@ -217,27 +224,32 @@ fn advance_work(
     Ok(())
 }
 
-/// Fetches block `number`, the one `hashes` records, from `peers` with its body.
-pub(crate) async fn block(
+/// Fetches block `number` from `peers` by its `hash`.
+pub(crate) async fn fetch_block(
     peers: &mut Peers<'_>,
-    hashes: &Hashes,
     number: u32,
-) -> Result<(Header, Vec<OpaqueExtrinsic>), WarpError> {
+    hash: &H256,
+) -> Result<Fetched, WarpError> {
     let connected = core::mem::take(&mut peers.connected);
     let mut fetch =
         Fetch::new(Direction::Ascending, peers.blocks_per_request, peers.timeout, connected);
+    let _ = fetch.windows.insert(number, Window::wanted(1));
     // Bound: each pass takes one answer, sync event or lapsed hold, and the held block ends the
     // fetch.
     loop {
         if let Some((_, _, Blocks { peer: _, blocks })) = fetch.take_held(number) {
             peers.connected = fetch.connected;
-            let held = blocks.into_iter().next().expect("a held window holds a block");
-            return Ok((held.header, held.body));
+            return Ok(blocks.into_iter().next().expect("a held window holds a block"));
         }
-        let fields = BlockAttributes::HEADER | BlockAttributes::BODY;
-        fetch.step(Some(number), number, |_| number, peers.downloader, fields).await?;
+        fetch.release_expired(|_, _| {});
+        let mut flying = fetch.flying();
+        let _ = fetch
+            .request(peers.downloader, &mut flying, FIELDS, |_| FromBlock::Hash(*hash))
+            .await?;
         tokio::select! {
-            Some(answer) = fetch.requests.next() => answered(&mut fetch, answer, fields, peers, hashes)?,
+            Some(answer) = fetch.requests.next() => {
+                answered(&mut fetch, answer, peers, |_| Ok(*hash))?;
+            }
             event = peers.events.next() => {
                 let _ = fetch.connect(event)?;
             }
@@ -246,7 +258,7 @@ pub(crate) async fn block(
     }
 }
 
-/// Hands the window held at `next` to a job committing its blocks over `work`, with the received
+/// Hands the first blocks held at `next` to a job committing them over `work`, with the received
 /// `file` of their range and its provider where the window reads it first, the warp target `top`
 /// materialized where the window holds it, and moves `next` past the blocks it holds.
 fn hand(
@@ -258,10 +270,16 @@ fn hand(
     file: Option<(PeerId, fs::File)>,
     top: u32,
 ) -> Job {
-    let Blocks { peer, blocks } = fetched;
+    let Blocks { peer, mut blocks } = fetched;
+    #[expect(clippy::disallowed_methods, reason = "the index is at most the length")]
+    let later = blocks.split_off(blocks.len().min(JOB_BLOCKS));
     let count = u32::try_from(blocks.len()).expect("one response's blocks fit in u32");
     if count < window_blocks {
-        let _ = fetch.windows.insert(*next + count, Window::wanted(window_blocks - count));
+        let mut window = Window::wanted(window_blocks - count);
+        if !later.is_empty() {
+            window.state = Delivery::Held(Blocks { peer, blocks: later });
+        }
+        let _ = fetch.windows.insert(*next + count, window);
     }
     *next += count;
     Box::pin(async move {
@@ -304,29 +322,24 @@ fn ended(
     }
 }
 
-/// Holds the checked blocks an answer gave for the window it requested.
-fn answered(
+/// Holds the checked blocks an answer gave for the window it requested, each the one `record`
+/// names by its number.
+fn answered<R: Fn(u32) -> Result<H256, WarpError>>(
     fetch: &mut Fetch<Blocks>,
     answer: Answer,
-    fields: BlockAttributes,
     peers: &Peers<'_>,
-    hashes: &Hashes,
+    record: R,
 ) -> Result<(), WarpError> {
     let Target::Window(key) = answer.target else { return Ok(()) };
-    let _ = fetch.accept(
-        key,
-        answer,
-        fields,
-        crate::fetch::Timing::Record,
-        &peers.handlers,
-        |peer, blocks, _| {
-            let records: Result<Vec<H256>, WarpError> =
-                (key..).take(blocks.len()).map(|number| hashes.record(number)).collect();
-            Ok::<_, WarpError>(
-                checked(blocks, &records?).map(|blocks| Blocks { peer: *peer, blocks }),
-            )
-        },
-    )?;
+    let (peer, elapsed) = (answer.peer, answer.elapsed);
+    let held = fetch.accept(key, answer, FIELDS, &peers.handlers, |_, blocks, _| {
+        let records: Result<Vec<H256>, WarpError> =
+            (key..).take(blocks.len()).map(record).collect();
+        Ok::<_, WarpError>(checked(blocks, &records?).map(|blocks| Blocks { peer, blocks }))
+    })?;
+    if held {
+        fetch.accepted(&peer, elapsed);
+    }
     Ok(())
 }
 
@@ -377,7 +390,8 @@ impl Committing {
 
     /// Commits `blocks`, which `peer` served from the head's child up, each with its rows from
     /// the received file of their range: the reader's, or the `file` handed over, read from the
-    /// first block. The warp target `top` is materialized rather than committed.
+    /// first block. The warp target `top` is materialized rather than committed. The counts of
+    /// the requests for a committed file range's blocks go with its last block.
     fn commit(
         &mut self,
         peer: &PeerId,
@@ -411,6 +425,9 @@ impl Committing {
                 Ok(()) => {
                     self.head = number;
                     *if rows { &mut self.received } else { &mut self.executed } += 1;
+                    if chain.is_file_range_end(number) {
+                        self.downloader.retire_finalized().map_err(Box::new)?;
+                    }
                 }
                 Err(reason) if reason.kind() == ErrorKind::Source => {
                     // The block's rows were read; its next attempt reads the file again.
@@ -457,28 +474,21 @@ impl Committing {
         Ok((block, false))
     }
 
-    /// The reader of the received `file` of range `range`, at block `number`: the rows of the
-    /// blocks before it are read and dropped, as a reader reads blocks in order.
+    /// The reader of the received `file` of range `range`, from block `number`.
     fn open(&self, range: u32, number: u32, file: fs::File) -> Result<Opened, WarpError> {
         let chain = self.store.chain();
         let blocks = chain.changes_range(range).expect("a block's file range ends below u32::MAX");
-        let mut read = match Received::open(file, blocks.clone(), chain) {
-            Ok(read) => read,
-            Err(error) => return Ok(Opened::Refused(refusal(error)?)),
-        };
-        for passed in *blocks.start()..number {
-            if let Err(error) = read.rows(passed) {
-                return Ok(Opened::Refused(refusal(error)?));
-            }
-        }
-        Ok(Opened::Ready(read))
+        Ok(match Received::open(file, blocks, number, chain) {
+            Ok(read) => Opened::Ready(read),
+            Err(error) => Opened::Refused(refusal(error)?),
+        })
     }
 }
 
 /// A reader's `error` as the reason it refuses its file: a file that does not read as its range's
 /// changes, or whose sizes pass its reader's budget. Any other error is the node's own and ends
 /// the climb.
-fn refusal(error: StoreError) -> Result<StoreError, WarpError> {
+pub(crate) fn refusal(error: StoreError) -> Result<StoreError, WarpError> {
     let budget = matches!(
         error,
         StoreError::InsufficientMemory | StoreError::BlockTooLarge { block: _, bound: _ }

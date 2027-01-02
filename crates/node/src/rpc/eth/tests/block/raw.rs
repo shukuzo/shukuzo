@@ -146,6 +146,7 @@ async fn reads_use_post_block_digests_below_the_state_window_without_runtime_cal
     let head = number::append(&node, Vec::new());
     node.client.finalize_block(head.hash(), None, true).unwrap();
     node.store.record_first_kept_test(head.number).unwrap();
+    node.remote.sync_chain();
     let _ = node.client.state_at(selected.hash()).unwrap_err();
     for (method, expected) in [
         (HEADER, json!(Bytes(rlp::encode(&committed.header).to_vec()))),
@@ -187,6 +188,7 @@ async fn reads_take_pre_block_headers_from_finalized_runtime_output() {
         let head = number::append(&node, Vec::new());
         node.client.finalize_block(head.hash(), None, true).unwrap();
         node.store.record_first_kept_test(head.number).unwrap();
+        node.remote.sync_chain();
         for method in [HEADER, BLOCK] {
             let answer = tests::response(&node.module, method, json!([selected.number])).await;
             assert_eq!(answer["error"]["code"], -32603, "{answer}");
@@ -218,6 +220,7 @@ async fn reads_require_kept_state_for_digest_hashes() {
         let head = number::append(&node, Vec::new());
         node.client.finalize_block(head.hash(), None, true).unwrap();
         node.store.record_first_kept_test(head.number).unwrap();
+        node.remote.sync_chain();
         for method in [HEADER, BLOCK] {
             let answer = tests::response(&node.module, method, json!([selected.number])).await;
             assert_eq!(answer["error"]["code"], -32603, "{answer}");
@@ -450,7 +453,7 @@ async fn reads_admit_digest_and_runtime_reads_with_one_serving_permit() {
             let answer: Value = serde_json::from_slice(answer.body()).unwrap();
             assert_eq!(&answer["result"], expected, "{answer}");
             assert_eq!(node.memo.executions(), 0);
-            assert_eq!(node.pool.available_permits(), 1);
+            assert_eq!(node.pool.calls().available_permits(), 1);
         };
         check(&request, &expected).await;
         if let Some(runtime) = digest {
@@ -459,7 +462,7 @@ async fn reads_admit_digest_and_runtime_reads_with_one_serving_permit() {
                 .await;
         }
         if method != "eth_coinbase" {
-            let held = Arc::clone(&node.pool).try_acquire_owned().unwrap();
+            let held = Arc::clone(node.pool.calls()).try_acquire_owned().unwrap();
             let started = || {
                 registry
                     .gather()
@@ -500,7 +503,7 @@ async fn reads_admit_digest_and_runtime_reads_with_one_serving_permit() {
             let answer: Value = serde_json::from_slice(answer.body()).unwrap();
             assert_eq!(answer["result"], expected, "{answer}");
             assert_eq!(node.memo.executions(), 0);
-            assert_eq!(node.pool.available_permits(), 1);
+            assert_eq!(node.pool.calls().available_permits(), 1);
         }
         drop((server, methods));
     }

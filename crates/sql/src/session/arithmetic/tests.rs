@@ -1,9 +1,15 @@
+use std::sync::Arc;
+
 use arrow::array::AsArray as _;
 use arrow::datatypes::i256;
 use datafusion::common::ScalarValue;
+use datafusion::physical_plan;
+use datafusion::sql::parser::DFParser;
+use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use sp_core::crypto::{AccountId32, Ss58Codec as _};
 
 use crate::history::tests;
+use crate::session::tests::Head;
 
 #[tokio::test]
 async fn integer_arithmetic_reports_overflow_before_returning_values() {
@@ -41,6 +47,55 @@ async fn integer_arithmetic_reports_overflow_before_returning_values() {
         );
     }
     assert_eq!(batch.column(4).as_primitive::<arrow::datatypes::Decimal128Type>().value(0), -max);
+}
+
+#[tokio::test]
+async fn integer_arithmetic_below_a_union_reaches_the_steps_above() {
+    let (_directory, store, _, _) = tests::store(1, None);
+    let session = tests::session(&store).await;
+    for (sql, rows) in [
+        ("SELECT value * 3 FROM generate_series(1, 4) UNION SELECT value * 2 FROM generate_series(1, 4)", 7),
+        (
+            "SELECT b, count(*) FROM (SELECT * FROM (SELECT value + 1 AS b FROM generate_series(1, 4))
+             UNION ALL SELECT value FROM generate_series(1, 4)) GROUP BY b",
+            5,
+        ),
+    ] {
+        let batch = session.execute(sql, Vec::new()).await.unwrap();
+        assert_eq!(batch.num_rows(), rows, "{sql}");
+        assert!(!batch.schema().field(0).is_nullable(), "{sql}");
+    }
+    let head = Head::new(Arc::clone(&store));
+    let state = head.state();
+    for (sql, rows) in [
+        (
+            "WITH c AS MATERIALIZED (SELECT value * 3 AS x FROM generate_series(1, 4)) SELECT x FROM c",
+            4,
+        ),
+        (
+            "WITH c AS MATERIALIZED (SELECT value * 3 AS x FROM generate_series(1, 4))
+             SELECT x FROM c UNION ALL SELECT value FROM generate_series(1, 4)",
+            8,
+        ),
+    ] {
+        let statement = DFParser::parse_sql_with_dialect(sql, &PostgreSqlDialect {})
+            .unwrap()
+            .pop_front()
+            .unwrap();
+        let plan = state.statement_to_plan(statement).await.unwrap();
+        let plan = state.optimize(&plan).unwrap();
+        let physical = state.create_physical_plan(&plan).await.unwrap();
+        let batches =
+            physical_plan::collect(Arc::clone(&physical), state.task_ctx()).await.unwrap();
+        let mut total = 0;
+        for batch in batches {
+            let count = batch.num_rows();
+            let _ = batch.with_schema(physical.schema()).unwrap();
+            total += count;
+        }
+        assert_eq!(total, rows, "{sql}");
+        assert!(!physical.schema().field(0).is_nullable(), "{sql}");
+    }
 }
 
 #[tokio::test]

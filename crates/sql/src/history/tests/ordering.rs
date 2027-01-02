@@ -41,6 +41,7 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
         inputs: vec![input(4093..=4094), input(4095..=4095)],
         schema: Arc::clone(&schema),
         selection: None,
+        signer: None,
         ss58: None,
         client: Arc::clone(session.client()),
     };
@@ -57,6 +58,7 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
         inputs: vec![input(4093..=4095), input(4094..=4095)],
         schema,
         selection: None,
+        signer: None,
         ss58: None,
         client: Arc::clone(session.client()),
     };
@@ -164,6 +166,136 @@ async fn ordered_joins_keep_every_pair_in_each_block() {
             let mut pairs: Vec<_> = group.map(|row| (column(1)[row], column(2)[row])).collect();
             pairs.sort_unstable();
             assert_eq!(pairs, expected);
+        }
+    }
+}
+
+/// A scan read from its end returns what a sort of the whole input returns. `@` makes the key an
+/// expression, which no scan is ordered by.
+#[tokio::test]
+async fn a_scan_read_from_its_end_changes_no_row() {
+    let (_scratch, store) = tests::genesis_store_at(3, 7);
+    let mut session = tests::session(&store).await;
+    *session.state_mut().config_mut() = session.state().config().clone().with_batch_size(4);
+    let columns = "SELECT c.block, c.key_0, c.value, k.key_0, k.value FROM";
+    let changes = "changes.Ledger.Map c";
+    let some = "(SELECT * FROM Ledger.Map VERSION AS OF 2) k";
+    let none = "(SELECT * FROM Ledger.Map WHERE value < 0) k";
+    let rows = "SELECT block, key_0, value FROM changes.Ledger.Map";
+    let turned = [
+        format!("{columns} {changes} JOIN {some} ON k.key_0 = c.key_0"),
+        format!("{columns} {changes} LEFT JOIN {some} ON k.key_0 = c.key_0"),
+        format!("{columns} {some} RIGHT JOIN {changes} ON k.key_0 = c.key_0 AND k.value > c.value"),
+        format!("{rows} c WHERE key_0 IN (SELECT key_0 FROM {some})"),
+        format!("{rows} c WHERE NOT EXISTS (SELECT 1 FROM {some} WHERE k.key_0 = c.key_0)"),
+        format!("{rows} c WHERE key_0 IN (SELECT key_0 FROM {some}) OR value > 9"),
+        format!("{rows} c WHERE value > (SELECT min(value) FROM {some})"),
+        format!("SELECT * FROM ({rows} UNION ALL {rows} WHERE key_0 = 1) c"),
+        String::from(
+            "SELECT c.block, c.key_0, c.value - lag(c.value) OVER (ORDER BY c.block@) AS w \
+             FROM changes.Ledger.Map c WHERE c.key_0 = 1",
+        ),
+        String::from(
+            "SELECT c.block, c.key_0, sum(c.value) OVER (ORDER BY c.block@ DESC) AS w \
+             FROM changes.Ledger.Map c WHERE c.key_0 = 1",
+        ),
+        String::from(
+            "SELECT b.block, c.key_0, c.value FROM blocks b \
+             JOIN changes.Ledger.Map c ON b.block = c.block WHERE b.block % 3 <> 1 AND c.key_0 <> 1",
+        ),
+    ];
+    let others = [
+        format!("{columns} {changes} JOIN {none} ON k.key_0 = c.key_0"),
+        format!("{columns} {changes} LEFT JOIN {none} ON k.key_0 = c.key_0"),
+        format!(
+            "WITH k AS (SELECT * FROM {some}) \
+             {columns} {changes} JOIN k ON k.key_0 = c.key_0 JOIN k l ON l.key_0 = c.key_0"
+        ),
+        format!("{columns} {some} LEFT JOIN {changes} ON c.value = k.value - 3"),
+        format!("{columns} {some} FULL JOIN {changes} ON c.value = k.value - 3"),
+        format!("SELECT * FROM ({rows} UNION ALL SELECT 5, 9, 9) c"),
+        format!("SELECT * FROM ({rows} ORDER BY block, key_0 LIMIT 5 OFFSET 1) c"),
+        format!("{columns} ({rows} ORDER BY block, key_0 LIMIT 5) c JOIN {some} USING (key_0)"),
+        String::from(
+            "SELECT c.block, c.key_0, lag(c.value) OVER (ORDER BY c.block@ DESC, c.key_0) AS w \
+             FROM changes.Ledger.Map c",
+        ),
+        String::from(
+            "SELECT c.block, c.key_0, sum(c.value) OVER (ORDER BY c.block@, c.key_0) AS w \
+             FROM changes.Ledger.Map c",
+        ),
+        String::from(
+            "SELECT b.block, c.key_0, c.value FROM (SELECT * FROM blocks WHERE block > 4) b \
+             RIGHT JOIN changes.Ledger.Map c ON b.block = c.block",
+        ),
+    ];
+    for (index, select) in turned.iter().chain(&others).enumerate() {
+        let key = if select.contains("b.block") { "b.block" } else { "c.block" };
+        if index < turned.len() {
+            let sql = format!("{select} ORDER BY {key} DESC LIMIT 4").replace('@', "");
+            assert_eq!(tests::ordered_rows(&session, &sql).await.num_rows(), 4, "{sql}");
+        }
+        for direction in ["DESC", "DESC NULLS LAST", "ASC", "ASC NULLS FIRST"] {
+            for limit in ["", "LIMIT 0", "LIMIT 4", "LIMIT 5 OFFSET 3", "LIMIT 100 OFFSET 7"] {
+                let sql = format!("{select} ORDER BY {key}@ {direction}, 2, 3, 1 {limit}");
+                let rows = tests::rows(&mut session, &sql.replace('@', "")).await;
+                let expected = tests::rows(&mut session, &sql.replace('@', " + 0")).await;
+                assert_eq!(rows, expected, "{sql}");
+            }
+        }
+    }
+}
+
+/// A condition above an outer join reaches a scan only where it rejects the rows the join adds.
+/// `@` makes a column an expression, which no scan takes.
+#[tokio::test]
+async fn a_condition_above_an_outer_join_changes_no_row() {
+    let (_scratch, store) = tests::genesis_store_at(4, 5);
+    let mut session = tests::session(&store).await;
+    let columns = "SELECT l.key_0, l.value, r.key_0, r.value FROM Ledger.Map l";
+    let right = "(SELECT * FROM Ledger.Map WHERE key_0 <> 1) r";
+    let past = "Ledger.Map VERSION AS OF 2 r";
+    let lateral = format!("SELECT * FROM {past} WHERE r.key_0 = l.key_0 AND r.key_0 < 3");
+    let mut joins = vec![
+        format!("{columns}, {right}"),
+        format!("{columns} LEFT JOIN {right} ON true"),
+        format!("{columns}, LATERAL ({lateral}) r"),
+        format!("{columns} LEFT JOIN LATERAL ({lateral}) r ON true"),
+        format!(
+            "SELECT l.key_0, m.value, (SELECT max(value) FROM Ledger.Map), r.value \
+             FROM Ledger.Map l JOIN LATERAL (SELECT r.value FROM {past} WHERE r.key_0 = l.key_0) m \
+             ON true JOIN Ledger.Map r ON r.key_0 = l.key_0"
+        ),
+        format!(
+            "SELECT l.key_0, l.value, r.key_0, r.value FROM (SELECT r.key_0, l.value \
+             FROM Ledger.Map l LEFT JOIN {right} ON r.key_0 = l.key_0) l \
+             LEFT JOIN {past} ON r.key_0 = l.key_0"
+        ),
+    ];
+    for kind in ["", "LEFT", "RIGHT", "FULL"] {
+        joins.push(format!("{columns} {kind} JOIN {right} ON r.key_0 = l.key_0"));
+        joins
+            .push(format!("{columns} {kind} JOIN {past} ON r.key_0 = l.key_0 + 1 AND l.key_0 > 0"));
+    }
+    for join in &joins {
+        for condition in [
+            "r.key_0@ = 2",
+            "l.key_0@ = 1",
+            "r.key_0@ = l.key_0@",
+            "r.key_0@ IS NULL",
+            "l.key_0@ IS NULL",
+            "r.key_0@ IS NULL OR r.key_0@ = 2",
+            "r.key_0@ = 2 OR l.key_0@ = 1",
+            "NOT (r.key_0@ = 2)",
+            "(r.key_0@ = 2) IS NOT TRUE",
+            "r.key_0@ IS NOT DISTINCT FROM l.key_0@",
+            "coalesce(r.key_0@, 2) = 2",
+            "r.key_0@ IN (0, 2) AND l.key_0@ IS NOT NULL",
+        ] {
+            let sql = format!("{join} WHERE {condition} ORDER BY 1, 2, 3, 4");
+            let rows = tests::rows(&mut session, &sql.replace('@', "")).await;
+            let expected = tests::rows(&mut session, &sql.replace('@', " + 0")).await;
+            assert_eq!(rows, expected, "{sql}");
         }
     }
 }

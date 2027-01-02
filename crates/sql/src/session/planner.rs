@@ -1,3 +1,4 @@
+use core::ops::ControlFlow;
 use std::collections::{BTreeMap, btree_map};
 use std::sync::Arc;
 
@@ -66,7 +67,10 @@ impl AnalyzerRule for Rewrite {
                 })
             })
         })?;
-        if found == TreeNodeRecursion::Stop { self.native.analyze(plan, config) } else { Ok(plan) }
+        if found != TreeNodeRecursion::Stop {
+            return Ok(plan);
+        }
+        self.native.analyze(plan, config)
     }
 }
 
@@ -402,12 +406,17 @@ fn plan_function(
     let [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] = args else {
         return Err(DataFusionError::Plan(format!("{name} takes one account")));
     };
-    if matches!(argument, ast::Expr::Subquery(_)) {
+    let account = if matches!(argument, ast::Expr::Subquery(_)) {
+        None
+    } else {
+        plan_expr(statement, argument, context)?
+    };
+    let Some(account) = account else {
         return Err(DataFusionError::Plan(String::from(
             "table-function arguments must be bound constants",
         )));
-    }
-    let account = Expr::Literal(plan_expr(statement, argument, context)?, None);
+    };
+    let account = Expr::Literal(account, None);
     let source = context.context_provider().get_table_function_source(&bound, vec![account])?;
     let reference = TableReference::bare(format!("{name}({argument})"));
     let plan = LogicalPlanBuilder::scan(reference, source, None)?.build()?;
@@ -524,13 +533,14 @@ fn block_version(
         return Err(invalid_block_version(format!("{expression}"), head));
     }
     let value = plan_expr(statement, expression, context)?;
-    match relation::block_number(&value) {
-        Ok(block) => Ok(block),
-        Err(_failure) => {
-            let written = if matches!(
-                expression,
-                ast::Expr::Value(ValueWithSpan { value: Value::Placeholder(_), span: _ })
-            ) {
+    match value.as_ref().map(relation::block_number) {
+        Some(Ok(block)) => Ok(block),
+        _ => {
+            let written = if let Some(value) = value
+                && matches!(
+                    expression,
+                    ast::Expr::Value(ValueWithSpan { value: Value::Placeholder(_), span: _ })
+                ) {
                 format!("{value}")
             } else {
                 format!("{expression}")
@@ -549,21 +559,22 @@ fn time_version(
     expression: &ast::Expr,
     context: &mut dyn RelationPlannerContext,
 ) -> Result<u32> {
-    let allowed = matches!(
-        expression,
-        ast::Expr::Value(ValueWithSpan {
-            value: Value::SingleQuotedString(_) | Value::Placeholder(_),
-            span: _,
-        })
-    ) || matches!(
-        expression,
-        ast::Expr::TypedString(typed) if matches!(typed.data_type, ast::DataType::Timestamp(_, _))
-    );
-    if !allowed {
-        return Err(invalid_time_version(expression));
-    }
-    let value = plan_expr(statement, expression, context)?;
-    let Some(instant) = time::value_nanos(&value) else {
+    let reads = ast::visit_expressions(expression, |part| {
+        if matches!(
+            part,
+            ast::Expr::Identifier(_)
+                | ast::Expr::CompoundIdentifier(_)
+                | ast::Expr::Subquery(_)
+                | ast::Expr::Exists { subquery: _, negated: _ }
+                | ast::Expr::InSubquery { expr: _, subquery: _, negated: _ }
+        ) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    let value = if reads.is_break() { None } else { plan_expr(statement, expression, context)? };
+    let Some(instant) = value.as_ref().and_then(time::value_nanos) else {
         return Err(invalid_time_version(expression));
     };
     let blocks = statement
@@ -586,9 +597,9 @@ fn plan_expr(
     statement: &Statement,
     expression: &ast::Expr,
     context: &mut dyn RelationPlannerContext,
-) -> Result<ScalarValue> {
+) -> Result<Option<ScalarValue>> {
     let expr = context.sql_to_expr(expression.clone(), &DFSchema::empty())?;
     let resolved = relation::resolve_placeholders(expr, &statement.parameters)?;
     let options = Arc::new(context.context_provider().options().clone());
-    relation::simplified(&options, resolved)
+    relation::simplified(&options, statement.started, resolved)
 }

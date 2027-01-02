@@ -15,7 +15,7 @@ use std::sync::Arc;
 use shukuzo_store::SeedableRandomState;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub(crate) mod idle;
+pub mod idle;
 
 /// Maximum wait for a complete request, starting again after each HTTP response's output.
 pub const FIRST_REQUEST: Duration = Duration::from_secs(10);
@@ -120,6 +120,17 @@ impl Sockets {
         Some(self.wrap(permit))
     }
 
+    /// Closes the oldest idle Flight connection (one of `address` first), skipping non-Flight
+    /// connections, and returns a handle that resolves once its state has dropped.
+    pub fn close_oldest_flight(&self, address: &IpAddr) -> Option<idle::Released> {
+        self.idle.close_oldest_flight(&address.to_canonical())
+    }
+
+    /// Registers a Flight connection of `address`, which an arrival can replace while it is parked.
+    pub fn register(&self, address: &IpAddr) -> idle::Registered {
+        self.idle.register_flight(&address.to_canonical())
+    }
+
     pub(crate) fn idle(&self) -> &Arc<idle::Idle> {
         &self.idle
     }
@@ -178,7 +189,7 @@ impl Socket {
     }
 
     /// Ready once the current input deadline passes; pending outside input waits.
-    pub fn poll_expired(&mut self, context: &mut Context<'_>) -> Poll<()> {
+    pub(crate) fn poll_expired(&mut self, context: &mut Context<'_>) -> Poll<()> {
         match &mut self.deadline {
             Some(deadline) => deadline.as_mut().poll(context),
             None => Poll::Pending,
@@ -186,7 +197,7 @@ impl Socket {
     }
 
     /// `poll_expired` as a future.
-    pub(crate) async fn expired(&mut self) {
+    pub async fn expired(&mut self) {
         core::future::poll_fn(|context| self.poll_expired(context)).await;
     }
 }

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
 use redb::{ReadableDatabase as _, ReadableTable as _, TableHandle as _};
+use sp_runtime::traits::Hash as _;
 
 use crate::code::declared::{Resolution, Unread};
 use crate::runtime::{self, Cache, Call, Prepared, RuntimeRow};
@@ -32,6 +33,17 @@ fn restore<'response, R: Iterator<Item = (Call, &'response [u8])>>(
 impl Cache {
     pub(crate) fn forget_code(&self, hash: [u8; 32]) {
         let _ = self.codes.lock().remove(&hash);
+    }
+
+    /// Leaves `hash` as a store that recorded its version and selection alone holds it.
+    pub(crate) fn forget_responses(&self, hash: [u8; 32]) {
+        self.forget_code(hash);
+        let store = self.store.upgrade().unwrap();
+        let write = store.core().db.begin_write().unwrap();
+        let responses = (hash, 0, 0)..=(hash, u8::MAX, u32::MAX);
+        write.open_table(runtime::RESPONSES).unwrap().retain_in(responses, |_, _| false).unwrap();
+        let durability = crate::store::Durability::Unflushed;
+        store.core().publish(write, store.core().facts(), durability).unwrap();
     }
 }
 
@@ -115,20 +127,19 @@ fn aura_slot_duration_persists_before_sharing() {
 #[test]
 fn a_later_answer_restores_the_metadata_index_after_pruning() {
     let blob = crate::import::tests::kept::runtime(true);
-    for typed in [true, false] {
+    for cold in [false, true] {
         let mut history =
             crate::store::drain::tests::History::new(limits::SEGMENT_BLOCKS, Vec::new());
         let mut code = history.store.runtime(&blob).unwrap();
         let hash = code.hash();
         let identity = code.metadata().unwrap().identity();
-        if !typed {
+        if cold {
             drop(code);
             history = history.reopened();
             code = history.store.runtime(&blob).unwrap();
         }
         let facts = code.record().unwrap();
         assert!(facts.selected.get().is_some());
-        assert_eq!(facts.typed.get().is_some(), typed);
         let write = history.store.core().db.begin_write().unwrap();
         runtime::follow_code(&write, &history.store).unwrap();
         write.commit().unwrap();
@@ -138,12 +149,11 @@ fn a_later_answer_restores_the_metadata_index_after_pruning() {
             assert!(read.open_table(runtime::PREPARED).unwrap().get(hash).unwrap().is_none());
         }
         let _ = code.aura_slot_duration().unwrap();
-        assert_eq!(facts.typed.get().is_some(), typed);
         {
             let read = history.store.core().db.begin_read().unwrap();
             assert!(
                 read.open_table(runtime::PREPARED).unwrap().get(hash).unwrap().is_some(),
-                "typed={typed}"
+                "cold={cold}"
             );
         }
         let _ = history.commit(
@@ -156,7 +166,7 @@ fn a_later_answer_restores_the_metadata_index_after_pruning() {
 }
 
 #[test]
-fn cold_core_version_reads_one_record_without_typing_metadata() {
+fn cold_core_version_reads_one_record() {
     let mut history = crate::store::drain::tests::History::new(limits::SEGMENT_BLOCKS, Vec::new());
     let blob = crate::import::tests::kept::runtime(true);
     let _ =
@@ -170,9 +180,7 @@ fn cold_core_version_reads_one_record_without_typing_metadata() {
     let (version, _) = runtime::record(&history.store.read_view(), &code.hash(), None).unwrap();
     assert_eq!(*code.version(), version);
     assert_eq!(lookups() - before, 1);
-    let facts = code.record().unwrap();
-    assert!(facts.selected.get().is_some());
-    assert!(facts.typed.get().is_none());
+    assert!(code.record().unwrap().selected.get().is_some());
 }
 
 #[test]
@@ -218,7 +226,7 @@ fn version_and_recorded_answers_do_not_decode_the_type_registry() {
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let runtime = store.chain().code();
     let outcome: Resolution = Err(Unread::Version(13));
-    let selected: runtime::Choice<_> = Some(Ok((outcome, None::<u32>)));
+    let selected: Option<runtime::Selection<_>> = Some(Ok((outcome, None::<u32>)));
     let row = (runtime.version(), selected, None::<Vec<u8>>).encode();
     let write = store.core().db.begin_write().unwrap();
     let _ = write
@@ -396,7 +404,6 @@ fn metadata_preparation_flushes_before_sharing() {
         matches!(&error, StoreError::AccessDatabase(source) if matches!(**source, redb::Error::TableTypeMismatch { table: _, key: _, value: _ })),
         "{error}"
     );
-    assert!(facts.typed.get().is_none(), "failed flush must not share typing");
     assert_eq!(facts.snapshot(), before, "failed flush must not share raw facts");
 
     let write = store.core().db.begin_write().unwrap();
@@ -626,4 +633,126 @@ fn metadata_is_stored_once() {
         bytes += response.unwrap().1.value().len();
     }
     assert!((metadata.len()..2 * metadata.len()).contains(&bytes));
+}
+
+#[test]
+fn a_metadata_call_is_named_by_its_method_and_exact_input() {
+    let four = 15_u32.encode();
+    for (method, input, expected) in [
+        ("Metadata_metadata", &[][..], Some(Call::METADATA)),
+        ("Metadata_metadata_versions", &[], Some(Call::VERSIONS)),
+        ("Metadata_metadata_at_version", &four, Some(Call::version(15))),
+        ("Metadata_metadata", &[0], None),
+        ("Metadata_metadata_versions", &four, None),
+        ("Metadata_metadata_at_version", &four[..3], None),
+        ("Metadata_metadata_at_version", &[15, 0, 0, 0, 0], None),
+        ("Core_version", &[], None),
+    ] {
+        assert_eq!(Call::metadata_of(method, input), expected, "{method} {input:?}");
+    }
+}
+
+#[test]
+fn store_block_time_uses_head_without_compiling_genesis_and_handles_unpreparable_empty_genesis() {
+    let genesis_version =
+        shukuzo_test_support::runtime::version("genesis", 1, 1, &[("Core", 5), ("AuraApi", 1)]);
+    let genesis_blob = shukuzo_test_support::runtime::embedded(
+        shukuzo_test_support::runtime::module(&[
+            ("Core_version", genesis_version.encode()),
+            ("AuraApi_slot_duration", 12_000_u64.encode()),
+        ]),
+        &genesis_version,
+    );
+    let head_version =
+        shukuzo_test_support::runtime::version("upgraded", 2, 1, &[("Core", 5), ("AuraApi", 1)]);
+    let head_blob = shukuzo_test_support::runtime::embedded(
+        shukuzo_test_support::runtime::module(&[
+            ("Core_version", head_version.encode()),
+            ("AuraApi_slot_duration", 6_000_u64.encode()),
+        ]),
+        &head_version,
+    );
+    let code_key = sp_storage::well_known_keys::CODE.to_vec();
+    let head_top = vec![(code_key.clone(), head_blob)];
+    let head_root =
+        sp_runtime::traits::BlakeTwo256::trie_root(head_top.clone(), sp_storage::StateVersion::V1);
+    let header = shukuzo_test_support::history::header(1, sp_core::H256::repeat_byte(1), head_root);
+    let fork = shukuzo_test_support::spec::fork(0, (header.hash(), 1));
+    let spec = serde_json::to_vec(&shukuzo_test_support::spec::document(
+        "timed",
+        [(code_key, genesis_blob)],
+        &[fork],
+    ))
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let open = |spec: &[u8]| {
+        let executor = shukuzo_test_support::runtime::isolated_executor();
+        let (chain, _) = crate::chain::Request::try_new(
+            spec,
+            &executor,
+            Some(core::num::NonZeroU32::new(32).unwrap()),
+            None,
+        )
+        .unwrap();
+        crate::testing::open(directory.path(), chain, None, crate::sync::testing::observed)
+    };
+    let seeded = open(&spec);
+    let import_guard = seeded.import_lock().write();
+    let _ = seeded
+        .bootstrap(
+            head_top.into_iter().map(|(key, value)| {
+                Ok(crate::Row {
+                    child: None,
+                    key,
+                    value: shukuzo_core::merkle::StorageBytes::hashed(value),
+                })
+            }),
+            &header,
+            None,
+        )
+        .unwrap();
+    drop(import_guard);
+    drop(seeded);
+
+    let reopened = open(&spec);
+    let genesis_hash = reopened.chain().code().hash();
+    assert!(!reopened.chain().executor().holds(&genesis_hash).unwrap());
+    assert_eq!(reopened.block_time().unwrap(), Some(core::time::Duration::from_secs(6)));
+    assert!(
+        !reopened.chain().executor().holds(&genesis_hash).unwrap(),
+        "reading head block_time must not compile or pin genesis"
+    );
+
+    // An empty store whose genesis code is unpreparable returns None rather than failing startup.
+    let unpreparable_wasm = wat::parse_str(
+        r#"(module (import "env" "ext_probe_missing_version_1" (func)) (memory (export "memory") 2) (global (export "__heap_base") i32 (i32.const 1024)))"#,
+    )
+    .unwrap();
+    let unpreparable_version =
+        shukuzo_test_support::runtime::version("future", 1, 1, &[("Core", 4), ("AuraApi", 1)]);
+    let unpreparable =
+        shukuzo_test_support::runtime::embedded(unpreparable_wasm, &unpreparable_version);
+    let empty_top = vec![(sp_storage::well_known_keys::CODE.to_vec(), unpreparable)];
+    let empty_root =
+        sp_runtime::traits::BlakeTwo256::trie_root(empty_top.clone(), sp_storage::StateVersion::V1);
+    let empty_header = shukuzo_test_support::history::header(0, sp_core::H256::zero(), empty_root);
+    let empty_fork = shukuzo_test_support::spec::fork(0, (empty_header.hash(), 0));
+    let empty_spec = serde_json::to_vec(&shukuzo_test_support::spec::document(
+        "future",
+        empty_top,
+        &[empty_fork],
+    ))
+    .unwrap();
+    let (chain, _) = crate::chain::Request::try_new(
+        &empty_spec,
+        &shukuzo_test_support::runtime::isolated_executor(),
+        Some(core::num::NonZeroU32::new(32).unwrap()),
+        None,
+    )
+    .unwrap();
+    let empty_directory = tempfile::tempdir().unwrap();
+    let empty =
+        crate::testing::open(empty_directory.path(), chain, None, crate::sync::testing::observed);
+    assert!(empty.head().is_none());
+    assert_eq!(empty.block_time().unwrap(), None);
 }

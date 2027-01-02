@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use parity_scale_codec::Encode;
-use sc_client_api::backend::NewBlockState;
 use shukuzo_core::block::Header;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_test_support::spec;
@@ -147,8 +146,6 @@ fn captured_headers_keep_their_original_identity() {
 
 #[test]
 fn captured_bodies_survive_replacement_of_open_rows() {
-    let budget = Arc::new(Budget::try_new(32 << 20).unwrap());
-    let mut charge = budget.charge(0).unwrap();
     let (_directory, store, head) = setup(1);
     let header = head.header().clone();
     let put = |header: &Header, body: Option<&[u8]>| {
@@ -184,177 +181,60 @@ fn captured_bodies_survive_replacement_of_open_rows() {
     let body = vec![OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&vec![4, 1, 2, 3])).unwrap()];
     let encoded = (1_u8, &body).encode();
     put(&header, Some(&encoded));
-    let captured = store.blocks(&head, 1..=1, None).unwrap();
+    let captured = store.read_view();
     let expected = BTreeMap::from([(1, body.iter().map(Encode::encode).collect::<Vec<_>>())]);
-    assert_eq!(captured.bodies(captured.blocks(), &mut charge).unwrap(), expected);
-    for direction in [Direction::Forward, Direction::Reverse] {
-        let (covered, bodies) = captured
-            .bodies_batch(
-                1..=1,
-                direction,
-                core::num::NonZeroUsize::new(1).unwrap(),
-                core::num::NonZeroUsize::new(1).unwrap(),
-                &mut charge,
-                None,
-                None,
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(covered, 1..=1);
-        assert_eq!(bodies, expected);
-    }
+    assert_eq!(captured.bodies(1..=1).unwrap(), expected);
     let mut different = header.clone();
     different.state_root = sp_core::H256::repeat_byte(9);
     put(&different, Some(&encoded));
     let error = refusal(&store, &head).unwrap();
     assert!(matches!(error, StoreError::RecordMismatch), "{error}");
     put(&header, Some(&[1, 0]));
-    assert_eq!(
-        store.blocks(&head, 1..=1, None).unwrap().bodies(1..=1, &mut charge).unwrap(),
-        BTreeMap::from([(1, Vec::new())])
-    );
+    assert_eq!(store.read_view().bodies(1..=1).unwrap(), BTreeMap::from([(1, Vec::new())]));
     put(&header, None);
-    assert!(
-        store.blocks(&head, 1..=1, None).unwrap().bodies(1..=1, &mut charge).unwrap().is_empty()
-    );
-    assert_eq!(captured.bodies(1..=1, &mut charge).unwrap(), expected);
+    assert!(store.read_view().bodies(1..=1).unwrap().is_empty());
+    assert_eq!(captured.bodies(1..=1).unwrap(), expected);
 }
 
+/// The extrinsics a page names come in its order through the block that reaches the byte bound,
+/// from open rows and from a body file alike, within the memory the read reserves.
 #[test]
-fn body_batch_reads_bodies_in_either_order() {
+fn extrinsics_come_in_the_order_named() {
     let directory = directory::scratch();
     let store = crate::close::tests::open(directory.path());
     crate::close::tests::seed(&store);
-    let head = store.finalized(None).unwrap().unwrap();
-    let captured = store.blocks(&head, 29..=31, None).unwrap();
-    let expected = BTreeMap::from([
-        (29, vec![vec![0x10, 29, 0, 0, 0]]),
-        (30, vec![vec![0x10, 30, 0, 0, 0]]),
-        (31, vec![vec![0x10, 31, 0, 0, 0]]),
-    ]);
-    assert_eq!(captured.bodies(captured.blocks(), &mut Charge::default()).unwrap(), expected);
-    for direction in [Direction::Forward, Direction::Reverse] {
-        let reverse = direction == Direction::Reverse;
-        let (range, bodies) = captured
-            .bodies_batch(
-                captured.blocks(),
-                direction,
-                core::num::NonZeroUsize::new(3).unwrap(),
-                core::num::NonZeroUsize::new(usize::MAX).unwrap(),
-                &mut Charge::default(),
-                None,
-                None,
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(range, captured.blocks());
-        assert_eq!(bodies, expected);
-        for (max_blocks, max_bytes) in [(1, usize::MAX), (usize::MAX, 1)] {
-            let max_blocks = core::num::NonZeroUsize::new(max_blocks).unwrap();
-            let max_bytes = core::num::NonZeroUsize::new(max_bytes).unwrap();
-            let mut remaining = captured.blocks();
-            for number in if reverse { [31, 30, 29] } else { [29, 30, 31] } {
-                let (covered, body) = captured
-                    .bodies_batch(
-                        remaining,
-                        direction,
-                        max_blocks,
-                        max_bytes,
-                        &mut Charge::default(),
-                        None,
-                        None,
-                    )
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(covered, number..=number);
-                assert_eq!(body, BTreeMap::from([(number, expected[&number].clone())]));
-                remaining = if reverse { 29..=number - 1 } else { number + 1..=31 };
-            }
-            assert!(
-                captured
-                    .bodies_batch(
-                        remaining,
-                        direction,
-                        max_blocks,
-                        max_bytes,
-                        &mut Charge::default(),
-                        None,
-                        None,
-                    )
-                    .unwrap()
-                    .is_none()
-            );
+    let named = [(31, 0), (30, 1), (29, 0)];
+    for closed in [false, true] {
+        if closed {
+            crate::close::gap::bodies(&store, 29..=31).unwrap();
         }
-    }
-}
-
-#[test]
-fn body_output_admission_refusals_preserve_their_cause() {
-    let chain = crate::store::tests::Signed::new();
-    let directory = directory::scratch();
-    let store = chain.open(directory.path(), None);
-    let body = vec![OpaqueExtrinsic::from_bytes(&vec![7_u8; 17].encode()).unwrap()];
-    let expected = body.iter().map(Encode::encode).collect::<Vec<_>>();
-    let (header, changes) = chain.child(&store, &chain.headers[0], (b"key", vec![1; 4]), &body);
-    crate::store::tests::import(&store, &header, changes, body, NewBlockState::Best).unwrap();
-    crate::store::backend::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
-        .unwrap();
-    crate::store::tests::freeze(&store);
-    crate::store::drain::tests::drain_frozen(&store);
-    let head = store.finalized(None).unwrap().unwrap();
-    let number = header.number;
-    let tree = crate::availability::tree_bytes::<(u32, Vec<Vec<u8>>)>(1).unwrap();
-    let container = size_of::<Vec<u8>>();
-    let payload = expected[0].len();
-    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-    for native in [false, true] {
-        if native {
-            crate::close::gap::bodies(&store, number..=number).unwrap();
-        }
-        assert_eq!(
-            store
-                .core()
-                .published
-                .load_full()
-                .read
-                .open_table(crate::block::BODIES)
-                .unwrap()
-                .get(crate::block::Key { number, hash: header.hash().0 })
-                .unwrap()
-                .is_none(),
-            native
-        );
-        let captured = store.blocks(&head, number..=number, Some(&budget)).unwrap();
-        let reservations = [tree + container, payload];
-        let before = crate::store::tests::finalization::snapshot(&store);
-        let remaining = budget.remaining();
-        for refused in 0..reservations.len() {
-            let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
-            let observed = Arc::clone(&calls);
-            let mut charge = crate::tests::observed_charge(move |bytes| {
-                let mut calls = observed.lock();
-                calls.push(bytes);
-                calls.len() != refused + 1
+        let view = store.read_view();
+        let read = |max_bytes, charge: &mut Charge| view.extrinsics(&named, max_bytes, charge);
+        assert_eq!(read(1, &mut Charge::default()).unwrap().read > 0, closed);
+        let mut refusals = 0;
+        // Bound: a read makes finitely many reservations.
+        let whole = loop {
+            let seen = core::sync::atomic::AtomicUsize::new(0);
+            let mut charge = crate::tests::observed_charge(move |_| {
+                seen.fetch_add(1, core::sync::atomic::Ordering::Relaxed) != refusals
             });
-            let error = captured.bodies(number..=number, &mut charge).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::Exhausted, "{error}");
-            assert_eq!(*calls.lock(), reservations[..=refused]);
-            assert_eq!(budget.remaining(), remaining);
-            assert_eq!(crate::store::tests::finalization::snapshot(&store), before);
+            match read(usize::MAX, &mut charge) {
+                Ok(read) => break read,
+                Err(error) => assert_eq!(error.kind(), ErrorKind::Exhausted, "{error}"),
+            }
+            refusals += 1;
+        };
+        assert!(refusals >= 3);
+        assert_eq!(whole.lengths, [Some(5), None, Some(5)]);
+        assert_eq!(whole.values, [[0x10, 31, 0, 0, 0], [0x10, 29, 0, 0, 0]].concat());
+        assert_eq!(read(1, &mut Charge::default()).unwrap().lengths, [Some(5)]);
+        for block in [28, 32] {
+            let error = view.extrinsics(&[(block, 0)], 1, &mut Charge::default()).unwrap_err();
+            assert!(matches!(error, StoreError::MissingHistory { block: at } if at == block));
         }
-        let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let observed = Arc::clone(&calls);
-        let mut charge = crate::tests::observed_charge(move |bytes| {
-            observed.lock().push(bytes);
-            true
-        });
-        let admitted = captured.bodies(number..=number, &mut charge).unwrap();
-        assert_eq!(admitted, BTreeMap::from([(number, expected.clone())]));
-        assert_eq!(*calls.lock(), reservations);
-        assert_eq!(budget.remaining(), remaining);
-        assert_eq!(crate::store::tests::finalization::snapshot(&store), before);
-        drop(captured);
-        assert_eq!(budget.remaining(), budget.limit());
+        let left = Arc::new(Budget::try_new(1 << 20).unwrap().while_active(|| false));
+        let error = read(1, &mut left.charge(0).unwrap()).unwrap_err();
+        assert!(matches!(error, StoreError::QueryClosed));
     }
 }
 

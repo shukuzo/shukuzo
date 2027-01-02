@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use jsonrpsee::RpcModule;
+use jsonrpsee::types::Id;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_api::state::StateApiServer as _;
@@ -18,7 +19,7 @@ use sp_core::Pair as _;
 use sp_storage::{StateVersion, Storage, well_known_keys};
 
 use crate::cli::pruning;
-use crate::rpc::{QueryStorage, StorageDiff};
+use crate::rpc::{QueryStorage, StorageDiff, answer};
 use crate::service;
 
 async fn events(module: &RpcModule<()>, request: &str) -> Vec<Value> {
@@ -161,6 +162,72 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         .set_block_data(headers[2].clone(), Some(Vec::new()), None, None, NewBlockState::Final)
         .unwrap();
     store.commit_operation(operation).unwrap();
+    let service::Service {
+        task_manager,
+        parts:
+            service::Parts {
+                client,
+                backend: _,
+                keystore_container: _,
+                import_queue: _,
+                transaction_pool: _,
+                link: _,
+                consensus: _,
+                head_executing: _,
+                start: _,
+            },
+    } = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
+    let executor = task_manager.spawn_handle();
+    let remote = crate::rpc::tests::RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
+    let mut replaced = crate::rpc::storage_diff_module(StorageDiff {
+        client: Arc::clone(&remote.client),
+        executor: executor.clone(),
+    })
+    .unwrap();
+    crate::rpc::server::outlet::tests::serve(&mut replaced, "archive_v1_storageDiff");
+    replaced
+        .merge(answer::tests::serving(
+            QueryStorage {
+                client: Arc::clone(&remote.client),
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
+                open: false,
+            }
+            .entries(),
+        ))
+        .unwrap();
+    let _ = replaced.extensions_mut().insert(DenyUnsafe::No);
+    let _ = replaced.extensions_mut().insert(answer::tests::response(1 << 20, &Id::Number(1)));
+    let mut sdk = Archive::<Store, Block, _>::new(
+        Arc::clone(&client),
+        Arc::clone(&store),
+        headers[0].hash(),
+        Arc::new(executor.clone()),
+    )
+    .into_rpc()
+    .remove_context();
+    sdk.merge(
+        sc_rpc::state::new_full::<Store, Block, _>(Arc::clone(&client), Arc::new(executor))
+            .0
+            .into_rpc(),
+    )
+    .unwrap();
+    let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
+    let query_storage = async |keys: Value| {
+        let params = json!([keys, headers[0].hash(), headers[2].hash()]);
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"state_queryStorage","params":params})
+            .to_string();
+        let [actual, expected] = [&replaced, &sdk].map(async |module| {
+            wait::completed("the JSON-RPC request returns", module.raw_json_request(&request, 1))
+                .await
+                .unwrap()
+                .0
+        });
+        let actual = actual.await;
+        assert_eq!(actual, expected.await);
+        serde_json::from_str::<Value>(&actual).unwrap()
+    };
+    // The parent of the received block has yet to be fetched.
+    assert!(query_storage(json!([])).await["error"].is_object());
     let _ = shukuzo_store::testing::record_ancestry(
         &store,
         headers[..2].iter().rev().map(|header| (header.clone(), Vec::new())).collect(),
@@ -181,21 +248,6 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         )
         .unwrap();
     }
-    let service::Service {
-        task_manager,
-        parts:
-            service::Parts {
-                client,
-                backend: _,
-                keystore_container: _,
-                import_queue: _,
-                transaction_pool: _,
-                link: _,
-                consensus: _,
-                head_executing: _,
-                start: _,
-            },
-    } = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     // Files below the received state do not extend state coverage.
     assert_matches!(
         client.state_at(headers[0].hash()).unwrap_err(),
@@ -208,38 +260,6 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
     );
     assert!(!shukuzo_store::testing::archive_history_complete(&store).unwrap());
     drop(last);
-    let executor = task_manager.spawn_handle();
-    let remote = crate::rpc::tests::RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
-    let mut replaced = crate::rpc::storage_diff_module(StorageDiff {
-        client: Arc::clone(&remote.client),
-        executor: executor.clone(),
-    })
-    .unwrap();
-    replaced
-        .merge(
-            crate::rpc::query_storage_module(QueryStorage {
-                client: Arc::clone(&remote.client),
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-            })
-            .unwrap(),
-        )
-        .unwrap();
-    let _ = replaced.extensions_mut().insert(DenyUnsafe::No);
-    let mut sdk = Archive::<Store, Block, _>::new(
-        Arc::clone(&client),
-        Arc::clone(&store),
-        headers[0].hash(),
-        Arc::new(executor.clone()),
-    )
-    .into_rpc()
-    .remove_context();
-    sdk.merge(
-        sc_rpc::state::new_full::<Store, Block, _>(Arc::clone(&client), Arc::new(executor))
-            .0
-            .into_rpc(),
-    )
-    .unwrap();
-    let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
     // The public SDK endpoint owns the count; the backend owns exclusive continuation.
     for (prefix, expected) in [
         (
@@ -280,25 +300,8 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         assert_eq!(expected[0]["event"], "storageDiffError");
         assert_eq!(events(&replaced, &request).await, expected);
     }
-    for keys in [json!(["0x6b"]), json!([])] {
-        let request = json!({"jsonrpc":"2.0","id":1,"method":"state_queryStorage","params":[keys,headers[0].hash(),headers[2].hash()]}).to_string();
-        let actual =
-            wait::completed("the JSON-RPC request returns", replaced.raw_json_request(&request, 1))
-                .await
-                .unwrap()
-                .0;
-        let expected =
-            wait::completed("the JSON-RPC request returns", sdk.raw_json_request(&request, 1))
-                .await
-                .unwrap()
-                .0;
-        assert_eq!(actual, expected);
-        if keys.as_array().unwrap().is_empty() {
-            assert_eq!(serde_json::from_str::<Value>(&actual).unwrap()["result"], json!([]));
-        } else {
-            assert!(serde_json::from_str::<Value>(&actual).unwrap()["error"].is_object());
-        }
-    }
+    assert!(query_storage(json!(["0x6b"])).await["error"].is_object());
+    assert_eq!(query_storage(json!([])).await["result"], json!([]));
     drop((replaced, sdk, client, store));
     shukuzo_test_support::service::shutdown(task_manager).await;
 }

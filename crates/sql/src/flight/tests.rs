@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
@@ -15,15 +16,16 @@ use prost::Message as _;
 use shukuzo_core::block::Block;
 use shukuzo_store::Store;
 use shukuzo_workers::pool;
+use shukuzo_workers::socket::DontWaitSocket;
 use sp_runtime::generic::BlockId;
 use substrate_prometheus_endpoint::Registry;
 use tonic::{Code, Request, Status};
 
 use crate::boundary::{
-    self, AnswerFrame, FlightWire, Publication, QueryPayload, ReadGate, Task, Terminal,
+    self, AnswerFrame, Failure, Publication, QueryPayload, ReadGate, Task, Terminal,
 };
-use crate::flight::{self, Metrics};
-use crate::worker;
+use crate::flight::{self, Answers, Metrics};
+use crate::worker::{self, Loaded};
 
 mod answers;
 
@@ -35,64 +37,68 @@ pub(crate) fn status(schema: &Schema) -> serde_json::Value {
     serde_json::from_str(&schema.metadata()[crate::status::STATUS]).unwrap()
 }
 
-/// Runs one worker task against `store` over a local socket pair through the real worker protocol.
-pub(crate) async fn run_task(
-    store: &Arc<Store>,
-    at: Option<BlockId<Block>>,
-    task: Task,
-) -> (Vec<FlightData>, Option<Terminal>) {
+/// What a zygote loads from `store` before its workers fork.
+pub(crate) fn load(store: &Arc<Store>, reads: ReadGate) -> Loaded {
     let (decl_node, decl_worker) = UnixStream::pair().unwrap();
     let store_decl = Arc::clone(store);
-    let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
-    let reads_decl = reads.clone();
     let decl_handle = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
         rt.block_on(boundary::serve_declaration(
             decl_node,
             &store_decl,
-            reads_decl,
+            Some(reads),
             rt.handle().clone(),
         ))
         .unwrap();
     });
     let loaded = worker::tests::load_in_process(decl_worker).unwrap();
     decl_handle.join().unwrap();
+    loaded
+}
 
+/// Runs one worker task against `store` over a local socket pair through the real worker protocol.
+pub(crate) async fn run_task(
+    store: &Arc<Store>,
+    at: Option<BlockId<Block>>,
+    task: Task,
+) -> (Vec<FlightData>, Option<Terminal>) {
+    let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
+    let loaded = load(store, reads.clone());
     let (call_node, call_worker) = UnixStream::pair().unwrap();
-    let call_node = Arc::new(call_node);
-    let forms = boundary::forms_for(store, &call_node, |socket| socket);
-    let publication = Publication::capture(store.read_view(), at.as_ref(), forms, reads)
+    let publication = Publication::capture(store.read_view(), at.as_ref(), reads)
         .unwrap()
         .expect("test store has a finalized head");
     let (client_end, server_end) = UnixStream::pair().unwrap();
     let worker_handle = std::thread::spawn(move || {
-        worker::serve(loaded, call_worker).unwrap();
+        worker::serve(&loaded, call_worker).unwrap();
     });
     let node_handle = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
+        let _entered = rt.enter();
+        let call_node = Arc::new(DontWaitSocket::try_new(call_node).unwrap());
         let (Ok(()) | Err(_)) = rt.block_on(boundary::serve_flight_call(
             call_node,
-            |socket| socket,
             server_end,
             publication,
             rt.handle().clone(),
         ));
     });
-    let mut wire = FlightWire::new(client_end);
-    wire.send_task(&task).unwrap();
+    client_end.set_nonblocking(true).unwrap();
+    let mut answers =
+        Answers::new(tokio::net::UnixStream::from_std(client_end).unwrap(), Arc::default());
+    answers.send(&task).await.unwrap();
     let mut frames = Vec::new();
     let mut terminal = None;
     loop {
-        match wire.next_answer() {
-            Ok(Some(AnswerFrame::FlightData(frame))) => {
+        match answers.read().await {
+            Ok(AnswerFrame::FlightData(frame)) => {
                 frames.push(*frame.into_flight_data().unwrap());
-                wire.ack_frame().unwrap();
             }
-            Ok(Some(AnswerFrame::End(end))) => {
+            Ok(AnswerFrame::End(end)) => {
                 terminal = Some(end);
                 break;
             }
-            Ok(None) => break,
+            Err(Failure::Closed) => break,
             Err(error) => {
                 let status = flight::failure_status(error);
                 terminal = Some(Terminal::Refusal {
@@ -103,7 +109,7 @@ pub(crate) async fn run_task(
             }
         }
     }
-    drop(wire);
+    drop(answers);
     node_handle.join().unwrap();
     worker_handle.join().unwrap();
     (frames, terminal)
@@ -313,7 +319,7 @@ fn ending_status_maps_allocation_stack_and_abnormal_exits() {
         free: 50,
         budget: 1000,
     }));
-    assert_eq!(preempted.code(), Code::ResourceExhausted);
+    assert_eq!(preempted.code(), Code::Unavailable);
     assert_eq!(
         preempted.message(),
         "query preempted for serving memory: the statement holds 200 bytes and serving needs \
@@ -493,4 +499,16 @@ fn flight_parameters_preserve_flat_and_nested_values() {
         .map(|column| datafusion::common::ScalarValue::try_from_array(column, 0).unwrap())
         .collect();
     assert_eq!(decoded, expected);
+}
+
+/// The serving process holds nothing of an answer that is too long.
+#[tokio::test]
+async fn a_worker_answer_is_refused_by_its_length() {
+    let (client, mut worker) = UnixStream::pair().unwrap();
+    client.set_nonblocking(true).unwrap();
+    let client = tokio::net::UnixStream::from_std(client).unwrap();
+    let length = u32::try_from(boundary::MAX_ANSWER_FRAME_BYTES).unwrap();
+    worker.write_all(&length.to_le_bytes()).unwrap();
+    let answer = Answers::new(client, Arc::default()).read().await;
+    assert!(matches!(answer, Err(Failure::Oversized)), "{answer:?}");
 }

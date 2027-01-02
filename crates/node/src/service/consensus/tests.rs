@@ -98,6 +98,53 @@ async fn aura_checks_the_post_quantum_seal_selected_by_the_parent() {
     close(store, service).await;
 }
 
+/// A block whose justification votes for a block by another number is imported without it, and the
+/// set change it enacts waits for a justification that does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_justification_votes_for_blocks_by_their_numbers() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let genesis = generated::genesis();
+    let mut header = history::child(&genesis, genesis.state_root);
+    header.digest.push(sp_runtime::DigestItem::Consensus(
+        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+        sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
+            sp_consensus_grandpa::ScheduledChange {
+                next_authorities: vec![(tests::authority(1).public().into(), 1)],
+                delay: 0,
+            },
+        )
+        .encode_for_digest(),
+    ));
+    let document = generated::document(&[(genesis.hash(), 0)]);
+    let (_, mut config) = crate::tests::configured(
+        &document,
+        &["--base-path", directory.path().to_str().unwrap(), "--no-prometheus"],
+    );
+    config.network.sync_mode = sc_network::config::SyncMode::Full;
+    let (store, service) = opened(&config, &document, None);
+    let proof = |number| {
+        let proof = tests::justify_with_child(&header, 0, number);
+        (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.encode())
+    };
+    let mut importing = service.parts.consensus.clone();
+    let mut block =
+        BlockImportParams::new(sp_consensus::BlockOrigin::NetworkBroadcast, header.clone());
+    block.body = Some(Vec::new());
+    block.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+    block.justifications = Some(proof(3).into());
+    let imported = importing.import_block(block).await.unwrap();
+    let ImportResult::Imported(aux) = imported else { panic!("{imported:?}") };
+    assert!(aux.needs_justification && aux.bad_justification, "{aux:?}");
+    for (number, finalized) in [(3, 0), (2, 1)] {
+        let justified =
+            importing.import_justification(header.hash(), header.number, proof(number)).await;
+        assert_eq!(justified.is_ok(), finalized == 1, "{justified:?}");
+        assert_eq!(service.parts.client.info().finalized_number, finalized);
+    }
+    drop(importing);
+    close(store, service).await;
+}
+
 /// A hard fork held behind the enactment its parent signals holds the next block's import until
 /// the justification enacting that change, which crosses the fork: the run ends with the held
 /// import and every later import refused and finality where the justification left it, and the

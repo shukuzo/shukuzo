@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use hash_db::Prefix;
-use shukuzo_core::memory::Charge;
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{self, Element, Entry, Key, MerkleValues, StorageBytes};
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
@@ -23,10 +23,10 @@ use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use thread_local::ThreadLocal;
 use trie_db::DBValue;
 
+use crate::cache::Values;
 use crate::chain::Chain;
 use crate::changes::Changes;
 use crate::code::{self, Selection};
-use crate::nodes::SharedCache;
 use crate::state::diff::TransitionKeys;
 use crate::state::held::{Branch, HeldBlocks};
 use crate::store::{Core, Reconstructed};
@@ -293,7 +293,8 @@ pub struct FlatStorage {
     branch: Arc<Branch>,
     unfinalized: Option<Arc<LineageHead>>,
     chain: Arc<Chain>,
-    cache: Arc<SharedCache>,
+    /// The store's values and rebuilt nodes.
+    cache: Arc<Values>,
     runtimes: Arc<runtime::Cache>,
     reads: crate::metrics::ReadTiming,
     #[expect(
@@ -533,7 +534,6 @@ impl BlockTrie {
     pub(crate) fn try_new(
         captured: FinalizedView,
         chain: Arc<Chain>,
-        cache: Arc<SharedCache>,
         runtimes: Arc<runtime::Cache>,
         reads: Option<Histogram>,
         charge: &mut Charge,
@@ -584,7 +584,7 @@ impl BlockTrie {
             branch,
             unfinalized: None,
             chain,
-            cache,
+            cache: Arc::clone(&core.values),
             runtimes,
             reads: crate::metrics::ReadTiming::new(reads),
             cursor: ThreadLocal::new(),
@@ -670,7 +670,13 @@ impl BlockTrie {
     /// The selected runtime admitted by the SDK under this state's execution settings.
     pub fn execution_code(&self) -> Result<Selection, StoreError> {
         let flat = self.flat();
-        code::execution_code(&flat.chain, &flat.runtimes, flat)
+        code::validated(&flat.chain, &flat.runtimes, flat, runtime::Code::validate_execution)
+    }
+
+    /// [`Self::execution_code`] for a call the workers run, which links no runtime here.
+    pub fn callable_code(&self) -> Result<Selection, StoreError> {
+        let flat = self.flat();
+        code::validated(&flat.chain, &flat.runtimes, flat, runtime::Code::validate_call)
     }
 
     /// The runtime code selected for this state.
@@ -679,11 +685,11 @@ impl BlockTrie {
         code::select(&flat.chain, &flat.runtimes, flat)
     }
 
-    /// Prepares the code `identity` that a child's `changes` write over this state.
+    /// Prepares the code `identity` that a child's `changes` write over this state, if any.
     pub(crate) fn prepare_written(
         &self,
         changes: &Arc<Changes>,
-        identity: &H256,
+        identity: Option<&H256>,
     ) -> Result<(), StoreError> {
         let flat = self.flat();
         code::prepare_written(&flat.chain, &flat.runtimes, flat, changes, identity)
@@ -753,6 +759,16 @@ impl BlockTrie {
         Ok(self.extended(blocks, branch))
     }
 
+    /// This state, just opened, with what its reads hold charged to `budget`, whose reader they
+    /// answer to between batches.
+    pub fn charged(self, budget: Option<&Arc<Budget>>) -> Self {
+        let mut flat = self.trie.into_storage();
+        let publication =
+            Arc::into_inner(flat.publication).expect("no read of a new state shares it");
+        flat.publication = Arc::new(publication.charged(budget));
+        Self::over(flat)
+    }
+
     /// The last of `blocks`, or this state's block where there are none, each extending the one
     /// before it and the first extending this state's block.
     fn following(&self, blocks: &[&Materialized]) -> Result<block::Key, StoreError> {
@@ -820,12 +836,12 @@ impl crate::nodes::head::Source for ChargedSource<'_> {
     }
 }
 
-/// Captures one target upper-trie node while streaming folded nodes directly into `SharedCache`
+/// Captures one target upper-trie node while streaming folded nodes directly into the store's cache
 /// without materializing an unbounded intermediate `MemoryDB`.
 struct NodeCapture<'cache> {
     target: H256,
     found: Option<Vec<u8>>,
-    cache: Option<&'cache SharedCache>,
+    cache: &'cache Values,
 }
 
 impl hash_db::AsHashDB<BlakeTwo256, Vec<u8>> for NodeCapture<'_> {
@@ -854,11 +870,9 @@ impl hash_db::HashDB<BlakeTwo256, Vec<u8>> for NodeCapture<'_> {
     }
 
     fn emplace(&mut self, key: H256, _prefix: Prefix<'_>, value: Vec<u8>) {
+        self.cache.insert_node(&key, &value);
         if self.found.is_none() && key == self.target {
-            self.found = Some(value.clone());
-        }
-        if let Some(cache) = self.cache {
-            cache.insert(&key, value);
+            self.found = Some(value);
         }
     }
 
@@ -918,6 +932,25 @@ impl crate::nodes::head::Rows for TrieRows<'_> {
         self.state.with_storage(self.child, key, &mut |value| {
             Ok(value.as_ref().map(|value| crate::nodes::head::stored(&value.as_slice())))
         })
+    }
+
+    fn collect(
+        &self,
+        path: &[u8],
+        nibbles: usize,
+    ) -> Result<Vec<(Vec<u8>, crate::nodes::head::Payload)>, StoreError> {
+        let (start, end) = crate::nodes::head::bounds(path, nibbles, None);
+        let bounds = (start.as_ref().map(Vec::as_slice), end.as_ref().map(Vec::as_slice));
+        if crate::store::inverted(&bounds.0, &bounds.1) {
+            return Ok(Vec::new());
+        }
+        let mut rows = self.state.pair_rows(self.child, &bounds, self.state.branch())?;
+        let mut collected = Vec::new();
+        // Bound: consumes each row under the bounded prefix until the range ends.
+        while let Some(row) = rows.next_payload(|bytes| self.admit(bytes)).transpose()? {
+            collected.push(row);
+        }
+        Ok(collected)
     }
 }
 
@@ -1174,12 +1207,14 @@ impl FlatStorage {
             }
             return Ok(node);
         }
-        let cached = match &mut charge {
-            Some(charge) => self.cache.read(hash, charge)?,
-            None => self.cache.get(hash),
-        };
-        if cached.is_some() {
-            return Ok(cached);
+        let cached = self.cache.with_node(hash, |node| {
+            if let Some(charge) = &mut charge {
+                charge.grow(node.len())?;
+            }
+            Ok(Vec::from(node))
+        });
+        if let Some(cached) = cached {
+            return cached.map(Some);
         }
         let mut workspace = charge.as_mut().map(|charge| charge.split(0));
         let mut pass = crate::import::Pass::default();
@@ -1309,11 +1344,7 @@ impl FlatStorage {
                     merkle.elements().len(),
                 )?)?;
             }
-            let mut capture = NodeCapture {
-                target: *hash,
-                found: None,
-                cache: if self.cache.enabled() { Some(&self.cache) } else { None },
-            };
+            let mut capture = NodeCapture { target: *hash, found: None, cache: &self.cache };
             let _ = crate::verify::fold(merkle, Some(&mut capture), &fold_charge)?;
             drop(fold_charge);
             if let Some(bytes) = capture.found {
@@ -1447,9 +1478,15 @@ impl FlatStorage {
         let (unresolved, successor) = match trie.next_after(key) {
             None => return Ok(None),
             Some(crate::nodes::head::NextKey::Strict(strict)) => (None, Some(strict)),
-            Some(crate::nodes::head::NextKey::UnresolvedLeaf { path, nibbles, successor }) => {
-                (if previous.is_none() { Some((path, nibbles)) } else { None }, successor)
-            }
+            Some(crate::nodes::head::NextKey::UnresolvedLeaf {
+                path,
+                nibbles,
+                single,
+                successor,
+            }) => (
+                if !single || previous.is_none() { Some((path, nibbles)) } else { None },
+                successor,
+            ),
         };
         if let Some((path, nibbles)) = unresolved {
             let (from, to) = crate::nodes::head::bounds(&path, nibbles, Some(key));

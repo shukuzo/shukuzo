@@ -8,7 +8,6 @@ use parity_scale_codec::Encode;
 use sc_transaction_pool_api::error::{Error, IntoPoolError};
 use sc_transaction_pool_api::{InPoolTransaction as _, TransactionPool as _};
 use serde::Deserialize;
-use serde_json::Value;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
 use sp_runtime::OpaqueExtrinsic;
@@ -51,7 +50,7 @@ pub(crate) fn module(
     let _ = module.register_async_method("eth_pendingTransactions", async |_, context, ext| {
         let (calls, pool) = context.as_ref();
         let filtered = transactions(calls, pool, &ext).await?;
-        filtered.into_iter().map(transaction::pending).collect::<Result<Vec<Value>, RpcError>>()
+        filtered.iter().map(transaction::pending).collect::<Result<Vec<_>, RpcError>>()
     })?;
     let _ = module.register_async_method(
         "eth_getTransactionByHash",
@@ -65,7 +64,7 @@ pub(crate) fn module(
             }
             let pending = transactions(calls, pool, &ext).await?;
             pending
-                .into_iter()
+                .iter()
                 .find(|candidate| candidate.hash() == named.hash)
                 .map(transaction::pending)
                 .transpose()
@@ -82,15 +81,17 @@ async fn transactions(
     ext: &Extensions,
 ) -> Result<Vec<TransactionV3>, RpcError> {
     let pool = Arc::clone(pool);
-    let Some(inventory) = calls
-        .read(ext, move |_calls| pool.inventory().map_err(crate::rpc::eth::runtime::error))
-        .await?
-    else {
-        return Ok(Vec::new());
-    };
-    let native: Vec<_> =
-        inventory.transactions.iter().map(|transaction| transaction.data().as_ref()).collect();
-    filtered(calls, ext, &inventory.at, &native).await
+    let inventory = calls
+        .read(ext, move |_calls| pool.inventory().map_err(crate::rpc::pool_boundary_error))
+        .await?;
+    let Some(at) = inventory.at else { return Ok(Vec::new()) };
+    let native: Vec<_> = inventory
+        .ready
+        .iter()
+        .chain(&inventory.future)
+        .map(|transaction| transaction.data().as_ref())
+        .collect();
+    filtered(calls, ext, &at, &native).await
 }
 
 /// Extracts signed Ethereum envelopes using the runtime that validated these native extrinsics.

@@ -10,7 +10,7 @@ use sp_core::H256;
 use sp_runtime::transaction_validity::TransactionSource;
 
 use crate::pool::Transaction;
-use crate::pool::validation::{Completed, Validated};
+use crate::pool::validation::{Completed, Judgement};
 
 // reason: grow from Vec's small allocation as entries arrive, never from configured capacity.
 const INITIAL_ENTRIES: usize = 4;
@@ -35,7 +35,7 @@ pub(crate) struct Entry {
     pub priority: Option<u64>,
     pub admission: u64,
     pub validated_at: u64,
-    pub validations: Vec<Validated>,
+    pub judgements: Vec<Judgement>,
     pub charge: Charge,
 }
 
@@ -47,7 +47,7 @@ impl Entry {
         contexts: usize,
         budget: &Arc<Budget>,
     ) -> Result<Self, Error> {
-        let Ok(charge) = budget.charge(contexts * size_of::<Validated>()) else {
+        let Ok(charge) = budget.charge(contexts * size_of::<Judgement>()) else {
             return Err(Error::ImmediatelyDropped);
         };
         Ok(Self {
@@ -57,39 +57,35 @@ impl Entry {
             priority: None,
             admission: 0,
             validated_at: 0,
-            validations: Vec::with_capacity(contexts),
+            judgements: Vec::with_capacity(contexts),
             charge,
         })
     }
 
     pub(crate) fn uncertain(&self) -> bool {
-        self.validations.iter().any(|validation| {
-            matches!(
-                validation.result(),
-                Err(sp_runtime::transaction_validity::TransactionValidityError::Unknown(_))
-            )
-        })
+        self.judgements.iter().any(|judgement| judgement.unknown)
     }
-    pub(crate) fn remember(&mut self, validation: Validated) -> Result<(), Error> {
-        let found = self.validations.iter_mut().find(|previous| {
-            previous.at() == validation.at() && previous.source() == validation.source()
-        });
+    pub(crate) fn remember(&mut self, judgement: Judgement) -> Result<(), Error> {
+        let found = self
+            .judgements
+            .iter_mut()
+            .find(|previous| previous.at == judgement.at && previous.source == judgement.source);
         if let Some(previous) = found {
-            *previous = validation;
+            *previous = judgement;
             return Ok(());
         }
-        if self.validations.len() == self.validations.capacity() {
-            let old = self.validations.capacity();
+        if self.judgements.len() == self.judgements.capacity() {
+            let old = self.judgements.capacity();
             let capacity = (old + 1).next_power_of_two().max(INITIAL_ENTRIES);
-            let Ok(()) = self.charge.grow(capacity * size_of::<Validated>()) else {
+            let Ok(()) = self.charge.grow(capacity * size_of::<Judgement>()) else {
                 return Err(Error::ImmediatelyDropped);
             };
-            let mut validations = Vec::with_capacity(capacity);
-            validations.append(&mut self.validations);
-            self.validations = validations;
-            self.charge.shrink(old * size_of::<Validated>());
+            let mut judgements = Vec::with_capacity(capacity);
+            judgements.append(&mut self.judgements);
+            self.judgements = judgements;
+            self.charge.shrink(old * size_of::<Judgement>());
         }
-        self.validations.push(validation);
+        self.judgements.push(judgement);
         Ok(())
     }
 
@@ -177,9 +173,9 @@ impl Entries {
                 continue;
             }
             let Some(entry) = self.entry_mut(hash) else { continue };
-            if let Ok(validated) = answer.clone().validated() {
+            if let Some(judgement) = answer.judgement() {
                 // reason: a refused charge leaves the runtime answer undetermined for this view.
-                entry.remember(validated).unwrap_or(());
+                entry.remember(judgement).unwrap_or(());
             }
         }
     }
@@ -191,7 +187,9 @@ impl Entries {
         }
     }
 
-    pub(crate) fn insert(&mut self, entry: Entry, evicted: &mut Vec<H256>) -> Result<(), Error> {
+    /// Names the transactions of lower order that make room for `entry`, none while there is
+    /// some, and reserves its place.
+    pub(crate) fn displaced(&mut self, entry: &Entry) -> Result<Vec<H256>, Error> {
         if self.contains(&entry.transaction.hash) {
             return Err(Error::AlreadyImported(Box::new(entry.transaction.hash)));
         }
@@ -200,8 +198,7 @@ impl Entries {
         }
         if !self.full(entry.bytes()) {
             self.reserve()?;
-            self.push(entry);
-            return Ok(());
+            return Ok(Vec::new());
         }
         let Some(priority) = entry.priority else { return Err(Error::ImmediatelyDropped) };
         let Ok(_workspace_guard) = self.budget.charge(self.len() * size_of::<usize>()) else {
@@ -234,13 +231,30 @@ impl Entries {
         if free + removed_bytes < entry.bytes() {
             return Err(Error::ImmediatelyDropped);
         }
-        for slot in order.get(..count).expect("the count never passes the order length") {
-            let hash = self.occupied(*slot).transaction.hash;
-            drop(self.take(&hash));
-            evicted.push(hash);
-        }
-        self.push(entry);
-        Ok(())
+        let leaving = order.get(..count).expect("the count never passes the order length");
+        Ok(leaving.iter().map(|slot| self.occupied(*slot).transaction.hash).collect())
+    }
+
+    /// Takes `entry` in the place of the transactions `displaced` named for it.
+    pub(crate) fn insert(&mut self, mut entry: Entry, displaced: &[H256]) {
+        self.remove(displaced);
+        self.next_admission += 1;
+        entry.admission = self.next_admission;
+        let hash = entry.transaction.hash;
+        let bytes = entry.bytes();
+        let slot = match self.vacant.pop() {
+            Some(slot) => {
+                *self.entries.get_mut(slot).expect("a free index names a slot") = Some(entry);
+                slot
+            }
+            None => {
+                let slot = self.entries.len();
+                self.entries.push(Some(entry));
+                slot
+            }
+        };
+        self.bytes += bytes;
+        let _ = self.by_hash.insert(hash, slot);
     }
 
     pub(crate) fn remove(&mut self, hashes: &[H256]) {
@@ -260,7 +274,7 @@ impl Entries {
 
     pub(crate) fn retire<F: FnMut(&H256) -> bool>(&mut self, mut keep: F) {
         for entry in self.entries.iter_mut().flatten() {
-            entry.validations.retain(|validation| keep(&validation.at()));
+            entry.judgements.retain(|judgement| keep(&judgement.at));
         }
     }
 
@@ -288,26 +302,6 @@ impl Entries {
             self.charge.shrink(old * ENTRY_BYTES);
         }
         Ok(())
-    }
-
-    fn push(&mut self, mut entry: Entry) {
-        self.next_admission += 1;
-        entry.admission = self.next_admission;
-        let hash = entry.transaction.hash;
-        let bytes = entry.bytes();
-        let slot = match self.vacant.pop() {
-            Some(slot) => {
-                *self.entries.get_mut(slot).expect("a free index names a slot") = Some(entry);
-                slot
-            }
-            None => {
-                let slot = self.entries.len();
-                self.entries.push(Some(entry));
-                slot
-            }
-        };
-        self.bytes += bytes;
-        let _ = self.by_hash.insert(hash, slot);
     }
 
     fn take(&mut self, hash: &H256) -> Entry {

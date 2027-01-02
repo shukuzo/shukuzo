@@ -6,7 +6,7 @@ use parity_scale_codec::{Decode, Encode};
 use sc_transaction_pool_api::TransactionStatus;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::ethereum::{Lookup, Scope, Target};
-use shukuzo_store::runtime::RecordedVersion;
+use shukuzo_store::runtime::{Call, RecordedVersion};
 use sp_consensus::BlockOrigin;
 use sp_core::H256;
 use sp_core::crypto::Zeroize as _;
@@ -18,12 +18,10 @@ use sp_runtime::transaction_validity::{
 };
 
 use crate::boundary::CallLane;
+use crate::rpc::eth::logs::filter::Bloom;
 
 /// Length in bytes of a runtime code hash.
 pub const CODE_HASH_BYTES: usize = 32;
-
-/// Child-trie storage mutations grouped by child storage key.
-pub type ChildChanges = Vec<(Vec<u8>, Vec<(Vec<u8>, Option<Vec<u8>>)>)>;
 
 /// Pairs one non-descriptor boundary operation with its exact SCALE reply type and lane.
 pub trait Operation: Sized {
@@ -44,6 +42,8 @@ pub enum Request {
     StateCode(StateCodeRequest),
     /// Fetch the compiled `FormFile` descriptor for `code_hash`, or `WireError::FormPending` (never waits).
     StateForm(StateFormRequest),
+    /// Read the recorded response of one runtime metadata call.
+    RuntimeResponse(RuntimeResponseRequest),
     /// Point read of a top-level or child storage value.
     StateGet(StateGetRequest),
     /// Point hash lookup of a top-level or child storage value without transferring value bytes.
@@ -58,7 +58,7 @@ pub enum Request {
     BlockChanges(BlockChangesRequest),
     /// Poll sequenced import and finality events (with `stale_heads`) since a `chain_seq` cursor.
     ChainEvents(ChainEventsRequest),
-    /// Bounded page of historical changes for one storage key over a block range (unsafe-gated).
+    /// Bounded page of historical changes for one storage key over a block range.
     StorageChanges(StorageChangesRequest),
     /// Bounded page of keys differing between two blocks sharing a common ancestor.
     TransitionKeys(TransitionKeysRequest),
@@ -68,6 +68,8 @@ pub enum Request {
     BlockNumber(BlockNumberRequest),
     /// Resolve one canonical block number to its block hash.
     BlockHash(BlockHashRequest),
+    /// Name the blocks between a block and the finalized chain.
+    Branch(BranchRequest),
     /// Read raw encoded extrinsics of a block body.
     BodyRaw(BodyRawRequest),
     /// Read finality justifications for a block.
@@ -96,42 +98,21 @@ pub enum Request {
     FlightExec(FlightExecRequest),
     /// Batched point read of top-level or child storage values at one block.
     StateGetBatch(StateGetBatchRequest),
+    /// The trie nodes that prove a batch of top-level or child storage values.
+    StateProof(StateProofRequest),
+    /// One step over the values under a prefix, answering their total length.
+    StateSize(StateSizeRequest),
+    /// One step over the finalized Ethereum blocks that may hold a log of a filter.
+    EthLogs(EthLogsRequest),
 }
 
-impl Request {
-    /// Returns `true` if the node must reject this request unless the operator ceiling is `UnsafeGate::Allow`.
-    pub const fn requires_unsafe(&self) -> bool {
-        match self {
-            Self::StorageChanges(_) => true,
-            Self::StateCode(_)
-            | Self::StateForm(_)
-            | Self::StateGet(_)
-            | Self::StateGetBatch(_)
-            | Self::StateHash(_)
-            | Self::StatePage(_)
-            | Self::StateNode(_)
-            | Self::HaveState(_)
-            | Self::BlockChanges(_)
-            | Self::ChainEvents(_)
-            | Self::TransitionKeys(_)
-            | Self::Header(_)
-            | Self::BlockNumber(_)
-            | Self::BlockHash(_)
-            | Self::BodyRaw(_)
-            | Self::Justifications(_)
-            | Self::TreeLinks(_)
-            | Self::AuxGet(_)
-            | Self::EthLookup(_)
-            | Self::PoolSubmit(_)
-            | Self::PoolStatuses(_)
-            | Self::PoolReady(_)
-            | Self::PoolSnapshot(_)
-            | Self::PoolRemove(_)
-            | Self::ServiceCall(_)
-            | Self::MetricsGather(_)
-            | Self::FlightExec(_) => false,
-        }
-    }
+/// What was read at one block, with the block's number where the block is finalized.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct ReadAt<T> {
+    /// The number of the finalized block, or none for a block above the finalized head.
+    pub finalized: Option<u32>,
+    /// The value read.
+    pub value: T,
 }
 
 /// Request for `StateCode` (non-descriptor read on `CallLane::Fast`).
@@ -153,7 +134,7 @@ pub struct StateCodeReply {
 }
 
 impl Operation for StateCodeRequest {
-    type Reply = StateCodeReply;
+    type Reply = ReadAt<StateCodeReply>;
     const REQUEST: fn(Self) -> Request = Request::StateCode;
 }
 
@@ -163,11 +144,26 @@ impl Operation for StateCodeRequest {
 /// If the form is not yet compiled on disk, the node queues compilation once on its background
 /// `nice +10` `"runtime-forms"` thread (bumping `SharedPage::forms_seq` on completion or failure)
 /// and immediately replies `Err(WireError::FormPending)` with no FD. If background compilation
-/// failed for `code_hash`, the next `StateForm` replies `Err(WireError::InvalidForm(..))`.
+/// failed for `code_hash`, the next `StateForm` replies `Err(WireError::InvalidForm(..))`, or
+/// `Err(WireError::Blockchain(WireBlockchainError::VersionInvalid(..)))` for code the workers cannot run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
 pub struct StateFormRequest {
     /// BLAKE2-256 content hash of the runtime code returned by `StateCode`.
     pub code_hash: [u8; CODE_HASH_BYTES],
+}
+
+/// Request for `RuntimeResponse`, which executes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
+pub struct RuntimeResponseRequest {
+    /// Content hash of the runtime code returned by `StateCode`.
+    pub code_hash: [u8; CODE_HASH_BYTES],
+    /// The call whose response is read.
+    pub call: Call,
+}
+
+impl Operation for RuntimeResponseRequest {
+    type Reply = Option<Vec<u8>>;
+    const REQUEST: fn(Self) -> Request = Request::RuntimeResponse;
 }
 
 /// Request for `StateGet`.
@@ -182,7 +178,7 @@ pub struct StateGetRequest {
 }
 
 impl Operation for StateGetRequest {
-    type Reply = Option<Vec<u8>>;
+    type Reply = ReadAt<Option<Vec<u8>>>;
     const REQUEST: fn(Self) -> Request = Request::StateGet;
 }
 
@@ -198,7 +194,7 @@ pub struct StateGetBatchRequest {
 }
 
 impl Operation for StateGetBatchRequest {
-    type Reply = Vec<Option<Vec<u8>>>;
+    type Reply = ReadAt<Vec<Option<Vec<u8>>>>;
     const REQUEST: fn(Self) -> Request = Request::StateGetBatch;
 }
 
@@ -267,6 +263,73 @@ impl Operation for StateNodeRequest {
     const REQUEST: fn(Self) -> Request = Request::StateNode;
 }
 
+/// Request for `StateProof`, returning the encoded trie nodes between the state root and `keys`.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct StateProofRequest {
+    /// Block hash to prove state at.
+    pub block: H256,
+    /// Optional default child storage key.
+    pub child: Option<Vec<u8>>,
+    /// Storage keys to prove, held or absent.
+    pub keys: Vec<Vec<u8>>,
+}
+
+impl Operation for StateProofRequest {
+    type Reply = Vec<Vec<u8>>;
+    const REQUEST: fn(Self) -> Request = Request::StateProof;
+}
+
+/// Request for `StateSize`.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct StateSizeRequest {
+    /// Block hash to read state at.
+    pub block: H256,
+    /// Prefix of the keys whose values are counted.
+    pub prefix: Vec<u8>,
+    /// First key of this step; keys before the prefix start at the prefix.
+    pub start: Vec<u8>,
+}
+
+/// Reply for `StateSize`.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct StateSizeReply {
+    /// Bytes of the values this step counted.
+    pub bytes: u64,
+    /// The key the next step starts at, or none after the last.
+    pub next: Option<Vec<u8>>,
+}
+
+impl Operation for StateSizeRequest {
+    type Reply = StateSizeReply;
+    const REQUEST: fn(Self) -> Request = Request::StateSize;
+}
+
+/// One step over the finalized blocks `first..=last`, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct EthLogsRequest {
+    /// First block of this step.
+    pub first: u32,
+    /// Last block of the range.
+    pub last: u32,
+    /// What a block's logs bloom has to admit.
+    pub bloom: Bloom,
+}
+
+/// Reply for `EthLogs`.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct EthLogsReply {
+    /// The blocks whose logs bloom has a log and admits the filter's.
+    pub blocks: Vec<H256>,
+    /// The block the next step starts at, or none after the last.
+    pub next: Option<u32>,
+}
+
+impl Operation for EthLogsRequest {
+    /// None where the node's history does not cover the range.
+    type Reply = Option<EthLogsReply>;
+    const REQUEST: fn(Self) -> Request = Request::EthLogs;
+}
+
 /// State availability of a block on the node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
 pub enum StateAvailability {
@@ -290,27 +353,13 @@ impl Operation for HaveStateRequest {
     const REQUEST: fn(Self) -> Request = Request::HaveState;
 }
 
-/// Continuation cursor resuming a paged `BlockChanges` scan across top-level and child tries.
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub enum BlockChangesCursor {
-    /// Resume top-level storage changes strictly after this key.
-    Top(Vec<u8>),
-    /// Resume child storage changes at `child` strictly after `after` (`None` starts at its first key).
-    Child {
-        /// Default child storage key.
-        child: Vec<u8>,
-        /// Exclusive continuation key within `child`.
-        after: Option<Vec<u8>>,
-    },
-}
-
 /// Request for `BlockChanges`, paged by key cursor so blocks larger than `CALL_BYTES` never fail with `Limit`.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub struct BlockChangesRequest {
     /// Imported block hash whose storage changes are requested.
     pub block: H256,
-    /// Exclusive continuation cursor from the previous page (`None` starts at the beginning).
-    pub cursor: Option<BlockChangesCursor>,
+    /// The last key of the previous page (`None` starts at the beginning).
+    pub after: Option<Vec<u8>>,
 }
 
 /// Reply for `BlockChanges`.
@@ -318,10 +367,8 @@ pub struct BlockChangesRequest {
 pub struct BlockChangesReply {
     /// Top-level storage mutations in this page.
     pub top: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    /// Child-trie storage mutations grouped by child storage key in this page.
-    pub children: ChildChanges,
-    /// Continuation cursor when additional mutations remain in the block.
-    pub next: Option<BlockChangesCursor>,
+    /// Whether the block has more of them after this page.
+    pub has_more: bool,
 }
 
 impl Operation for BlockChangesRequest {
@@ -387,6 +434,8 @@ pub struct BlockImportRecord {
     pub is_new_best: bool,
     /// Whether the node was performing major synchronization at import time.
     pub is_major_syncing: bool,
+    /// The hash of the block's `:code`, unless its state was finalized or dropped by then.
+    pub code_hash: Option<H256>,
 }
 
 /// One chain lifecycle event recorded in the node's bounded chain event log.
@@ -449,26 +498,42 @@ impl Operation for ChainEventsRequest {
     const REQUEST: fn(Self) -> Request = Request::ChainEvents;
 }
 
-/// Request for `StorageChanges` (unsafe-gated; scans `(after_number + 1)..=to_number` on `to`'s lineage).
+/// Request for `StorageChanges`: the writes in the blocks `first..=last` on the lineage of `to`.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub struct StorageChangesRequest {
     /// Optional default child storage key.
     pub child: Option<Vec<u8>>,
     /// Storage key to trace.
     pub key: Vec<u8>,
-    /// Exclusive starting block number (`from_meta.number` in `state_queryStorage`).
-    pub after_number: u32,
-    /// Inclusive ending block hash identifying the queried fork lineage.
+    /// The first block of the scan.
+    pub first: u32,
+    /// The last block of the scan, at or below `to`.
+    pub last: u32,
+    /// The block whose lineage is scanned.
     pub to: H256,
-    /// Exclusive starting block number for resuming a paged scan.
-    pub cursor: Option<u32>,
 }
+
+/// A write of a storage key, and the value it left.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct StorageWrite {
+    /// The number of the block that wrote it.
+    pub number: u32,
+    /// The hash of that block.
+    pub block: H256,
+    /// The value after the block, or `None` where it deleted the key.
+    pub value: Option<Vec<u8>>,
+}
+
+const _: () = assert!(
+    size_of::<StorageWrite>() <= 64,
+    "StorageWrite stays compact inside storage changes vectors"
+);
 
 /// Reply for `StorageChanges`. `None` signals incomplete transition coverage (`ControlFlow::Break`).
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub struct StorageChangesReply {
-    /// `(block_number, value)` pairs for blocks where the key changed.
-    pub entries: Vec<(u32, Option<Vec<u8>>)>,
+    /// The writes of the key, oldest first.
+    pub entries: Vec<StorageWrite>,
     /// Whether additional changes remain after the last entry.
     pub has_more: bool,
 }
@@ -517,7 +582,7 @@ pub struct HeaderRequest {
 }
 
 impl Operation for HeaderRequest {
-    type Reply = Option<Header>;
+    type Reply = ReadAt<Option<Header>>;
     const REQUEST: fn(Self) -> Request = Request::Header;
 }
 
@@ -543,6 +608,30 @@ pub struct BlockHashRequest {
 impl Operation for BlockHashRequest {
     type Reply = Option<H256>;
     const REQUEST: fn(Self) -> Request = Request::BlockHash;
+}
+
+/// Request for `Branch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
+pub struct BranchRequest {
+    /// Number of the lowest block asked for.
+    pub from: u32,
+    /// Block hash identifying the lineage.
+    pub to: H256,
+}
+
+/// Reply for `Branch`.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct BranchReply {
+    /// The blocks from `to` down to the finalized chain or `from`, newest first. `BlockHash` names
+    /// those below.
+    pub branch: Vec<H256>,
+    /// The lowest block down to which the store holds the whole finalized chain.
+    pub lowest: u32,
+}
+
+impl Operation for BranchRequest {
+    type Reply = BranchReply;
+    const REQUEST: fn(Self) -> Request = Request::Branch;
 }
 
 /// Request for `BodyRaw`.
@@ -648,8 +737,8 @@ pub struct PoolSubmitRequest {
     pub at: H256,
     /// Origin classification of the transaction.
     pub source: WireTransactionSource,
-    /// SCALE-encoded opaque extrinsic bytes.
-    pub extrinsic: Vec<u8>,
+    /// SCALE-encoded opaque extrinsic bytes, shared with a caller that submits them again.
+    pub extrinsic: bytes::Bytes,
     /// When `true`, creates a per-transaction status record in the node bounded by pool count and stock's 512-block horizon.
     pub watch: bool,
 }
@@ -880,20 +969,12 @@ pub struct PooledTransaction {
     pub hash: H256,
     /// SCALE-encoded opaque extrinsic bytes.
     pub extrinsic: Vec<u8>,
-    /// Transaction priority.
-    pub priority: TransactionPriority,
-    /// Remaining longevity in blocks.
-    pub longevity: u64,
-    /// Tags required before inclusion.
-    pub requires: Vec<TransactionTag>,
-    /// Tags provided upon inclusion.
-    pub provides: Vec<TransactionTag>,
-    /// Whether the transaction may be gossiped.
-    pub propagate: bool,
+    /// The first tag it provides: the sender and nonce of a signed one.
+    pub first_provides: Option<TransactionTag>,
 }
 
 const _: () = assert!(
-    size_of::<PooledTransaction>() <= 160,
+    size_of::<PooledTransaction>() <= 80,
     "PooledTransaction stays compact inside pool snapshot vectors"
 );
 
@@ -1169,7 +1250,7 @@ impl Operation for MetricsGatherRequest {
     const REQUEST: fn(Self) -> Request = Request::MetricsGather;
 }
 
-/// Request for `FlightExec`, opened exclusively via `BoundaryClient::open_flight`.
+/// Request for `FlightExec`, sent by [`crate::boundary::flight::FlightLanes`].
 ///
 /// The request holds its Flight-lane socket for the statement's entire life: Reply 1 carries
 /// `FlightExecReply` plus the worker `UnixStream` FD (or `Err(WireError)` with no FD), and
@@ -1178,6 +1259,8 @@ impl Operation for MetricsGatherRequest {
 pub struct FlightExecRequest {
     /// Optional requested block; `None` selects the latest finalized head.
     pub head: Option<BlockId<Block>>,
+    /// Original admission number carried across a pre-first-frame preemption retry.
+    pub admitted: Option<u64>,
 }
 
 /// Reply 1 payload for `FlightExec`, always followed by the worker `UnixStream` FD via `SCM_RIGHTS`.
@@ -1185,6 +1268,8 @@ pub struct FlightExecRequest {
 pub struct FlightExecReply {
     /// Selected finalized head `(number, hash)`.
     pub head: (u32, H256),
+    /// Node-assigned admission number for this statement.
+    pub admitted: u64,
 }
 
 /// Wire mirror of `shukuzo_workers::pool::Refusal` carrying the four ledger figures at first refusal.
@@ -1261,8 +1346,6 @@ pub enum WireError {
         /// Hash of the block whose state is unavailable.
         hash: H256,
     },
-    /// Request required unsafe privileges while the listener gate disallowed them.
-    UnsafeDenied,
 }
 
 impl fmt::Display for WireError {
@@ -1278,7 +1361,6 @@ impl fmt::Display for WireError {
             Self::Limit => f.write_str("node call memory limit exceeded"),
             Self::Pool(error) => write!(f, "{error}"),
             Self::StateDiscarded { hash } => write!(f, "State already discarded for {hash:#x}"),
-            Self::UnsafeDenied => f.write_str("RPC call is unsafe to be called externally"),
         }
     }
 }
@@ -1295,8 +1377,7 @@ impl core::error::Error for WireError {
             | Self::InvalidForm(_)
             | Self::InvalidRequest(_)
             | Self::Limit
-            | Self::StateDiscarded { hash: _ }
-            | Self::UnsafeDenied => None,
+            | Self::StateDiscarded { hash: _ } => None,
         }
     }
 }

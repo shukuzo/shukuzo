@@ -13,7 +13,7 @@ bench = false
 substrate-prometheus-endpoint.workspace = true
 either.workspace = true
 parking_lot.workspace = true
-datafusion = { workspace = true, features = ["sql", "nested_expressions", "encoding_expressions", "datetime_expressions", "recursive_protection"] }
+datafusion = { workspace = true, features = ["sql", "nested_expressions", "encoding_expressions", "datetime_expressions", "unicode_expressions", "recursive_protection"] }
 shukuzo-allocator.workspace = true
 shukuzo-core.workspace = true
 shukuzo-executor.workspace = true
@@ -33,7 +33,6 @@ arrow-json.workspace = true
 parquet = { workspace = true, features = ["arrow", "zstd"] }
 futures = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["io-util", "net", "rt", "sync"] }
-rustix = { workspace = true, features = ["net", "std"] }
 sp-state-machine.workspace = true
 sp-storage.workspace = true
 sp-trie.workspace = true
@@ -48,6 +47,7 @@ sp-panic-handler.workspace = true
 hex = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+shukuzo-platform = { workspace = true, features = ["testing"] }
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
 shukuzo-store = { workspace = true, features = ["testing"] }
@@ -62,9 +62,6 @@ scale-info = { workspace = true, features = ["derive"] }
 frame-metadata = { workspace = true, features = ["current", "legacy", "std"] }
 sp-runtime = { workspace = true, features = ["serde"] }
 sp-crypto-hashing.workspace = true
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-nix = { workspace = true, features = ["personality"] }
 
 [lints]
 workspace = true

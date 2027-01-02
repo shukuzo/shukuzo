@@ -85,7 +85,7 @@ fn direct(
         .unwrap();
     let kind = file::Kind::Storage(file::Storage::Changes(entry.clone()));
     let mut scan = capture.scan(&kind, blocks).unwrap();
-    scan.restrict_prefix(prefix.to_vec()).unwrap();
+    scan.restrict_prefixes(Arc::from([prefix.to_vec()])).unwrap();
     let reading = MemoryConsumer::new("typed history reading").register(&pool);
     let mut admit = memory::admission("typed history columns", &pool);
     let mut batches = Vec::new();

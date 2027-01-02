@@ -31,7 +31,7 @@ use sp_storage::StateVersion;
 
 use crate::backfill::{Backfill, Counts, Fetching, Proof, Required};
 use crate::fetch::{Delivery, Target, Window};
-use crate::request::rep;
+use crate::request::{Peer, rep};
 
 /// The limits a test backfill runs with besides the protocol's request timeout.
 struct Bounds {
@@ -56,9 +56,12 @@ async fn run_backfill<F: FnOnce() -> futures::stream::BoxStream<'static, SyncEve
     let timeout = block_timeout(&store);
     let downloader = crate::request::Downloader::new(inner, Arc::clone(&store), requests);
     let Bounds { blocks_per_request, justifications } = bounds;
+    let (done, started) = tokio::sync::oneshot::channel();
+    done.send(()).unwrap();
     crate::backfill::backfill(
         store,
         downloader,
+        started,
         subscribe,
         watches,
         crate::backfill::Limits { blocks_per_request, justifications, timeout },
@@ -407,6 +410,42 @@ async fn backfill_reaches_genesis_past_invalid_peers() {
     let peak = *peers.peak.lock();
     let windows = BLOCKS.div_ceil(BLOCKS_PER_REQUEST) as usize;
     assert!((2..=windows).contains(&peak), "{peak}");
+}
+
+/// The first block of a history window is a warp target long before the start is done: until then
+/// backfill reads no peer and asks for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backfill_waits_for_the_start() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let headers = headers();
+    let store = warped(directory.path(), &headers, None);
+    let (peers, mut received) = paused(&store);
+    let (done, started) = tokio::sync::oneshot::channel();
+    let subscribed = core::cell::Cell::new(false);
+    let mut driver: Driver<'_> = Box::pin(crate::backfill::backfill(
+        Arc::clone(&store),
+        crate::request::Downloader::new(peers, Arc::clone(&store), request_counts(&store)),
+        started,
+        || {
+            subscribed.set(true);
+            connected(&[PeerId::random()])
+        },
+        crate::backfill::Watches {
+            waiting: tokio::sync::watch::channel(None).0,
+            counts: tokio::sync::watch::channel(Counts::default()).0,
+        },
+        crate::backfill::Limits {
+            blocks_per_request: BLOCKS_PER_REQUEST,
+            justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS,
+            timeout: block_timeout(&store),
+        },
+        crate::backfill::Handlers { report: |_, _| {}, disconnect: |_| {} },
+    ));
+    parked(&mut driver);
+    assert!(!subscribed.get());
+    done.send(()).unwrap();
+    let request = requested(&mut driver, &mut received).await;
+    assert_eq!(request.top(), headers.last().unwrap().number - 1);
 }
 
 /// A request whose peer sends no response until the test allows it.
@@ -1351,14 +1390,8 @@ async fn widening_bodies_repairs_authenticated_history_across_a_restart() {
     assert_eq!(store.lowest_block().unwrap().unwrap().number, 0);
     assert_eq!(store.window().start, state_start);
     let head = store.finalized(None).unwrap().unwrap();
-    let bodies = store.blocks(&head, WIDENING_MISSING - 1..=WIDENING_MISSING, None).unwrap();
     assert_eq!(
-        bodies
-            .bodies(
-                WIDENING_MISSING - 1..=WIDENING_MISSING,
-                &mut shukuzo_core::memory::Charge::default()
-            )
-            .unwrap(),
+        store.read_view().bodies(WIDENING_MISSING - 1..=WIDENING_MISSING).unwrap(),
         std::collections::BTreeMap::from([
             (WIDENING_MISSING - 1, Vec::new()),
             (WIDENING_MISSING, vec![extrinsic.encode()])
@@ -1403,6 +1436,7 @@ fn gap_body_closing_preserves_the_bootstrap_boundary() {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = warped_with_blocks_per_file(directory.path(), &headers, None, &[], FILE_BLOCKS);
         assert!(store.chain().is_file_range_end(target));
+        assert_eq!(store.close().unwrap(), Some(target..=target));
         let _ = shukuzo_store::testing::record_ancestry(
             &store,
             headers[1..target as usize]
@@ -1740,7 +1774,8 @@ async fn expired_window_holds_do_not_lose_a_peer_while_another_downloads() {
         let timeout = block_timeout(&store);
         let mut backfill =
             test_backfill(&store, Arc::<PausedPeers>::clone(&peers), Arc::clone(&sends));
-        backfill.fetch.connected = connected.into_iter().map(|peer| (peer, None)).collect();
+        backfill.fetch.connected =
+            connected.into_iter().map(|peer| (peer, Peer::default())).collect();
         if proof {
             backfill.required =
                 Some(Required { number: top, state: Proof::Wanted, asked: Default::default() });
@@ -1951,11 +1986,12 @@ async fn an_empty_response_above_a_peers_head_does_not_exclude_its_history() {
     let [older, newer] = [PeerId::random(), PeerId::random()];
     let top = headers.last().unwrap().number - 1;
     let mut window = Window::wanted(BLOCKS_PER_REQUEST);
-    window.state = Delivery::Requested(Box::new(older));
+    window.state = Delivery::Requested(BTreeSet::from([older]));
     let _ = window.asked.insert(older);
     let mut backfill =
         test_backfill(&store, Arc::<PausedPeers>::clone(&peers), request_counts(&store));
-    backfill.fetch.connected = std::collections::BTreeMap::from([(older, None), (newer, None)]);
+    backfill.fetch.connected =
+        std::collections::BTreeMap::from([(older, Peer::Unasked), (newer, Peer::Unasked)]);
     backfill.fetch.windows = std::collections::BTreeMap::from([(top, window)]);
     backfill.fetching = Some(Fetching { ancestry: store.ancestry(0).unwrap(), start: 0 });
     let counts = tokio::sync::watch::channel(Counts::default()).0;
@@ -2264,7 +2300,7 @@ fn response_limits_justifications_to_the_remaining_count() {
                 crate::backfill::Occupancy { holding: bytes, limit: 12 },
             )
             .unwrap();
-            assert_eq!(received.blocks.into_blocks().1.len(), 2);
+            assert_eq!(received.blocks.into_blocks().2.len(), 2);
             assert_eq!(received.justifications.len(), kept);
             assert_eq!(
                 received.justifications.values().map(|(_, proof, _)| proof.len()).sum::<usize>(),
@@ -2315,7 +2351,7 @@ fn held_and_waiting_justifications_share_the_byte_bound() {
         crate::backfill::Occupancy { holding: bytes, limit: 12 },
     )
     .unwrap();
-    assert_eq!(incoming.blocks.into_blocks().1.len(), 1);
+    assert_eq!(incoming.blocks.into_blocks().2.len(), 1);
     assert!(incoming.justifications.is_empty());
     assert_eq!(
         crate::backfill::justification_bytes(&held) + crate::backfill::waiting_proofs(&windows).1,
@@ -2358,7 +2394,7 @@ fn speculative_proof_bytes_do_not_block_the_frontier() {
         crate::backfill::Occupancy { holding: 18, limit: 19 },
     )
     .expect("local speculative occupancy must not refuse an honest frontier response");
-    let blocks = response.blocks.into_blocks().1;
+    let blocks = response.blocks.into_blocks().2;
     assert_eq!(blocks.len(), 1);
     assert!(response.justifications.is_empty());
     let mut ancestry = store.ancestry(top).unwrap();
@@ -2633,11 +2669,15 @@ async fn backfill_selects_peers_by_their_response_time() {
             let mut known = [PeerId::random(), PeerId::random()];
             known.sort();
             let [slow, fast] = known;
-            let previous = measured.then_some(Duration::from_millis(if invalid { 10 } else { 1 }));
-            let connected = std::collections::BTreeMap::from([
-                (slow, Some(Duration::from_millis(100))),
-                (fast, previous),
-            ]);
+            let served = |latency, allowed| Peer::Served {
+                latency: Duration::from_millis(latency),
+                allowed,
+                full: false,
+            };
+            let previous =
+                if measured { served(if invalid { 10 } else { 1 }, 1) } else { Peer::Unasked };
+            let connected =
+                std::collections::BTreeMap::from([(slow, served(100, 1)), (fast, previous)]);
             let counts = tokio::sync::watch::channel(Counts::default()).0;
             let reports = Mutex::new(Vec::new());
             let report = |peer, change| reports.lock().push((peer, change));
@@ -2686,29 +2726,30 @@ async fn backfill_selects_peers_by_their_response_time() {
                 &crate::backfill::Handlers { report: &report, disconnect: &disconnect },
             );
             assert!(matches!(backfill.fetch.windows[&(target - 1)].state, Delivery::Held(..)));
+            let previous = if empty { Peer::Failed } else { previous };
             assert_eq!(backfill.fetch.connected[&fast], previous);
-            assert_eq!(backfill.fetch.connected[&slow], Some(Duration::from_millis(100)));
+            assert_eq!(backfill.fetch.connected[&slow], served(100, 1));
             backfill.authenticate(&report).await.unwrap();
             if invalid {
-                assert_eq!(backfill.fetch.connected[&fast], previous);
-                assert!(matches!(backfill.fetch.windows[&(target - 1)].state, Delivery::Wanted));
+                assert_eq!(backfill.fetch.connected[&fast], Peer::Failed);
+                assert!(backfill.fetch.windows[&(target - 1)].is_wanted());
                 assert_eq!(*reports.lock(), [(fast, rep::VERIFICATION_FAIL)]);
                 continue;
             }
             assert!(reports.lock().is_empty());
             let mut connected = backfill.fetch.connected;
-            let elapsed = connected[&fast];
-            assert_eq!(elapsed, if empty { previous } else { Some(Duration::from_millis(7)) });
-            assert_eq!(connected[&slow], Some(Duration::from_millis(if empty { 3 } else { 100 })));
+            let kept = connected[&fast];
+            assert_eq!(kept, if empty { previous } else { served(7, 2) });
+            assert_eq!(connected[&slow], if empty { served(3, 2) } else { served(100, 1) });
             let _ =
                 crate::fetch::track(Some(SyncEvent::PeerConnected(fast)), &mut connected).unwrap();
-            assert_eq!(connected[&fast], elapsed, "duplicate connection preserves the sample");
+            assert_eq!(connected[&fast], kept, "a duplicate connection preserves what is known");
             let _ = crate::fetch::track(Some(SyncEvent::PeerDisconnected(fast)), &mut connected)
                 .unwrap();
             assert!(!connected.contains_key(&fast));
             let _ =
                 crate::fetch::track(Some(SyncEvent::PeerConnected(fast)), &mut connected).unwrap();
-            assert_eq!(connected[&fast], None, "a new connection is unmeasured");
+            assert_eq!(connected[&fast], Peer::Unasked, "nothing is known of a new connection");
         }
     }
 }
@@ -3142,37 +3183,6 @@ async fn required_proof_shares_peers_with_lower_range_fetch() {
     .unwrap();
 }
 
-/// Backfill waiting for the warp target, while sync's peer stream stays open and silent, ends with
-/// the closing worker's failure once closing fails: no commit can come, so it never waits again.
-/// A wait that discards one wake's result still ends, since its next `Store::changed` returns
-/// the failure.
-#[tokio::test(flavor = "current_thread")]
-async fn backfill_waiting_for_its_target_ends_with_the_closing_failure() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, _) = open(directory.path(), None);
-    let (peers, _received) = paused(&store);
-    let (sender, _waiting) = tokio::sync::watch::channel(None);
-    let mut driver: Driver<'_> = Box::pin(backfill(
-        Arc::clone(&store),
-        peers,
-        futures::stream::pending().boxed(),
-        sender,
-        |_, _| {},
-    ));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), driver.as_mut()).await.is_err(),
-        "backfill ended before any warp target"
-    );
-    let _ = store.end(shukuzo_store::End::Failed(Arc::new(crate::closing::ClosingError)));
-    let ended = tokio::time::timeout(ANSWER, driver).await.expect(
-        "backfill waited again after closing failed, though `Store::changed` returns the failure",
-    );
-    match ended {
-        Err(crate::backfill::BackfillError::Store(shukuzo_store::StoreError::MissingWorker)) => {}
-        other => panic!("backfill ended without the closing failure: {other:?}"),
-    }
-}
-
 #[test]
 fn backfill_attributes_only_source_errors_to_peers() {
     assert_eq!(crate::backfill::refused(Ok(17)).unwrap(), Ok(17));
@@ -3311,7 +3321,7 @@ fn publish_waiting_clears_when_required_proof_settles() {
     for with_fetching in [false, true] {
         let mut backfill =
             test_backfill(&store, Arc::<PausedPeers>::clone(&peers), request_counts(&store));
-        backfill.fetch.connected = std::collections::BTreeMap::from([(peer, None)]);
+        backfill.fetch.connected = std::collections::BTreeMap::from([(peer, Peer::Unasked)]);
         backfill.required = Some(Required {
             number: proof_block,
             state: Proof::Wanted,

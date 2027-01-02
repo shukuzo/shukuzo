@@ -21,7 +21,7 @@
 //! Dummy transport.
 
 use crate::{
-    transport::{Transport, TransportEvent},
+    transport::{manager::address::AddressRecord, Transport, TransportEvent},
     types::ConnectionId,
 };
 
@@ -89,7 +89,7 @@ impl Transport for DummyTransport {
         Ok(())
     }
 
-    fn open(&mut self, _: ConnectionId, _: Vec<Multiaddr>) -> crate::Result<()> {
+    fn open(&mut self, _: ConnectionId, _: Vec<AddressRecord>) -> crate::Result<()> {
         Ok(())
     }
 

@@ -1,13 +1,23 @@
 //! The host interfaces the executor declares itself: `frame-benchmarking`'s
 //! (`substrate/frame/benchmarking/src/utils.rs` at the pinned revision), which Finney's genesis-era
-//! code imports and only its `Benchmark_*` runtime APIs call, with the SDK's methods, versions and
-//! bodies, so the host functions take no FRAME crate.
+//! code imports and only its `Benchmark_*` runtime APIs call, with the SDK's methods and versions, so
+//! the host functions take no FRAME crate.
 
 use sp_runtime_interface::pass_by::{
     AllocateAndReturnByCodec, AllocateAndReturnPointer, PassFatPointerAndDecode,
     PassFatPointerAndRead,
 };
 use sp_storage::TrackedStorageKey;
+
+/// Ends the runtime's call at a function that only the state of a benchmark has. The SDK's bodies
+/// take the call's changes before they ask the state, which leaves nothing for the call to end with.
+#[expect(
+    clippy::panic,
+    reason = "the unwind is the refusal: the host-function boundary makes it the call's trap"
+)]
+fn only_in_benchmarks(name: &str) -> ! {
+    panic!("`{name}` is available only in a benchmark")
+}
 
 /// The length of `current_time`'s result: a `u128` in bytes.
 const TIME_BYTES: usize = size_of::<u128>();
@@ -37,12 +47,11 @@ pub(crate) trait Benchmarking {
     }
 
     fn wipe_db(&mut self) {
-        self.wipe()
+        only_in_benchmarks("wipe_db")
     }
 
     fn commit_db(&mut self) {
-        // reason: the SDK's `self.commit()`, named by its trait: an externalities commit, not redb's.
-        sp_externalities::Externalities::commit(&mut **self)
+        only_in_benchmarks("commit_db")
     }
 
     // plainstyle-allow(recursion-limit): the body calls the Externalities method of the same name, not this function.

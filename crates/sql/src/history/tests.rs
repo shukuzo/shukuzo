@@ -169,27 +169,8 @@ pub(crate) async fn session(store: &Arc<Store>) -> Session {
         .unwrap()
 }
 
-fn prepared(
-    store: &Arc<Store>,
-    head: &shukuzo_store::finality::Finalized,
-) -> shukuzo_store::code::Capture {
-    store.read_view().code_history(head, 0..=head.header().number, None).unwrap()
-}
-
 fn statement(session: &Session) -> crate::tables::Statement {
     crate::tables::Statement::capture(Arc::clone(session.client()))
-}
-
-fn captured(statement: &crate::tables::Statement, entry: &Entry) -> Arc<history::Capture> {
-    Arc::new(
-        history::Capture::history(
-            &statement.client,
-            entry,
-            0..=statement.client.open().head.number,
-            "tables",
-        )
-        .unwrap(),
-    )
 }
 
 /// Preparation and opening the stream succeed, then its first poll refuses the read.
@@ -266,7 +247,7 @@ fn reopen_with_cache(
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes },
+            budgets: shukuzo_store::Budgets { cache_bytes, ..shukuzo_store::Budgets::DEFAULT },
         },
         None,
         &shukuzo_store::testing::RANDOMNESS,
@@ -512,6 +493,16 @@ pub(crate) fn closed(
 pub(crate) fn imported(
     states: Vec<BTreeMap<Vec<u8>, Vec<u8>>>,
     bodies: [Vec<OpaqueExtrinsic>; 3],
+    format: Option<u16>,
+    snapshots: &[(Entry, u32)],
+    close: bool,
+) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
+    imported_many(states, bodies, format, snapshots, close)
+}
+
+pub(crate) fn imported_many<const N: usize>(
+    states: Vec<BTreeMap<Vec<u8>, Vec<u8>>>,
+    bodies: [Vec<OpaqueExtrinsic>; N],
     format: Option<u16>,
     snapshots: &[(Entry, u32)],
     close: bool,
@@ -851,6 +842,7 @@ async fn dropped_stream_stops_producer() {
         }],
         schema,
         selection: None,
+        signer: None,
         ss58: None,
         client,
     };
@@ -864,7 +856,6 @@ async fn dropped_stream_stops_producer() {
     let client = owner.upgrade().unwrap();
     let before = requests.passes();
     drop(stream);
-    // The file history was released when its cursor opened.
     assert_eq!(requests.passes(), before + 1);
     drop(client);
     server.join().unwrap().unwrap();
@@ -989,41 +980,20 @@ async fn storage_points_apply_writes_and_tombstones() {
     let (_directory, store, _, _document) =
         closed(write_states(), [const { Vec::new() }; 3], None, &[]);
     let session = session(&store).await;
-    let context = context(&session);
     // reason: a key's row names the block that last changed it, the bootstrap block 4092 included.
     for (block, expected) in [
         (4093, vec![(0_u32, 11_u32, 4092_u32), (1, 21, 4092), (2, 31, 4092), (3, 41, 4092)]),
         (4094, vec![(0, 12, 4094), (1, 21, 4092), (2, 32, 4094), (3, 41, 4092)]),
         (4095, vec![(1, 21, 4092), (2, 33, 4095), (3, 41, 4092)]),
     ] {
-        let plan = history::point(
-            &statement(&session),
-            Entry::Main(Entry::of(&[7; 32]).into_owned()),
-            block,
-            None,
-            None,
-        )
-        .unwrap();
-        let table = ViewTable::new(plan, None);
-        let _ = context.deregister_table("point").unwrap();
-        let _ = context.register_table("point", Arc::new(table)).unwrap();
-        let batch = runtimes::collect(
-            &context,
-            "SELECT encode(key, 'hex'), block, hashed, encode(value, 'hex') FROM point ORDER BY key",
-        )
-        .await;
         let expected: Vec<_> = expected
             .into_iter()
             .map(|(key, value, written)| {
-                (
-                    hex::encode([&[7; 32][..], &key.encode()].concat()),
-                    written,
-                    Some(false),
-                    Some(hex::encode(value.encode())),
-                )
+                ([&[7; 32][..], &key.encode()].concat(), written, value.encode())
             })
             .collect();
-        assert_eq!(storage_rows(&batch), expected, "point at {block}");
+        let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
+        assert_eq!(state_rows(&session, &entry, block), expected, "point at {block}");
     }
 }
 
@@ -1044,7 +1014,6 @@ async fn an_entry_before_its_first_file_reads_absent() {
         .collect();
     let (_directory, store, _, _document) = closed(states, Default::default(), None, &[]);
     let session = session(&store).await;
-    let context = context(&session);
     let entry = Entry::Main(Entry::of(&later).into_owned());
     let key = [&later[..], &1_u32.encode()].concat();
     let head = store.authority_set().head().unwrap().clone();
@@ -1062,10 +1031,7 @@ async fn an_entry_before_its_first_file_reads_absent() {
     let expected = 4093..=4095;
     assert_eq!(captured.kept(&entry, 4093..=4095).unwrap(), [expected]);
     for (block, expected) in [(4093, 0), (4094, 0), (4095, 1)] {
-        let plan = history::point(&statement(&session), entry.clone(), block, None, None).unwrap();
-        let _ = context.deregister_table("point").unwrap();
-        let _ = context.register_table("point", Arc::new(ViewTable::new(plan, None))).unwrap();
-        assert_eq!(count(&context, "SELECT count(*) FROM point").await, expected, "{block}");
+        assert_eq!(state_rows(&session, &entry, block).len(), expected, "{block}");
         let (mut rows, _) = store
             .read_view()
             .point_pairs(
@@ -1812,6 +1778,25 @@ async fn typed_extremes_survive_native_sql() {
     }
 }
 
+/// The stored rows of `entry` at `block`: key, write block and value.
+fn state_rows(session: &Session, entry: &Entry, block: u32) -> Vec<(Vec<u8>, u32, Vec<u8>)> {
+    let prefixes = vec![Vec::from(entry.prefix())];
+    let columns = shukuzo_store::import::Columns {
+        keys: true,
+        blocks: shukuzo_store::availability::Provenance::Reported,
+        values: true,
+    };
+    let (page, _) = session
+        .client()
+        .as_of_rows(entry.clone(), block, prefixes, None, columns, core::num::NonZeroU32::MAX)
+        .unwrap();
+    assert_eq!(page.after, None);
+    let row = |(row, block): (usize, &u32)| {
+        (page.keys.get(row).unwrap().to_vec(), *block, page.values.get(row).unwrap().to_vec())
+    };
+    page.blocks.iter().enumerate().map(row).collect()
+}
+
 async fn typed_point(
     session: &Session,
     entry: Entry,
@@ -1825,7 +1810,9 @@ async fn typed_point(
     let name = storage_name(client, target_prefix, through).expect("declared storage entry");
     let declared = crate::storage::Declared::load(statement(session).client, &name, block)?;
     let (_, storage) = declared.point(&name, block)?;
-    let plan = history::point(&statement(session), entry, block, Some(storage), None)?;
+    let relation = datafusion::common::TableReference::bare("point");
+    let aligned = crate::storage::shape(&relation, block..=block, core::slice::from_ref(&storage))?;
+    let plan = history::point(&statement(session), entry, block, storage, aligned)?;
     let view = ViewTable::new(plan, None);
     Ok((block..=block, view))
 }
@@ -1945,11 +1932,13 @@ fn fixture_read(
     core::ops::RangeInclusive<u32>,
     datafusion::logical_expr::LogicalPlan,
 )> {
-    let captured = captured(statement, entry);
-    captured
+    let (_, refusal) = statement
         .client
-        .require(captured.id, BTreeSet::from([entry.clone()]), blocks.clone())
-        .map_err(|error| error.into_error().context("history"))?;
+        .kept_extent(entry.clone(), blocks.clone(), shukuzo_store::import::Direction::Forward)
+        .map_err(crate::error::remote("history"))?;
+    if let Some(refusal) = refusal {
+        return Err(crate::error::remote("history")(refusal));
+    }
     let start = from.max(*blocks.start());
     if start <= *blocks.end() {
         if start == 0 {

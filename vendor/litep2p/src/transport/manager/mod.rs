@@ -27,7 +27,7 @@ use crate::{
     protocol::{InnerTransportEvent, TransportService},
     transport::{
         manager::{
-            address::AddressRecord,
+            address::{AddressRecord, AddressSource},
             handle::InnerTransportManagerCommand,
             peer_state::{ConnectionRecord, PeerState, StateDialResult},
             types::PeerContext,
@@ -67,7 +67,6 @@ mod types;
 
 pub(crate) mod handle;
 
-// TODO: https://github.com/paritytech/litep2p/issues/268 Periodically clean up idle peers.
 // TODO: https://github.com/paritytech/litep2p/issues/344 add lots of documentation
 
 /// Logging target for the file.
@@ -398,43 +397,40 @@ impl TransportManager {
     pub fn register_listen_address(&mut self, address: Multiaddr) {
         assert!(!address.iter().any(|protocol| std::matches!(protocol, Protocol::P2p(_))));
 
-        let mut listen_addresses = self.listen_addresses.write();
-
-        listen_addresses.insert(address.clone());
-        listen_addresses.insert(address.with(Protocol::P2p(
-            Multihash::from_bytes(&self.local_peer_id.to_bytes()).unwrap(),
-        )));
+        self.listen_addresses.write().insert(address);
     }
 
-    /// Add one or more known addresses for `peer`.
+    /// Add one or more known addresses for `peer`, which are dialed wherever they lead.
     pub fn add_known_address(
         &mut self,
         peer: PeerId,
         address: impl Iterator<Item = Multiaddr>,
     ) -> usize {
-        self.transport_manager_handle.add_known_address(&peer, address)
+        self.transport_manager_handle
+            .add_known_address(&peer, address, AddressSource::Operator)
     }
 
     /// Return multiple addresses to dial on supported protocols.
     fn supported_transports_addresses(
-        addresses: &[Multiaddr],
-    ) -> HashMap<SupportedTransport, Vec<Multiaddr>> {
-        let mut transports = HashMap::<SupportedTransport, Vec<Multiaddr>>::new();
+        records: Vec<AddressRecord>,
+    ) -> HashMap<SupportedTransport, Vec<AddressRecord>> {
+        let mut transports = HashMap::<SupportedTransport, Vec<AddressRecord>>::new();
 
-        for address in addresses.iter().cloned() {
+        for record in records {
+            let address = record.address();
             #[cfg(feature = "quic")]
             if address.iter().any(|p| std::matches!(&p, Protocol::QuicV1)) {
-                transports.entry(SupportedTransport::Quic).or_default().push(address);
+                transports.entry(SupportedTransport::Quic).or_default().push(record);
                 continue;
             }
 
             #[cfg(feature = "websocket")]
             if address.iter().any(|p| std::matches!(&p, Protocol::Ws(_) | Protocol::Wss(_))) {
-                transports.entry(SupportedTransport::WebSocket).or_default().push(address);
+                transports.entry(SupportedTransport::WebSocket).or_default().push(record);
                 continue;
             }
 
-            transports.entry(SupportedTransport::Tcp).or_default().push(address);
+            transports.entry(SupportedTransport::Tcp).or_default().push(record);
         }
 
         transports
@@ -455,7 +451,7 @@ impl TransportManager {
         }
         let mut peers = self.peers.write();
 
-        let context = peers.entry(peer).or_default();
+        let context = peers.get_mut(&peer).ok_or(Error::NoAddressAvailable(peer))?;
 
         // Check if dialing is possible before allocating addresses.
         match context.state.can_dial() {
@@ -466,25 +462,26 @@ impl TransportManager {
 
         // The addresses are sorted by score and contain the remote peer ID.
         // We double checked above that the remote peer is not the local peer.
-        let dial_addresses = context.addresses.dial_addresses(limit);
-        if dial_addresses.is_empty() {
+        let records = context.addresses.dial_addresses(limit);
+        if records.is_empty() {
             return Err(Error::NoAddressAvailable(peer));
         }
         let connection_id = self.next_connection_id();
+        let addresses: HashSet<_> = records.iter().map(|record| record.address().clone()).collect();
 
         tracing::debug!(
             target: LOG_TARGET,
             ?connection_id,
-            addresses = ?dial_addresses,
+            ?addresses,
             "dial remote peer",
         );
 
-        let transports = Self::supported_transports_addresses(&dial_addresses);
+        let transports = Self::supported_transports_addresses(records);
 
         // Dialing addresses will succeed because the `context.state.can_dial()` returned `Ok`.
         let result = context.state.dial_addresses(
             connection_id,
-            dial_addresses.iter().cloned().collect(),
+            addresses,
             transports.keys().cloned().collect(),
         );
         if result != StateDialResult::Ok {
@@ -521,9 +518,10 @@ impl TransportManager {
         self.connection_limits.on_dial_address()?;
 
         let address_record = AddressRecord::from_multiaddr(address)
-            .ok_or(Error::AddressError(AddressError::PeerIdMissing))?;
+            .ok_or(Error::AddressError(AddressError::PeerIdMissing))?
+            .with_source(AddressSource::Operator);
 
-        if self.listen_addresses.read().contains(address_record.as_ref()) {
+        if self.transport_manager_handle.is_local_address(address_record.address()) {
             return Err(Error::TriedToDialSelf);
         }
 
@@ -606,19 +604,21 @@ impl TransportManager {
             // Keep the provided record around for possible future dials.
             context.addresses.insert(address_record.clone());
 
-            match context.state.dial_single_address(dial_record) {
+            match context.state.can_dial() {
                 StateDialResult::AlreadyConnected => return Err(Error::AlreadyConnected),
                 StateDialResult::DialingInProgress => return Ok(()),
                 StateDialResult::Ok => {}
             };
+
+            self.transports
+                .get_mut(&supported_transport)
+                .ok_or(Error::TransportNotSupported(
+                    address_record.address().clone(),
+                ))?
+                .dial(connection_id, address_record.address().clone())?;
+            context.state.dial_single_address(dial_record);
         }
 
-        self.transports
-            .get_mut(&supported_transport)
-            .ok_or(Error::TransportNotSupported(
-                address_record.address().clone(),
-            ))?
-            .dial(connection_id, address_record.address().clone())?;
         self.pending_connections.insert(connection_id, remote_peer_id);
 
         Ok(())
@@ -654,6 +654,23 @@ impl TransportManager {
             self.peers.read().get(&peer).is_some_and(|context| context.addresses.has_usable());
 
         usable && self.dial(peer).await.is_ok()
+    }
+
+    /// Tell the protocols that `peer` could not be reached at `addresses`.
+    async fn notify_dial_failure(
+        protocols: &HashMap<ProtocolName, ProtocolContext>,
+        peer: PeerId,
+        addresses: Vec<Multiaddr>,
+    ) {
+        for context in protocols.values() {
+            let _ = context
+                .tx
+                .send(InnerTransportEvent::DialFailure {
+                    peer,
+                    addresses: addresses.clone(),
+                })
+                .await;
+        }
     }
 
     /// Handle dial failure.
@@ -807,6 +824,9 @@ impl TransportManager {
         }
 
         let mut peers = self.peers.write();
+        if !peers.contains_key(&peer) {
+            types::make_room(&mut peers);
+        }
         let context = peers.entry(peer).or_default();
 
         let previous_state = context.state.clone();
@@ -1049,16 +1069,23 @@ impl TransportManager {
                         return None;
                     };
 
-                    match command {
-                        InnerTransportManagerCommand::DialPeer { peer } => {
-                            if let Err(error) = self.dial(peer).await {
-                                tracing::debug!(target: LOG_TARGET, ?peer, ?error, "failed to dial peer")
-                            }
-                        }
-                        InnerTransportManagerCommand::DialAddress { address } => {
-                            if let Err(error) = self.dial_address(address).await {
-                                tracing::debug!(target: LOG_TARGET, ?error, "failed to dial peer")
-                            }
+                    let (peer, addresses, dial) = match command {
+                        InnerTransportManagerCommand::DialPeer { peer } =>
+                            (peer, Vec::new(), self.dial(peer).await),
+                        InnerTransportManagerCommand::DialAddress { peer, address } =>
+                            (peer, vec![address.clone()], self.dial_address(address).await),
+                    };
+
+                    if let Err(error) = dial {
+                        tracing::debug!(target: LOG_TARGET, ?peer, ?error, "failed to dial peer");
+
+                        // The protocols hear of the peer's connection or of the end of its
+                        // earlier dial.
+                        let idle = self.peers.read().get(&peer).is_none_or(|context| {
+                            context.state.can_dial() == StateDialResult::Ok
+                        });
+                        if idle {
+                            Self::notify_dial_failure(&self.protocols, peer, addresses).await;
                         }
                     }
                 },
@@ -1096,75 +1123,13 @@ impl TransportManager {
                                     continue;
                                 }
 
-                                match address.iter().last() {
-                                    Some(Protocol::P2p(hash)) => match PeerId::from_multihash(hash) {
-                                        Ok(peer) => {
-                                            tracing::trace!(
-                                                target: LOG_TARGET,
-                                                ?connection_id,
-                                                ?error,
-                                                ?address,
-                                                num_protocols = self.protocols.len(),
-                                                "dial failure, notify protocols",
-                                            );
-
-                                            for (protocol, context) in &self.protocols {
-                                                tracing::trace!(
-                                                    target: LOG_TARGET,
-                                                    ?connection_id,
-                                                    ?error,
-                                                    ?address,
-                                                    ?protocol,
-                                                    "dial failure, notify protocol",
-                                                );
-                                                match context.tx.try_send(InnerTransportEvent::DialFailure {
-                                                    peer,
-                                                    addresses: vec![address.clone()],
-                                                }) {
-                                                    Ok(()) => {}
-                                                    Err(_) => {
-                                                        tracing::trace!(
-                                                            target: LOG_TARGET,
-                                                            ?connection_id,
-                                                            ?error,
-                                                            ?address,
-                                                            ?protocol,
-                                                            "dial failure, channel to protocol clogged, use await",
-                                                        );
-                                                        let _ = context
-                                                            .tx
-                                                            .send(InnerTransportEvent::DialFailure {
-                                                                peer,
-                                                                addresses: vec![address.clone()],
-                                                            })
-                                                            .await;
-                                                    }
-                                                }
-                                            }
-
-                                            tracing::trace!(
-                                                target: LOG_TARGET,
-                                                ?connection_id,
-                                                ?error,
-                                                ?address,
-                                                "all protocols notified",
-                                            );
-                                        }
-                                        Err(error) => {
-                                            tracing::warn!(
-                                                target: LOG_TARGET,
-                                                ?address,
-                                                ?connection_id,
-                                                ?error,
-                                                "failed to parse `PeerId` from `Multiaddr`",
-                                            );
-                                            debug_assert!(false);
-                                        }
-                                    },
-                                    _ => {
-                                        tracing::warn!(target: LOG_TARGET, ?address, ?connection_id, "address doesn't contain `PeerId`");
-                                        debug_assert!(false);
-                                    }
+                                if let Some(peer) = PeerId::try_from_multiaddr(&address) {
+                                    Self::notify_dial_failure(
+                                        &self.protocols,
+                                        peer,
+                                        vec![address.clone()],
+                                    )
+                                    .await;
                                 }
 
                                 return Some(TransportEvent::DialFailure {
@@ -1266,49 +1231,14 @@ impl TransportManager {
                                     "failed to handle opened connection",
                                 ),
                                 Ok(Some(peer)) => {
-                                    tracing::trace!(
-                                        target: LOG_TARGET,
-                                        ?peer,
-                                        ?connection_id,
-                                        num_protocols = self.protocols.len(),
-                                        "inform protocols about open failure",
-                                    );
-
-                                    let addresses = errors
-                                        .iter()
-                                        .map(|(address, _)| address.clone())
-                                        .collect::<Vec<_>>();
-
-                                    for (protocol, context) in &self.protocols {
-                                        let _ = match context
-                                            .tx
-                                            .try_send(InnerTransportEvent::DialFailure {
-                                                peer,
-                                                addresses: addresses.clone(),
-                                            }) {
-                                            Ok(_) => Ok(()),
-                                            Err(_) => {
-                                                tracing::trace!(
-                                                    target: LOG_TARGET,
-                                                    ?peer,
-                                                    %protocol,
-                                                    ?connection_id,
-                                                    "call to protocol would, block try sending in a blocking way",
-                                                );
-
-                                                context
-                                                    .tx
-                                                    .send(InnerTransportEvent::DialFailure {
-                                                        peer,
-                                                        addresses: addresses.clone(),
-                                                    })
-                                                    .await
-                                            }
-                                        };
-                                    }
-
                                     let mut grouped_errors = self.opening_errors.remove(&connection_id).unwrap_or_default();
                                     grouped_errors.extend(errors);
+                                    Self::notify_dial_failure(
+                                        &self.protocols,
+                                        peer,
+                                        grouped_errors.iter().map(|(address, _)| address.clone()).collect(),
+                                    )
+                                    .await;
                                     return Some(TransportEvent::OpenFailure { connection_id, errors: grouped_errors });
                                 }
                                 Ok(None) => {
@@ -1437,7 +1367,7 @@ mod tests {
         fn open(
             &mut self,
             _connection_id: ConnectionId,
-            _addresses: Vec<Multiaddr>,
+            _addresses: Vec<AddressRecord>,
         ) -> crate::Result<()> {
             Ok(())
         }
@@ -3892,6 +3822,13 @@ mod tests {
             .into_iter(),
         );
 
+        let mut service = manager.register_protocol(
+            ProtocolName::from("/notif/1"),
+            Vec::new(),
+            ProtocolCodec::UnsignedVarint(None),
+            KEEP_ALIVE_TIMEOUT,
+        );
+
         // Dial the peer on both transports.
         assert!(manager.dial(peer).await.is_ok());
         assert!(!manager.pending_connections.is_empty());
@@ -3925,6 +3862,16 @@ mod tests {
         }
         assert!(manager.pending_connections.is_empty());
         assert!(manager.opening_errors.is_empty());
+
+        let Some(crate::protocol::TransportEvent::DialFailure { addresses, .. }) =
+            service.next().await
+        else {
+            panic!("the protocol is told of the failure");
+        };
+        assert_eq!(
+            HashSet::from_iter(addresses),
+            HashSet::from([dial_address_tcp, dial_address_ws])
+        );
     }
 
     #[tokio::test]
@@ -3968,6 +3915,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn address_of_the_operator_stays_one_when_reported() {
+        let (mut manager, _handle) = TransportManager::new(
+            Keypair::generate(),
+            HashSet::from_iter([SupportedTransport::Tcp]),
+            BandwidthSink::new(),
+            8usize,
+            ConnectionLimitsConfig::default(),
+        );
+        let mut service = manager.register_protocol(
+            ProtocolName::from("/notif/1"),
+            Vec::new(),
+            ProtocolCodec::UnsignedVarint(None),
+            KEEP_ALIVE_TIMEOUT,
+        );
+        let peer = PeerId::random();
+        let (named, _) = setup_dial_addr(peer, 0);
+        let (reported, _) = setup_dial_addr(peer, 1);
+
+        manager.add_known_address(peer, std::iter::once(named.clone()));
+        service.add_known_address(&peer, [named.clone(), reported.clone()].into_iter());
+
+        let records = manager.peers.write().get_mut(&peer).unwrap().addresses.dial_addresses(8);
+        let sources: HashMap<_, _> =
+            records.iter().map(|record| (record.address(), record.source())).collect();
+        assert_eq!(sources[&named], AddressSource::Operator);
+        assert_eq!(sources[&reported], AddressSource::Peer);
+    }
+
+    #[tokio::test]
+    async fn peers_that_connect_are_bounded() {
+        let (mut manager, _handle) = TransportManager::new(
+            Keypair::generate(),
+            HashSet::new(),
+            BandwidthSink::new(),
+            8usize,
+            ConnectionLimitsConfig::default(),
+        );
+        let mut last = None;
+        for id in 0..=types::MAX_PEERS {
+            let (peer, connection_id) = (PeerId::random(), ConnectionId::from(id));
+            let endpoint = Endpoint::listener(Multiaddr::empty(), connection_id);
+            manager.on_connection_established(peer, &endpoint).unwrap();
+            manager.on_connection_closed(peer, connection_id).unwrap();
+            last = Some(peer);
+        }
+
+        let peers = manager.peers.read();
+        assert_eq!(peers.len(), types::MAX_PEERS);
+        assert!(peers.contains_key(&last.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn protocol_is_told_of_a_dial_that_cannot_start() {
+        let (mut manager, mut handle) = TransportManager::new(
+            Keypair::generate(),
+            HashSet::from_iter([SupportedTransport::Tcp]),
+            BandwidthSink::new(),
+            8usize,
+            ConnectionLimitsConfig::default().max_outgoing_connections(Some(0)),
+        );
+        let mut service = manager.register_protocol(
+            ProtocolName::from("/notif/1"),
+            Vec::new(),
+            ProtocolCodec::UnsignedVarint(None),
+            KEEP_ALIVE_TIMEOUT,
+        );
+        manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+
+        let peer = PeerId::random();
+        let (address, _) = setup_dial_addr(peer, 0);
+        handle.add_known_address(&peer, std::iter::once(address.clone()), AddressSource::Peer);
+        tokio::spawn(async move { while manager.next().await.is_some() {} });
+
+        service.dial(&peer).unwrap();
+        service.dial_address(address.clone()).unwrap();
+        for expected in [vec![], vec![address]] {
+            match tokio::time::timeout(Duration::from_secs(5), service.next()).await.unwrap() {
+                Some(crate::protocol::TransportEvent::DialFailure {
+                    peer: failed,
+                    addresses,
+                }) => assert_eq!((failed, addresses), (peer, expected)),
+                event => panic!("invalid event: {event:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_dial_of_a_peer_being_dialed_is_no_failure() {
+        let (mut manager, handle) = TransportManager::new(
+            Keypair::generate(),
+            HashSet::from_iter([SupportedTransport::Tcp]),
+            BandwidthSink::new(),
+            8usize,
+            ConnectionLimitsConfig::default(),
+        );
+        let mut service = manager.register_protocol(
+            ProtocolName::from("/notif/1"),
+            Vec::new(),
+            ProtocolCodec::UnsignedVarint(None),
+            KEEP_ALIVE_TIMEOUT,
+        );
+        manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+
+        let (dialed, idle) = (PeerId::random(), PeerId::random());
+        manager.add_known_address(dialed, std::iter::once(setup_dial_addr(dialed, 0).0));
+        manager.dial(dialed).await.unwrap();
+        for peer in [dialed, idle] {
+            let unsupported = Multiaddr::empty()
+                .with(Protocol::Ip4(Ipv4Addr::LOCALHOST))
+                .with(Protocol::Udp(8888))
+                .with(Protocol::P2p(Multihash::from(peer)));
+            handle.dial_address(unsupported).unwrap();
+        }
+        tokio::spawn(async move { while manager.next().await.is_some() {} });
+
+        assert!(matches!(
+            service.next().await,
+            Some(crate::protocol::TransportEvent::DialFailure { peer, .. }) if peer == idle
+        ));
+    }
+
+    #[tokio::test]
     async fn failed_transport_accept_releases_slot_and_resets_peer_state() {
         struct RejectAcceptTransport(DummyTransport);
 
@@ -3998,7 +4067,7 @@ mod tests {
             fn reject(&mut self, id: ConnectionId) -> crate::Result<()> {
                 self.0.reject(id)
             }
-            fn open(&mut self, id: ConnectionId, addrs: Vec<Multiaddr>) -> crate::Result<()> {
+            fn open(&mut self, id: ConnectionId, addrs: Vec<AddressRecord>) -> crate::Result<()> {
                 self.0.open(id, addrs)
             }
             fn negotiate(&mut self, id: ConnectionId) -> crate::Result<()> {

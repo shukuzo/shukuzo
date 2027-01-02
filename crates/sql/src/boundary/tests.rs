@@ -4,6 +4,7 @@ use std::sync::{Mutex, Weak};
 use shukuzo_test_support::runtime;
 
 use super::*;
+use crate::history::tests::runtimes;
 
 const FIRST: u32 = 4094;
 const LAST: u32 = 4095;
@@ -34,20 +35,27 @@ impl Client {
     }
 }
 
-fn serve(socket: Arc<UnixStream>, publication: Option<Publication>) -> Result<(), Failure> {
-    let mut frames = Frames::new(Arc::clone(&socket), |socket| socket);
+fn serve(
+    socket: UnixStream,
+    publication: Option<Publication>,
+    forms: impl FnOnce(&Arc<DontWaitSocket>) -> Arc<Forms>,
+) -> Result<(), Failure> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
+    let _entered = rt.enter();
+    let socket = Arc::new(DontWaitSocket::try_new(socket)?);
+    let forms = forms(&socket);
+    let mut frames = Frames::new(Arc::clone(&socket), DontWaitSocket::blocking);
     let open = publication.as_ref().map(|publication| &*publication.open);
     send_reply(&mut frames, &Ok(Init { ss58_format: None, open }))?;
     let Some(publication) = publication else { return Ok(()) };
     let reader = Arc::clone(&socket);
-    let budget = frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(&socket));
-    let node = Node::try_new(publication, budget, frames.pass())?;
-    let rt = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
-    let blocking = rt.handle().clone();
-    rt.block_on(async move {
-        let mut worker_async = DontWaitSocket::try_new(&reader)?;
-        serve_loop(node, frames, &mut worker_async, None, &blocking).await
-    })
+    let budget =
+        frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(reader.blocking()));
+    let node = Node::try_new(publication, forms, budget, frames.pass())?;
+    match rt.block_on(serve_loop(node, frames, &socket, rt.handle())) {
+        Err(Failure::Closed) => Ok(()),
+        outcome => outcome,
+    }
 }
 
 fn loopback_view(
@@ -56,13 +64,12 @@ fn loopback_view(
     reads: ReadGate,
 ) -> Result<Option<Arc<Client>>, DataFusionError> {
     let (client, server) = UnixStream::pair().map_err(|error| Failure::from(error).into_error())?;
-    let server = Arc::new(server);
-    let forms = forms_for(view.store(), &server, |socket| socket);
-    let publication = Publication::capture(view, at, forms, reads).map_err(Failure::into_error)?;
+    let store = Arc::clone(view.store());
+    let publication = Publication::capture(view, at, reads).map_err(Failure::into_error)?;
     let handle = std::thread::Builder::new()
         .name(String::from("shukuzo-boundary-test"))
         .spawn(move || {
-            let _ = serve(server, publication);
+            let _ = serve(server, publication, |socket| forms_for(&store, socket));
         })
         .map_err(|error| Failure::from(error).into_error())?;
     let connected =
@@ -112,6 +119,14 @@ fn history() -> Vec<Requested> {
     vec![Requested { entries: BTreeSet::from([entry(), Entry::Extrinsics]), blocks: FIRST..=LAST }]
 }
 
+/// The first delivery, of at most `rows` rows, of the writes under `prefixes`.
+fn scan(client: &Client, prefixes: Vec<Vec<u8>>, rows: NonZeroU32) -> Result<Delivery, Failure> {
+    let storage = file::Storage::Changes(entry());
+    let blocks = BlockSet::from(FIRST..=LAST);
+    let sought = Sought::Prefixes(prefixes);
+    Ok(client.scan(storage, blocks, Direction::Forward, sought, Wanted::Rows, rows)?.1)
+}
+
 fn root() -> (Vec<u8>, Option<u8>) {
     (Vec::new(), None)
 }
@@ -124,7 +139,7 @@ fn socket_pair(
     publication: Publication,
 ) -> (UnixStream, std::thread::JoinHandle<Result<(), Failure>>) {
     let (client, server) = UnixStream::pair().unwrap();
-    (client, std::thread::spawn(move || serve(Arc::new(server), Some(publication))))
+    (client, std::thread::spawn(move || serve(server, Some(publication), |_| forms())))
 }
 
 fn extrinsic() -> Vec<u8> {
@@ -165,16 +180,14 @@ fn populated() -> (shukuzo_test_utils::directory::Scratch, Publication) {
     (directory, publication(store.read_view()))
 }
 
+fn forms() -> Arc<Forms> {
+    Arc::new(|_, _| Ok(std::fs::File::open("Cargo.toml")?))
+}
+
 fn publication(view: ReadView) -> Publication {
-    let forms: Arc<Forms> = Arc::new(|_, _| Ok(std::fs::File::open("Cargo.toml")?));
-    Publication::capture(
-        view,
-        None,
-        forms,
-        ReadGate::new(std::thread::available_parallelism().unwrap()),
-    )
-    .unwrap()
-    .unwrap()
+    Publication::capture(view, None, ReadGate::new(std::thread::available_parallelism().unwrap()))
+        .unwrap()
+        .unwrap()
 }
 
 #[test]
@@ -241,45 +254,36 @@ fn the_decoded_request_fits_the_same_account_as_its_frame() {
     let (peer, answer) = UnixStream::pair().unwrap();
     let server = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
-        rt.block_on(serve_flight_call(
-            Arc::new(worker),
-            |socket| socket,
-            answer,
-            captured,
-            rt.handle().clone(),
-        ))
+        let _entered = rt.enter();
+        let worker = Arc::new(DontWaitSocket::try_new(worker).unwrap());
+        rt.block_on(serve_flight_call(worker, answer, captured, rt.handle().clone()))
     });
-    let mut flight = FlightWire::new(peer);
-    flight.send_task(&Task::Prepare { sql: String::from("SELECT 1") }).unwrap();
-    let (client, _) = Client::connect_work(socket).unwrap();
-    let id = client.history(history()).unwrap();
+    let mut flight = Wire::new(peer);
+    send_sized(
+        &mut flight,
+        &Task::Prepare { sql: String::from("SELECT 1") }.encode(),
+        MAX_TASK_FRAME_BYTES,
+    )
+    .unwrap();
+    let (client, ..) = Client::connect_work(socket).unwrap();
     let mut wide_prefix = prefix();
-    wide_prefix.resize(1 << 20, 0);
+    wide_prefix.resize(1 << 20, 0xFF);
     for _ in 0..16 {
-        let scan = client
-            .scan(
-                id,
-                file::Storage::Changes(entry()),
-                BlockSet::from(blocks()),
-                Direction::Forward,
-                Some(wide_prefix.clone()),
-            )
-            .unwrap();
-        let _ = client.visit(scan, NonZeroU32::MIN).unwrap();
+        let Delivery { rest, .. } =
+            scan(&client, vec![key(), wide_prefix.clone()], NonZeroU32::MIN).unwrap();
+        assert!(rest.is_some());
     }
-    let request = WorkerFrame::Request(Request::Pairs(Pairs {
+    let request = Request::Pairs(Pairs {
         entry: entry(),
         pairs: vec![(None, FIRST); 800_000],
         whole: false,
         provenance: Provenance::Applied,
-    }));
+    });
     // The trailing byte would be malformed if the decoder ever reached it.
     let request = (request, 0_u8);
     assert!(request.encoded_size() < MAX_REQUEST_BYTES);
     assert_eq!(call_wire::<(), _>(&mut client.wire.lock(), &request), Err(Failure::Limit));
-    let status = crate::flight::failure_status(flight.next_answer().unwrap_err());
-    assert_eq!(status.code(), Code::ResourceExhausted);
-    server.join().unwrap().unwrap();
+    assert_eq!(server.join().unwrap(), Err(Failure::Limit));
     assert_eq!(Arc::strong_count(&store), baseline);
 }
 
@@ -300,44 +304,102 @@ fn point_batches_preserve_order_across_the_frame_limit() {
 }
 
 #[test]
+fn a_selection_is_asked_once_for_its_span() {
+    let (_directory, store) = populated();
+    let (socket, server) = socket_pair(store);
+    let requests = crate::probe::tests::Watch::requests(&socket);
+    let client = Client::connect(socket).unwrap().unwrap();
+    let before = requests.passes();
+    let selected = client.selection(FIRST).unwrap();
+    assert!(selected.0.contains(&LAST));
+    assert_eq!(client.selection(LAST).unwrap(), selected);
+    assert_eq!(requests.passes(), before + 1);
+    // A block above the head stays refused by the node.
+    let refused = client.selection(LAST + 1).unwrap_err();
+    assert_eq!(refused, client.selection(LAST + 1).unwrap_err());
+    assert_eq!(requests.passes(), before + 3);
+    drop(client);
+    server.join().unwrap().unwrap();
+}
+
+#[test]
 fn a_scan_takes_one_round_trip_per_batch() {
     let (_directory, store, _, _) = crate::history::tests::store(64, None);
     let (socket, server) = pair(store.read_view());
     let requests = crate::probe::tests::Watch::requests(&socket);
     let client = Client::connect(socket).unwrap().unwrap();
-    let id = client.history(history()).unwrap();
-    let scan = client
-        .scan(
-            id,
-            file::Storage::Changes(entry()),
-            BlockSet::from(FIRST..=LAST),
-            Direction::Forward,
-            None,
-        )
-        .unwrap();
+    let before = requests.passes();
+    let limit = NonZeroU32::new(8).unwrap();
     let mut batches = 0;
     let mut rows = 0;
-    loop {
-        let (versions, batch) = client.visit(scan, NonZeroU32::new(8).unwrap()).unwrap();
-        if !batch.continued {
-            break;
-        }
+    let mut next = Some(scan(&client, vec![prefix()], limit).unwrap());
+    while let Some(Delivery { versions, rest, .. }) = next {
         batches += 1;
-        rows += versions.len();
+        rows += versions.iter().count();
+        next = rest.map(|id| client.visit(id, limit).unwrap());
     }
     assert_eq!(rows, 128);
     assert!(batches > 1);
-    assert_eq!(requests.passes(), 3 + batches);
+    assert_eq!(requests.passes(), before + batches);
     drop(client);
     server.join().unwrap().unwrap();
 }
 
-fn blocks() -> Blocks {
-    FIRST..=LAST
+#[test]
+fn a_scan_of_one_key_is_answered_at_once() {
+    let (_directory, store) = populated();
+    let (socket, server) = socket_pair(store);
+    let client = Client::connect(socket).unwrap().unwrap();
+    let absent = [prefix(), vec![0xFF; 4]].concat();
+    let limit = NonZeroU32::new(8).unwrap();
+    for (key, written) in [(key(), vec![LAST, FIRST]), (absent, Vec::new())] {
+        let scan = |blocks| {
+            let storage = file::Storage::Changes(entry());
+            let sought = Sought::Keys(vec![key.clone()]);
+            client.scan(
+                storage,
+                BlockSet::from(blocks),
+                Direction::Reverse,
+                sought,
+                Wanted::Rows,
+                limit,
+            )
+        };
+        let (covered, Delivery { versions, reads, rest, .. }) = scan(FIRST..=LAST).unwrap();
+        assert_eq!(covered, FIRST..=LAST);
+        assert_eq!(versions.iter().map(|version| version.block).collect::<Vec<_>>(), written);
+        // A key the store holds no write of opens no file.
+        assert_eq!(reads.is_empty(), written.is_empty());
+        assert!(rest.is_none());
+        let refused = scan(FIRST..=LAST + 1).unwrap_err();
+        assert!(matches!(refused, Failure::MissingHistory(_)), "{refused:?}");
+    }
+    drop(client);
+    server.join().unwrap().unwrap();
 }
 
 fn prefix() -> Vec<u8> {
     vec![7; 32]
+}
+
+#[test]
+fn a_refused_first_delivery_leaves_its_call_usable() {
+    let (directory, publication) = populated();
+    let kind = file::Kind::Storage(file::Storage::Changes(entry()));
+    let file = publication.store.pin(&kind, FIRST - 1).unwrap().file();
+    let damaged =
+        std::fs::OpenOptions::new().write(true).open(directory.path().join(file.name())).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&damaged, &[0; 4], file.bytes() - 4).unwrap();
+    publication.store.uncheck_test(&file);
+    let (socket, server) = socket_pair(publication);
+    let client = Client::connect(socket).unwrap().unwrap();
+    for _ in 0..2 {
+        let refused = scan(&client, vec![key()], NonZeroU32::MIN).unwrap_err();
+        assert!(matches!(refused, Failure::Status { code: _, message: _ }), "{refused:?}");
+    }
+    let _ = client.history(history()).unwrap();
+    drop(client);
+    server.join().unwrap().unwrap();
 }
 
 #[test]
@@ -348,18 +410,8 @@ fn scans_exhaust_only_their_own_call() {
     let baseline = Arc::strong_count(&store);
     let (socket, server) = pair(store.read_view());
     let client = Client::connect(socket).unwrap().unwrap();
-    let id = client.history(history()).unwrap();
     let error = (0..10_000)
-        .try_for_each(|_| {
-            let scan = client.scan(
-                id,
-                file::Storage::Changes(entry()),
-                BlockSet::from(blocks()),
-                Direction::Forward,
-                Some(vec![7; 1 << 16]),
-            )?;
-            client.visit(scan, NonZeroU32::MIN).map(|_| ())
-        })
+        .try_for_each(|_| scan(&client, vec![key(), vec![7; 1 << 16]], NonZeroU32::MIN).map(|_| ()))
         .unwrap_err();
     assert_eq!(error, Failure::Limit);
     let status = Status::from(crate::error::wording(&error.into_error()));
@@ -387,14 +439,57 @@ fn a_body_larger_than_a_frame_arrives_whole() {
     );
     let (socket, server) = pair(store.read_view());
     let client = Client::connect(socket).unwrap().unwrap();
-    let id = client.history(history()).unwrap();
-    let error = client.extrinsics(id, vec![(LAST + 1, 0)]).unwrap_err();
+    let error = client.extrinsics(vec![(LAST + 1, 0)]).unwrap_err();
     assert!(matches!(error, Failure::MissingHistory(_) | Failure::Status { code: _, message: _ }));
-    let (lengths, values, _) = client.extrinsics(id, vec![(FIRST, 0), (FIRST, 1)]).unwrap();
+    let (lengths, values, _) = client.extrinsics(vec![(FIRST, 0), (FIRST, 1)]).unwrap();
     assert_eq!(lengths, [Some(u32::try_from(bytes.len()).unwrap()), None]);
     assert_eq!(values, bytes);
     drop(client);
     server.join().unwrap().unwrap();
+}
+
+#[test]
+fn rows_that_fill_a_batch_fit_the_call() {
+    let code = runtime::metadata_code(1, 1, runtime::empty_metadata());
+    let columns = import::Columns { keys: true, blocks: Provenance::Reported, values: true };
+    let limit = NonZeroU32::new(8192).unwrap();
+    for (count, bytes) in [(1_u32, 8 << 20), (4500, 1990)] {
+        for close in [false, true] {
+            let state = |block: u8| {
+                let rows = (0..count).map(|key| [prefix(), key.encode()].concat());
+                let mut state: BTreeMap<_, _> = rows.map(|key| (key, vec![block; bytes])).collect();
+                let _ = state.insert(sp_storage::well_known_keys::CODE.to_vec(), code.clone());
+                state
+            };
+            let states = vec![state(0), state(1), state(2)];
+            let (_directory, store, _, _) =
+                crate::history::tests::imported(states, Default::default(), None, &[], close);
+            let (socket, server) = pair(store.read_view());
+            let client = Client::connect(socket).unwrap().unwrap();
+            let (mut read, mut after) = (0, None);
+            loop {
+                let prefixes = vec![prefix()];
+                let (page, _) =
+                    client.as_of_rows(entry(), LAST, prefixes, after, columns, limit).unwrap();
+                read += page.rows;
+                after = page.after;
+                if after.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(read, count);
+
+            let mut writes = 0;
+            let mut next = Some(scan(&client, vec![prefix()], limit).unwrap());
+            while let Some(Delivery { versions, rest, .. }) = next {
+                writes += versions.iter().count();
+                next = rest.map(|id| client.visit(id, limit).unwrap());
+            }
+            assert_eq!(writes, 2 * usize::try_from(count).unwrap());
+            drop(client);
+            server.join().unwrap().unwrap();
+        }
+    }
 }
 
 #[test]
@@ -404,32 +499,20 @@ fn stateless_scan_and_state_drop_views_between_requests() {
     let (socket, server) = pair(view);
     let client = Client::connect(socket).unwrap().unwrap();
     let after_connect = Arc::strong_count(&store);
-    let id = client.history(history()).unwrap();
-    let scan = client
-        .scan(
-            id,
-            file::Storage::Changes(entry()),
-            BlockSet::from(FIRST..=LAST),
-            Direction::Forward,
-            None,
-        )
-        .unwrap();
+    let limit = NonZeroU32::new(7).unwrap();
+    let mut next = Some(scan(&client, vec![prefix()], limit).unwrap());
     let opened = client.state_open(LAST, None).unwrap();
-    assert_eq!(Arc::strong_count(&store), after_connect);
     let mut rows = Vec::new();
     let mut pages = 0_usize;
-    loop {
-        let (batch, progress) = client.visit(scan, NonZeroU32::new(7).unwrap()).unwrap();
-        if !progress.continued {
-            break;
-        }
+    while let Some(Delivery { versions: batch, rest, .. }) = next {
+        assert_eq!(Arc::strong_count(&store), after_connect);
         pages += 1;
-        rows.extend(batch.into_iter().map(|version| (version.block, version.key)));
+        rows.extend(batch.iter().map(|version| (version.block, Vec::from(version.key))));
         let code = client
             .state_get(opened.handle, None, sp_storage::well_known_keys::CODE.to_vec())
             .unwrap();
         assert!(code.is_some());
-        assert_eq!(Arc::strong_count(&store), after_connect);
+        next = rest.map(|id| client.visit(id, limit).unwrap());
     }
     assert!(pages > 4, "scan must span multiple stateless pages");
     assert_eq!(rows.len(), 64);
@@ -449,6 +532,7 @@ fn concurrent_flight_calls_do_not_pin_blocking_threads() {
         .max_blocking_threads(1)
         .build()
         .unwrap();
+    let _entered = rt.enter();
     let blocking = rt.handle().clone();
     let mut servers = Vec::new();
     let mut pairs = Vec::new();
@@ -458,13 +542,12 @@ fn concurrent_flight_calls_do_not_pin_blocking_threads() {
         let (flight_client, flight_server) = UnixStream::pair().unwrap();
         let handle = blocking.clone();
         servers.push(rt.spawn(serve_flight_call(
-            Arc::new(worker_server),
-            |socket| socket,
+            Arc::new(DontWaitSocket::try_new(worker_server).unwrap()),
             flight_server,
             captured,
             handle,
         )));
-        pairs.push((FlightWire::new(flight_client), worker_client));
+        pairs.push((Wire::new(flight_client), worker_client));
     }
     let barrier = Arc::new(std::sync::Barrier::new(4));
     let drivers: Vec<_> = pairs
@@ -472,25 +555,33 @@ fn concurrent_flight_calls_do_not_pin_blocking_threads() {
         .map(|(mut flight, socket)| {
             let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
-                flight.send_task(&Task::Prepare { sql: String::from("SELECT 1") }).unwrap();
-                let (client, _) = Client::connect_work(socket).unwrap();
+                send_sized(
+                    &mut flight,
+                    &Task::Prepare { sql: String::from("SELECT 1") }.encode(),
+                    MAX_TASK_FRAME_BYTES,
+                )
+                .unwrap();
+                let (client, _, mut results) = Client::connect_work(socket).unwrap();
                 // Hold all four leases open together, then dispatch store reads simultaneously
                 // against the single-thread blocking pool.
                 let _ = barrier.wait();
                 assert!(client.selection(FIRST).unwrap().0.contains(&FIRST));
                 let _ = barrier.wait();
-                client.send_terminal(Terminal::Done).unwrap();
-                assert!(matches!(
-                    flight.next_answer().unwrap(),
-                    Some(AnswerFrame::End(Terminal::Done))
-                ));
+                results.send_terminal(Terminal::Done).unwrap();
+                let answer: Option<AnswerFrame> = frame::read_request(
+                    flight.socket(),
+                    MAX_ANSWER_FRAME_BYTES,
+                    &mut Charge::default(),
+                )
+                .unwrap();
+                assert!(matches!(answer, Some(AnswerFrame::End(Terminal::Done))));
             })
         })
         .collect();
     rt.block_on(async {
         tokio::time::timeout(core::time::Duration::from_secs(15), async {
             for server in servers {
-                server.await.unwrap().unwrap();
+                assert_eq!(server.await.unwrap(), Err(Failure::Closed));
             }
         })
         .await
@@ -500,17 +591,6 @@ fn concurrent_flight_calls_do_not_pin_blocking_threads() {
         driver.join().unwrap();
     }
     assert_eq!(Arc::strong_count(&store), baseline);
-}
-
-#[test]
-fn answer_frame_tags_match_scale_discriminants() {
-    let data = WorkerFrame::Answer(AnswerFrame::FlightData(FlightFrame::from_flight_data(
-        &FlightData::default(),
-    )))
-    .encode();
-    assert_eq!(data.get(..2), Some([WORKER_FRAME_ANSWER, ANSWER_FRAME_FLIGHT_DATA].as_slice()));
-    let end = WorkerFrame::Answer(AnswerFrame::End(Terminal::Done)).encode();
-    assert_eq!(end.get(..2), Some([WORKER_FRAME_ANSWER, ANSWER_FRAME_END].as_slice()));
 }
 
 #[test]
@@ -527,7 +607,7 @@ fn raw_frame_charge_stays_counted_until_buffer_drops() {
         let budget = Arc::new(Budget::try_new(payload.len() + 256).unwrap());
         let mut charge = budget.charge(0).unwrap();
         let (bytes, frame_charge) =
-            frame::read_raw_request_async(&mut reader, MAX_CALL_FRAME_BYTES, &mut charge)
+            frame::read_raw_request_async(&mut reader, MAX_REQUEST_BYTES, &mut charge)
                 .await
                 .unwrap()
                 .unwrap();
@@ -539,4 +619,56 @@ fn raw_frame_charge_stays_counted_until_buffer_drops() {
         drop(frame_charge);
         assert_eq!(budget.remaining(), budget.limit());
     });
+}
+
+#[test]
+fn the_head_is_captured_once_for_each_commit() {
+    let code = crate::history::tests::code(Vec::new());
+    let states: Vec<_> = (0..3_u32)
+        .map(|block| {
+            BTreeMap::from([
+                (Vec::from(sp_storage::well_known_keys::CODE), code.clone()),
+                (key(), block.encode()),
+            ])
+        })
+        .collect();
+    let (_directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    let limits = shukuzo_workers::pool::Limits {
+        query_memory: 1 << 30,
+        query_bytes: crate::flight::QUERY_BYTES,
+        stack_bytes: crate::flight::STACK_BYTES,
+        call_bytes: CALL_BYTES,
+        cpus: core::num::NonZeroUsize::MIN,
+        pre_fork: 1,
+    };
+    let (pool, _supervisor) = shukuzo_workers::pool::channel(&limits, None).unwrap();
+    let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
+    let publications = Publications::new(Arc::clone(&store), pool, reads);
+    let mut held = Vec::new();
+    for block in 1..3 {
+        runtimes::append(
+            &store,
+            &mut authority,
+            &headers[block],
+            &states[block - 1],
+            &states[block],
+        );
+        assert!(publications.kept(None).is_none());
+        let captured = publications.capture(None).unwrap().unwrap();
+        assert_eq!(captured.head(), (headers[block].number, headers[block].hash()));
+        let old = BlockId::Number(headers[block].number - 1);
+        assert!(publications.capture(Some(&old)).unwrap().is_some());
+        assert!(publications.kept(Some(&old)).is_none());
+        for at in [
+            None,
+            Some(BlockId::Number(headers[block].number)),
+            Some(BlockId::Hash(headers[block].hash())),
+        ] {
+            let kept = publications.kept(at.as_ref()).unwrap();
+            assert!(Arc::ptr_eq(&kept.open, &captured.open));
+        }
+        held.push(captured);
+    }
+    assert!(!Arc::ptr_eq(&held[0].open, &held[1].open));
 }

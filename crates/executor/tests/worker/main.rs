@@ -1,6 +1,5 @@
 //! A worker has its own signal handlers, rayon registry and only the main thread.
 
-#[cfg(target_os = "linux")]
 mod grants;
 
 use core::num::NonZeroU32;
@@ -10,6 +9,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use shukuzo_executor::{Executor, Worker};
+use shukuzo_platform::testing;
 use sp_core::traits::{CallContext, Externalities as _, RuntimeCode, WrappedRuntimeCode};
 use sp_state_machine::BasicExternalities;
 use tracing_subscriber::layer::{Context, SubscriberExt as _};
@@ -45,25 +45,36 @@ const MODULE: &str = r#"(module
                    (i64.or (i64.const 0x4800000000) (i64.extend_i32_u (i32.add (local.get $input) (i32.const 200)))))))"#;
 
 fn alone() {
-    if cfg!(target_os = "linux") {
-        assert_eq!(std::fs::read_dir("/proc/self/task").unwrap().count(), 1);
-    }
+    assert_eq!(testing::threads(rustix::process::getpid()), 1);
+}
+
+struct Observed {
+    thread: std::thread::ThreadId,
+    name: &'static str,
+    idle: bool,
+    nice: std::io::Result<i32>,
 }
 
 #[derive(Clone, Default)]
-struct Events(Arc<Mutex<Vec<(std::thread::ThreadId, &'static str)>>>);
+struct Events {
+    forms: Arc<Mutex<Vec<Observed>>>,
+    warnings: Arc<Mutex<Vec<String>>>,
+}
 
 impl Layer<Registry> for Events {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, Registry>) {
         let name = event.metadata().name();
         if matches!(name, "compile_worker_form" | "refuse_worker_form") {
-            if cfg!(target_os = "linux") {
-                let sched = std::fs::read_to_string("/proc/thread-self/sched").unwrap();
-                let policy = sched.lines().find(|line| line.starts_with("policy")).unwrap();
-                assert_eq!(policy.split_once(':').unwrap().1.trim(), "0");
-                assert_eq!(rustix::process::getpriority_process(None).unwrap(), 10);
-            }
-            self.0.lock().push((std::thread::current().id(), name));
+            self.forms.lock().push(Observed {
+                thread: std::thread::current().id(),
+                name,
+                idle: testing::is_idle_class(),
+                nice: shukuzo_platform::process::thread_nice(),
+            });
+        } else if event.metadata().target() == "shukuzo::executor"
+            && *event.metadata().level() <= tracing::Level::WARN
+        {
+            self.warnings.lock().push(format!("{event:?}"));
         }
     }
 }
@@ -74,13 +85,12 @@ fn request(executor: &Executor, pages: u32) -> shukuzo_executor::PendingForm {
     executor.worker_form(&hash, move || Ok(Arc::from(wasm))).unwrap()
 }
 
-fn forms<F: FnMut()>(executor: &Executor, mut read: F) {
-    let events = Events::default();
-    tracing::subscriber::set_global_default(Registry::default().with(events.clone())).unwrap();
+fn forms<F: FnMut()>(executor: &Executor, events: &Events, caller: i32, mut read: F) {
+    events.forms.lock().clear();
     let ready = request(executor, 1);
     drop(ready.wait(None).unwrap());
     // Hold the next completion at its log event while another caller reads a ready form.
-    let hold = events.0.lock();
+    let hold = events.forms.lock();
     let mut forms = Vec::new();
     for pages in 1..=8 {
         forms.push(request(executor, pages));
@@ -98,16 +108,26 @@ fn forms<F: FnMut()>(executor: &Executor, mut read: F) {
             .unwrap();
         assert!(bad.wait(None).is_err());
     }
-    let lines = events.0.lock();
-    let thread = lines.first().unwrap().0;
+    let expected_nice = (caller + 10).min(shukuzo_platform::process::MAX_NICE);
+    let warnings = events.warnings.lock();
+    let lines = events.forms.lock();
+    let thread = lines.first().unwrap().thread;
     assert_ne!(thread, std::thread::current().id());
-    assert!(lines.iter().all(|(id, _)| *id == thread));
-    assert_eq!(lines.iter().filter(|(_, name)| *name == "compile_worker_form").count(), 8);
-    assert_eq!(lines.iter().filter(|(_, name)| *name == "refuse_worker_form").count(), 1);
+    for observed in lines.iter() {
+        assert_eq!(observed.thread, thread);
+        assert!(!observed.idle, "compiler thread entered idle class; warnings={warnings:?}");
+        assert_eq!(
+            observed.nice.as_ref().ok().copied(),
+            Some(expected_nice),
+            "unexpected compiler nice (caller={caller}, warnings={warnings:?}): {:?}",
+            observed.nice
+        );
+    }
+    assert_eq!(lines.iter().filter(|item| item.name == "compile_worker_form").count(), 8);
+    assert_eq!(lines.iter().filter(|item| item.name == "refuse_worker_form").count(), 1);
 }
 
 fn main() {
-    #[cfg(target_os = "linux")]
     #[expect(clippy::disallowed_methods, reason = "the zygote starts before any threads")]
     if std::env::var_os(shukuzo_workers::zygote::SOCKET).is_some() {
         grants::zygote();
@@ -126,7 +146,6 @@ fn main() {
         let mut worker = Worker::try_new().unwrap();
         worker.replace(&hash, file).unwrap();
         assert_eq!(log::max_level(), log::LevelFilter::Off);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(shukuzo_test_utils::process::signal_stack_bytes().unwrap() >= 256 * 1024);
         assert_eq!(
             Worker::version_reader().read_runtime_version(&wasm, &mut ext).unwrap_err(),
@@ -159,8 +178,10 @@ fn main() {
         std::io::stdout().write_all(&output).unwrap();
         return;
     }
-    #[cfg(target_os = "linux")]
     grants::check_limits();
+    let events = Events::default();
+    tracing::subscriber::set_global_default(Registry::default().with(events.clone())).unwrap();
+    let caller = shukuzo_platform::process::thread_nice().unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     let executor =
         Executor::try_new(HEAP, NonZeroU32::MIN, NonZeroU32::MIN, Some(directory.path())).unwrap();
@@ -180,13 +201,13 @@ fn main() {
     let output = shukuzo_test_utils::process::test_command_in("worker", &engine)
         .unwrap()
         // The global jemalloc default would start a background thread in the worker.
-        .env("MALLOC_CONF", "background_thread:false")
+        .env(shukuzo_platform::memory::JEMALLOC_OPTIONS, "background_thread:false")
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(output.stdout, fixed);
     ext.set_storage(b"k".to_vec(), vec![7]);
-    forms(&executor, || {
+    forms(&executor, &events, caller, || {
         let point =
             executor.execute_call(&mut ext, &code, "point", &[], CallContext::Offchain).unwrap();
         assert_eq!(point, [1, 4, 7]);

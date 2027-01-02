@@ -13,6 +13,13 @@ pub const ACCOUNT_BYTES: usize = 32;
 const BODY: usize = 2 + ACCOUNT_BYTES;
 const FRAME: usize = BODY + 2;
 const WORDS: usize = FRAME / size_of::<u32>();
+const LIMB: usize = 3;
+/// How many values a limb has.
+const LIMB_VALUES: u64 = 1 << 24;
+const LIMBS: usize = FRAME / LIMB;
+const GROUPS: usize = MAX_TEXT / GROUP;
+/// The value of a one in each limb of a frame, as groups of digits.
+const PLACES: [[u32; GROUPS]; LIMBS] = places();
 const DOMAIN: &[u8; 7] = b"SS58PRE";
 
 /// The chain's non-reserved 14-bit network number.
@@ -73,25 +80,29 @@ impl Format {
         *body.last_chunk_mut().expect("the body ends with the account") = *account;
         *check.first_chunk_mut().expect("the frame ends with the checksum") = self.checksum(body);
 
-        // reason: nine big-endian words hold either width. Each division yields five digits.
-        let (chunks, _) = bytes.as_chunks::<4>();
-        let mut words = chunks
-            .first_chunk::<WORDS>()
-            .expect("nine words cover the address")
-            .map(u32::from_be_bytes);
-        let (groups, _) = output.as_chunks_mut::<GROUP>();
-        for group in groups.iter_mut().rev() {
-            let mut carry = 0;
-            for word in &mut words {
-                let value = (carry << u32::BITS) | u64::from(*word);
-                *word = u32::try_from(value / DIVISOR).expect("carry is below the divisor");
-                carry = value % DIVISOR;
+        // reason: the limbs are narrow enough that twelve products add up in a word, so no sum
+        // wraps, and only the sums carry into the next group.
+        let mut sums = [0_u64; GROUPS];
+        let (limbs, _) = bytes.as_chunks::<LIMB>();
+        // reason: the table has one row of places for each limb of the frame.
+        for (&[high, middle, low], places) in limbs.iter().zip(&PLACES) {
+            let limb = u32::from_be_bytes([0, high, middle, low]);
+            // reason: a row of places has one for each sum.
+            for (sum, &place) in sums.iter_mut().zip(places) {
+                *sum = sum.wrapping_add(u64::from(limb) * u64::from(place));
             }
+        }
+        let mut carry = 0;
+        let (groups, _) = output.as_chunks_mut::<GROUP>();
+        // reason: the longest address has as many groups of digits as there are sums.
+        for (group, sum) in groups.iter_mut().rev().zip(sums.iter().rev()) {
+            let value = sum + carry;
+            carry = value / DIVISOR;
+            let mut digits = u32::try_from(value % DIVISOR).expect("a group fits in a word");
             for digit in group.iter_mut().rev() {
-                let index =
-                    usize::try_from(carry % u64::from(RADIX)).expect("a digit fits in a byte");
+                let index = usize::try_from(digits % RADIX).expect("a digit fits in a byte");
                 *digit = *ALPHABET.get(index).expect("the alphabet has one entry per digit");
-                carry /= u64::from(RADIX);
+                digits /= RADIX;
             }
         }
         let padding = output.iter().take_while(|&&byte| byte == b'1').count();
@@ -162,6 +173,33 @@ impl Format {
         let [first, second, ..] = sp_crypto_hashing::blake2_512(input);
         [first, second]
     }
+}
+
+const fn places() -> [[u32; GROUPS]; LIMBS] {
+    let mut places = [[0; GROUPS]; LIMBS];
+    let mut place = [0_u64; GROUPS];
+    let [.., unit] = &mut place;
+    *unit = 1;
+    let mut limbs = places.as_mut_slice();
+    // Bound: each pass fills one limb's places, from the last limb to the first.
+    while let Some((limb, earlier)) = limbs.split_last_mut() {
+        limbs = earlier;
+        let (mut groups, mut values) = (limb.as_mut_slice(), place.as_mut_slice());
+        let mut carry = 0;
+        // Bound: each pass fills one group, from the last to the first.
+        while let (Some((group, higher)), Some((value, rest))) =
+            (groups.split_last_mut(), values.split_last_mut())
+        {
+            (groups, values) = (higher, rest);
+            // reason: a group's value is below `DIVISOR`, which fits in a word.
+            let [first, second, third, fourth, ..] = value.to_le_bytes();
+            *group = u32::from_le_bytes([first, second, third, fourth]);
+            let next = *value * LIMB_VALUES + carry;
+            *value = next % DIVISOR;
+            carry = next / DIVISOR;
+        }
+    }
+    places
 }
 
 fn zeroes(bytes: &[u8]) -> usize {

@@ -436,13 +436,10 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
     let budget = Arc::new(shukuzo_core::memory::Budget::try_new(MAX_QUERY_BYTES).unwrap());
     for pass in 0..2 {
         let before = shukuzo_test_utils::allocations::thread().unwrap();
-        let captured = Arc::new(
-            store.read_view().code_history(&head, 0..=head.header().number, Some(&budget)).unwrap(),
-        );
-        let mut charge = captured.charge().unwrap();
+        let mut charge = budget.charge(0).unwrap();
         let runs = shukuzo_store::code::declared::executed_codes(
             &store.read_view(),
-            &captured,
+            &head,
             &(0..=head.header().number),
             &mut charge,
         )
@@ -452,8 +449,7 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
         assert_eq!(runs.len(), states.len() - 1, "pass {pass}");
         drop(runs);
         drop(charge);
-        drop(captured);
-        assert_eq!(budget.remaining(), MAX_QUERY_BYTES, "capture and runs pass {pass}");
+        assert_eq!(budget.remaining(), MAX_QUERY_BYTES, "runs pass {pass}");
     }
     let mut session = tests::session(&store).await;
     let config = session.state().config().clone().with_batch_size(1);

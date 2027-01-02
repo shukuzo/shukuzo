@@ -20,9 +20,9 @@ use datafusion::logical_expr::planner::{
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, Coercion, ColumnarValue, Documentation, Expr,
-    ExprSchemable as _, GroupsAccumulator, Operator, ReversedUDAF, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, StatisticsArgs, TypeSignature, TypeSignatureClass, Volatility,
-    WindowFunctionDefinition,
+    ExprSchemable as _, GroupsAccumulator, Operator, ReturnFieldArgs, ReversedUDAF,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, StatisticsArgs, TypeSignature,
+    TypeSignatureClass, Volatility, WindowFunctionDefinition,
 };
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 
@@ -419,6 +419,11 @@ impl ScalarUDFImpl for Kernel {
 
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
         Ok(self.result.clone())
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs<'_>) -> Result<FieldRef> {
+        let nullable = args.arg_fields.iter().any(|field| field.is_nullable());
+        Ok(Arc::new(Field::new(self.name(), self.result.clone(), nullable)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

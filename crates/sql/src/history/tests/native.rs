@@ -49,6 +49,7 @@ async fn reader_preserves_logical_lease() {
         }],
         schema: Arc::clone(&schema),
         selection: None,
+        signer: None,
         ss58: None,
         client: Arc::clone(session.client()),
     };

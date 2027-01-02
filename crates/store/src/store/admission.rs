@@ -1,24 +1,29 @@
 //! Read-only store admission under the lock that opening and recovery keep.
 
 use core::fmt;
-use std::collections::BTreeMap;
+use core::ops::Bound;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parity_scale_codec::DecodeAll as _;
-use redb::{ReadOnlyDatabase, ReadTransaction, ReadableDatabase as _, ReadableTable as _};
+use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
+use rayon::slice::ParallelSlice as _;
+use redb::{
+    ReadOnlyDatabase, ReadOnlyTable, ReadTransaction, ReadableDatabase as _, ReadableTable as _,
+};
 use rustix::fs::OFlags;
 use shukuzo_core::merkle::Entry;
 use sp_core::H256;
 
-use crate::StoreError;
 use crate::chain::Persisted;
 use crate::file::{self, Kind, Range, Storage};
 use crate::import::index::identity;
 use crate::pruning::Pruning;
 use crate::store::{self, Lock, view};
+use crate::{StoreError, pin};
 
 pub(crate) const CREATING: &str = "creating";
 
@@ -66,6 +71,8 @@ pub(crate) struct Files {
     pub kept: Vec<Filed>,
     /// The retired identities, by their catalogue key.
     pub replays: BTreeMap<(Kind, u32), [u8; size_of::<H256>()]>,
+    /// The directory of each kept file, for its first reader.
+    pub checked: pin::Checked,
 }
 
 /// A row of the kept files' table: its key, the tag its stored kind begins with, and its record.
@@ -372,6 +379,39 @@ fn check_close_frontier(
     Err(StoreError::RecordMismatch)
 }
 
+type Catalogue = ReadOnlyTable<(store::Stored<Kind>, u32), store::RawRecord>;
+
+/// Reads the rows of `catalogue`, those of several kinds beside each other, so that the pass over
+/// them waits for none of their pages. It ends at the first page that cannot be read, since the
+/// database answers every later read with a failure that no longer names the cause.
+fn read_ahead(catalogue: &Catalogue) -> Result<(), redb::StorageError> {
+    let mut kinds = Vec::new();
+    let mut after = kind_after(catalogue, &[])?;
+    // Bound: each pass finds a kind of the catalogue above the one before it.
+    while let Some(kind) = after {
+        after = kind_after(catalogue, &kind)?;
+        kinds.push(kind);
+    }
+    kinds.par_iter().map(|kind| read_kind(catalogue, kind)).collect()
+}
+
+/// Reads the rows of `kind` in `catalogue`.
+fn read_kind(catalogue: &Catalogue, kind: &[u8]) -> Result<(), redb::StorageError> {
+    let mut rows = catalogue.range((kind, 0)..=(kind, u32::MAX))?;
+    // Bound: each pass moves to a later row of the kind.
+    while rows.advance()? {}
+    Ok(())
+}
+
+/// The encoding of the first kind after `kind` in `catalogue`.
+fn kind_after(catalogue: &Catalogue, kind: &[u8]) -> Result<Option<Box<[u8]>>, redb::StorageError> {
+    let mut rows = catalogue.range((Bound::Excluded((kind, u32::MAX)), Bound::Unbounded))?;
+    let Some(row) = rows.next() else { return Ok(None) };
+    let (key, _) = row?;
+    let (next, _) = key.value();
+    Ok(if next > kind { Some(Box::from(next)) } else { None })
+}
+
 /// Admits every record of the file tables, returning the catalogue they hold.
 fn kept_files(
     directory: &Path,
@@ -381,9 +421,11 @@ fn kept_files(
     drained: u32,
 ) -> Result<Files, StoreError> {
     let mut files = Files::default();
-    let mut packed = BTreeMap::new();
+    let (mut named, mut hashes) = (Vec::new(), BTreeSet::new());
     let mut journals = BTreeMap::new();
-    for row in read.open_table(store::RAW_FILES)?.iter()? {
+    let catalogue = read.open_table(store::RAW_FILES)?;
+    read_ahead(&catalogue)?;
+    for row in catalogue.iter()? {
         let (key, record) = row?;
         let (encoded, first) = key.value();
         let kind = catalogue_kind(encoded)?;
@@ -392,14 +434,10 @@ fn kept_files(
         if range.blocks().is_empty() {
             return Err(StoreError::InvalidExtent);
         }
-        let region = file::domain(&kind, &range);
-        let binding = packed_binding(directory, &mut packed, &file, crc, chain)?;
-        let physical = binding.domain();
-        let covered = physical.first <= region.first && region.last <= physical.last;
-        if binding.kind != file::packed::Kind::of(&kind)
-            || !covered
-            || *range.blocks().start() != first
-        {
+        if hashes.insert(file.hash()) {
+            named.push((file, crc));
+        }
+        if *range.blocks().start() != first {
             return Err(StoreError::MalformedFile { file });
         }
         let journal = kind == Kind::Chain(file::Chain::Merkle);
@@ -416,6 +454,22 @@ fn kept_files(
             record: file::Record { file, range, crc, writes },
         });
     }
+    let bindings = admitted(directory, &named, chain, &mut files.checked)?;
+    for Filed { key: (kind, _), tag: _, record } in &files.kept {
+        let file = record.file;
+        let AdmittedBinding { file: admitted, crc, binding } =
+            bindings.get(&file.hash()).expect("each row's file was admitted");
+        if (*admitted, *crc) != (file, record.crc) {
+            return Err(StoreError::RecordMismatch);
+        }
+        let (physical, region) = (binding.domain(), file::domain(kind, &record.range));
+        if binding.kind != file::packed::Kind::of(kind)
+            || physical.first > region.first
+            || region.last > physical.last
+        {
+            return Err(StoreError::MalformedFile { file });
+        }
+    }
     for row in read.open_table(store::RAW_REPLAY_FILES)?.iter()? {
         let (key, hash) = row?;
         let (encoded, first) = key.value();
@@ -426,48 +480,68 @@ fn kept_files(
     Ok(files)
 }
 
+/// The most files admission waits for at once.
+const READERS: usize = 16;
+
 struct AdmittedBinding {
     file: file::File,
     crc: u32,
     binding: file::packed::Binding,
 }
 
-fn packed_binding(
+/// The binding of each of the distinct `files`, by its hash, each file read once and its directory
+/// kept in `checked`. The threads of the pool, [`READERS`] of them at most, read the files beside
+/// each other.
+fn admitted(
     directory: &Path,
-    packed: &mut BTreeMap<H256, AdmittedBinding>,
-    file: &file::File,
-    crc: u32,
+    files: &[(file::File, u32)],
     chain: &Persisted,
-) -> Result<file::packed::Binding, StoreError> {
-    let admitted = match packed.entry(file.hash()) {
-        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            let binding = admit_binding(directory, file, crc, chain)?;
-            entry.insert(AdmittedBinding { file: *file, crc, binding })
-        }
-    };
-    if admitted.file != *file || admitted.crc != crc {
-        return Err(StoreError::RecordMismatch);
+    checked: &mut pin::Checked,
+) -> Result<BTreeMap<H256, AdmittedBinding>, StoreError> {
+    let read: Vec<_> = files
+        .par_chunks(files.len().div_ceil(READERS).max(1))
+        .flat_map_iter(|files| {
+            files.iter().map(|(file, crc)| admit_binding(directory, file, *crc, chain))
+        })
+        .collect();
+    let mut bindings = BTreeMap::new();
+    for admitted in read {
+        let (admitted, footer, bytes) = admitted?;
+        let hash = admitted.file.hash();
+        checked.record_directory(&hash, footer, bytes);
+        let _ = bindings.insert(hash, admitted);
     }
-    Ok(admitted.binding.clone())
+    Ok(bindings)
 }
 
+/// The binding of `file`, checked by its length, `crc` and `chain`, with the directory it was read
+/// from.
 fn admit_binding(
     directory: &Path,
     file: &file::File,
     crc: u32,
     chain: &Persisted,
-) -> Result<file::packed::Binding, StoreError> {
-    let input = match store::regular(&directory.join(file.name()), OFlags::RDONLY) {
-        Ok(Some((input, _))) => input,
+) -> Result<(AdmittedBinding, file::packed::Footer, Arc<[u8]>), StoreError> {
+    let (input, metadata) = match store::regular(&directory.join(file.name()), OFlags::RDONLY) {
+        Ok(Some(opened)) => opened,
         Ok(None) => return Err(StoreError::MalformedFile { file: *file }),
         Err(StoreError::AccessPath { path: _, source }) if source.kind() == ErrorKind::NotFound => {
             return Err(StoreError::MissingFile { file: *file });
         }
         Err(error) => return Err(error),
     };
-    file::packed::Directory::admit(&input, file, crc, chain.genesis(), chain.blocks_per_file())
-        .map_err(|error| file::raw::local_error(file, None, error))
+    if metadata.len() != file.bytes() {
+        return Err(StoreError::MalformedFile { file: *file });
+    }
+    let (footer, bytes, binding) = file::packed::Directory::admit(
+        &input,
+        file.bytes(),
+        crc,
+        chain.genesis(),
+        chain.blocks_per_file(),
+    )
+    .map_err(|error| file::raw::local_error(file, None, error))?;
+    Ok((AdmittedBinding { file: *file, crc, binding }, footer, bytes))
 }
 
 /// Refuses unless the recorded segments drained after the applied block each begin where the

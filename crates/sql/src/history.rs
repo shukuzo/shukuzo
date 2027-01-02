@@ -34,11 +34,12 @@ use shukuzo_store::import::{Direction, Occurrence};
 
 use crate::block::set::BlockSet;
 use crate::boundary::{Client, Handle};
+use crate::error::{self, Place as _};
 use crate::predicate::{self, Predicate};
 use crate::pruning::Pruning;
 use crate::session::control::StatementControl;
 use crate::tables::Statement;
-use crate::{block, error, relation, session, status, table};
+use crate::{block, relation, session, status, table};
 
 mod batches;
 mod decode;
@@ -46,7 +47,8 @@ mod keys;
 mod native;
 pub(crate) mod projection;
 
-pub(crate) use native::{KeyWrite, KeyWrites, key_writes};
+pub(crate) use decode::counted_batch;
+pub(crate) use native::{KeyWrite, KeyWrites};
 pub(crate) use projection::ValuePaths;
 
 pub(crate) fn changes(
@@ -160,7 +162,7 @@ pub(crate) fn as_of_blocks<'reply, Blocks: Iterator<Item = u32>>(
     reply: &'reply mut Vec<u8>,
     control: Option<&StatementControl>,
 ) -> Result<Vec<Option<file::RowRef<'reply>>>> {
-    let key = bytes::Bytes::copy_from_slice(entry_prefix(entry));
+    let key = bytes::Bytes::copy_from_slice(entry.prefix());
     let pairs = blocks.map(|block| (Some(key.clone()), block)).collect();
     let (rows, reads) =
         client.borrow_pairs(entry, pairs, provenance, reply).map_err(error::remote("point"))?;
@@ -199,58 +201,10 @@ impl Drop for Capture {
     }
 }
 
-impl Capture {
-    pub(crate) fn history(
-        client: &Arc<Client>,
-        entry: &Entry,
-        blocks: RangeInclusive<u32>,
-        operation: &'static str,
-    ) -> Result<Self> {
-        let input =
-            shukuzo_store::import::Requested { entries: BTreeSet::from([entry.clone()]), blocks };
-        let id =
-            client.history(vec![input]).map_err(|error| error.into_error().context(operation))?;
-        Ok(Self { client: Arc::clone(client), id })
-    }
-
-    /// A capture for `blocks`, and the part of it that holds the first of them in reading order:
-    /// that one alone when no part does, so that its read refuses it.
-    pub(crate) fn entered(
-        client: &Arc<Client>,
-        entry: &Entry,
-        blocks: &BlockSet,
-        direction: Direction,
-        relation: &'static str,
-    ) -> Result<(Self, RangeInclusive<u32>)> {
-        let hull = blocks.hull();
-        let block = first(&hull, direction);
-        let captured = Self::history(client, entry, hull.clone(), relation)?;
-        let kept = client
-            .kept(captured.id, entry.clone(), hull)
-            .map_err(|error| error.into_error().context(relation))?;
-        let covered = kept.into_iter().find(|part| part.contains(&block)).unwrap_or(block..=block);
-        Ok((captured, covered))
-    }
-
-    fn scan(
-        &self,
-        kind: file::Storage,
-        blocks: BlockSet,
-        direction: Direction,
-        prefix: Option<Vec<u8>>,
-        relation: &'static str,
-    ) -> Result<Self> {
-        let id = self
-            .client
-            .scan(self.id, kind, blocks, direction, prefix)
-            .map_err(|error| error.into_error().context(relation))?;
-        Ok(Self { client: Arc::clone(&self.client), id })
-    }
-}
-
 pub(crate) enum Relation {
     /// The stable block and ordinal fields, which need no typed body declaration.
-    BodyPositions,
+    /// Carries the catalog schema when an exact signer equality will be stripped after pushdown.
+    BodyPositions(Option<SchemaRef>),
     Calls {
         schema: SchemaRef,
         name: datafusion::common::TableReference,
@@ -266,8 +220,10 @@ pub(crate) enum Relation {
 impl Relation {
     fn fields(&self) -> SchemaRef {
         let base = match self {
-            Self::Calls { schema, name: _ } => return Arc::clone(schema),
-            Self::BodyPositions => table::body_fields(&shukuzo_store::schema::extrinsics(
+            Self::Calls { schema, name: _ } | Self::BodyPositions(Some(schema)) => {
+                return Arc::clone(schema);
+            }
+            Self::BodyPositions(None) => table::body_fields(&shukuzo_store::schema::extrinsics(
                 &arrow::datatypes::Field::new("value", DataType::Binary, true),
             )),
             Self::AlignedBodies { aligned, source: _, calls: None } => {
@@ -284,10 +240,11 @@ pub(crate) fn point(
     statement: &Statement,
     entry: Entry,
     block: u32,
-    declared: Option<Arc<crate::storage::Declaration>>,
-    aligned: Option<Arc<crate::storage::Aligned>>,
+    declared: Arc<crate::storage::Declaration>,
+    aligned: Arc<crate::storage::Aligned>,
 ) -> Result<LogicalPlan> {
-    let (schema, typed) = point_schema(block, declared, aligned)?;
+    let schema = block::time::fields(&aligned.fields());
+    let typed = Some(point_typed(declared, Some(aligned)));
     let ss58 = statement.client.format();
     let read = Read::Point {
         entry,
@@ -299,6 +256,7 @@ pub(crate) fn point(
         inputs: vec![Input { typed, read }],
         schema,
         selection: None,
+        signer: None,
         ss58,
         client: Arc::clone(&statement.client),
     };
@@ -312,29 +270,7 @@ pub(crate) fn point(
 
 /// The key of `entry` that `suffix` completes.
 pub(crate) fn slot(entry: &Entry, suffix: &[u8]) -> Vec<u8> {
-    [entry_prefix(entry), suffix].concat()
-}
-
-/// The schema of a point read and the typing of its values: `declared` decodes them, and the
-/// rows are raw without it.
-fn point_schema(
-    block: u32,
-    declared: Option<Arc<crate::storage::Declaration>>,
-    aligned: Option<Arc<crate::storage::Aligned>>,
-) -> Result<(SchemaRef, Option<Arc<Typed>>)> {
-    let Some(declared) = declared else {
-        return Ok((shukuzo_store::schema::raw("key", "value"), None));
-    };
-    let aligned = match aligned {
-        Some(aligned) => aligned,
-        None => crate::storage::shape(
-            &datafusion::common::TableReference::bare("point"),
-            block..=block,
-            core::slice::from_ref(&declared),
-        )?,
-    };
-    let fields = aligned.fields();
-    Ok((block::time::fields(&fields), Some(point_typed(declared, Some(aligned)))))
+    [entry.prefix(), suffix].concat()
 }
 
 /// What types the values of a point read.
@@ -351,23 +287,16 @@ fn point_typed(
     })
 }
 
-/// The key prefix of `entry`'s items: a main entry's key, and none for the others.
-fn entry_prefix(entry: &Entry) -> &[u8] {
-    match entry {
-        Entry::Main(key) => key.bytes(),
-        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
-    }
-}
-
 /// Reads bodies directly or through the signer's postings where its index is declared.
 pub(crate) fn read(
     statement: &Statement,
     blocks: RangeInclusive<u32>,
     relation: &Relation,
     mut postings: Vec<(RangeInclusive<u32>, Option<crate::lookup::Request>)>,
+    signer: Option<(String, Arc<str>)>,
 ) -> Result<LogicalPlan> {
     let typed = match relation {
-        Relation::BodyPositions => None,
+        Relation::BodyPositions(_) => None,
         Relation::Calls { name, schema: _ } => Some(bodies(
             crate::storage::BodySource::new(&statement.client, name, None),
             Some(crate::calls::Read::All),
@@ -393,7 +322,7 @@ pub(crate) fn read(
         };
         inputs.push(Input { typed: typed.clone(), read });
     }
-    scan(statement, &relation.fields(), inputs)
+    scan_with_signer(statement, &relation.fields(), inputs, signer)
 }
 
 fn bodies(
@@ -412,10 +341,20 @@ fn bodies(
 
 /// A scan of `inputs` under `schema`.
 fn scan(statement: &Statement, schema: &SchemaRef, inputs: Vec<Input>) -> Result<LogicalPlan> {
+    scan_with_signer(statement, schema, inputs, None)
+}
+
+fn scan_with_signer(
+    statement: &Statement,
+    schema: &SchemaRef,
+    inputs: Vec<Input>,
+    signer: Option<(String, Arc<str>)>,
+) -> Result<LogicalPlan> {
     let source = Arc::new(HistoryTable {
         inputs,
         schema: Arc::clone(schema),
         selection: None,
+        signer,
         ss58: statement.client.format(),
         client: Arc::clone(&statement.client),
     });
@@ -431,6 +370,8 @@ struct HistoryTable {
     schema: SchemaRef,
     /// The value paths and schema of a narrowed output projection.
     selection: Option<(Option<Paths>, SchemaRef)>,
+    /// Exact signer equality already enforced by `Occurrence::Signers` across every input block.
+    signer: Option<(String, Arc<str>)>,
     ss58: Option<shukuzo_core::ss58::Format>,
     client: Arc<Client>,
 }
@@ -565,7 +506,9 @@ impl HistoryTable {
         for input in &mut inputs {
             if hash.is_some() {
                 input.seek(&self.client, Occurrence::Hashes);
-            } else if name.is_some() || input.calls().is_some() {
+            } else if name.as_ref().is_some_and(crate::calls::Names::all_arms)
+                || input.calls().is_some()
+            {
                 input.seek(&self.client, Occurrence::Calls);
             }
         }
@@ -573,6 +516,7 @@ impl HistoryTable {
             inputs,
             schema,
             selection: self.selection.clone(),
+            signer: self.signer.clone(),
             ss58: self.ss58,
             client: Arc::clone(&self.client),
         });
@@ -602,21 +546,31 @@ impl HistoryTable {
         &self,
         state: &dyn datafusion::catalog::Session,
         filters: &[Expr],
-        name: Option<&crate::calls::Name>,
+        name: Option<&crate::calls::Names>,
     ) -> Result<Option<Arc<Predicate>>> {
         let ranged = self.inputs.iter().all(|input| input.blocks().is_some());
         let bodies = self.extrinsics();
-        Predicate::compile(
-            state,
-            &self.schema,
-            filters
-                .iter()
-                .filter(|filter| !ranged || !predicate::ranged(filter))
-                .filter(|filter| !bodies || !predicate::hashed(filter))
-                .filter(|filter| {
-                    !name.is_some_and(|arm| arm.answers(filter)) && !self.sought_key(filter)
-                }),
-        )
+        let mut kept = Vec::new();
+        for filter in filters
+            .iter()
+            .flat_map(|filter| datafusion::logical_expr::utils::split_conjunction(filter))
+        {
+            let answered_range = ranged && predicate::ranged(filter);
+            if answered_range || (bodies && predicate::hashed(filter)) {
+                continue;
+            }
+            let answered_signer = self
+                .signer
+                .as_ref()
+                .is_some_and(|(path, text)| relation::exact_address_equality(filter, path, text));
+            if answered_signer || name.is_some_and(|arm| arm.answers(filter)) {
+                continue;
+            }
+            if !self.sought_key(filter) {
+                kept.push(filter);
+            }
+        }
+        Predicate::compile(state, &self.schema, kept.into_iter())
     }
 
     /// The inputs that remain after narrowing the statement's block and time bounds.
@@ -667,14 +621,14 @@ impl HistoryTable {
         Ok(blocks.is_empty())
     }
 
-    fn call_name<'filter, I: Iterator<Item = &'filter Expr> + Clone>(
+    fn call_name<'filter, I: Iterator<Item = &'filter Expr>>(
         &self,
         filters: I,
-    ) -> Option<crate::calls::Name> {
+    ) -> Option<crate::calls::Names> {
         if !self.extrinsics() {
             return None;
         }
-        crate::calls::Name::parse(filters)
+        crate::calls::Names::parse(filters)
     }
 
     fn sought_key(&self, filter: &Expr) -> bool {
@@ -774,7 +728,7 @@ pub(crate) struct Scan {
     source: Arc<HistoryTable>,
     value_literal: Option<ArrayRef>,
     hash: Option<sp_core::H256>,
-    name: Option<crate::calls::Name>,
+    name: Option<crate::calls::Names>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     fetch: Option<usize>,
@@ -786,7 +740,7 @@ pub(crate) struct Scan {
 
 impl Scan {
     pub(crate) fn unfiltered_blocks(&self) -> Option<BlockSet> {
-        if self.predicate.is_some() || !self.pruning.is_empty() {
+        if self.predicate.is_some() || self.name.is_some() || !self.pruning.is_empty() {
             return None;
         }
         for input in &self.source.inputs {
@@ -813,18 +767,32 @@ impl Scan {
         };
         let blocks = match first.point_read() {
             Some(block) => Some(session::execution::blocks(&BlockSet::from(block..=block))),
-            None => self.pruning.describe(self.source.blocks(), &self.source.schema)?,
+            None => self.pruning.describe(
+                &self.source.client,
+                self.source.blocks(),
+                &self.source.schema,
+            )?,
         };
         let Some(blocks) = blocks else { return Ok(None) };
         detail.push_str(&blocks);
         if self.source.inputs.iter().any(Input::indexed) {
             detail.push_str(", index key given");
-        } else if let Read::Point { entry, block: _, blocks: _, provenance: _ } = &first.read {
-            let targets = self.targets(entry, first.typed.as_deref())?;
-            let exact = targets.iter().all(|target| target.exact);
+        } else if first.entry().is_some() {
+            let mut read = None;
+            // reason: a key may fit the declaration of a later input only.
+            for input in &self.source.inputs {
+                let Some(entry) = input.entry() else { continue };
+                let targets = self.targets(entry, input.typed.as_deref())?;
+                if !targets.is_empty() {
+                    read = Some((entry, targets));
+                    break;
+                }
+            }
+            let Some((entry, targets)) = read else { return Ok(None) };
+            // reason: the changes of a whole key are read as those under a prefix.
+            let exact = first.point_read().is_some() && targets.iter().all(|target| target.exact);
             match (targets.as_slice(), exact) {
-                ([], _) => return Ok(None),
-                ([target], _) if target.key.len() == entry_prefix(entry).len() => {}
+                ([target], _) if target.key.len() == entry.prefix().len() => {}
                 ([_], true) => detail.push_str(", key given"),
                 ([_], false) => detail.push_str(", key prefix given"),
                 (_, true) => write!(detail, ", {} keys given", targets.len())?,
@@ -833,11 +801,38 @@ impl Scan {
             if self.pruning.computed_keys(|name| name.starts_with("key_"))?.is_some() {
                 detail.push_str(", filter on keys computed during execution");
             }
-        } else if first.typed.as_ref().is_some_and(|typed| !typed.prefix.is_empty()) {
-            detail.push_str(", key prefix given");
         }
-        predicate::describe(&mut detail, self.reverse, self.fetch, self.predicate.as_deref())?;
+        let written = self
+            .predicate
+            .as_deref()
+            .map(|predicate| predicate.written.clone())
+            .into_iter()
+            .chain(self.name.as_ref().map(crate::calls::Names::written));
+        predicate::describe_exprs(&mut detail, self.reverse, self.fetch, written)?;
         Ok(Some(detail))
+    }
+
+    /// Whether it hands on nothing but how many rows it reads.
+    fn counts(&self) -> bool {
+        self.source.schema.fields().is_empty() && self.predicate.is_none()
+    }
+
+    /// The stored columns its schema, predicate and value literal read, and the write each row
+    /// counts as.
+    fn columns(
+        &self,
+        blocks: shukuzo_store::availability::Provenance,
+    ) -> shukuzo_store::import::Columns {
+        let filter = self.predicate.as_ref().map(|predicate| &predicate.schema);
+        let mut names = [Some(&self.source.schema), filter]
+            .into_iter()
+            .flatten()
+            .flat_map(|schema| schema.fields().iter().map(|field| field.name().as_str()));
+        shukuzo_store::import::Columns {
+            keys: names.clone().any(|name| name.starts_with("key_")),
+            blocks,
+            values: self.value_literal.is_some() || names.any(|name| name == "value"),
+        }
     }
 
     /// The reads of `entry` that the filters leave, as far as they are computed.
@@ -930,7 +925,12 @@ impl ExecutionPlan for Scan {
         Ok(Pruning::pushdown(
             self.clone(),
             &child_pushdown_result,
-            |name| name == "block" || (point && name.starts_with("key_")),
+            |name| match name {
+                "block" => true,
+                "timestamp" => !point,
+                "value" => point,
+                _ => name.starts_with("key_"),
+            },
             |scan| &mut scan.pruning,
         ))
     }
@@ -951,14 +951,24 @@ impl ExecutionPlan for Scan {
         _args: &StatisticsArgs,
     ) -> Result<Arc<Statistics>> {
         let mut statistics = Statistics::new_unknown(&self.schema());
-        if let [Input { typed, read: Read::Point { entry, block: _, blocks: _, provenance: _ } }] =
+        if let [Input { typed, read: Read::Point { entry, block, blocks: _, provenance: _ } }] =
             self.source.inputs.as_slice()
         {
             let targets = self.targets(entry, typed.as_deref())?;
-            // reason: a prefix bounds no rows, and a join keeps the order written when a side states
-            // none.
-            if targets.iter().all(|target| target.exact) {
-                statistics.num_rows = Precision::Inexact(targets.len());
+            // reason: a prefix bounds no rows and a filter keeps an unknown share of them, and a
+            // join keeps the order written when a side states none.
+            let rows = if targets.iter().all(|target| target.exact) {
+                Some(targets.len())
+            } else if self.predicate.is_none() && self.pruning.is_empty() {
+                let stored = self.source.client.stored_rows(entry.clone(), *block);
+                let stored = stored.map_err(|error| error.into_error().at("storage"))?;
+                stored.map(|rows| usize::try_from(rows).expect("a count fits memory"))
+            } else {
+                None
+            };
+            if let Some(rows) = rows {
+                let fetch = self.fetch.unwrap_or(usize::MAX);
+                statistics.num_rows = Precision::Inexact(rows.min(fetch));
             }
         } else {
             let whole = self.unfiltered_blocks();
@@ -1043,6 +1053,12 @@ impl Input {
         }
     }
 
+    fn is_calls(&self) -> bool {
+        self.typed.as_deref().is_some_and(|typed| {
+            matches!(typed.declared, Declared::Bodies { source: _, calls: Some(_) })
+        })
+    }
+
     fn calls(&self) -> Option<&crate::calls::Runs> {
         let Declared::Bodies { source: _, calls: Some(crate::calls::Read::Arm(runs)) } =
             &self.typed.as_ref()?.declared
@@ -1085,6 +1101,18 @@ impl Input {
         };
         *blocks = blocks.within(part);
         if blocks.is_empty() { None } else { Some(input) }
+    }
+
+    /// The entry whose rows it reads itself.
+    const fn entry(&self) -> Option<&Entry> {
+        match &self.read {
+            Read::Point { entry, block: _, blocks: _, provenance: _ }
+            | Read::Range {
+                kind: file::Storage::Changes(entry) | file::Storage::Snapshot(entry),
+                blocks: _,
+            } => Some(entry),
+            Read::Missing { blocks: _ } | Read::Indexed { postings: _, blocks: _ } => None,
+        }
     }
 
     fn point_read(&self) -> Option<u32> {

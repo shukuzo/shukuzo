@@ -32,7 +32,7 @@ use substrate_prometheus_endpoint::Registry;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::boundary::wire::TxStatusOutcome;
+use crate::boundary::wire::{PoolRemoveRequest, TxStatusOutcome};
 use crate::pool::WatchMode;
 use crate::pool::forks::Status;
 use crate::pool::tests::sdk;
@@ -335,7 +335,108 @@ async fn a_block_can_supply_a_future_transaction_without_the_provider_in_the_poo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ready_events_retain_the_promoted_extrinsic_after_it_leaves_the_pool() {
+async fn a_block_enters_while_submissions_wait_for_room() {
+    let node = Node::new();
+    let base = node.runtime_table_with_block_validation(&[
+        (37, sdk::validity(10, &[], &[10])),
+        (38, sdk::validity(5, &[10], &[20])),
+        (39, sdk::validity(1, &[], &[30])),
+    ]);
+    let own = node.pool();
+    best(&own, base).await;
+    assert_eq!(submit(&own, base, 38).await.unwrap(), hash(38));
+    let held = own.incoming.charge(own.incoming.remaining()).unwrap();
+    let mut waiting = Box::pin(submit(&own, base, 39));
+    assert!(waiting.as_mut().now_or_never().is_none());
+    best(&own, node.block(base, vec![development::extrinsic(37)])).await;
+    assert_eq!(ready(&own), [hash(38)]);
+    drop(held);
+    assert_eq!(waiting.await.unwrap(), hash(39));
+    drop(own);
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_external_submission_up_to_ready_total_bytes_enters() {
+    let node = Node::new();
+    let base = node.runtime(Some(sdk::validity(10, &[], &[10])), 3);
+    let limits = crate::pool::Limits {
+        ready: PoolLimit { count: 4, total_bytes: 1024 },
+        future: PoolLimit { count: 0, total_bytes: 0 },
+        ban_time: Duration::from_secs(1),
+    };
+    let (own, worker) = node.pool_within(node.spawn(), limits).unwrap();
+    let worker_task = tokio::spawn(worker.run());
+    best(&own, base).await;
+    let xt = OpaqueExtrinsic::from_bytes(&vec![7_u8; 700].encode()).unwrap();
+    assert!(xt.encoded_size() > 512 && xt.encoded_size() <= 1024);
+    let expected = BlakeTwo256::hash_of(&xt);
+    assert_eq!(own.hash_of(&xt), expected);
+    let reply =
+        within(own.submit_boundary(&base, TransactionSource::External, xt, WatchMode::Unwatched))
+            .await
+            .unwrap();
+    assert_eq!(reply.hash, expected);
+    assert_eq!(ready(&own), [expected]);
+    drop(own);
+    within(worker_task).await.unwrap().unwrap();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_local_submissions_keep_their_single_byte_charge() {
+    let mut node = Node::new();
+    let base = node.runtime_table_with_block_validation(&[
+        (37, sdk::validity(1, &[], &[10])),
+        (38, sdk::validity(2, &[], &[20])),
+        (39, sdk::validity(3, &[], &[30])),
+        (40, sdk::validity(4, &[], &[40])),
+    ]);
+    let size = development::extrinsic(37).encoded_size();
+    let limits = crate::pool::Limits {
+        ready: PoolLimit { count: 4, total_bytes: 2 * size },
+        future: PoolLimit { count: 0, total_bytes: 0 },
+        ban_time: Duration::from_secs(1),
+    };
+    let (own, mut worker) = node.pool_within(node.spawn(), limits).unwrap();
+    let own = Arc::new(own);
+    let first = crate::pool::Incoming::try_new(development::extrinsic(37), worker.bytes()).unwrap();
+    let answered = worker
+        .submit(&base, crate::pool::forks::Submission::Local, first, WatchMode::Unwatched)
+        .await;
+    assert_eq!(answered.result.unwrap().hash, hash(37));
+    let queue = worker.forks.as_ref().unwrap().validator();
+    let (entered, resume) = queue.hold_validating();
+    let worker_task = tokio::spawn(worker.run());
+    let local = |id| {
+        let own = Arc::clone(&own);
+        tokio::task::spawn_blocking(move || {
+            own.submit_local(base, development::extrinsic(id)).map_err(Box::new)
+        })
+    };
+    let first_local = local(38);
+    within(entered).await.unwrap();
+    let second_local = local(39);
+    let third_local = local(40);
+    wait::eventually(
+        "queued local submissions fill self.bytes past one transaction size",
+        wait::ANSWER,
+        || format!("remaining {}", own.bytes.remaining()),
+        node.died(),
+        async || own.bytes.remaining() < size,
+    )
+    .await;
+    resume.send(()).unwrap();
+    assert_eq!(within(first_local).await.unwrap().unwrap(), hash(38));
+    assert_eq!(within(second_local).await.unwrap().unwrap(), hash(39));
+    assert_eq!(within(third_local).await.unwrap().unwrap(), hash(40));
+    drop((queue, own));
+    within(worker_task).await.unwrap().unwrap();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_events_retain_the_promoted_extrinsic_until_it_is_confirmed() {
     let node = Node::new();
     let base = node.runtime_table_with_block_validation(&[
         (37, sdk::validity(10, &[], &[10])),
@@ -345,12 +446,15 @@ async fn ready_events_retain_the_promoted_extrinsic_after_it_leaves_the_pool() {
     let budget = Arc::new(Budget::try_new(crate::boundary::CALL_BYTES).unwrap());
     assert_eq!(submit(&pool, base, 38).await.unwrap(), hash(38));
     let mut charge = budget.charge(0).unwrap();
-    let snapshot = pool.snapshot_reply(&mut charge).unwrap();
+    let snapshot = pool.snapshot_reply(|bytes| charge.grow(bytes)).unwrap();
     assert_eq!(snapshot.at, Some(base));
     assert_eq!(snapshot.ready.len(), 0);
     assert_eq!(snapshot.future.len(), 1);
     let queued = OpaqueExtrinsic::decode(&mut snapshot.future[0].extrinsic.as_slice()).unwrap();
     assert_eq!(queued, development::extrinsic(38));
+    let entry = &snapshot.future[0];
+    let tag = entry.first_provides.as_ref().unwrap();
+    assert_eq!(charge.bytes(), size_of_val(entry) + entry.extrinsic.len() + tag.len());
     let before = pool.poll_ready(0, &mut charge).unwrap();
     assert_eq!(before.entries.len(), 0);
     let block = node.block(base, vec![development::extrinsic(37)]);
@@ -363,6 +467,11 @@ async fn ready_events_retain_the_promoted_extrinsic_after_it_leaves_the_pool() {
     assert_eq!(after.entries[0].at, block);
     let promoted = OpaqueExtrinsic::decode(&mut after.entries[0].extrinsic.as_slice()).unwrap();
     assert_eq!(promoted, development::extrinsic(38));
+    // An answer can be asked for again until the next one is.
+    assert_eq!(pool.poll_ready(before.seq, &mut charge).unwrap(), after);
+    let confirmed = pool.poll_ready(after.seq, &mut charge).unwrap();
+    assert_eq!((confirmed.seq, confirmed.entries.len()), (after.seq, 0));
+    assert_eq!(pool.poll_ready(before.seq, &mut charge).unwrap(), confirmed);
     drop(pool);
     node.shutdown().await;
 }
@@ -399,6 +508,10 @@ async fn finality_before_import_releases_the_former_view_and_transaction() {
     let validation = within(validations.recv()).await.unwrap();
     within(validation).await.unwrap();
     assert!(own.status().is_empty());
+    let mut charge = own.bytes.charge(0).unwrap();
+    let promoted = own.poll_ready(0, &mut charge).unwrap();
+    assert_eq!(promoted.entries.len(), 1);
+    let _ = own.poll_ready(promoted.seq, &mut charge).unwrap();
     assert!(data.upgrade().is_none(), "the pool released the finalized transaction");
     drop(own);
     within(worker).await.unwrap().unwrap();
@@ -1538,6 +1651,82 @@ async fn pool_submission_waits_for_a_validation_permit_and_succeeds() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_author_does_not_wait_behind_queued_submissions() {
+    let mut node = Node::new();
+    let base = node.runtime_table(&[
+        (37, sdk::validity(10, &[], &[10])),
+        (38, sdk::validity(5, &[], &[20])),
+        (39, sdk::validity(1, &[], &[30])),
+    ]);
+    let next = node.child(base);
+    let (own, mut worker) = node.pool_with_spawn(node.spawn()).unwrap();
+    let own = Arc::new(own);
+    let first = crate::pool::Incoming::try_new(development::extrinsic(37), worker.bytes()).unwrap();
+    let checked = crate::pool::forks::Submission::Checked(TransactionSource::External);
+    let answered = worker.submit(&base, checked, first, WatchMode::Unwatched).await;
+    assert_eq!(answered.result.unwrap().hash, hash(37));
+    let queue = worker.forks.as_ref().unwrap().validator();
+    let (entered, resume_first) = queue.hold_validating();
+    let (_queued, resume_second) = queue.hold_validating();
+    let worker_task = tokio::spawn(worker.run());
+    let submitted = |id| {
+        let own = Arc::clone(&own);
+        tokio::spawn(async move { submit(&own, base, id).await })
+    };
+    let running = submitted(38);
+    within(entered).await.unwrap();
+    let waiting = submitted(39);
+    wait::eventually(
+        "the second submission waits for the first",
+        wait::ANSWER,
+        || format!("commands capacity {}", own.commands.capacity()),
+        node.died(),
+        async || own.commands.capacity() < crate::pool::COMMANDS,
+    )
+    .await;
+    let mut asked = Box::pin(own.light(&next));
+    assert!(asked.as_mut().now_or_never().is_none());
+    let report =
+        PoolRemoveRequest { at: None, momentary: Vec::new(), invalid: Vec::from([hash(37)]) };
+    let mut reported = Box::pin(own.remove_invalid(report));
+    assert!(reported.as_mut().now_or_never().is_none());
+    resume_first.send(()).unwrap();
+    let light = within(asked).await.unwrap();
+    assert_eq!(light.transactions().map(|tx| *tx.hash()).collect::<Vec<_>>(), hashes(&[37, 38]));
+    let removed = within(reported).await.unwrap();
+    assert_eq!(removed.iter().map(|tx| *tx.hash()).collect::<Vec<_>>(), [hash(37)]);
+    resume_second.send(()).unwrap();
+    assert_eq!(within(running).await.unwrap().unwrap(), hash(38));
+    assert_eq!(within(waiting).await.unwrap().unwrap(), hash(39));
+    drop((light, removed, queue, own));
+    within(worker_task).await.unwrap().unwrap();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reorg_restores_a_transaction_although_an_author_asks_during_its_check() {
+    let node = Node::new();
+    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
+    let retracted = node.block(base, vec![development::extrinsic(37)]);
+    let side = node.runtime_table_at(base, &[(37, sdk::validity(9, &[], &[10]))]);
+    let (own, mut worker) = node.pool_with_spawn(node.spawn()).unwrap();
+    let route = sp_blockchain::tree_route(&*worker.chain.client, retracted, side).unwrap();
+    let event = ChainEvent::NewBestBlock { hash: side, tree_route: Some(Arc::new(route)) };
+    let (done, maintained) = tokio::sync::oneshot::channel();
+    worker.begin_maintenance(crate::pool::worker::Maintenance { event, done }).unwrap();
+    assert!(worker.pruning.is_some());
+    let (reply, light) = tokio::sync::oneshot::channel();
+    worker.light(&side, reply).unwrap();
+    assert_eq!(within(light).await.unwrap().transactions().len(), 0);
+    let worker_task = tokio::spawn(worker.run());
+    within(maintained).await.unwrap();
+    assert_eq!(ready(&own), [hash(37)]);
+    drop(own);
+    within(worker_task).await.unwrap().unwrap();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finality_mempool_recheck_is_not_starved_by_continuous_commands() {
     let mut node = Node::new();
     let future = sdk::validity(10, &[1], &[10]);
@@ -1773,7 +1962,7 @@ async fn seventeenth_ready_waiter_is_refused_by_name() {
     let mut receivers = Vec::new();
     for _ in 0..crate::pool::worker::WAITING {
         let (reply, receiver) = tokio::sync::oneshot::channel();
-        within(own.commands.send(crate::pool::Command::Ready { at: future_block, reply }))
+        within(own.authors.send(crate::pool::AuthorCommand::Ready { at: future_block, reply }))
             .await
             .unwrap();
         receivers.push(receiver);

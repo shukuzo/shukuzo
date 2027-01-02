@@ -12,20 +12,22 @@ use std::{fs, io, thread};
 
 use parity_scale_codec::{Decode as _, Encode as _};
 use parking_lot::{Condvar, Mutex};
-use rustix::event::{self, PollFd, PollFlags};
+use rayon::{ThreadPool, ThreadPoolBuilder};
+use rustix::event::{self, PollFd, PollFlags, Timespec};
 use sc_executor::error::WasmError;
 use shukuzo_wasm_form::{Directory, FormFile, PeerWeight};
+use shukuzo_wasm_memory::{Bound, Growing};
 use sp_version::RuntimeVersion;
 use wasmparser::{Parser, Payload, TypeRef};
-use wasmtime::{Engine, Module};
+use wasmtime::{Engine, Linker, Module};
 
-use crate::{PendingForm, Walk};
+use crate::{FormError, Guest, MissingImports, PendingForm, Walk};
 
 /// The size of the Blake2-256 identity of a stored blob.
 pub(crate) const HASH_BYTES: usize = size_of::<sp_core::H256>();
 
 /// Changes when the binary handed to Wasmtime changes.
-pub(crate) const FORM: u8 = 1;
+pub(crate) const FORM: u8 = 2;
 
 pub(crate) fn directory(root: &Path, engine: &Engine, worker: &Engine) -> Directory {
     let digest = BuildHasherDefault::<DefaultHasher>::new().hash_one((
@@ -68,9 +70,12 @@ impl<'engine> Form<'engine> {
     }
 
     pub(crate) fn compile(&self, engine: &Engine, binary: &[u8]) -> Result<Module, WasmError> {
+        let bytes =
+            engine.precompile_module(binary).map_err(|error| crate::format_module_error(&error))?;
         self.directory
-            .compile(engine, &self.name, binary)
-            .map_err(|error| crate::format_module_error(&error))
+            .install(&self.name, &bytes)
+            .map_err(|error| crate::format_module_error(&wasmtime::Error::from(error)))?;
+        self.link(engine)
     }
 
     pub(crate) fn link(&self, engine: &Engine) -> Result<Module, WasmError> {
@@ -163,32 +168,76 @@ enum Status {
         signal: Option<(Arc<UnixStream>, UnixStream)>,
         notifiers: Vec<Box<dyn FnOnce() + Send>>,
     },
-    Complete(Outcome),
+    Complete(Result<(), Outcome>),
 }
 
+#[derive(Clone)]
 enum Outcome {
-    Ready,
+    MissingForm(Arc<WasmError>),
     Refused(Arc<WasmError>),
-    Failed(Arc<WasmError>),
+    Unpreparable(Arc<crate::Unpreparable>),
 }
 
-fn outcome_result(result: &Outcome) -> Result<(), Arc<WasmError>> {
-    match result {
-        Outcome::Ready => Ok(()),
-        Outcome::Refused(error) | Outcome::Failed(error) => Err(Arc::clone(error)),
+impl Outcome {
+    fn form_error(self) -> FormError {
+        match self {
+            Self::MissingForm(error) => FormError::MissingForm(error),
+            Self::Refused(error) => FormError::Refused(error),
+            Self::Unpreparable(code) => FormError::Refused(Arc::new(code.wasm())),
+        }
     }
+
+    fn call_error(self) -> crate::CallError {
+        match self {
+            Self::MissingForm(error) | Self::Refused(error) => {
+                crate::CallError::Prepare(WasmError::Other(format!("{error}")))
+            }
+            Self::Unpreparable(code) => crate::CallError::Unpreparable(code),
+        }
+    }
+}
+
+fn failed(error: WasmError) -> Outcome {
+    Outcome::MissingForm(Arc::new(error))
+}
+
+/// Whether a compilation wait honors the surrounding call stop.
+#[derive(Clone, Copy)]
+enum WaitMode {
+    Unbounded,
+    StopAware,
+}
+
+fn poll_completion(events: &mut [PollFd<'_>], mode: WaitMode) -> Option<Result<(), Outcome>> {
+    if matches!(mode, WaitMode::StopAware) && crate::STOP.try_with(|_| ()).is_ok() {
+        let timeout = Timespec { tv_sec: 0, tv_nsec: 20_000_000 };
+        // Bound: stops once compilation finishes or the surrounding call is stopped.
+        loop {
+            if crate::is_stopped() {
+                return None;
+            }
+            if let Err(error) = rustix::io::retry_on_intr(|| event::poll(events, Some(&timeout))) {
+                return Some(Err(failed(access(error))));
+            }
+            if !events.first().expect("always polls the completion socket").revents().is_empty() {
+                return Some(Ok(()));
+            }
+        }
+    }
+    if let Err(error) = rustix::io::retry_on_intr(|| event::poll(events, None)) {
+        return Some(Err(failed(access(error))));
+    }
+    if events.first().expect("always polls the completion socket").revents().is_empty() {
+        return Some(Err(failed(access(io::ErrorKind::BrokenPipe))));
+    }
+    Some(Ok(()))
 }
 
 impl PendingForm {
     /// Returns the compiled form if ready, `Some(Err(..))` if compilation failed or was refused,
     /// or `None` if compilation is still running on the background thread.
-    pub fn try_ready(&self) -> Option<Result<FormFile, Arc<WasmError>>> {
-        let outcome = {
-            let state = self.0.state.lock();
-            let Status::Complete(result) = &*state else { return None };
-            outcome_result(result)
-        };
-        Some(self.open_outcome(outcome))
+    pub fn try_ready(&self) -> Option<Result<FormFile, FormError>> {
+        self.try_outcome().map(|result| result.map_err(Outcome::form_error))
     }
 
     /// Returns the completed outcome if ready; otherwise registers `on_complete` under the
@@ -197,7 +246,7 @@ impl PendingForm {
     pub fn ready_or_notify<F: FnOnce() + Send + 'static>(
         &self,
         on_complete: F,
-    ) -> Option<Result<FormFile, Arc<WasmError>>> {
+    ) -> Option<Result<FormFile, FormError>> {
         let outcome = {
             let mut state = self.0.state.lock();
             match &mut *state {
@@ -205,22 +254,51 @@ impl PendingForm {
                     notifiers.push(Box::new(on_complete));
                     return None;
                 }
-                Status::Complete(result) => outcome_result(result),
+                Status::Complete(result) => result.clone(),
             }
+        };
+        Some(self.open_outcome(outcome).map_err(Outcome::form_error))
+    }
+
+    /// Wait for compilation or the end of the requesting connection.
+    pub fn wait(&self, peer: Option<&UnixStream>) -> Result<FormFile, FormError> {
+        self.wait_outcome(peer, WaitMode::Unbounded)
+            .expect("a non-stop wait never returns stopped")
+            .map_err(Outcome::form_error)
+    }
+
+    /// Waits for compilation, preserving [`crate::CallError::Unpreparable`] for missing imports.
+    pub(crate) fn wait_call(&self) -> Result<FormFile, crate::CallError> {
+        match self.wait_outcome(None, WaitMode::StopAware) {
+            Some(result) => result.map_err(Outcome::call_error),
+            None => Err(crate::stopped_trap()),
+        }
+    }
+
+    fn try_outcome(&self) -> Option<Result<FormFile, Outcome>> {
+        let outcome = {
+            let state = self.0.state.lock();
+            let Status::Complete(result) = &*state else { return None };
+            result.clone()
         };
         Some(self.open_outcome(outcome))
     }
 
-    /// Wait for compilation or the end of the requesting connection.
-    pub fn wait(&self, peer: Option<&UnixStream>) -> Result<FormFile, Arc<WasmError>> {
+    fn wait_outcome(
+        &self,
+        peer: Option<&UnixStream>,
+        mode: WaitMode,
+    ) -> Option<Result<FormFile, Outcome>> {
         let mut state = self.0.state.lock();
         if let Status::Pending { signal, notifiers: _ } = &mut *state {
             // Publishing the result closes the writer and wakes every waiter.
             let ready = match signal {
                 Some((reader, _)) => Arc::clone(reader),
                 None => {
-                    let (reader, writer) =
-                        UnixStream::pair().map_err(|error| Arc::new(access(error)))?;
+                    let (reader, writer) = match UnixStream::pair() {
+                        Ok(pair) => pair,
+                        Err(error) => return Some(Err(failed(access(error)))),
+                    };
                     let reader = Arc::new(reader);
                     *signal = Some((Arc::clone(&reader), writer));
                     reader
@@ -235,25 +313,19 @@ impl PendingForm {
             } else {
                 core::slice::from_mut(&mut completion)
             };
-            let _ = rustix::io::retry_on_intr(|| event::poll(events, None))
-                .map_err(|error| Arc::new(access(error)))?;
-            if events.first().expect("always polls the completion socket").revents().is_empty() {
-                return Err(Arc::new(access(io::ErrorKind::BrokenPipe)));
+            match poll_completion(events, mode)? {
+                Ok(()) => {}
+                Err(error) => return Some(Err(error)),
             }
         } else {
             drop(state);
         }
-        self.try_ready().expect("publication closes the completion socket")
+        Some(self.try_outcome().expect("publication closes the completion socket"))
     }
 
-    fn open_outcome(
-        &self,
-        outcome: Result<(), Arc<WasmError>>,
-    ) -> Result<FormFile, Arc<WasmError>> {
-        match outcome {
-            Ok(()) => self.0.directory.open(&self.0.name).map_err(|error| Arc::new(access(error))),
-            Err(error) => Err(error),
-        }
+    fn open_outcome(&self, outcome: Result<(), Outcome>) -> Result<FormFile, Outcome> {
+        outcome?;
+        self.0.directory.open(&self.0.name).map_err(|error| failed(access(error)))
     }
 }
 
@@ -274,6 +346,18 @@ impl Queue {
         self.ready.wait_while(&mut jobs, |jobs| jobs.as_ref().is_some_and(VecDeque::is_empty));
         jobs.as_mut()?.pop_front()
     }
+
+    fn close(&self, current: Option<Arc<Completion>>) {
+        let jobs = self.jobs.lock().take();
+        let _ = self.ready.notify_one();
+        let stopped = failed(WasmError::Other(String::from("runtime compiler stopped")));
+        if let Some(form) = current {
+            form.finish(Err(stopped.clone()));
+        }
+        for job in jobs.into_iter().flatten() {
+            job.form.finish(Err(stopped.clone()));
+        }
+    }
 }
 
 /// The first form of either heap announces the code. A fixed form needs no worker handle.
@@ -285,6 +369,24 @@ pub(crate) struct Forms {
 }
 
 impl Forms {
+    /// Puts `form` before every other form that waits for its compile.
+    pub(crate) fn advance(&self, form: &PendingForm) {
+        let Some(compiler) = &self.compiler else { return };
+        if let Some(jobs) = compiler.queue.jobs.lock().as_mut()
+            && let Some(at) = jobs.iter().position(|job| Arc::ptr_eq(&job.form, &form.0))
+            && let Some(job) = jobs.remove(at)
+        {
+            jobs.push_front(job);
+        }
+    }
+
+    /// The form of `hash`, unless it is to be compiled again.
+    pub(crate) fn get(&self, hash: &[u8; HASH_BYTES]) -> Option<PendingForm> {
+        self.codes.get(hash)?.clone().filter(|form| {
+            !matches!(*form.0.state.lock(), Status::Complete(Err(Outcome::MissingForm(_))))
+        })
+    }
+
     pub(crate) fn announce(&mut self, hash: &[u8; HASH_BYTES]) -> bool {
         if let Entry::Vacant(entry) = self.codes.entry(*hash) {
             let _ = entry.insert(None);
@@ -299,11 +401,8 @@ impl Forms {
         hash: &[u8; HASH_BYTES],
         load: F,
     ) -> Result<PendingForm, WasmError> {
-        let existing = self.codes.get(hash);
-        if let Some(Some(form)) = existing
-            && !matches!(*form.0.state.lock(), Status::Complete(Outcome::Failed(_)))
-        {
-            return Ok(form.clone());
+        if let Some(form) = self.get(hash) {
+            return Ok(form);
         }
         let compiler = match &self.compiler {
             Some(compiler) => compiler,
@@ -319,16 +418,21 @@ impl Forms {
             directory: Arc::clone(&compiler.directory),
             name,
             state: Mutex::new(if present {
-                Status::Complete(Outcome::Ready)
+                Status::Complete(Ok(()))
             } else {
                 Status::Pending { signal: None, notifiers: Vec::new() }
             }),
         });
         if !present {
-            let job =
-                Job { announce: existing.is_none(), form: Arc::clone(&form), load: Box::new(load) };
-            // reason: only dropping the compiler closes the queue.
-            compiler.queue.jobs.lock().as_mut().expect("the queue is open").push_back(job);
+            let mut jobs = compiler.queue.jobs.lock();
+            let Some(queue) = jobs.as_mut() else {
+                return Err(WasmError::Other(String::from("runtime compiler stopped")));
+            };
+            queue.push_back(Job {
+                announce: !self.codes.contains_key(hash),
+                form: Arc::clone(&form),
+                load: Box::new(load),
+            });
             let _ = compiler.queue.ready.notify_one();
         }
         let handle = PendingForm(form);
@@ -351,17 +455,22 @@ impl Compiler {
         };
         let pages = shared.heap_pages;
         let weight = shared.compiler_weight;
+        let pool = pool(rayon::current_num_threads(), weight).map_err(access)?;
         let queue =
             Arc::new(Queue { jobs: Mutex::new(Some(VecDeque::new())), ready: Condvar::new() });
         let jobs = Arc::clone(&queue);
-        let engine = shared.worker.clone();
+        let worker = Arc::clone(&shared.worker);
         #[expect(
             clippy::disallowed_methods,
             reason = "no stop waits for a compile: its form is installed whole or not at all"
         )]
         let _ = thread::Builder::new()
             .name(String::from("runtime-forms"))
-            .spawn(move || compile(&jobs, &engine, pages, weight))
+            .spawn(move || {
+                let mut guard = FinishOnUnwind { queue: &jobs, current: None };
+                lower(weight);
+                compile(&mut guard, worker.linker(), pages, pool.as_ref());
+            })
             .map_err(access)?;
         Ok(Self { directory, queue })
     }
@@ -369,16 +478,40 @@ impl Compiler {
 
 impl Drop for Compiler {
     fn drop(&mut self) {
-        let jobs = self.queue.jobs.lock().take();
-        let _ = self.queue.ready.notify_one();
-        let stopped = Arc::new(WasmError::Other(String::from("runtime compiler stopped")));
-        for job in jobs.into_iter().flatten() {
-            job.form.finish(Outcome::Failed(Arc::clone(&stopped)));
+        self.queue.close(None);
+    }
+}
+
+#[clippy::has_significant_drop]
+struct FinishOnUnwind<'queue> {
+    queue: &'queue Queue,
+    current: Option<Arc<Completion>>,
+}
+
+impl Drop for FinishOnUnwind<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.queue.close(self.current.take());
         }
     }
 }
 
-fn compile(queue: &Queue, engine: &Engine, pages: u32, weight: PeerWeight) {
+/// The threads of the background compiles; one CPU compiles on the queue's own thread.
+pub(crate) fn pool(
+    threads: usize,
+    weight: PeerWeight,
+) -> Result<Option<ThreadPool>, rayon::ThreadPoolBuildError> {
+    if threads == 1 {
+        return Ok(None);
+    }
+    ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .start_handler(move |_| lower(weight))
+        .build()
+        .map(Some)
+}
+
+fn lower(weight: PeerWeight) {
     if let Err(error) = weight.take() {
         tracing::warn!(
             target: "shukuzo::executor",
@@ -386,33 +519,50 @@ fn compile(queue: &Queue, engine: &Engine, pages: u32, weight: PeerWeight) {
             "Cannot lower runtime compiler priority; compiling at default priority"
         );
     }
+}
+
+fn compile(
+    guard: &mut FinishOnUnwind<'_>,
+    linker: &Linker<Bound<Guest, Growing>>,
+    pages: u32,
+    pool: Option<&ThreadPool>,
+) {
     // Bound: each pass takes one queued code until the executor closes the queue.
-    while let Some(Job { announce, form, load }) = queue.next() {
+    while let Some(Job { announce, form, load }) = guard.queue.next() {
+        guard.current = Some(Arc::clone(&form));
         let state = match load() {
-            Ok(blob) => form.prepare(engine, &blob, pages),
-            Err(error) => Outcome::Failed(Arc::new(error)),
+            Ok(blob) => match pool {
+                Some(threads) => threads.install(|| form.prepare(linker, &blob, pages)),
+                None => form.prepare(linker, &blob, pages),
+            },
+            Err(error) => Err(failed(error)),
         };
         match &state {
-            Outcome::Ready if announce => tracing::info!(
+            Ok(()) if announce => tracing::info!(
                 name: "compile_worker_form", target: "shukuzo::executor",
                 form = %form.name, "Compiled worker runtime"
             ),
-            Outcome::Refused(error) => tracing::warn!(
+            Err(Outcome::Refused(error)) => tracing::warn!(
                 name: "refuse_worker_form", target: "shukuzo::executor",
                 form = %form.name, %error, "Runtime refused"
             ),
-            Outcome::Failed(error) if announce => tracing::warn!(
+            Err(Outcome::Unpreparable(code)) => tracing::warn!(
+                name: "refuse_worker_form", target: "shukuzo::executor",
+                form = %form.name, error = %code.wasm(), "Runtime refused"
+            ),
+            Err(Outcome::MissingForm(error)) if announce => tracing::warn!(
                 name: "fail_worker_form", target: "shukuzo::executor",
                 form = %form.name, %error, "Cannot prepare worker runtime"
             ),
-            Outcome::Ready | Outcome::Failed(_) => {}
+            Ok(()) | Err(Outcome::MissingForm(_)) => {}
         }
+        let _ = guard.current.take();
         form.finish(state);
     }
 }
 
 impl Completion {
-    fn finish(&self, state: Outcome) {
+    fn finish(&self, state: Result<(), Outcome>) {
         let previous = mem::replace(&mut *self.state.lock(), Status::Complete(state));
         if let Status::Pending { signal, notifiers } = previous {
             for notify in notifiers {
@@ -422,17 +572,32 @@ impl Completion {
         }
     }
 
-    fn prepare(&self, engine: &Engine, blob: &[u8], pages: u32) -> Outcome {
-        let binary = match growable(blob, pages) {
-            Ok(binary) => binary,
-            Err(error) => return Outcome::Refused(Arc::new(error)),
-        };
-        match self.directory.install(engine, &self.name, &binary) {
-            Ok(()) => Outcome::Ready,
-            Err(error) if error.is::<io::Error>() => Outcome::Failed(Arc::new(access(error))),
-            Err(error) => Outcome::Refused(Arc::new(crate::format_module_error(&error))),
-        }
+    fn prepare(
+        &self,
+        linker: &Linker<Bound<Guest, Growing>>,
+        blob: &[u8],
+        pages: u32,
+    ) -> Result<(), Outcome> {
+        let bytes = compiled(linker, blob, pages).map_err(|refused| match refused {
+            crate::Refused::Imports(names) => {
+                Outcome::Unpreparable(Arc::new(crate::Unpreparable::new(names)))
+            }
+            crate::Refused::Wasm(error) => Outcome::Refused(Arc::new(error)),
+        })?;
+        self.directory.install(&self.name, &bytes).map_err(|error| failed(access(error)))
     }
+}
+
+/// The form of `blob` for the workers, refused where the host lacks a function it imports.
+fn compiled(
+    linker: &Linker<Bound<Guest, Growing>>,
+    blob: &[u8],
+    pages: u32,
+) -> Result<Vec<u8>, crate::Refused> {
+    let module = Module::new(linker.engine(), growable(blob, pages)?)
+        .map_err(|error| crate::format_module_error(&error))?;
+    let _ = crate::instance_pre(linker, &module, MissingImports::Reject)?;
+    Ok(module.serialize().map_err(|error| crate::format_module_error(&error))?)
 }
 
 fn growable(blob: &[u8], pages: u32) -> Result<Vec<u8>, WasmError> {

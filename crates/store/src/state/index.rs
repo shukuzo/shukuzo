@@ -4,6 +4,7 @@
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, btree_map};
 
+use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
 use rpds::{RedBlackTreeMapSync, VectorSync};
 use shukuzo_core::merkle::Entry;
 use sp_core::H256;
@@ -29,6 +30,9 @@ pub(crate) struct KeyLocation {
 
 /// One entry's keys and their places in segment order.
 pub(crate) type KeyIndex = RedBlackTreeMapSync<Box<[u8]>, VectorSync<KeyLocation>>;
+
+/// Keys with their places.
+type Places = Vec<(Box<[u8]>, KeyLocation)>;
 
 /// The key index of one file range's kept segments, shared structurally by every publication
 /// that holds it.
@@ -139,6 +143,15 @@ fn each_place<F: FnMut(&[u8], KeyLocation)>(
     Ok(())
 }
 
+/// The keys of the changes file `kept` holds under `kind`, with their places.
+fn places(chain: &H256, kind: &Kind, kept: &crate::pin::Kept) -> Result<Places, StoreError> {
+    let mut places = Vec::new();
+    let mut keys = kept.held(chain, kind).into_sized()?;
+    let blocks = kept.record().range.blocks();
+    each_place(&blocks, &mut keys, |key, place| places.push((Box::<[u8]>::from(key), place)))?;
+    Ok(places)
+}
+
 /// Whether a range of `indexes` holds a version of `key` in `entry` at or before `block`: a
 /// version the flat rows, which hold the state after the ranges before them, do not.
 pub(crate) fn holds(indexes: &Indexes, entry: &Entry, key: &[u8], block: u32) -> bool {
@@ -245,18 +258,23 @@ pub(crate) fn rebuild(
     blocks_per_file: u32,
     applied: u32,
 ) -> Result<Indexes, StoreError> {
-    let mut gathered = BTreeMap::<(u32, &Entry), Vec<(Box<[u8]>, KeyLocation)>>::new();
-    let mut ranges = BTreeMap::<u32, Index>::new();
+    let mut rows = Vec::new();
     for ((kind, _), kept) in catalogue.iter() {
         let Kind::Storage(Storage::Changes(entry)) = kind else { continue };
         if !matches!(entry, Entry::Main(_) | Entry::Child(_)) {
             continue;
         }
-        let range = &kept.record().range;
-        if !indexed(range, applied) {
-            continue;
+        if indexed(&kept.record().range, applied) {
+            rows.push((kind, entry, kept));
         }
-        let blocks = range.blocks();
+    }
+    let read: Vec<_> = rows.par_iter().map(|(kind, _, kept)| places(chain, kind, kept)).collect();
+    let mut gathered = BTreeMap::<(u32, &Entry), Places>::new();
+    let mut ranges = BTreeMap::<u32, Index>::new();
+    // reason: `read` has the places of each row in the rows' order.
+    for ((_, entry, kept), found) in rows.into_iter().zip(read) {
+        let mut places = found?;
+        let blocks = kept.record().range.blocks();
         let index = match ranges.entry(*blocks.start() / blocks_per_file * blocks_per_file) {
             btree_map::Entry::Occupied(held) => held.into_mut(),
             btree_map::Entry::Vacant(vacant) => {
@@ -264,10 +282,7 @@ pub(crate) fn rebuild(
             }
         };
         index.last = index.last.max(Some(*blocks.end()));
-        let pin = kept.held(chain, kind);
-        let mut keys = pin.into_sized()?;
-        let places = gathered.entry((index.blocks.0, entry)).or_insert(Vec::new());
-        each_place(&blocks, &mut keys, |key, place| places.push((Box::<[u8]>::from(key), place)))?;
+        gathered.entry((index.blocks.0, entry)).or_insert(Vec::new()).append(&mut places);
     }
     for ((first, entry), mut places) in gathered {
         #[expect(

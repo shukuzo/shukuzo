@@ -18,8 +18,8 @@ use schnellru::{ByLength, LruMap};
 use serde_json::value::RawValue;
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::Budget;
-use shukuzo_executor::{Failure, Linked, Worker};
-use shukuzo_store::runtime;
+use shukuzo_executor::{Linked, Worker};
+use shukuzo_store::runtime::{self, Call};
 use shukuzo_workers::serve::FormReceiver;
 use sp_api::ProofRecorder;
 use sp_core::traits::{
@@ -33,8 +33,11 @@ use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{OverlayedChanges, StateMachine, StorageProof, TrieBackendBuilder};
 
 use crate::boundary::BoundaryError;
-use crate::boundary::wire::{self, StateCodeReply, WireError};
+use crate::boundary::wire::{
+    self, RuntimeResponseRequest, StateCodeReply, WireBlockchainError, WireError,
+};
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
+use crate::rpc::remote::cache::FlightError;
 use crate::rpc::remote::metadata::{Form, Metadata};
 
 /// One runtime call's heap holds at most this part of the process's budget, so that a call which
@@ -70,7 +73,7 @@ enum LoadProgress {
     #[default]
     Pending,
     Ready(Arc<Linked>),
-    Failed(String),
+    Failed(FlightError),
 }
 
 #[derive(Default)]
@@ -92,8 +95,8 @@ impl FormLoad {
             match &*state {
                 LoadProgress::Pending => self.done.wait(&mut state),
                 LoadProgress::Ready(linked) => return Ok(Arc::clone(linked)),
-                LoadProgress::Failed(message) => {
-                    return Err(Box::new(sp_blockchain::Error::Backend(message.clone())));
+                LoadProgress::Failed(error) => {
+                    return Err(Box::new(error.clone().into_blockchain_error()));
                 }
             }
         }
@@ -131,9 +134,7 @@ impl Drop for LoadCleanup<'_> {
     fn drop(&mut self) {
         if !self.completed {
             let _ = self.forms.lock().in_flight.remove(&self.code_hash);
-            self.load.complete(LoadProgress::Failed(String::from(
-                "runtime form fetch aborted before completion",
-            )));
+            self.load.complete(LoadProgress::Failed(FlightError::Aborted));
         }
     }
 }
@@ -186,7 +187,10 @@ impl CodeExecutor for LinkedExecutor {
         data: &[u8],
         _context: CallContext,
     ) -> (Result<Vec<u8>, Self::Error>, bool) {
-        let outcome = self.worker.call(&self.linked, ext, method, data).map_err(Failure::sdk);
+        let outcome = self
+            .worker
+            .call(&self.linked, ext, method, data)
+            .map_err(shukuzo_executor::Failure::sdk);
         (outcome, false)
     }
 }
@@ -320,9 +324,9 @@ impl RemoteCallExecutor {
         &self,
         at_hash: &H256,
     ) -> Result<Arc<RawValue>, Box<sp_blockchain::Error>> {
-        let resolved = self.resolve_code(at_hash)?;
-        self.serialized.shared(&H256(resolved.code.code_hash), || {
-            let opaque = self.opaque_metadata(at_hash, &resolved)?;
+        let code = self.backend.state_code_sync(at_hash)?;
+        self.serialized.shared(&H256(code.code_hash), || {
+            let opaque = self.opaque_metadata(at_hash)?;
             let value = serde_json::value::to_raw_value(&Bytes(opaque))
                 .map(Arc::<RawValue>::from)
                 .map_err(|error| Box::new(sp_blockchain::Error::Backend(format!("{error}"))))?;
@@ -344,7 +348,7 @@ impl RemoteCallExecutor {
         resolved: &ResolvedCode,
     ) -> Result<Arc<RuntimeMetadataPrefixed>, Box<sp_blockchain::Error>> {
         self.decoded.shared(&H256(resolved.code.code_hash), || {
-            let opaque = self.opaque_metadata(at_hash, resolved)?;
+            let opaque = self.opaque_metadata(at_hash)?;
             let value = RuntimeMetadataPrefixed::decode(&mut opaque.as_slice())
                 .map(Arc::new)
                 .map_err(|error| Box::new(sp_blockchain::Error::Backend(format!("{error}"))))?;
@@ -370,25 +374,9 @@ impl RemoteCallExecutor {
         Ok(self.execution_extensions.extensions(*at_hash, number))
     }
 
-    fn opaque_metadata(
-        &self,
-        at_hash: &H256,
-        resolved: &ResolvedCode,
-    ) -> Result<Vec<u8>, Box<sp_blockchain::Error>> {
-        let state = self.backend.trie(at_hash, &resolved.code.root);
-        let exec = LinkedExecutor {
-            worker: Arc::clone(&self.worker),
-            linked: Arc::clone(&resolved.linked),
-        };
-        let mut changes = OverlayedChanges::default();
-        let mut extensions = self.extensions_for(at_hash)?;
-        let call = RuntimeCall {
-            at_hash,
-            method: "Metadata_metadata",
-            data: &[],
-            context: CallContext::Offchain,
-        };
-        let raw = execute_on(&state, &exec, &call, &mut changes, &mut extensions)?;
+    fn opaque_metadata(&self, at_hash: &H256) -> Result<Vec<u8>, Box<sp_blockchain::Error>> {
+        let raw =
+            CallExecutor::call(self, *at_hash, "Metadata_metadata", &[], CallContext::Offchain)?;
         Vec::<u8>::decode(&mut raw.as_slice())
             .map_err(|error| Box::new(sp_blockchain::Error::Backend(format!("{error}"))))
     }
@@ -429,8 +417,9 @@ impl RemoteCallExecutor {
                 Ok(linked)
             }
             Err(error) => {
-                cleanup.finish(LoadProgress::Failed(format!("{error}")));
-                Err(error)
+                let error = FlightError::Boundary(Arc::new(error));
+                cleanup.finish(LoadProgress::Failed(error.clone()));
+                Err(Box::new(error.into_blockchain_error()))
             }
         }
     }
@@ -438,7 +427,7 @@ impl RemoteCallExecutor {
     fn fetch_and_link_form(
         &self,
         code_hash: &[u8; wire::CODE_HASH_BYTES],
-    ) -> Result<Arc<Linked>, Box<sp_blockchain::Error>> {
+    ) -> Result<Arc<Linked>, BoundaryError> {
         // Bound: each FormPending iteration waits for a strictly higher forms_seq until compiled or failed.
         loop {
             let seen_seq = self.backend.blockchain().snapshot().forms_seq;
@@ -446,14 +435,16 @@ impl RemoteCallExecutor {
                 Ok(passed) => {
                     let form = (self.receive_form)(code_hash, File::from(passed));
                     let linked = self.worker.link(form).map_err(|error| {
-                        Box::new(sp_blockchain::Error::Backend(format!("{error}")))
+                        BoundaryError::Remote(WireError::Blockchain(WireBlockchainError::Backend(
+                            format!("{error}"),
+                        )))
                     })?;
                     return Ok(Arc::new(linked));
                 }
                 Err(BoundaryError::Remote(WireError::FormPending)) => {
                     self.wait_for_forms_seq(seen_seq);
                 }
-                Err(error) => return Err(Box::new(error.into_blockchain_error())),
+                Err(error) => return Err(error),
             }
         }
     }
@@ -522,6 +513,14 @@ impl CallExecutor<Block> for RemoteCallExecutor {
         context: CallContext,
     ) -> Result<Vec<u8>, sp_blockchain::Error> {
         let mut extensions = self.extensions_for(&at_hash).map_err(|error| *error)?;
+        if let Some(call) = Call::metadata_of(method, call_data) {
+            let code_hash =
+                self.backend.state_code_sync(&at_hash).map_err(|error| *error)?.code_hash;
+            let recorded = self.backend.boundary().call(RuntimeResponseRequest { code_hash, call });
+            if let Some(response) = recorded.map_err(BoundaryError::into_blockchain_error)? {
+                return Ok(response);
+            }
+        }
         let (state, exec) = self.prepare_call(&at_hash).map_err(|error| *error)?;
         let mut changes = OverlayedChanges::default();
         let call = RuntimeCall { at_hash: &at_hash, method, data: call_data, context };

@@ -441,8 +441,8 @@ async fn a_pending_block_requires_serving_capacity_before_running() {
     let _ = read::import_storage(&node, vec![(well_known_keys::CODE.to_vec(), Some(code))]);
     let answer = tests::result(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
     assert_eq!(answer["number"], "0xb");
-    let available = u32::try_from(simulation.serving.available_permits()).unwrap();
-    let held = simulation.serving.try_acquire_many(available).unwrap();
+    let available = u32::try_from(simulation.serving.calls().available_permits()).unwrap();
+    let held = simulation.serving.calls().try_acquire_many(available).unwrap();
     let mut waiting =
         Box::pin(tests::result(&rpc, "eth_getBlockByNumber", json!(["pending", false])));
     assert!(futures::poll!(waiting.as_mut()).is_pending());

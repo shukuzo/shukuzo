@@ -102,7 +102,7 @@ fn stalled_progress_bounds_new_request_identities() {
     let reserve = |requests: &Requests, identity: u64, at| {
         let encoded = identity.to_be_bytes();
         let key = RequestKey { protocol: requests::BLOCK, peer: b"peer", request: &encoded };
-        requests.reserve_key(&key, at, CAPACITY).unwrap()
+        requests.reserve_key(&key, at, Some(CAPACITY)).unwrap()
     };
     for number in 0..CAPACITY {
         assert!(reserve(&requests, number, 0));
@@ -119,6 +119,14 @@ fn stalled_progress_bounds_new_request_identities() {
     requests.retire_blocks(|_, _| Ok(true)).unwrap();
     assert!(reserve(&requests, CAPACITY, 1));
     assert_eq!(entries(&requests).len(), 1);
+    for state_id in 0..CAPACITY {
+        let block = sp_core::H256::from_low_u64_be(state_id + 1);
+        assert!(requests.reserve(b"peer", 0, block.as_bytes(), &[vec![]]).unwrap());
+    }
+    assert!(
+        reserve(&requests, CAPACITY + 1, 1),
+        "unretired state requests must not exhaust block request capacity"
+    );
 }
 
 #[test]

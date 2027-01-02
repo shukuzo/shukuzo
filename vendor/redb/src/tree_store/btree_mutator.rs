@@ -1,9 +1,7 @@
-#[cfg(feature = "experimental_cursor")]
-use crate::tree_store::btree_base::RawBranchBuilder;
 use crate::tree_store::btree_base::{
     BRANCH, BranchAccessor, BranchBuilder, BranchMutator, Checksum, DEFERRED, LEAF, LeafAccessor,
-    LeafBuilder, LeafMutator, OwnedEntryBuffer, is_single_large_value, leaf_below_merge_threshold,
-    leaf_split_required, retained_after_removals,
+    LeafBuilder, LeafMutator, OwnedEntryBuffer, RawBranchBuilder, is_single_large_value,
+    leaf_below_merge_threshold, leaf_split_required, retained_after_removals,
 };
 use crate::tree_store::btree_mutator::DeletionResult::{
     DeletedBranch, DeletedSubtree, PartialBranch, PartialLeaf, Subtree,
@@ -62,10 +60,9 @@ impl DeletedPairs {
     }
 }
 
-// A page produced while splicing an insert run into the tree, with its
+// A page produced while splicing a run into the tree, with its
 // subtree's greatest key. The key is None only for the node whose subtree
 // contains the tree's original last entry, which stays last at every level.
-#[cfg(feature = "experimental_cursor")]
 type SplicedNode = (PageNumber, Checksum, Option<Vec<u8>>);
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -257,6 +254,8 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
     // parent branch with packed leaves built from `entries`, then rebuilds the
     // rest of the path. Each replacement's separator is its own greatest key;
     // separators for preserved children are reused from the original branch.
+    // A leaf that shared its page with a large value packs into more leaves
+    // than it was, so the parent splits when the replacements outgrow it.
     pub(super) fn replace_leaf_children(
         &mut self,
         mut path: Vec<(PageImpl, usize)>,
@@ -270,7 +269,13 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
             .pop()
             .expect("leaf child replacement requires a parent branch");
         let parent_page_number = parent_page.get_page_number();
-        let (mut result, removed_leaf_pages) = {
+        let new_length = length
+            .checked_sub(removed_pairs)
+            .expect("cursor removed more entries than the tree contains");
+        // Freed only after every fallible step, so an error never leaves the
+        // surviving root referencing a freed page.
+        let mut removed_pages = vec![parent_page_number];
+        let mut result = {
             let accessor = BranchAccessor::new(&parent_page, K::fixed_width());
             let old_children = accessor.count_children();
             assert!(replaced_children.end <= old_children);
@@ -313,12 +318,13 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
             }
             let replacement_leaves = self.build_replacement_leaves(&entries)?;
 
-            let removed_leaf_pages = replaced_children
-                .clone()
-                .map(|i| accessor.child_page(i).unwrap())
-                .collect::<Vec<_>>();
+            removed_pages.extend(
+                replaced_children
+                    .clone()
+                    .map(|i| accessor.child_page(i).unwrap()),
+            );
             let new_children = old_children - replaced_children.len() + replacement_leaves.len();
-            let result = if new_children == 0 {
+            if new_children == 0 {
                 DeletedSubtree
             } else {
                 let mut builder = BranchBuilder::new(
@@ -342,7 +348,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                     .chain(
                         replacement_leaves
                             .iter()
-                            .map(|(page, upper_key)| (*page, DEFERRED, Some(upper_key.as_slice()))),
+                            .map(|(page, checksum, key)| (*page, *checksum, key.as_deref())),
                     )
                     .chain((replaced_children.end..old_children).map(&preserved));
                 let mut pushed = 0;
@@ -358,9 +364,18 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                     }
                 }
                 debug_assert_eq!(pushed, new_children);
+                if builder.should_split() {
+                    drop(builder);
+                    let nodes = self.rebuild_branch_level(
+                        &parent_page,
+                        replaced_children,
+                        replacement_leaves,
+                    )?;
+                    drop(parent_page);
+                    return self.splice_nodes(path, nodes, removed_pages, new_length);
+                }
                 Self::finalize_branch_builder(builder, self.page_allocator.get_page_size())?
-            };
-            (result, removed_leaf_pages)
+            }
         };
         drop(parent_page);
 
@@ -368,14 +383,8 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
             result = self.apply_child_deletion_result(page, child_index, result)?;
         }
 
-        let new_length = length
-            .checked_sub(removed_pairs)
-            .expect("cursor removed more entries than the tree contains");
         self.finish_deletion(result, new_length)?;
-        // Freed only after every fallible step, so an error never leaves the
-        // surviving root referencing a freed page.
-        self.conditional_free(parent_page_number);
-        for page_number in removed_leaf_pages {
+        for page_number in removed_pages {
             self.conditional_free(page_number);
         }
         Ok(())
@@ -386,10 +395,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
     // failure here has latched the storage layer's io_failed flag, which
     // blocks every later commit, so pages already built are transient
     // in-memory state reclaimed on rollback.
-    fn build_replacement_leaves(
-        &self,
-        buffer: &OwnedEntryBuffer,
-    ) -> Result<Vec<(PageNumber, Vec<u8>)>> {
+    fn build_replacement_leaves(&self, buffer: &OwnedEntryBuffer) -> Result<Vec<SplicedNode>> {
         let fixed_key = K::fixed_width();
         let fixed_value = V::fixed_width();
         let page_size = self.page_allocator.get_page_size();
@@ -452,28 +458,27 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
             builder
         };
         // Build the planned pages; each separator key is its page's greatest key.
+        let leaf = |page: PageMut<'_>, greatest_key: &[u8]| {
+            (
+                page.get_page_number(),
+                DEFERRED,
+                Some(greatest_key.to_vec()),
+            )
+        };
         let mut leaves = vec![];
         for range in &plan {
-            let page = fill(range).build()?;
-            leaves.push((page.get_page_number(), entries[range.end - 1].0.to_vec()));
+            leaves.push(leaf(fill(range).build()?, entries[range.end - 1].0));
         }
         if let Some(range) = balance_tail {
             let (page1, split_key, page2) = fill(&range).build_split()?;
-            leaves.push((page1.get_page_number(), split_key.to_vec()));
-            leaves.push((page2.get_page_number(), entries[range.end - 1].0.to_vec()));
+            leaves.push(leaf(page1, split_key));
+            leaves.push(leaf(page2, entries[range.end - 1].0));
         }
         Ok(leaves)
     }
 
     // Replaces the leaf at the end of `path` (all of the tree when `replaced`
-    // is None) with packed leaves built from `entries`, rebuilding the
-    // ancestor branches bottom-up. Unlike `replace_leaf_children`, the
-    // replacements can outnumber what they replace, so branches split on the
-    // way up and the root grows new levels; the separator for the replaced
-    // slot is refreshed at every level, since inserting can raise a subtree's
-    // greatest key. Ancestors above the level where the replacements collapse
-    // back to a single node take the deletion path's child-pointer swap
-    // instead of a rebuild.
+    // is None) with packed leaves built from `entries`.
     #[cfg(feature = "experimental_cursor")]
     pub(super) fn splice_insert_run(
         &mut self,
@@ -484,60 +489,73 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         assert!(entries.num_pairs() > 0);
         assert_eq!(replaced.is_some(), self.root.is_some());
         let length = self.root.map_or(0, |header| header.length);
-        let leaves = self.build_replacement_leaves(entries)?;
-        let mut nodes: Vec<SplicedNode> = leaves
-            .into_iter()
-            .map(|(page, greatest_key)| (page, DEFERRED, Some(greatest_key)))
-            .collect();
-        // Freed only after every fallible step, so an error never leaves the
-        // surviving root referencing a freed page.
-        let mut removed_pages = vec![];
-        if let Some((path, replaced_leaf)) = replaced {
-            removed_pages.push(replaced_leaf);
-            for (page, child_index) in path.into_iter().rev() {
-                // Once the replacement has collapsed to a single node whose
-                // stored separator is still exact, the remaining ancestors
-                // need only their child pointer replaced. This shares the
-                // deletion path's pointer swap, whose in-place write for
-                // uncommitted pages keeps repeated flushes from rebuilding
-                // the whole spine.
-                if nodes.len() == 1 {
-                    let accessor = BranchAccessor::new(&page, K::fixed_width());
-                    let stored = accessor.key(child_index);
-                    let separator = nodes[0].2.as_deref();
-                    // Exact when the node kept its subtree's original bound
-                    // (None), when the stored separator already equals the
-                    // new bound, or when the slot is the branch's last child
-                    // and stores no separator at all.
-                    if separator.is_none() || stored.is_none() || stored == separator {
-                        // With no stored separator, a raised bound must keep
-                        // propagating; a matching stored separator proves the
-                        // bound unchanged, which None expresses upward.
-                        let carried = if stored.is_none() {
-                            core::mem::take(&mut nodes[0].2)
-                        } else {
-                            None
-                        };
-                        let original = page.get_page_number();
-                        let (new_page, replaced_page) =
-                            self.replace_branch_child(page, child_index, nodes[0].0)?;
-                        if replaced_page {
-                            removed_pages.push(original);
-                        }
-                        nodes[0] = (new_page, DEFERRED, carried);
-                        continue;
+        let nodes = self.build_replacement_leaves(entries)?;
+        let (path, removed_pages) = match replaced {
+            Some((path, replaced_leaf)) => (path, vec![replaced_leaf]),
+            None => (vec![], vec![]),
+        };
+        self.splice_nodes(path, nodes, removed_pages, length + inserted_pairs)
+    }
+
+    // Puts `nodes` in place of the subtree at the end of `path`, rebuilding
+    // the ancestor branches bottom-up. The nodes can outnumber the one they
+    // replace, so branches split on the way up and the root grows new levels;
+    // the separator for the replaced slot is refreshed at every level, since
+    // inserting can raise a subtree's greatest key. Ancestors above the level
+    // where the nodes collapse back to a single one take the deletion path's
+    // child-pointer swap instead of a rebuild. `removed_pages` are freed only
+    // after every fallible step, so an error never leaves the surviving root
+    // referencing a freed page.
+    fn splice_nodes(
+        &mut self,
+        path: Vec<(PageImpl, usize)>,
+        mut nodes: Vec<SplicedNode>,
+        mut removed_pages: Vec<PageNumber>,
+        new_length: u64,
+    ) -> Result {
+        for (page, child_index) in path.into_iter().rev() {
+            // Once the replacement has collapsed to a single node whose
+            // stored separator is still exact, the remaining ancestors
+            // need only their child pointer replaced. This shares the
+            // deletion path's pointer swap, whose in-place write for
+            // uncommitted pages keeps repeated flushes from rebuilding
+            // the whole spine.
+            if nodes.len() == 1 {
+                let accessor = BranchAccessor::new(&page, K::fixed_width());
+                let stored = accessor.key(child_index);
+                let separator = nodes[0].2.as_deref();
+                // Exact when the node kept its subtree's original bound
+                // (None), when the stored separator already equals the
+                // new bound, or when the slot is the branch's last child
+                // and stores no separator at all.
+                if separator.is_none() || stored.is_none() || stored == separator {
+                    // With no stored separator, a raised bound must keep
+                    // propagating; a matching stored separator proves the
+                    // bound unchanged, which None expresses upward.
+                    let carried = if stored.is_none() {
+                        core::mem::take(&mut nodes[0].2)
+                    } else {
+                        None
+                    };
+                    let original = page.get_page_number();
+                    let (new_page, replaced_page) =
+                        self.replace_branch_child(page, child_index, nodes[0].0)?;
+                    if replaced_page {
+                        removed_pages.push(original);
                     }
+                    nodes[0] = (new_page, DEFERRED, carried);
+                    continue;
                 }
-                nodes = self.rebuild_branch_level(&page, child_index, nodes)?;
-                removed_pages.push(page.get_page_number());
-                drop(page);
             }
+            nodes = self.rebuild_branch_level(&page, child_index..child_index + 1, nodes)?;
+            removed_pages.push(page.get_page_number());
+            drop(page);
         }
         while nodes.len() > 1 {
             nodes = self.build_branch_nodes(&nodes)?;
         }
         let (root, _, _) = nodes.pop().unwrap();
-        *self.root = Some(BtreeHeader::new(root, DEFERRED, length + inserted_pairs));
+        *self.root = Some(BtreeHeader::new(root, DEFERRED, new_length));
         for page_number in removed_pages {
             self.conditional_free(page_number);
         }
@@ -545,18 +563,17 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
     }
 
     // Rebuilds one branch of the path, with `replacement` in place of
-    // `child_index`. Returns the built pages, more than one if the level had
-    // to split.
-    #[cfg(feature = "experimental_cursor")]
+    // `replaced_children`. Returns the built pages, more than one if the level
+    // had to split.
     fn rebuild_branch_level(
         &mut self,
         parent: &PageImpl,
-        child_index: usize,
+        replaced_children: Range<usize>,
         mut replacement: Vec<SplicedNode>,
     ) -> Result<Vec<SplicedNode>> {
         let accessor = BranchAccessor::new(parent, K::fixed_width());
         let count = accessor.count_children();
-        assert!(child_index < count);
+        assert!(!replaced_children.is_empty() && replaced_children.end <= count);
         // A replacement ending in None kept the replaced subtree's original
         // last entry, whose key the lower level does not store: this level's
         // separator for the slot is exactly that unchanged bound. It stays
@@ -565,7 +582,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         if let Some(last) = replacement.last_mut()
             && last.2.is_none()
         {
-            last.2 = accessor.key(child_index).map(<[u8]>::to_vec);
+            last.2 = accessor.key(replaced_children.end - 1).map(<[u8]>::to_vec);
         }
         // Preserved children keep their checksum, and reuse the original
         // separator as their greatest key; only the original last child's is
@@ -577,10 +594,10 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 accessor.key(i).map(<[u8]>::to_vec),
             )
         };
-        let mut children = Vec::with_capacity(count - 1 + replacement.len());
-        children.extend((0..child_index).map(preserved));
+        let mut children = Vec::with_capacity(count - replaced_children.len() + replacement.len());
+        children.extend((0..replaced_children.start).map(preserved));
         children.extend(replacement);
-        children.extend(((child_index + 1)..count).map(preserved));
+        children.extend((replaced_children.end..count).map(preserved));
         self.build_branch_nodes(&children)
     }
 
@@ -588,7 +605,6 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
     // Mirrors `build_replacement_leaves`: cut a page whenever the next child
     // would not fit, except that a page must keep at least two children, so
     // the tail is merged into its neighbor instead of rebalanced.
-    #[cfg(feature = "experimental_cursor")]
     fn build_branch_nodes(&mut self, children: &[SplicedNode]) -> Result<Vec<SplicedNode>> {
         fn separator(node: &SplicedNode) -> &[u8] {
             node.2

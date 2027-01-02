@@ -14,7 +14,7 @@ async fn unbound_table_functions_in_bound_constants_are_refused() {
     let session = tests::session(&store).await;
     for sql in [
         "SELECT * FROM keys((SELECT block FROM blocks VERSION AS OF 4094 LIMIT 1))",
-        "SELECT * FROM keys(current_date())",
+        "SELECT * FROM keys(random())",
     ] {
         let result = session.prepare(sql, Vec::new()).await;
         let error = result.map(|(plan, _)| plan).unwrap_err();

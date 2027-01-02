@@ -20,6 +20,7 @@ use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_storage::well_known_keys;
 
 use crate::block::set::BlockSet;
+use crate::error::Place as _;
 use crate::history::tests::bodies::{self, Call, EventRecord, Ledger};
 use crate::history::tests::{self, runtimes};
 use crate::session::Session;
@@ -233,7 +234,11 @@ async fn names_a_key_of_the_last_declared_entry() {
 #[expect(trivial_numeric_casts, reason = "the derived encoder casts a discriminant")]
 mod accounts;
 
-use accounts::{Phase, RuntimeEvent, Transfers};
+use accounts::{
+    BigEvent, EthereumEvent, EvmEvent, EvmLog, MultiCall, MultiEventV1, MultiEventV2,
+    MultiRecordV1, MultiRecordV2, MultisigEvent, Phase, PostFrontierEvent, PostFrontierRecord,
+    PreFrontierEvent, PreFrontierRecord, ProxyCall, RuntimeEvent, Transfers, UtilityCall,
+};
 
 #[derive(Encode, TypeInfo)]
 struct AccountRecord {
@@ -246,6 +251,17 @@ struct AccountRecord {
 /// keyed by `AccountId32`.
 fn events_code() -> Vec<u8> {
     events_runtime(1, "Events", Some(Vec::<AccountRecord>::new().encode()))
+}
+
+/// [`events_code`] at version 2, with one map keyed by an account, too few for an index of them.
+fn one_account_map_code() -> Vec<u8> {
+    let mut metadata = records_metadata::<AccountRecord, RuntimeEvent, Transfers>(
+        "Events",
+        Some(Vec::<AccountRecord>::new().encode()),
+        9,
+    );
+    let _ = metadata.pallets[0].storage.as_mut().unwrap().entries.pop().unwrap();
+    shukuzo_test_support::runtime::metadata_code(2, 1, metadata.into())
 }
 
 /// [`events_code`] at `version` with its events under `event_entry`, which declares `default`.
@@ -765,7 +781,7 @@ fn records_with<
         &mut reply,
         None,
     )
-    .map_err(|failure| failure.context(format!("events at block {block}")))?;
+    .map_err(|failure| failure.at(format!("events at block {block}")))?;
     let payload = rows.pop().flatten().map(|row| row.payload);
     let scan = run.scan(reader)?;
     crate::events::records_from_row(&scan, block, payload, witnesses)?.walk(each)
@@ -1237,9 +1253,12 @@ async fn hash_reads_only_named_bodies() {
 
 #[tokio::test]
 async fn rare_event_seeks_in_both_directions() {
-    let (_directory, store, _, _) = equal_events_fixture(6);
+    let (_directory, store, _, holder) = equal_events_fixture(6);
+    let holder = format!("events(X'{}')", hex::encode(<[u8; 32]>::from(holder)));
     for (table, filter) in [
         ("events", "AND pallet = 'Balances' AND name = 'Endowed'"),
+        (&holder, "AND pallet = 'Balances' AND name = 'Endowed'"),
+        (&holder, "AND (name LIKE 'Endow%' OR event > 7)"),
         ("events.Balances.Endowed", ""),
     ] {
         for (order, block) in [("DESC", 4096), ("ASC", 4094)] {
@@ -1600,10 +1619,7 @@ async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
             .unwrap();
         assert!(plan[0].column(0).as_string::<i32>().iter().eq([Some("reads"), Some("holds")]));
         let details = plan[0].column(1).as_string::<i32>();
-        assert_eq!(
-            details.value(0),
-            format!("extrinsics {range}, index key given, where address.\"Id\" = Utf8(\"{addr}\")")
-        );
+        assert_eq!(details.value(0), format!("extrinsics {range}, index key given"));
         assert_eq!(details.value(1), "nothing");
     }
 }
@@ -2003,8 +2019,8 @@ async fn statement_control_counts_events_blocks_read_across_equal_runs() {
 async fn reversed_event_ordinals() {
     let (_directory, store, _, alice) = equal_events_fixture(8);
     let session = tests::session(&store).await;
-    let account = hex::encode(<[u8; 32]>::from(alice));
-    for source in [String::from("events"), format!("events(X'{account}')")] {
+    let holder = hex::encode(<[u8; 32]>::from(alice));
+    for source in [String::from("events"), format!("events(X'{holder}')")] {
         let sql = format!(
             "SELECT block, event FROM {source} WHERE block BETWEEN 4093 AND 4096 ORDER BY block DESC, event DESC LIMIT 3"
         );
@@ -2110,13 +2126,15 @@ async fn newest_filtered_rows_stop_at_the_matching_block() {
         let batches: Vec<_> = stream.try_collect().await.unwrap();
         let result = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
         assert_eq!(result.column(0).as_primitive::<UInt32Type>().values(), &[4095], "{sql}");
-        assert_eq!(session.control().blocks_read(), u64::from(table != keys), "{sql}: {display}");
+        let index_only = table == keys || (table == "extrinsics" && filter == signer.as_str());
+        assert_eq!(session.control().blocks_read(), u64::from(!index_only), "{sql}: {display}");
         let mut explanation = session.stream(&format!("EXPLAIN {sql}"), Vec::new()).await.unwrap();
         let batch = explanation.try_next().await.unwrap().unwrap();
         let details = batch.column(1).as_string::<i32>();
         assert!(details.value(0).contains(", newest first, until 1 rows"), "{sql}: {details:?}");
         assert_eq!(details.value(1), "nothing", "{sql}");
-        if table != keys {
+        let residual = !index_only;
+        if residual {
             assert!(details.value(0).contains(", where "), "{sql}: {details:?}");
         }
     }
@@ -2475,15 +2493,16 @@ async fn indexed_bodies_stream_within_batch_bytes_in_both_directions() {
         let mut prepared = crate::lookup::Request::member(&client, Occurrence::Calls)
             .prepare(BlockSet::from(range.clone()), shukuzo_store::import::Direction::Forward);
         let tags = accounts::LargeCall::Ledger(accounts::LargeLedger::Store(Vec::new())).encode();
+        let member = tags[..2].encode();
         let mut groups = prepared
-            .enter(range.clone(), Some(Entry::Extrinsics), Some(&tags[..2]), None)
+            .enter(range.clone(), Some(Entry::Extrinsics), &[member], None)
             .unwrap()
-            .grouped();
+            .grouped(None, core::num::NonZeroUsize::new(8192).unwrap());
         let before = requests.passes();
-        for block in range {
-            let group = groups.next_group().unwrap().unwrap();
-            assert_eq!((group.block, group.rows.len()), (block, STREAMED_PER_BLOCK));
-        }
+        let page = groups.page(&range).unwrap();
+        let read: Vec<_> =
+            crate::lookup::groups(&page).map(|group| (group.block, group.rows.len())).collect();
+        assert_eq!(read, [(first, STREAMED_PER_BLOCK), (first + 1, STREAMED_PER_BLOCK)]);
         assert_eq!(requests.passes(), before + 1);
     }
     server.join().unwrap().unwrap();
@@ -2521,16 +2540,152 @@ async fn indexed_bodies_stream_within_batch_bytes_in_both_directions() {
     }
 }
 
+const FOUR: [AccountId32; 4] = [
+    AccountId32::new([3; 32]),
+    AccountId32::new([5; 32]),
+    AccountId32::new([7; 32]),
+    AccountId32::new([9; 32]),
+];
+
+/// Transfers among three of four accounts in blocks 4093 to 4096, the last under `last_code`.
+fn transfers_store(last_code: Vec<u8>) -> (Scratch, Arc<Store>) {
+    let [alice, bob, carol, _] = FOUR;
+    let transfer = |from: &AccountId32, to: &AccountId32| Transfers::Transfer {
+        from: from.clone(),
+        to: to.clone(),
+        amount: 1,
+    };
+    let events = [
+        vec![transfer(&carol, &alice)],
+        vec![transfer(&alice, &bob), Transfers::Endowed(Some(carol.clone()))],
+        vec![transfer(&bob, &carol), transfer(&alice, &alice)],
+        vec![transfer(&bob, &bob)],
+    ];
+    let entry = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
+    let mut states = events.map(|events| {
+        let events = events.into_iter().map(|event| AccountRecord {
+            phase: Phase::ApplyExtrinsic(0),
+            event: RuntimeEvent::Balances(event),
+            topics: Vec::new(),
+        });
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), events_code()),
+            (entry.clone(), events.collect::<Vec<_>>().encode()),
+        ])
+    });
+    let _ = states[2].insert(well_known_keys::CODE.to_vec(), last_code);
+    let (directory, store, _, _) = tests::bootstrapped(
+        events_code(),
+        Vec::from(states),
+        [const { Vec::new() }; 4],
+        &tests::Setup { format: Some(42), snapshots: &[], close: true },
+    );
+    (directory, store)
+}
+
+/// A filter that names one account reads the blocks whose events name it, and holds on the rows it
+/// holds on when every event of the arm is read.
+#[tokio::test]
+async fn a_filter_on_an_account_reads_the_blocks_that_name_it() {
+    let (_directory, store) = transfers_store(events_code());
+    let [alice, bob, carol, dave] =
+        FOUR.map(|holder| holder.to_ss58check_with_version(42_u16.into()));
+    for (table, filter, blocks, rows) in [
+        ("Transfer", format!("value.\"from\" = '{alice}'"), 3, 2),
+        ("Transfer", format!("'{carol}' = value.\"to\" AND value.amount = 1"), 2, 1),
+        ("Transfer", format!("value.\"from\" = '{alice}' OR value.\"to\" = '{alice}'"), 3, 3),
+        ("Transfer", format!("value.\"to\" IN ('{dave}')"), 0, 0),
+        ("Transfer", format!("value.\"from\" = '{alice}' OR value.\"from\" = '{bob}'"), 4, 4),
+        ("Transfer", format!("value.\"from\" = '{alice}' OR value.amount = 1"), 4, 5),
+        ("Transfer", format!("value.\"from\" <> '{alice}'"), 4, 3),
+        ("Transfer", String::from("value.\"from\" = 'alice'"), 4, 0),
+        ("Endowed", format!("value._0 = '{carol}'"), 1, 1),
+    ] {
+        for tail in ["ORDER BY block, event", "ORDER BY block DESC, event DESC"] {
+            let answer = async |filter: &str| {
+                let session = tests::session(&store).await;
+                let sql = format!(
+                    "SELECT block, event, value FROM events.Balances.{table} WHERE block BETWEEN 4093 AND 4096 AND {filter} {tail}"
+                );
+                (tests::ordered_rows(&session, &sql).await, session.control().blocks_read())
+            };
+            let (found, read) = answer(&format!("({filter})")).await;
+            assert_eq!((read, found.num_rows()), (blocks, rows), "{filter} {tail}");
+            assert_eq!(found, answer(&format!("({filter}) IS TRUE")).await.0, "{filter} {tail}");
+        }
+    }
+}
+
+/// A runtime without an account index answers from the event's own postings, the others still from
+/// the account's.
+#[tokio::test]
+async fn a_filter_on_an_account_reads_runtimes_that_lack_one() {
+    let (_directory, store) = transfers_store(one_account_map_code());
+    let [_, bob, _, dave] = FOUR.map(|holder| holder.to_ss58check_with_version(42_u16.into()));
+    // The code in the state of 4095 is the one that executed 4096.
+    for (holder, blocks, read) in [(bob, [4095, 4096].as_slice(), 3), (dave, [].as_slice(), 1)] {
+        for order in ["ASC", "DESC"] {
+            let session = tests::session(&store).await;
+            let rows = tests::ordered_rows(
+                &session,
+                &format!(
+                    "SELECT block FROM events.Balances.Transfer WHERE block BETWEEN 4093 AND 4096 AND value.\"from\" = '{holder}' ORDER BY block {order}"
+                ),
+            )
+            .await;
+            let mut found = rows.column(0).as_primitive::<UInt32Type>().values().to_vec();
+            found.sort_unstable();
+            assert_eq!(found, blocks, "{holder} {order}");
+            assert_eq!(session.control().blocks_read(), read, "{holder} {order}");
+        }
+    }
+}
+
+/// Read newest first past the blocks kept, a filter on an account answers the rows and ends with
+/// the error of the scan that reads every event of the arm.
+#[tokio::test]
+async fn a_filter_on_an_account_ends_where_history_does() {
+    let (_directory, store) = transfers_store(events_code());
+    let alice = FOUR[0].to_ss58check_with_version(42_u16.into());
+    // The store starts at the state of 4092, and later keeps no block before 4094.
+    for (first, kept, missing) in [(4080, 4080, 4092), (4093, 4094, 4093)] {
+        if kept > first {
+            store.record_first_kept_test(kept).unwrap();
+        }
+        for test in ["", "IS TRUE"] {
+            let session = tests::session(&store).await;
+            let sql = format!(
+                "SELECT block FROM events.Balances.Transfer WHERE block BETWEEN {first} AND 4096 AND (value.\"from\" = '{alice}') {test} ORDER BY block DESC"
+            );
+            let mut stream = session.stream(&sql, Vec::new()).await.unwrap();
+            let mut found = Vec::new();
+            let refused = loop {
+                match stream.try_next().await {
+                    Ok(Some(rows)) => {
+                        found.extend_from_slice(
+                            rows.column(0).as_primitive::<UInt32Type>().values(),
+                        );
+                    }
+                    Ok(None) => panic!("{sql}"),
+                    Err(error) => break crate::error::wording(&error).to_string(),
+                }
+            };
+            assert_eq!(found, [4095, 4094], "{sql}");
+            assert_eq!(refused, format!("events: no history is kept at block {missing}"), "{sql}");
+        }
+    }
+}
+
 /// The index alone answers what the stored events answer once a column needs them.
 #[tokio::test]
 async fn postings_answer_as_the_stored_events_do() {
     let (_directory, store, _, alice) = equal_events_fixture(8);
-    let account = hex::encode(<[u8; 32]>::from(alice));
+    let holder = hex::encode(<[u8; 32]>::from(alice));
     for (table, columns, filter) in [
         ("events.Balances.Endowed", "block, event", ""),
         ("events", "block, event, pallet, name", "AND pallet = 'Balances' AND name = 'Endowed'"),
-        (&format!("events(X'{account}')"), "block, event, pallet, name", ""),
-        (&format!("events(X'{account}')"), "block, event", "AND event > 0"),
+        (&format!("events(X'{holder}')"), "block, event, pallet, name", ""),
+        (&format!("events(X'{holder}')"), "block, event", "AND event > 0"),
     ] {
         for tail in ["ORDER BY block, event", "ORDER BY block DESC, event DESC LIMIT 3"] {
             let answer = async |columns: &str| {
@@ -2550,5 +2705,1800 @@ async fn postings_answer_as_the_stored_events_do() {
             assert_eq!(posted, stored, "{table} {filter} {tail}");
             assert!(posted.num_rows() > 0 && read == 0 && stored_read > 0, "{table} {filter}");
         }
+        let count = async |counted: &str| {
+            let session = tests::session(&store).await;
+            let rows = tests::ordered_rows(
+                &session,
+                &format!(
+                    "SELECT count({counted}) FROM {table} WHERE block BETWEEN 4093 AND 4098 {filter}"
+                ),
+            )
+            .await;
+            let count = rows.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0);
+            (count, session.control().blocks_read())
+        };
+        let (posted, read) = count("*").await;
+        let (stored, stored_read) = count("phase").await;
+        assert_eq!(posted, stored, "{table} {filter}");
+        assert!(posted > 0 && read == 0 && stored_read > 0, "{table} {filter}");
     }
+}
+
+/// Ten blocks eight hours apart, so blocks 3, 6 and 9 begin a day. Alice holds a key from genesis
+/// on, writes it in blocks 2, 5 and 8 and has an event in every block but genesis; Bob writes a
+/// key at block 5 and has events in blocks 1..=3.
+fn timed_fixture() -> (Scratch, Arc<Store>, String, String) {
+    let metadata = records_metadata::<AccountRecord, RuntimeEvent, Transfers>(
+        "Events",
+        Some(Vec::<AccountRecord>::new().encode()),
+        9,
+    );
+    let code = shukuzo_test_support::runtime::timed_code(1, 1, metadata.into(), 8 * 3_600_000);
+    let key = |name| frame_decode::storage::encode_storage_key_prefix("System", name).to_vec();
+    let alice = AccountId32::new([7; 32]);
+    let bob = AccountId32::new([8; 32]);
+    let alice_key = [key("First"), alice.encode()].concat();
+    let bob_key = [key("First"), bob.encode()].concat();
+    let mut state = BTreeMap::from([
+        (well_known_keys::CODE.to_vec(), code),
+        (alice_key.clone(), 0_u32.encode()),
+    ]);
+    let states: Vec<_> = (0..10_u32)
+        .map(|block| {
+            if block == 3 {
+                let _ = state.remove(&alice_key);
+            } else if block % 3 == 2 {
+                let _ = state.insert(alice_key.clone(), block.encode());
+            }
+            if block == 5 {
+                let _ = state.insert(bob_key.clone(), 50_u32.encode());
+            }
+            if block > 0 {
+                let mut records = vec![AccountRecord {
+                    phase: Phase::ApplyExtrinsic(0),
+                    event: RuntimeEvent::Balances(Transfers::Endowed(Some(alice.clone()))),
+                    topics: Vec::new(),
+                }];
+                if block <= 3 {
+                    records.push(AccountRecord {
+                        phase: Phase::ApplyExtrinsic(0),
+                        event: RuntimeEvent::Balances(Transfers::Endowed(Some(bob.clone()))),
+                        topics: Vec::new(),
+                    });
+                }
+                let _ = state.insert(key("Events"), records.encode());
+            }
+            state.clone()
+        })
+        .collect();
+    let (directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    (directory, store, alice.to_ss58check(), bob.to_ss58check())
+}
+
+/// A bound on the time selects blocks. `@` hides the time from it, so that the filter alone decides.
+#[tokio::test]
+async fn a_time_that_selects_blocks_changes_no_row() {
+    let (_directory, store, alice, _bob) = timed_fixture();
+    let mut session = tests::session(&store).await;
+    let day = "date_trunc('day', timestamp@)";
+    let date = "CAST(timestamp@ AS DATE)";
+    let mut filters: Vec<_> = [
+        "timestamp@ IS NULL",
+        "timestamp@ IS NOT NULL",
+        "timestamp@ IS NULL OR timestamp@ > '1970-01-03T08:00:00Z'",
+        "timestamp@ > '1970-01-03' OR block < 2",
+        "timestamp@ < '1970-01-02' AND block > 1",
+        "timestamp@ IN ('1970-01-01T08:00:00Z', '1970-01-03T16:00:00Z')",
+        "NOT (CAST(timestamp@ AS DATE) = DATE '1970-01-02')",
+        "CAST(timestamp@ AS DATE) IS NOT DISTINCT FROM NULL",
+        "CAST(timestamp@ AS DATE) BETWEEN DATE '1970-01-02' AND DATE '1970-01-03'",
+        "CAST(timestamp@ AS DATE) IN (DATE '1970-01-01', '1970-01-03')",
+        "CAST(timestamp@ AS DATE) NOT BETWEEN DATE '1970-01-02' AND DATE '1970-01-02'",
+        "date_trunc('day', timestamp@) BETWEEN '1970-01-01' AND '1970-01-02T08:00:00Z'",
+        "date_trunc('hour', timestamp@) = '1970-01-02T08:00:00Z'",
+        "timestamp@ >= (SELECT max(timestamp) - interval '1 day' FROM blocks)",
+        "timestamp@ >= (SELECT max(timestamp) FROM blocks WHERE block > 90)",
+        "timestamp@ = (SELECT min(timestamp) FROM blocks)",
+    ]
+    .map(String::from)
+    .into();
+    for op in ["=", "<>", "<", "<=", ">", ">="] {
+        for time in ["1970-01-02T00:00:00Z", "1970-01-02T08:00:00.0001Z", "2200-01-01T00:00:00Z"] {
+            filters.push(format!("timestamp@ {op} '{time}'"));
+            filters.push(format!("TIMESTAMP '{time}' {op} {day}"));
+        }
+        for time in ["1970-01-02", "1969-12-31", "1970-01-05"] {
+            filters.push(format!("timestamp@ {op} DATE '{time}'"));
+            filters.push(format!("{date} {op} DATE '{time}'"));
+            filters.push(format!("DATE '{time}' {op} {date}"));
+            filters.push(format!("{day} {op} DATE '{time}'"));
+        }
+        filters.push(format!("{date} {op} NULL"));
+        filters.push(format!("{date} {op} '1970-01-02T08:00:00'"));
+    }
+    let tables = [
+        format!("keys('{alice}')"),
+        format!("events('{alice}')"),
+        String::from("events"),
+        String::from("changes.Balances.First"),
+        String::from("blocks"),
+    ];
+    for table in &tables {
+        let mut kept = 0;
+        for filter in &filters {
+            let sql = format!("SELECT * FROM {table} WHERE {filter} ORDER BY block");
+            let rows = tests::rows(&mut session, &sql.replace('@', "")).await;
+            let hidden = sql.replace('@', " + interval '0 days'");
+            assert_eq!(rows, tests::rows(&mut session, &hidden).await, "{sql}");
+            kept += rows.num_rows();
+        }
+        assert!(kept > 0, "{table}");
+    }
+    for table in &tables[..2] {
+        for order in ["DESC", "DESC NULLS LAST", "ASC", "ASC NULLS FIRST"] {
+            for limit in ["", "LIMIT 3", "LIMIT 2 OFFSET 2"] {
+                let sql = format!(
+                    "SELECT * FROM {table} WHERE block <> 7 ORDER BY timestamp@ {order} {limit}"
+                );
+                let rows = tests::rows(&mut session, &sql.replace('@', "")).await;
+                let hidden = sql.replace('@', " + interval '0 days'");
+                assert_eq!(rows, tests::rows(&mut session, &hidden).await, "{sql}");
+            }
+        }
+    }
+    for (sql, expected) in [
+        (
+            format!("{} ORDER BY timestamp DESC NULLS LAST LIMIT 2", tables[0]),
+            "newest first, until 2 rows",
+        ),
+        (
+            format!("{} WHERE block > 0 ORDER BY timestamp DESC LIMIT 2", tables[0]),
+            "newest first, until 2 rows",
+        ),
+        (format!("{} WHERE timestamp >= '1970-01-03'", tables[0]), "blocks 6 to 9"),
+        (
+            format!("{} WHERE CAST(timestamp AS DATE) = DATE '1970-01-02'", tables[1]),
+            "blocks 3 to 5",
+        ),
+        (
+            String::from(
+                "(SELECT hash, CAST(timestamp AS DATE) AS day FROM blocks) b \
+                 WHERE day BETWEEN '1970-01-02' AND DATE '1970-01-02' + 1",
+            ),
+            "blocks 3 to 8",
+        ),
+        (format!("{} WHERE timestamp >= DATE '1970-01-03'", tables[1]), "blocks 6 to 9"),
+        (
+            format!("{} WHERE DATE '1970-01-02' >= CAST(timestamp AS DATE)", tables[2]),
+            "blocks 1 to 5",
+        ),
+        (
+            String::from(
+                "(SELECT r.block, r.hash FROM blocks l LEFT JOIN blocks r ON l.block = r.block) j \
+                 WHERE j.block > 7",
+            ),
+            "blocks 8 to 9",
+        ),
+    ] {
+        let sql = format!("EXPLAIN SELECT * FROM {sql}");
+        let explanation = tests::session(&store).await.stream(&sql, Vec::new()).await.unwrap();
+        let batches: Vec<_> = explanation.try_collect().await.unwrap();
+        let mut reads = batches.iter().flat_map(|batch| batch.column(1).as_string::<i32>());
+        assert!(reads.any(|read| read.unwrap().contains(expected)), "{sql}: {batches:?}");
+    }
+}
+
+/// Distinct scalar subqueries over materialized scans (`VERSION AS OF`, `TIMESTAMP AS OF`,
+/// `events(account)`, `keys(account)`) must never be merged by common subexpression elimination.
+#[tokio::test]
+async fn distinct_materialized_scalar_subqueries_keep_separate_scans() {
+    let (_directory, store, alice, bob) = timed_fixture();
+    let mut session = tests::session(&store).await;
+
+    let u32_cases = [
+        (
+            format!(
+                "SELECT (SELECT value FROM Balances.First VERSION AS OF 2 WHERE key_0 = '{alice}') AS a, \
+                 (SELECT value FROM Balances.First VERSION AS OF 8 WHERE key_0 = '{alice}') AS b"
+            ),
+            (2, 8),
+        ),
+        (
+            format!(
+                "SELECT (SELECT value FROM Balances.First TIMESTAMP AS OF '1970-01-03T16:00:00Z' WHERE key_0 = '{alice}') AS a, \
+                 (SELECT value FROM Balances.First TIMESTAMP AS OF '1970-01-01T16:00:00Z' WHERE key_0 = '{alice}') AS b"
+            ),
+            (8, 2),
+        ),
+        (
+            String::from(
+                "SELECT (SELECT max(block) FROM blocks VERSION AS OF 2) AS a, \
+                 (SELECT max(block) FROM blocks VERSION AS OF 8) AS b",
+            ),
+            (2, 8),
+        ),
+    ];
+    for (sql, expected) in u32_cases {
+        let rows = tests::rows(&mut session, &sql).await;
+        let actual = (
+            rows.column(0).as_primitive::<UInt32Type>().value(0),
+            rows.column(1).as_primitive::<UInt32Type>().value(0),
+        );
+        assert_eq!(actual, expected, "{sql}");
+    }
+
+    let i64_cases = [
+        (
+            String::from(
+                "SELECT (SELECT count(*) FROM changes.Balances.First VERSION AS OF 2) AS a, \
+                 (SELECT count(*) FROM changes.Balances.First VERSION AS OF 8) AS b",
+            ),
+            (2, 6),
+        ),
+        (
+            String::from(
+                "SELECT (SELECT count(*) FROM events VERSION AS OF 2) AS a, \
+                 (SELECT count(*) FROM events VERSION AS OF 5) AS b",
+            ),
+            (4, 8),
+        ),
+        (
+            String::from(
+                "SELECT (SELECT count(*) FROM events.Balances.Endowed VERSION AS OF 2) AS a, \
+                 (SELECT count(*) FROM events.Balances.Endowed VERSION AS OF 5) AS b",
+            ),
+            (4, 8),
+        ),
+        (
+            format!(
+                "SELECT (SELECT count(*) FROM events('{alice}')) AS a, \
+                 (SELECT count(*) FROM events('{bob}')) AS b"
+            ),
+            (9, 3),
+        ),
+        (
+            format!(
+                "SELECT (SELECT count(*) FROM keys('{bob}')) AS a, \
+                 (SELECT count(*) FROM keys('{alice}')) AS b"
+            ),
+            (1, 3),
+        ),
+    ];
+    for (sql, expected) in i64_cases {
+        let rows = tests::rows(&mut session, &sql).await;
+        let actual = (
+            rows.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0),
+            rows.column(1).as_primitive::<arrow::datatypes::Int64Type>().value(0),
+        );
+        assert_eq!(actual, expected, "{sql}");
+    }
+}
+
+fn post_frontier_code() -> Vec<u8> {
+    let entries = vec![
+        v15::StorageEntryMetadata {
+            name: "Events",
+            modifier: v15::StorageEntryModifier::Default,
+            ty: v15::StorageEntryType::Plain(scale_info::meta_type::<Vec<PostFrontierRecord>>()),
+            default: Vec::<PostFrontierRecord>::new().encode(),
+            docs: Vec::new(),
+        },
+        v15::StorageEntryMetadata {
+            name: "AccountCodes",
+            modifier: v15::StorageEntryModifier::Optional,
+            ty: v15::StorageEntryType::Map {
+                hashers: vec![v15::StorageHasher::Identity],
+                key: scale_info::meta_type::<sp_core::H160>(),
+                value: scale_info::meta_type::<u32>(),
+            },
+            default: Vec::new(),
+            docs: Vec::new(),
+        },
+        v15::StorageEntryMetadata {
+            name: "AccountStorages",
+            modifier: v15::StorageEntryModifier::Optional,
+            ty: v15::StorageEntryType::Map {
+                hashers: vec![v15::StorageHasher::Identity],
+                key: scale_info::meta_type::<sp_core::H160>(),
+                value: scale_info::meta_type::<u32>(),
+            },
+            default: Vec::new(),
+            docs: Vec::new(),
+        },
+    ];
+    let metadata = v15::RuntimeMetadataV15::new(
+        vec![
+            v15::PalletMetadata {
+                name: "Balances",
+                storage: Some(v15::PalletStorageMetadata { prefix: "System", entries }),
+                calls: None,
+                event: Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<Transfers>() }),
+                constants: Vec::new(),
+                error: None,
+                index: 0,
+                docs: Vec::new(),
+            },
+            v15::PalletMetadata {
+                name: "Ethereum",
+                storage: None,
+                calls: None,
+                event: Some(v15::PalletEventMetadata {
+                    ty: scale_info::meta_type::<EthereumEvent>(),
+                }),
+                constants: Vec::new(),
+                error: None,
+                index: 1,
+                docs: Vec::new(),
+            },
+            v15::PalletMetadata {
+                name: "EVM",
+                storage: None,
+                calls: None,
+                event: Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<EvmEvent>() }),
+                constants: Vec::new(),
+                error: None,
+                index: 2,
+                docs: Vec::new(),
+            },
+        ],
+        v15::ExtrinsicMetadata {
+            version: 4,
+            address_ty: scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+            call_ty: scale_info::meta_type::<Call>(),
+            signature_ty: scale_info::meta_type::<[u8; 64]>(),
+            extra_ty: scale_info::meta_type::<()>(),
+            signed_extensions: Vec::new(),
+        },
+        scale_info::meta_type::<()>(),
+        Vec::new(),
+        v15::OuterEnums {
+            call_enum_ty: scale_info::meta_type::<Call>(),
+            event_enum_ty: scale_info::meta_type::<PostFrontierEvent>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
+        },
+        v15::CustomMetadata { map: BTreeMap::new() },
+    );
+    shukuzo_test_support::runtime::metadata_code(2, 1, metadata.into())
+}
+
+/// `events('0x...')`, `keys('0x...')`, and typed `H160` event queries narrow cleanly past
+/// pre-Frontier blocks, read only matching `H160` blocks, and refuse chains lacking `H160`.
+#[tokio::test]
+async fn h160_lookups_narrow_pre_frontier_and_index_typed_events() {
+    let pre_code = shukuzo_test_support::runtime::metadata_code(
+        1,
+        1,
+        records_metadata::<PreFrontierRecord, PreFrontierEvent, Transfers>(
+            "Events",
+            Some(Vec::<PreFrontierRecord>::new().encode()),
+            0,
+        )
+        .into(),
+    );
+    let post_code = post_frontier_code();
+    let key = |name| frame_decode::storage::encode_storage_key_prefix("System", name).to_vec();
+    let evm_a = sp_core::H160::from([0x11; 20]);
+    let evm_b = sp_core::H160::from([0x22; 20]);
+    let evm_a_hex = format!("0x{}", hex::encode(evm_a.as_bytes()));
+    let evm_a_upper = format!("0X{}", hex::encode(evm_a.as_bytes()));
+    let evm_a_bin = hex::encode(evm_a.as_bytes());
+    let alice = AccountId32::new([7; 32]);
+    let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), pre_code.clone())]);
+    // Imported above bootstrap block 4092:
+    // - states[0] = 4093 (pre-Frontier)
+    // - states[1] = 4094 (pre-Frontier; writes `post_code` which executes 4095..=4097)
+    // - states[2] = 4095 (Frontier activation, range end `31 mod 32`, closed with Keys snapshot)
+    // - states[3] = 4096 (post-Frontier, open)
+    // - states[4] = 4097 (post-Frontier, open; writes `pre_code` so 4098 drops H160)
+    // - states[5] = 4098 (H160 gap in open tail; writes `post_code` so 4099 re-declares H160)
+    // - states[6] = 4099 (post-Frontier again, open)
+    let states: Vec<_> = (0..7_u32)
+        .map(|index| {
+            if matches!(index, 1 | 5) {
+                let _ = state.insert(well_known_keys::CODE.to_vec(), post_code.clone());
+            } else if index == 4 {
+                let _ = state.insert(well_known_keys::CODE.to_vec(), pre_code.clone());
+            }
+            match index {
+                0 | 1 | 5 => {
+                    let _ = state.insert(
+                        key("Events"),
+                        vec![PreFrontierRecord {
+                            phase: Phase::ApplyExtrinsic(0),
+                            event: PreFrontierEvent::Balances(Transfers::Endowed(Some(
+                                alice.clone(),
+                            ))),
+                            topics: Vec::new(),
+                        }]
+                        .encode(),
+                    );
+                }
+                2 => {
+                    let _ = state
+                        .insert([key("AccountCodes"), evm_a.encode()].concat(), 1_u32.encode());
+                    let _ = state.insert(
+                        key("Events"),
+                        vec![PostFrontierRecord {
+                            phase: Phase::ApplyExtrinsic(0),
+                            event: PostFrontierEvent::Ethereum(EthereumEvent::Executed {
+                                from: evm_a,
+                                to: evm_b,
+                            }),
+                            topics: Vec::new(),
+                        }]
+                        .encode(),
+                    );
+                }
+                3 | 6 => {
+                    let _ = state.insert(
+                        key("Events"),
+                        vec![PostFrontierRecord {
+                            phase: Phase::ApplyExtrinsic(0),
+                            event: PostFrontierEvent::Ethereum(EthereumEvent::Executed {
+                                from: evm_b,
+                                to: evm_b,
+                            }),
+                            topics: Vec::new(),
+                        }]
+                        .encode(),
+                    );
+                }
+                4 => {
+                    let _ = state.insert(
+                        key("Events"),
+                        vec![PostFrontierRecord {
+                            phase: Phase::ApplyExtrinsic(0),
+                            event: PostFrontierEvent::Evm(EvmEvent::Log {
+                                log: EvmLog { address: evm_a },
+                            }),
+                            topics: Vec::new(),
+                        }]
+                        .encode(),
+                    );
+                }
+                _ => unreachable!("states has 7 entries"),
+            }
+            state.clone()
+        })
+        .collect();
+    let (_directory, store, _, _) =
+        tests::imported_many(states, [const { Vec::new() }; 7], Some(42), &[], true);
+
+    // `events('0x...')`, `events('0X...')`, and 20-byte `X'...'` cross pre-Frontier cleanly.
+    for argument in
+        [format!("'{evm_a_hex}'"), format!("'{evm_a_upper}'"), format!("X'{evm_a_bin}'")]
+    {
+        for order in ["ASC", "DESC"] {
+            let session = tests::session(&store).await;
+            let sql = format!(
+                "SELECT block, event, pallet, name FROM events({argument}) WHERE block >= 4093 ORDER BY block {order} LIMIT 25"
+            );
+            let rows = tests::ordered_rows(&session, &sql).await;
+            let expected: &[u32] = if order == "ASC" { &[4095, 4097] } else { &[4097, 4095] };
+            assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), expected, "{sql}");
+            assert_eq!(session.control().blocks_read(), 0, "{sql}");
+        }
+    }
+
+    // Entirely pre-Frontier range returns 0 rows cleanly (no UnknownIndex error).
+    let session = tests::session(&store).await;
+    let empty = tests::ordered_rows(
+        &session,
+        &format!("SELECT block FROM events('{evm_a_hex}') WHERE block BETWEEN 4093 AND 4094"),
+    )
+    .await;
+    assert_eq!(empty.num_rows(), 0);
+
+    // An absent event name across an H160 drop/re-declare gap (`4098`) skips cleanly in both
+    // directions without refusing the gap as `UnknownIndex`.
+    for order in ["ASC", "DESC"] {
+        let session = tests::session(&store).await;
+        let sql = format!(
+            "SELECT block FROM events('{evm_a_hex}') WHERE block >= 4093 AND pallet = 'NoSuch' AND name = 'X' ORDER BY block {order}"
+        );
+        let rows = tests::ordered_rows(&session, &sql).await;
+        assert_eq!(rows.num_rows(), 0, "{sql}");
+    }
+
+    // `keys('0x...')` crosses pre-Frontier cleanly and finds block 4095's H160 storage key
+    // (bounded before the unclosed `4099` re-declaration whose `Keys` snapshot is still pending).
+    let session = tests::session(&store).await;
+    let keys_rows = tests::ordered_rows(
+        &session,
+        &format!(
+            "SELECT block, name, present FROM keys('{evm_a_hex}') WHERE block BETWEEN 4093 AND 4097 ORDER BY block"
+        ),
+    )
+    .await;
+    assert_eq!(keys_rows.column(0).as_primitive::<UInt32Type>().values(), &[4095]);
+    assert_eq!(keys_rows.column(1).as_string::<i32>().value(0), "AccountCodes");
+    assert!(keys_rows.column(2).as_boolean().value(0));
+
+    // Typed events (`Ethereum.Executed` and nested `EVM.Log`) intersect `events/H160` and skip
+    // block 4096 (which has `Ethereum.Executed` for `evm_b`, not `evm_a`).
+    for literal in [format!("'{evm_a_hex}'"), format!("'{evm_a_upper}'"), format!("X'{evm_a_bin}'")]
+    {
+        let session = tests::session(&store).await;
+        let exec_rows = tests::ordered_rows(
+            &session,
+            &format!(
+                "SELECT block, event FROM events.\"Ethereum\".\"Executed\" WHERE block >= 4093 AND value.\"from\" = {literal} ORDER BY block DESC LIMIT 5"
+            ),
+        )
+        .await;
+        assert_eq!(exec_rows.column(0).as_primitive::<UInt32Type>().values(), &[4095], "{literal}");
+        assert_eq!(session.control().blocks_read(), 1, "{literal}");
+    }
+
+    let session = tests::session(&store).await;
+    let log_rows = tests::ordered_rows(
+        &session,
+        &format!(
+            "SELECT block, event FROM events.\"EVM\".\"Log\" WHERE block >= 4093 AND value.log.address = '{evm_a_hex}' ORDER BY block DESC LIMIT 5"
+        ),
+    )
+    .await;
+    assert_eq!(log_rows.column(0).as_primitive::<UInt32Type>().values(), &[4097]);
+    assert_eq!(session.control().blocks_read(), 1);
+
+    // On a chain that never declares H160, `events('0x...')` returns the normal unindexed error.
+    let (_timed_dir, timed_store, _, _) = timed_fixture();
+    let timed_session = tests::session(&timed_store).await;
+    let error =
+        tests::first_error(&timed_session, &format!("SELECT block FROM events('{evm_a_hex}')"))
+            .await;
+    let report = shukuzo_core::error::report(&error);
+    assert!(report.contains("is not indexed"), "{report}");
+}
+
+/// Coalesced `signer_postings` turns consecutive runtime upgrades into one span, answers
+/// `{block, timestamp, extrinsic}` and `count(*)` with 0 body reads, and matches projected
+/// `address` scans exactly.
+#[tokio::test]
+async fn signer_index_only_and_coalesced_across_runtime_upgrades() {
+    let runtime = |spec| {
+        let map = |name| v15::StorageEntryMetadata {
+            name,
+            modifier: v15::StorageEntryModifier::Default,
+            ty: v15::StorageEntryType::Map {
+                hashers: vec![v15::StorageHasher::Identity],
+                key: scale_info::meta_type::<AccountId32>(),
+                value: scale_info::meta_type::<u32>(),
+            },
+            default: 0_u32.encode(),
+            docs: Vec::new(),
+        };
+        let metadata = bodies::metadata(
+            scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+            vec![map("First"), map("Second")],
+        );
+        shukuzo_test_support::runtime::timed_code(spec, 1, metadata.into(), 12_000)
+    };
+    let alice = AccountId32::new([5; 32]);
+    let bob = AccountId32::new([6; 32]);
+    let alice_ss58 = alice.to_ss58check_with_version(42_u16.into());
+    let bob_ss58 = bob.to_ss58check_with_version(42_u16.into());
+    let signed = |acct: &AccountId32| {
+        let mut bytes = Preamble::<MultiAddress<AccountId32, u32>, [u8; 64], ()>::Signed(
+            MultiAddress::Id(acct.clone()),
+            [9; 64],
+            (),
+        )
+        .encode();
+        bytes.extend(Call::Ledger(Ledger::Empty).encode());
+        OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
+    };
+    let unsigned = || {
+        let mut bytes = Preamble::<MultiAddress<AccountId32, u32>, [u8; 64], ()>::Bare(4).encode();
+        bytes.extend(Call::Ledger(Ledger::Empty).encode());
+        OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
+    };
+    let state = |spec| {
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), runtime(spec)),
+            (prefix("Events"), Vec::<EventRecord>::new().encode()),
+        ])
+    };
+    // 4 blocks across 3 distinct spec versions (1, 2, 3), all sharing `address.Id`.
+    let states = vec![state(1), state(2), state(3), state(3)];
+    let extrinsics = [
+        Vec::new(),
+        vec![unsigned(), signed(&alice)],
+        vec![signed(&alice)],
+        vec![unsigned(), signed(&alice)],
+    ];
+    let (_directory, store, _, _) = tests::imported_many(states, extrinsics, Some(42), &[], true);
+
+    // Index-only `{block, extrinsic}` and `{block, timestamp, extrinsic}` read 0 blocks and match
+    // the body-reading `address`-projected query.
+    for order in ["ASC", "DESC"] {
+        let index_session = tests::session(&store).await;
+        let indexed = tests::ordered_rows(
+            &index_session,
+            &format!(
+                "SELECT block, timestamp, extrinsic FROM extrinsics WHERE block >= 4094 AND address.\"Id\" = '{alice_ss58}' ORDER BY block {order} LIMIT 2"
+            ),
+        )
+        .await;
+        assert_eq!(index_session.control().blocks_read(), 0, "{order}");
+
+        let full_session = tests::session(&store).await;
+        let mut full = tests::ordered_rows(
+            &full_session,
+            &format!(
+                "SELECT block, timestamp, extrinsic, address FROM extrinsics WHERE block >= 4094 AND address.\"Id\" = '{alice_ss58}' ORDER BY block {order} LIMIT 2"
+            ),
+        )
+        .await;
+        assert!(full_session.control().blocks_read() > 0, "{order}");
+        let _ = full.remove_column(3);
+        assert_eq!(indexed, full, "{order}");
+    }
+
+    // `count(*)` on signer reads 0 blocks.
+    let s_count = tests::session(&store).await;
+    let counted = tests::ordered_rows(
+        &s_count,
+        &format!(
+            "SELECT count(*) FROM extrinsics WHERE block >= 4094 AND address.\"Id\" = '{alice_ss58}'"
+        ),
+    )
+    .await;
+    assert_eq!(counted.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 3);
+    assert_eq!(s_count.control().blocks_read(), 0);
+
+    // Empty signer (`bob`) reads 0 blocks both index-only and with `address` projected, and
+    // coalesces all 3 runtime upgrades into one `History indexed inputs` span.
+    for cols in ["block, extrinsic", "block, extrinsic, address"] {
+        let session = tests::session(&store).await;
+        let sql = format!(
+            "SELECT {cols} FROM extrinsics WHERE block >= 4094 AND address.\"Id\" = '{bob_ss58}'"
+        );
+        let rows = tests::ordered_rows(&session, &sql).await;
+        assert_eq!(rows.num_rows(), 0, "{sql}");
+        assert_eq!(session.control().blocks_read(), 0, "{sql}");
+    }
+    let session = tests::session(&store).await;
+    let (plan, _) = tests::executed(
+        &session,
+        &format!(
+            "SELECT block, extrinsic FROM extrinsics WHERE block >= 4094 AND address.\"Id\" = '{bob_ss58}'"
+        ),
+    )
+    .await;
+    let display = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+    assert!(display.contains("History indexed inputs"), "{display}");
+
+    // Residual filter on `extrinsic` alone stays index-only for both rows and `count(*)`.
+    let ext_session = tests::session(&store).await;
+    let ext_rows = tests::ordered_rows(
+        &ext_session,
+        &format!(
+            "SELECT block, extrinsic FROM extrinsics WHERE block >= 4094 AND address.\"Id\" = '{alice_ss58}' AND extrinsic = 1 ORDER BY block"
+        ),
+    )
+    .await;
+    assert_eq!(ext_rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4096]);
+    assert_eq!(ext_session.control().blocks_read(), 0);
+
+    let ext_count_session = tests::session(&store).await;
+    let ext_count = tests::ordered_rows(
+        &ext_count_session,
+        &format!(
+            "SELECT count(*) FROM extrinsics WHERE block >= 4094 AND address.\"Id\" = '{alice_ss58}' AND extrinsic > 0"
+        ),
+    )
+    .await;
+    assert_eq!(ext_count.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 2);
+    assert_eq!(ext_count_session.control().blocks_read(), 0);
+
+    // Outer filter on `address` over a limited signer scan keeps `address` projected.
+    for sql in [
+        format!(
+            "SELECT block, extrinsic FROM (SELECT block, extrinsic, address FROM extrinsics WHERE block >= 4094 AND address.\"Id\" = '{alice_ss58}' LIMIT 5) WHERE address.\"Id\" LIKE '5%' ORDER BY block"
+        ),
+        format!(
+            "SELECT block, extrinsic FROM (SELECT block, extrinsic, address FROM extrinsics WHERE block >= 4094 AND address.\"Id\" = '{alice_ss58}' ORDER BY block DESC LIMIT 5) WHERE address IS NOT NULL ORDER BY block"
+        ),
+    ] {
+        let mut outer_session = tests::session(&store).await;
+        let outer = tests::rows(&mut outer_session, &sql).await;
+        assert_eq!(
+            outer.column(0).as_primitive::<UInt32Type>().values(),
+            &[4094, 4095, 4096],
+            "{sql}"
+        );
+    }
+
+    // Residual filter on `address` still works and preserves parity.
+    let s_res = tests::session(&store).await;
+    let res = tests::ordered_rows(
+        &s_res,
+        &format!(
+            "SELECT block, extrinsic FROM extrinsics WHERE block >= 4094 AND address.\"Id\" = '{alice_ss58}' AND address.\"Id\" IS NOT NULL ORDER BY block"
+        ),
+    )
+    .await;
+    assert_eq!(res.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095, 4096]);
+    assert_eq!(res.column(1).as_primitive::<UInt32Type>().values(), &[1, 0, 1]);
+}
+
+fn multi_name_code(v2: bool) -> Vec<u8> {
+    let event_ty = if v2 {
+        scale_info::meta_type::<Vec<MultiRecordV2>>()
+    } else {
+        scale_info::meta_type::<Vec<MultiRecordV1>>()
+    };
+    let events_entry = v15::StorageEntryMetadata {
+        name: "Events",
+        modifier: v15::StorageEntryModifier::Default,
+        ty: v15::StorageEntryType::Plain(event_ty),
+        default: Vec::<u8>::new().encode(),
+        docs: Vec::new(),
+    };
+    let account_map = |name| v15::StorageEntryMetadata {
+        name,
+        modifier: v15::StorageEntryModifier::Default,
+        ty: v15::StorageEntryType::Map {
+            hashers: vec![v15::StorageHasher::Identity],
+            key: scale_info::meta_type::<AccountId32>(),
+            value: scale_info::meta_type::<u32>(),
+        },
+        default: 0_u32.encode(),
+        docs: Vec::new(),
+    };
+    let mut pallets = Vec::new();
+    if v2 {
+        pallets.push(v15::PalletMetadata {
+            name: "Multisig",
+            storage: None,
+            calls: None,
+            event: Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<MultisigEvent>() }),
+            constants: Vec::new(),
+            error: None,
+            index: 0,
+            docs: Vec::new(),
+        });
+    }
+    pallets.push(v15::PalletMetadata {
+        name: "Balances",
+        storage: Some(v15::PalletStorageMetadata {
+            prefix: "System",
+            entries: vec![events_entry, account_map("First"), account_map("Second")],
+        }),
+        calls: None,
+        event: Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<Transfers>() }),
+        constants: Vec::new(),
+        error: None,
+        index: u8::from(v2),
+        docs: Vec::new(),
+    });
+    if v2 {
+        pallets.push(v15::PalletMetadata {
+            name: "Big",
+            storage: None,
+            calls: None,
+            event: Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<BigEvent>() }),
+            constants: Vec::new(),
+            error: None,
+            index: 2,
+            docs: Vec::new(),
+        });
+    }
+    pallets.push(v15::PalletMetadata {
+        name: "Proxy",
+        storage: None,
+        calls: Some(v15::PalletCallMetadata { ty: scale_info::meta_type::<ProxyCall>() }),
+        event: None,
+        constants: Vec::new(),
+        error: None,
+        index: 3,
+        docs: Vec::new(),
+    });
+    pallets.push(v15::PalletMetadata {
+        name: "Utility",
+        storage: None,
+        calls: Some(v15::PalletCallMetadata { ty: scale_info::meta_type::<UtilityCall>() }),
+        event: None,
+        constants: Vec::new(),
+        error: None,
+        index: 4,
+        docs: Vec::new(),
+    });
+    let outer_event = if v2 {
+        scale_info::meta_type::<MultiEventV2>()
+    } else {
+        scale_info::meta_type::<MultiEventV1>()
+    };
+    let metadata = v15::RuntimeMetadataV15::new(
+        pallets,
+        v15::ExtrinsicMetadata {
+            version: 4,
+            address_ty: scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+            call_ty: scale_info::meta_type::<MultiCall>(),
+            signature_ty: scale_info::meta_type::<[u8; 64]>(),
+            extra_ty: scale_info::meta_type::<()>(),
+            signed_extensions: Vec::new(),
+        },
+        scale_info::meta_type::<()>(),
+        Vec::new(),
+        v15::OuterEnums {
+            call_enum_ty: scale_info::meta_type::<MultiCall>(),
+            event_enum_ty: outer_event,
+            error_enum_ty: scale_info::meta_type::<()>(),
+        },
+        v15::CustomMetadata { map: BTreeMap::new() },
+    );
+    shukuzo_test_support::runtime::metadata_code(if v2 { 2 } else { 1 }, 1, metadata.into())
+}
+
+/// Multi-name `events(account)` leapfrog (`IN`, `OR`, `pallet`-only, >64-variant `Broad` fallback,
+/// `EventNames`-missing fallback), multi-prefix `events`, and deduplicated multi-prefix `calls`
+/// match full-scan evaluation across runtime upgrades, closed files, and open tail.
+#[tokio::test]
+async fn multi_name_events_leapfrog_and_calls_merge_match_full_scan() {
+    let key = |name| frame_decode::storage::encode_storage_key_prefix("System", name).to_vec();
+    let alice = AccountId32::new([1; 32]);
+    let bob = AccountId32::new([2; 32]);
+    let empty_acct = AccountId32::new([9; 32]);
+    let alice_ss58 = alice.to_ss58check_with_version(42_u16.into());
+    let empty_ss58 = empty_acct.to_ss58check_with_version(42_u16.into());
+    let v1 = multi_name_code(false);
+    let v2 = multi_name_code(true);
+    let ext = |call: MultiCall| {
+        let mut bytes = Preamble::<MultiAddress<AccountId32, u32>, [u8; 64], ()>::Bare(4).encode();
+        bytes.extend(call.encode());
+        OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
+    };
+    let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), v1)]);
+    let states: Vec<_> = (0..=6_u32)
+        .map(|block| {
+            if block == 2 {
+                let _ = state.insert(well_known_keys::CODE.to_vec(), v2.clone());
+            }
+            match block {
+                1 | 2 => {
+                    let _ = state.insert(
+                        key("Events"),
+                        vec![MultiRecordV1 {
+                            phase: Phase::ApplyExtrinsic(0),
+                            event: MultiEventV1::Balances(Transfers::Transfer {
+                                from: alice.clone(),
+                                to: bob.clone(),
+                                amount: 1,
+                            }),
+                            topics: Vec::new(),
+                        }]
+                        .encode(),
+                    );
+                }
+                3 => {
+                    let _ = state.insert(
+                        key("Events"),
+                        vec![
+                            MultiRecordV2 {
+                                phase: Phase::ApplyExtrinsic(0),
+                                event: MultiEventV2::Multisig(MultisigEvent::NewMultisig(
+                                    alice.clone(),
+                                )),
+                                topics: Vec::new(),
+                            },
+                            MultiRecordV2 {
+                                phase: Phase::ApplyExtrinsic(0),
+                                event: MultiEventV2::Multisig(MultisigEvent::MultisigApproval(
+                                    bob.clone(),
+                                )),
+                                topics: Vec::new(),
+                            },
+                            MultiRecordV2 {
+                                phase: Phase::ApplyExtrinsic(0),
+                                event: MultiEventV2::Multisig(MultisigEvent::MultisigExecuted(
+                                    alice.clone(),
+                                )),
+                                topics: Vec::new(),
+                            },
+                        ]
+                        .encode(),
+                    );
+                }
+                4 => {
+                    let _ = state.insert(
+                        key("Events"),
+                        vec![
+                            MultiRecordV2 {
+                                phase: Phase::ApplyExtrinsic(0),
+                                event: MultiEventV2::Big(BigEvent::V00(alice.clone())),
+                                topics: Vec::new(),
+                            },
+                            MultiRecordV2 {
+                                phase: Phase::ApplyExtrinsic(0),
+                                event: MultiEventV2::Balances(Transfers::Endowed(Some(
+                                    alice.clone(),
+                                ))),
+                                topics: Vec::new(),
+                            },
+                        ]
+                        .encode(),
+                    );
+                }
+                5 => {
+                    let _ = state.insert(
+                        key("Events"),
+                        vec![MultiRecordV2 {
+                            phase: Phase::ApplyExtrinsic(0),
+                            event: MultiEventV2::Multisig(MultisigEvent::MultisigCancelled(
+                                alice.clone(),
+                            )),
+                            topics: Vec::new(),
+                        }]
+                        .encode(),
+                    );
+                }
+                6 => {
+                    let _ = state.insert(
+                        key("Events"),
+                        vec![
+                            MultiRecordV2 {
+                                phase: Phase::ApplyExtrinsic(0),
+                                event: MultiEventV2::Multisig(MultisigEvent::MultisigExecuted(
+                                    alice.clone(),
+                                )),
+                                topics: Vec::new(),
+                            },
+                            MultiRecordV2 {
+                                phase: Phase::ApplyExtrinsic(0),
+                                event: MultiEventV2::Big(BigEvent::V64(alice.clone())),
+                                topics: Vec::new(),
+                            },
+                        ]
+                        .encode(),
+                    );
+                }
+                _ => {}
+            }
+            state.clone()
+        })
+        .collect();
+    let extrinsics = [
+        Vec::new(),
+        vec![ext(MultiCall::Proxy(ProxyCall::Other(1)))],
+        vec![ext(MultiCall::Proxy(ProxyCall::Proxy(2)))],
+        vec![ext(MultiCall::Utility(UtilityCall::Batch(vec![
+            MultiCall::Proxy(ProxyCall::Proxy(3)),
+            MultiCall::Proxy(ProxyCall::ProxyAnnounced(4)),
+        ])))],
+        vec![ext(MultiCall::Proxy(ProxyCall::Other(5)))],
+        vec![ext(MultiCall::Proxy(ProxyCall::ProxyAnnounced(6)))],
+        vec![ext(MultiCall::Proxy(ProxyCall::Proxy(7)))],
+    ];
+    let (directory, store, _, document) =
+        tests::imported_many(states, extrinsics, Some(42), &[], false);
+
+    let filters = [
+        "pallet = 'Multisig' AND name IN ('NewMultisig', 'MultisigExecuted')",
+        "(pallet = 'Multisig' AND name = 'NewMultisig') OR (pallet = 'Balances' AND name = 'Transfer')",
+        "pallet = 'Multisig'",
+        "pallet = 'Big'",
+        "pallet = 'Big' OR (pallet = 'Multisig' AND name = 'NewMultisig')",
+    ];
+    for close in [false, true] {
+        if close {
+            store.close_all().unwrap();
+        }
+        for filter in filters {
+            for table in [format!("events('{alice_ss58}')"), String::from("events")] {
+                for tail in ["ORDER BY block, event", "ORDER BY block DESC, event DESC LIMIT 2"] {
+                    let s_fast = tests::session(&store).await;
+                    let sql = format!(
+                        "SELECT block, event, pallet, name FROM {table} WHERE block >= 4094 AND ({filter}) {tail}"
+                    );
+                    let fast = tests::ordered_rows(&s_fast, &sql).await;
+                    if table.starts_with("events(")
+                        || !matches!(
+                            filter,
+                            "pallet = 'Multisig'"
+                                | "pallet = 'Big'"
+                                | "pallet = 'Big' OR (pallet = 'Multisig' AND name = 'NewMultisig')"
+                        )
+                    {
+                        assert_eq!(s_fast.control().blocks_read(), 0, "close={close} {sql}");
+                    }
+                    let s_ref = tests::session(&store).await;
+                    let ref_sql = format!(
+                        "SELECT block, event, pallet, name FROM {table} WHERE block >= 4094 AND ({filter}) IS TRUE {tail}"
+                    );
+                    let reference = tests::ordered_rows(&s_ref, &ref_sql).await;
+                    assert_eq!(fast, reference, "close={close} {sql}");
+                }
+                let count_session = tests::session(&store).await;
+                let counted = tests::ordered_rows(
+                    &count_session,
+                    &format!("SELECT count(*) FROM {table} WHERE block >= 4094 AND ({filter})"),
+                )
+                .await;
+                let reference_session = tests::session(&store).await;
+                let reference_counted = tests::ordered_rows(
+                    &reference_session,
+                    &format!(
+                        "SELECT count(*) FROM {table} WHERE block >= 4094 AND ({filter}) IS TRUE"
+                    ),
+                )
+                .await;
+                assert_eq!(counted, reference_counted, "close={close} count {table} {filter}");
+                if table.starts_with("events(")
+                    || !matches!(
+                        filter,
+                        "pallet = 'Multisig'"
+                            | "pallet = 'Big'"
+                            | "pallet = 'Big' OR (pallet = 'Multisig' AND name = 'NewMultisig')"
+                    )
+                {
+                    assert_eq!(
+                        count_session.control().blocks_read(),
+                        0,
+                        "close={close} count {table} {filter}"
+                    );
+                }
+            }
+        }
+
+        // Empty account returns 0 rows with 0 blocks read.
+        let s_empty = tests::session(&store).await;
+        let empty_rows = tests::ordered_rows(
+            &s_empty,
+            &format!(
+                "SELECT block, event FROM events('{empty_ss58}') WHERE block >= 4094 AND pallet = 'Multisig' AND name IN ('NewMultisig', 'MultisigExecuted')"
+            ),
+        )
+        .await;
+        assert_eq!(empty_rows.num_rows(), 0, "close={close}");
+        assert_eq!(s_empty.control().blocks_read(), 0, "close={close}");
+
+        // Multi-prefix `calls WHERE pallet = 'Proxy' AND name IN (...)` deduplicates the batch
+        // extrinsic at block 4096 and matches full scan in both directions.
+        for tail in [
+            "ORDER BY block, extrinsic, call",
+            "ORDER BY block DESC, extrinsic DESC, call DESC LIMIT 3",
+        ] {
+            let s_fast = tests::session(&store).await;
+            let fast = tests::ordered_rows(
+                &s_fast,
+                &format!(
+                    "SELECT block, extrinsic, call, pallet, name FROM calls WHERE block >= 4094 AND pallet = 'Proxy' AND name IN ('Proxy', 'ProxyAnnounced') {tail}"
+                ),
+            )
+            .await;
+            let s_ref = tests::session(&store).await;
+            let reference = tests::ordered_rows(
+                &s_ref,
+                &format!(
+                    "SELECT block, extrinsic, call, pallet, name FROM calls WHERE block >= 4094 AND (pallet = 'Proxy' AND name IN ('Proxy', 'ProxyAnnounced')) IS TRUE {tail}"
+                ),
+            )
+            .await;
+            assert_eq!(fast, reference, "close={close} calls {tail}");
+            assert!(s_fast.control().blocks_read() <= 4, "close={close} calls {tail}");
+        }
+        // `EXPLAIN` on a pallet-filtered full scan reports the filter and does not claim "no column
+        // decoded", and joining by block does not assume unfiltered block coverage.
+        let explain_session = tests::session(&store).await;
+        let mut explanation = explain_session
+            .stream(
+                "EXPLAIN SELECT count(*) FROM events WHERE block >= 4094 AND pallet = 'Multisig'",
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let explain_batch = explanation.try_next().await.unwrap().unwrap();
+        let explain_detail = explain_batch.column(1).as_string::<i32>().value(0);
+        assert!(explain_detail.contains(", where "), "{explain_detail}");
+        assert!(!explain_detail.contains("no column decoded"), "{explain_detail}");
+        let join_session = tests::session(&store).await;
+        let (join_plan, _) = tests::executed(
+            &join_session,
+            "SELECT e.block FROM events e JOIN blocks b ON e.block = b.block WHERE e.block >= 4094 AND e.pallet = 'Multisig'",
+        )
+        .await;
+        let join_display =
+            datafusion::physical_plan::displayable(join_plan.as_ref()).indent(true).to_string();
+        assert!(!join_display.contains("SortMergeJoinExec"), "{join_display}");
+
+        // Disjoint block ranges with multi-name `calls` and a residual predicate + `LIMIT 1`
+        // must not drop later ranges when a range fills a page.
+        for order in ["ASC", "DESC"] {
+            let s_fast = tests::session(&store).await;
+            let sql = format!(
+                "SELECT block FROM calls WHERE block IN (4095, 4096, 4098) AND pallet = 'Proxy' AND name IN ('Proxy', 'ProxyAnnounced') AND extrinsic + block > 4097 ORDER BY block {order} LIMIT 1"
+            );
+            let fast = tests::ordered_rows(&s_fast, &sql).await;
+            assert_eq!(fast.column(0).as_primitive::<UInt32Type>().values(), &[4098], "{sql}");
+        }
+
+        // Small-page (limit = 1) stateless resume across contiguous and disjoint block ranges and
+        // open-tail close for merge, leapfrog, and Broad in both directions matches full-page scan.
+        if !close {
+            let page_session = tests::session(&store).await;
+            let client = page_session.client();
+            let events_entry = Entry::Main(Entry::of(&key("Events")).into_owned());
+            let account_entry = Entry::Index(shukuzo_core::schema::declaration::account_path());
+            let member = alice.encode();
+            let page_one = core::num::NonZeroU32::new(1).unwrap();
+            let page_all = core::num::NonZeroU32::new(1024).unwrap();
+            let disjoint: BlockSet = [4096..=4096, 4098..=4098, 4099..=4099].into_iter().collect();
+            let modes = [
+                (
+                    events_entry.clone(),
+                    Occurrence::EventNames,
+                    vec![[0_u8, 0].as_slice().encode(), [0_u8, 2].as_slice().encode()],
+                    None,
+                ),
+                (
+                    account_entry.clone(),
+                    Occurrence::Events,
+                    vec![member.clone()],
+                    Some(crate::boundary::EventFilter::Intersect {
+                        event_entry: events_entry.clone(),
+                        tags: vec![[0, 0], [0, 2]],
+                    }),
+                ),
+                (
+                    account_entry,
+                    Occurrence::Events,
+                    vec![member],
+                    Some(crate::boundary::EventFilter::Broad {
+                        pallets: vec![2],
+                        arms: vec![[0, 0]],
+                    }),
+                ),
+            ];
+            for range_set in [BlockSet::from(4096..=4099), disjoint] {
+                for (entry, occurrence, prefixes, filter) in &modes {
+                    for direction in [
+                        shukuzo_store::import::Direction::Forward,
+                        shukuzo_store::import::Direction::Reverse,
+                    ] {
+                        let expected = {
+                            let prepared = client
+                                .prepare_lookup(
+                                    entry.clone(),
+                                    *occurrence,
+                                    range_set.clone(),
+                                    direction,
+                                )
+                                .unwrap();
+                            client
+                                .seek(
+                                    prepared.id,
+                                    prefixes.clone(),
+                                    direction,
+                                    filter.clone(),
+                                    None,
+                                )
+                                .unwrap();
+                            let (rows, _) = client.ordinals(prepared.id, page_all).unwrap();
+                            client.release(prepared.id).unwrap();
+                            rows
+                        };
+                        let prepared = client
+                            .prepare_lookup(
+                                entry.clone(),
+                                *occurrence,
+                                range_set.clone(),
+                                direction,
+                            )
+                            .unwrap();
+                        client
+                            .seek(prepared.id, prefixes.clone(), direction, filter.clone(), None)
+                            .unwrap();
+                        let mut stepped = Vec::new();
+                        // Bound: each page yields at least one posting until the range ends.
+                        loop {
+                            let (page, _) = client.ordinals(prepared.id, page_one).unwrap();
+                            if page.is_empty() {
+                                break;
+                            }
+                            stepped.extend(page);
+                            if stepped.len() == 1 {
+                                store.close_all().unwrap();
+                            }
+                        }
+                        client.release(prepared.id).unwrap();
+                        assert_eq!(stepped, expected, "{occurrence:?} {direction:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Dropping `EventNames` index files falls back cleanly to N-side `posting.tags` filtering.
+    let head = store.authority_set().head().unwrap().clone();
+    let event_names_entry = Entry::Index(Path { segments: vec![String::from("event_names")] });
+    drop(store);
+    assert!(
+        tests::forget(
+            directory.path(),
+            &[Kind::Storage(file::Storage::Changes(event_names_entry))]
+        ) > 0
+    );
+    let reopened = tests::reopen(directory.path(), &document);
+    let s_fallback = Session::try_new(&Head::new(reopened), head).unwrap();
+    let fallback = tests::ordered_rows(
+        &s_fallback,
+        &format!(
+            "SELECT block, event, name FROM events('{alice_ss58}') WHERE block >= 4094 AND pallet = 'Multisig' AND name IN ('NewMultisig', 'MultisigExecuted') ORDER BY block, event"
+        ),
+    )
+    .await;
+    assert_eq!(fallback.column(0).as_primitive::<UInt32Type>().values(), &[4096, 4096, 4099]);
+    assert_eq!(s_fallback.control().blocks_read(), 0);
+}
+
+/// Coalescing `EventNames` runs stays within one closed file so `ORDER BY block LIMIT 1` does not
+/// inspect runtimes belonging to later closed files.
+#[tokio::test]
+async fn event_name_limit_stays_within_first_file() {
+    let key = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
+    let alice = AccountId32::new([1; 32]);
+    let bob = AccountId32::new([2; 32]);
+    let event = vec![MultiRecordV1 {
+        phase: Phase::ApplyExtrinsic(0),
+        event: MultiEventV1::Balances(Transfers::Transfer { from: alice, to: bob, amount: 1 }),
+        topics: Vec::new(),
+    }]
+    .encode();
+    let runtime = |spec| {
+        shukuzo_test_support::runtime::metadata_code(
+            spec,
+            1,
+            records_metadata::<MultiRecordV1, MultiEventV1, Transfers>(
+                "Events",
+                Some(Vec::<MultiRecordV1>::new().encode()),
+                0,
+            )
+            .into(),
+        )
+    };
+    // 36 states (blocks 4093..=4128): file 1 is 4094..=4095 (spec 1), file 2 is 4096..=4127 with
+    // 16 distinct spec versions (specs 2..=17).
+    let states: Vec<_> = (0..36_u32)
+        .map(|index| {
+            let spec = if index < 3 { 1 } else { 2 + (index - 3) / 2 };
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), runtime(spec)),
+                (key.clone(), event.clone()),
+            ])
+        })
+        .collect();
+    let (_directory, store, _, _) =
+        tests::imported_many(states, [const { Vec::new() }; 36], Some(42), &[], false);
+    assert_eq!(tests::close(&store), Some(4096..=4127));
+    let (socket, server) = crate::boundary::tests::pair(store.read_view());
+    let requests = crate::probe::tests::Watch::requests(&socket);
+    {
+        let client = Arc::new(crate::boundary::Client::connect(socket).unwrap().unwrap());
+        let session = Head::new(Arc::clone(&store)).session_with_client(client).unwrap();
+        let before = requests.passes();
+        let rows = tests::ordered_rows(
+            &session,
+            "SELECT block FROM events WHERE block >= 4094 AND pallet = 'Balances' AND name = 'Transfer' ORDER BY block LIMIT 1",
+        )
+        .await;
+        assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094]);
+        let used = requests.passes() - before;
+        assert!(used <= 20, "expected single-file EventNames lookup, made {used} node requests");
+    }
+    server.join().unwrap().unwrap();
+}
+
+fn evm_topic_code() -> Vec<u8> {
+    let entries = vec![
+        v15::StorageEntryMetadata {
+            name: "Events",
+            modifier: v15::StorageEntryModifier::Default,
+            ty: v15::StorageEntryType::Plain(
+                scale_info::meta_type::<Vec<accounts::EvmTopicRecord>>(),
+            ),
+            default: Vec::<accounts::EvmTopicRecord>::new().encode(),
+            docs: Vec::new(),
+        },
+        v15::StorageEntryMetadata {
+            name: "AccountCodes",
+            modifier: v15::StorageEntryModifier::Optional,
+            ty: v15::StorageEntryType::Map {
+                hashers: vec![v15::StorageHasher::Identity],
+                key: scale_info::meta_type::<sp_core::H160>(),
+                value: scale_info::meta_type::<u32>(),
+            },
+            default: Vec::new(),
+            docs: Vec::new(),
+        },
+        v15::StorageEntryMetadata {
+            name: "AccountStorages",
+            modifier: v15::StorageEntryModifier::Optional,
+            ty: v15::StorageEntryType::Map {
+                hashers: vec![v15::StorageHasher::Identity, v15::StorageHasher::Identity],
+                key: scale_info::meta_type::<(sp_core::H160, sp_core::H256)>(),
+                value: scale_info::meta_type::<u32>(),
+            },
+            default: Vec::new(),
+            docs: Vec::new(),
+        },
+        v15::StorageEntryMetadata {
+            name: "EventTopics",
+            modifier: v15::StorageEntryModifier::Optional,
+            ty: v15::StorageEntryType::Map {
+                hashers: vec![v15::StorageHasher::Identity],
+                key: scale_info::meta_type::<sp_core::H256>(),
+                value: scale_info::meta_type::<u32>(),
+            },
+            default: Vec::new(),
+            docs: Vec::new(),
+        },
+    ];
+    let metadata = v15::RuntimeMetadataV15::new(
+        vec![
+            v15::PalletMetadata {
+                name: "Balances",
+                storage: Some(v15::PalletStorageMetadata { prefix: "System", entries }),
+                calls: None,
+                event: Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<Transfers>() }),
+                constants: Vec::new(),
+                error: None,
+                index: 0,
+                docs: Vec::new(),
+            },
+            v15::PalletMetadata {
+                name: "Ethereum",
+                storage: None,
+                calls: None,
+                event: Some(v15::PalletEventMetadata {
+                    ty: scale_info::meta_type::<accounts::EthereumTopicEvent>(),
+                }),
+                constants: Vec::new(),
+                error: None,
+                index: 1,
+                docs: Vec::new(),
+            },
+            v15::PalletMetadata {
+                name: "EVM",
+                storage: None,
+                calls: None,
+                event: Some(v15::PalletEventMetadata {
+                    ty: scale_info::meta_type::<accounts::EvmTopicEvent>(),
+                }),
+                constants: Vec::new(),
+                error: None,
+                index: 2,
+                docs: Vec::new(),
+            },
+        ],
+        v15::ExtrinsicMetadata {
+            version: 4,
+            address_ty: scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+            call_ty: scale_info::meta_type::<Call>(),
+            signature_ty: scale_info::meta_type::<[u8; 64]>(),
+            extra_ty: scale_info::meta_type::<()>(),
+            signed_extensions: Vec::new(),
+        },
+        scale_info::meta_type::<()>(),
+        Vec::new(),
+        v15::OuterEnums {
+            call_enum_ty: scale_info::meta_type::<Call>(),
+            event_enum_ty: scale_info::meta_type::<accounts::EvmOuterEvent>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
+        },
+        v15::CustomMetadata { map: BTreeMap::new() },
+    );
+    shukuzo_test_support::runtime::metadata_code(1, 1, metadata.into())
+}
+
+fn topic_of(address: sp_core::H160) -> sp_core::H256 {
+    let mut bytes = [0_u8; 32];
+    bytes[12..].copy_from_slice(address.as_bytes());
+    sp_core::H256(bytes)
+}
+
+fn pairs(rows: &arrow::array::RecordBatch) -> Vec<(u32, u32)> {
+    rows.column(0)
+        .as_primitive::<UInt32Type>()
+        .values()
+        .iter()
+        .copied()
+        .zip(rows.column(1).as_primitive::<UInt32Type>().values().iter().copied())
+        .collect()
+}
+
+/// `events('0x...')` merges `events/H160` with 12-zero-padded `EVM.Log` topics from `events/H256`,
+/// deduplicates overlaps, excludes non-`EVM.Log` zero `H256` events, skips `H256` when `EVM.Log`
+/// is excluded, and typed `H256` / topic filters push down with `H160` preferred over `H256`.
+#[tokio::test]
+async fn events_h160_topic_companion_and_h256_pushdown() {
+    let code = evm_topic_code();
+    let events_key = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
+    let evm_a = sp_core::H160::from([0x11; 20]);
+    let evm_b = sp_core::H160::from([0x22; 20]);
+    let evm_c = sp_core::H160::from([0x33; 20]);
+    let evm_zero = sp_core::H160::zero();
+    let transfer_sig = sp_core::H256::from([0xDD; 32]);
+    let tx_hash_a = sp_core::H256::from([0xAA; 32]);
+    let tx_hash_b = sp_core::H256::from([0xBB; 32]);
+    let topic_a = topic_of(evm_a);
+    let topic_c = topic_of(evm_c);
+    let rec = |event| accounts::EvmTopicRecord {
+        phase: Phase::ApplyExtrinsic(0),
+        event,
+        topics: Vec::new(),
+    };
+    let blocks_events = [
+        // Block 4093 (bootstrap kept state): empty events.
+        Vec::new(),
+        // Block 4094 (closed): zero H256 on non-EVM.Log + topic-only match for evm_a.
+        vec![
+            rec(accounts::EvmOuterEvent::Ethereum(accounts::EthereumTopicEvent::Executed {
+                from: evm_b,
+                to: evm_b,
+                transaction_hash: sp_core::H256::zero(),
+            })),
+            rec(accounts::EvmOuterEvent::EVM(accounts::EvmTopicEvent::Log {
+                log: accounts::EvmTopicLog { address: evm_b, topics: vec![transfer_sig, topic_a] },
+            })),
+        ],
+        // Block 4095 (closed): address-only Executed + both address & topic (dedup) + topic-only.
+        vec![
+            rec(accounts::EvmOuterEvent::Ethereum(accounts::EthereumTopicEvent::Executed {
+                from: evm_a,
+                to: evm_b,
+                transaction_hash: tx_hash_a,
+            })),
+            rec(accounts::EvmOuterEvent::EVM(accounts::EvmTopicEvent::Log {
+                log: accounts::EvmTopicLog { address: evm_a, topics: vec![transfer_sig, topic_a] },
+            })),
+            rec(accounts::EvmOuterEvent::EVM(accounts::EvmTopicEvent::Log {
+                log: accounts::EvmTopicLog { address: evm_b, topics: vec![transfer_sig, topic_a] },
+            })),
+        ],
+        // Block 4096 (open): other Executed + EVM.Log with zero H256 topic.
+        vec![
+            rec(accounts::EvmOuterEvent::Ethereum(accounts::EthereumTopicEvent::Executed {
+                from: evm_b,
+                to: evm_c,
+                transaction_hash: tx_hash_b,
+            })),
+            rec(accounts::EvmOuterEvent::EVM(accounts::EvmTopicEvent::Log {
+                log: accounts::EvmTopicLog {
+                    address: evm_c,
+                    topics: vec![transfer_sig, sp_core::H256::zero()],
+                },
+            })),
+        ],
+        // Block 4097 (open): topic-only before address-only in the same block.
+        vec![
+            rec(accounts::EvmOuterEvent::EVM(accounts::EvmTopicEvent::Log {
+                log: accounts::EvmTopicLog { address: evm_b, topics: vec![transfer_sig, topic_a] },
+            })),
+            rec(accounts::EvmOuterEvent::EVM(accounts::EvmTopicEvent::Log {
+                log: accounts::EvmTopicLog { address: evm_a, topics: vec![tx_hash_b] },
+            })),
+        ],
+        // Block 4098 (open): transfer_sig only (neither evm_a address nor topic_a).
+        vec![rec(accounts::EvmOuterEvent::EVM(accounts::EvmTopicEvent::Log {
+            log: accounts::EvmTopicLog { address: evm_c, topics: vec![transfer_sig, topic_c] },
+        }))],
+    ];
+    let states: Vec<_> = blocks_events
+        .into_iter()
+        .map(|records| {
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), code.clone()),
+                (events_key.clone(), records.encode()),
+            ])
+        })
+        .collect();
+    let (directory, store, _, document) =
+        tests::imported_many(states, [const { Vec::new() }; 6], Some(42), &[], true);
+
+    let evm_a_hex = format!("0x{}", hex::encode(evm_a.as_bytes()));
+    let evm_zero_hex = format!("0x{}", hex::encode(evm_zero.as_bytes()));
+    let tx_hash_a_hex = format!("0x{}", hex::encode(tx_hash_a.as_bytes()));
+    let tx_hash_a_upper = format!("0X{}", hex::encode(tx_hash_a.as_bytes()));
+    let tx_hash_a_bin = hex::encode(tx_hash_a.as_bytes());
+    let transfer_sig_hex = format!("0x{}", hex::encode(transfer_sig.as_bytes()));
+    let topic_a_hex = format!("0x{}", hex::encode(topic_a.as_bytes()));
+    let topic_a_upper = format!("0X{}", hex::encode(topic_a.as_bytes()));
+    let topic_a_bin = hex::encode(topic_a.as_bytes());
+
+    let cases = [
+        (
+            format!(
+                "SELECT block, event FROM events('{evm_a_hex}') WHERE block >= 4094 ORDER BY block ASC, event ASC"
+            ),
+            [(4094, 1), (4095, 0), (4095, 1), (4095, 2), (4097, 0), (4097, 1)].as_slice(),
+            0_u64,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events('{evm_a_hex}') WHERE block >= 4094 ORDER BY block DESC, event DESC"
+            ),
+            [(4097, 1), (4097, 0), (4095, 2), (4095, 1), (4095, 0), (4094, 1)].as_slice(),
+            0,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events('{evm_a_hex}') WHERE block >= 4094 ORDER BY block DESC, event DESC LIMIT 4"
+            ),
+            [(4097, 1), (4097, 0), (4095, 2), (4095, 1)].as_slice(),
+            0,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events('{evm_zero_hex}') WHERE block >= 4094 ORDER BY block, event"
+            ),
+            [(4096, 1)].as_slice(),
+            0,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events('{evm_a_hex}') WHERE block >= 4094 AND pallet = 'Ethereum' ORDER BY block, event"
+            ),
+            [(4095, 0)].as_slice(),
+            0,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events('{evm_a_hex}') WHERE block >= 4094 AND pallet = 'EVM' ORDER BY block, event"
+            ),
+            [(4094, 1), (4095, 1), (4095, 2), (4097, 0), (4097, 1)].as_slice(),
+            0,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events('{evm_a_hex}') WHERE block >= 4094 AND pallet = 'EVM' AND name = 'Log' ORDER BY block, event"
+            ),
+            [(4094, 1), (4095, 1), (4095, 2), (4097, 0), (4097, 1)].as_slice(),
+            0,
+        ),
+        // Typed H256 pushdown on Ethereum.Executed.transaction_hash (3 spellings).
+        (
+            format!(
+                "SELECT block, event FROM events.\"Ethereum\".\"Executed\" WHERE block >= 4094 AND value.transaction_hash = '{tx_hash_a_hex}' ORDER BY block"
+            ),
+            [(4095, 0)].as_slice(),
+            1,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events.\"Ethereum\".\"Executed\" WHERE block >= 4094 AND value.transaction_hash = '{tx_hash_a_upper}' ORDER BY block"
+            ),
+            [(4095, 0)].as_slice(),
+            1,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events.\"Ethereum\".\"Executed\" WHERE block >= 4094 AND value.transaction_hash = X'{tx_hash_a_bin}' ORDER BY block"
+            ),
+            [(4095, 0)].as_slice(),
+            1,
+        ),
+        // Typed H256 list pushdown via subscript and array_has (3 spellings).
+        (
+            format!(
+                "SELECT block, event FROM events.\"EVM\".\"Log\" WHERE block >= 4094 AND value.log.topics[2] = '{topic_a_hex}' ORDER BY block, event"
+            ),
+            [(4094, 1), (4095, 1), (4095, 2), (4097, 0)].as_slice(),
+            3,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events.\"EVM\".\"Log\" WHERE block >= 4094 AND array_has(value.log.topics, '{topic_a_hex}') ORDER BY block, event"
+            ),
+            [(4094, 1), (4095, 1), (4095, 2), (4097, 0)].as_slice(),
+            3,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events.\"EVM\".\"Log\" WHERE block >= 4094 AND array_has(value.log.topics, '{topic_a_upper}') ORDER BY block, event"
+            ),
+            [(4094, 1), (4095, 1), (4095, 2), (4097, 0)].as_slice(),
+            3,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events.\"EVM\".\"Log\" WHERE block >= 4094 AND array_has(value.log.topics, X'{topic_a_bin}') ORDER BY block, event"
+            ),
+            [(4094, 1), (4095, 1), (4095, 2), (4097, 0)].as_slice(),
+            3,
+        ),
+        // H160 preferred over H256 regardless of conjunct order: transfer_sig hits all 5 blocks,
+        // while evm_a only hits blocks 4095 and 4097 -> blocks_read == 2.
+        (
+            format!(
+                "SELECT block, event FROM events.\"EVM\".\"Log\" WHERE block >= 4094 AND value.log.topics[1] = '{transfer_sig_hex}' AND value.log.address = '{evm_a_hex}' ORDER BY block, event"
+            ),
+            [(4095, 1)].as_slice(),
+            2,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events.\"EVM\".\"Log\" WHERE block >= 4094 AND value.log.address = '{evm_a_hex}' AND value.log.topics[1] = '{transfer_sig_hex}' ORDER BY block, event"
+            ),
+            [(4095, 1)].as_slice(),
+            2,
+        ),
+        (
+            format!(
+                "SELECT block, event FROM events.\"EVM\".\"Log\" WHERE block >= 4094 AND array_has(value.log.topics, '{transfer_sig_hex}') AND value.log.address = '{evm_a_hex}' ORDER BY block, event"
+            ),
+            [(4095, 1)].as_slice(),
+            2,
+        ),
+    ];
+    for (sql, expected, expected_blocks) in &cases {
+        let session = tests::session(&store).await;
+        let rows = tests::ordered_rows(&session, sql).await;
+        assert_eq!(pairs(&rows), *expected, "{sql}");
+        assert_eq!(session.control().blocks_read(), *expected_blocks, "{sql}");
+    }
+
+    // Deduplicated COUNT(*) stays index-only for both regular and zero EVM addresses.
+    for (address, expected_count) in [(&evm_a_hex, 6_i64), (&evm_zero_hex, 1_i64)] {
+        let session = tests::session(&store).await;
+        let sql = format!("SELECT COUNT(*) FROM events('{address}') WHERE block >= 4094");
+        let rows = tests::ordered_rows(&session, &sql).await;
+        assert_eq!(
+            rows.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0),
+            expected_count,
+            "{sql}"
+        );
+        assert_eq!(session.control().blocks_read(), 0, "{sql}");
+    }
+
+    // Boundary-level page-size-1 resume with TopicCompanion across disjoint ranges in both
+    // directions, closing the open tail mid-iteration.
+    {
+        let head = store.authority_set().head().unwrap().clone();
+        let client = crate::boundary::tests::connect(store.read_view(), &head).unwrap();
+        let h160_entry = Entry::Index(shukuzo_core::schema::declaration::h160_path());
+        let h256_entry = Entry::Index(shukuzo_core::schema::declaration::h256_path());
+        let event_entry = Entry::Main(shukuzo_core::merkle::Key::Prefix(
+            frame_decode::storage::encode_storage_key_prefix("System", "Events"),
+        ));
+        let encode_prefix = |entry: Entry, bytes: &[u8]| {
+            let prepared = client
+                .prepare_lookup(
+                    entry,
+                    Occurrence::Events,
+                    BlockSet::from(4094..=4095),
+                    shukuzo_store::import::Direction::Forward,
+                )
+                .unwrap();
+            let encoding = client.encoding(prepared.id, 4094).unwrap().encoding().unwrap();
+            client.release(prepared.id).unwrap();
+            let values =
+                arrow::array::FixedSizeBinaryArray::try_from_iter([bytes].into_iter()).unwrap();
+            encoding.prefixes(&values, 0, None).unwrap()[1].clone().unwrap()
+        };
+        let h160_prefix = encode_prefix(h160_entry.clone(), evm_a.as_bytes());
+        let h256_prefix = encode_prefix(h256_entry.clone(), topic_a.as_bytes());
+        let range_set: BlockSet = [4094..=4095, 4097..=4097].into_iter().collect();
+        let companion = crate::boundary::TopicCompanion {
+            entry: h256_entry,
+            prefix: h256_prefix,
+            event_entry,
+            tag: [2, 0],
+        };
+        let page_one = core::num::NonZeroU32::new(1).unwrap();
+        let page_all = core::num::NonZeroU32::new(64).unwrap();
+        let filters = [
+            (None, 6_usize),
+            (
+                Some(crate::boundary::EventFilter::Intersect {
+                    event_entry: companion.event_entry.clone(),
+                    tags: vec![[2, 0]],
+                }),
+                5_usize,
+            ),
+        ];
+        for (filter, expected_len) in &filters {
+            for direction in [
+                shukuzo_store::import::Direction::Forward,
+                shukuzo_store::import::Direction::Reverse,
+            ] {
+                let expected = {
+                    let prepared = client
+                        .prepare_lookup(
+                            h160_entry.clone(),
+                            Occurrence::Events,
+                            range_set.clone(),
+                            direction,
+                        )
+                        .unwrap();
+                    client
+                        .seek(
+                            prepared.id,
+                            vec![h160_prefix.clone()],
+                            direction,
+                            filter.clone(),
+                            Some(Box::new(companion.clone())),
+                        )
+                        .unwrap();
+                    let (rows, _) = client.ordinals(prepared.id, page_all).unwrap();
+                    client.release(prepared.id).unwrap();
+                    rows
+                };
+                let prepared = client
+                    .prepare_lookup(
+                        h160_entry.clone(),
+                        Occurrence::Events,
+                        range_set.clone(),
+                        direction,
+                    )
+                    .unwrap();
+                client
+                    .seek(
+                        prepared.id,
+                        vec![h160_prefix.clone()],
+                        direction,
+                        filter.clone(),
+                        Some(Box::new(companion.clone())),
+                    )
+                    .unwrap();
+                let mut stepped = Vec::new();
+                // Bound: each page yields at least one posting until the range ends.
+                loop {
+                    let (page, _) = client.ordinals(prepared.id, page_one).unwrap();
+                    if page.is_empty() {
+                        break;
+                    }
+                    stepped.extend(page);
+                    if stepped.len() == 2 {
+                        store.close_all().unwrap();
+                    }
+                }
+                client.release(prepared.id).unwrap();
+                assert_eq!(stepped, expected, "companion resume {direction:?}");
+                assert_eq!(stepped.len(), *expected_len, "companion resume count {direction:?}");
+            }
+        }
+    }
+
+    // Dropping closed `events/H256` proves `MissingIndexRows` is propagated when `EVM.Log` is
+    // eligible, while `WHERE pallet = 'Ethereum'` skips `events/H256` with zero I/O.
+    let head = store.authority_set().head().unwrap().clone();
+    let h256_events = Entry::Index(Path {
+        segments: vec![
+            String::from("events"),
+            String::from("primitive_types"),
+            String::from("H256"),
+        ],
+    });
+    drop(store);
+    assert!(
+        tests::forget(directory.path(), &[Kind::Storage(file::Storage::Changes(h256_events))]) > 0
+    );
+    let reopened = tests::reopen(directory.path(), &document);
+    let s_missing = Session::try_new(&Head::new(Arc::clone(&reopened)), head.clone()).unwrap();
+    let missing_err = tests::first_error(
+        &s_missing,
+        &format!(
+            "SELECT block, event FROM events('{evm_a_hex}') WHERE block BETWEEN 4094 AND 4095"
+        ),
+    )
+    .await;
+    let missing_report = shukuzo_core::error::report(&missing_err);
+    assert!(
+        missing_report.contains("The events index has no rows for block 4094"),
+        "{missing_report}"
+    );
+    let s_eth = Session::try_new(&Head::new(reopened), head).unwrap();
+    let eth_rows = tests::ordered_rows(
+        &s_eth,
+        &format!(
+            "SELECT block, event FROM events('{evm_a_hex}') WHERE block BETWEEN 4094 AND 4095 AND pallet = 'Ethereum' ORDER BY block, event"
+        ),
+    )
+    .await;
+    assert_eq!(pairs(&eth_rows), &[(4095, 0)]);
+    assert_eq!(s_eth.control().blocks_read(), 0);
 }

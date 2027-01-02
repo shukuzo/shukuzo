@@ -1,47 +1,60 @@
 //! Received changes files: the files of the cursor's file range and the two above it, fetched in
-//! parts over history's protocol into history's `received/`, which is emptied at start.
+//! parts over history's protocol into history's `received/`. A file has its range's name once it
+//! is whole; the start keeps the whole files and removes everything else.
 //!
 //! The providers are the reserved nodes and the peers the DHT names under history's key, looked up
-//! at start and again while a range waits for one. A range has one provider at a time and a
-//! provider sends one part at a time. The reserved nodes are asked first. A provider whose request
-//! failed waits as long as a request may take and is asked after those that did not fail, the one
-//! that failed first before the others; asked for the same range again, it goes on from the last
-//! part it sent. A provider without the whole file of a range is not asked for that range again. An
-//! answer of the wrong size and a file the cursor refuses refuse their provider for the run.
-//! Nothing about a provider outlives the run or reaches the network's reputation.
+//! at start and again while a range, or the state a window starts from, waits for one. A range has
+//! one provider at a time and a provider one range, whose first part tells the file's length and
+//! whose other parts it sends in any order, as many at once as its answers have allowed: the
+//! footer's and the directory's before the rest, which are asked for once the directory shows the
+//! file is its range's. The reserved nodes are asked first. A provider that refuses a part beside
+//! others is asked for fewer at once. One whose requests all failed waits [`RETRY`] and is asked
+//! after those that did not fail, the one that failed first before the others; asked for the same
+//! range again, it sends the parts still missing. A provider without the whole file of a range is
+//! not asked for that range again. An answer of the wrong size and a file the cursor refuses refuse
+//! their provider for the run. Nothing about a provider outlives the run or reaches the network's
+//! reputation.
 
 use core::error;
+use core::ops::RangeInclusive;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::os::unix::fs::FileExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::{fs, io};
 
 use futures::StreamExt as _;
-use futures::future::{BoxFuture, Either};
-use futures::stream::{BoxStream, FuturesUnordered};
+use futures::future::BoxFuture;
+use futures::stream::{BoxStream, FuturesUnordered, Stream};
 use parity_scale_codec::Encode as _;
 use sc_network::service::traits::NetworkService;
 use sc_network::{
     DhtEvent, Event, IfDisconnected, KademliaKey, PeerId, ProtocolName, RequestFailure,
 };
+use shukuzo_store::chain::Chain;
+use shukuzo_store::replay;
 use tokio::time::Instant;
 
 use crate::cli::logging::event::Receiving;
-use crate::history;
+use crate::history::{self, cursor};
 use crate::warp::WarpError;
 
 /// The ranges with received files: the cursor's and the two above it.
 const RANGES: u32 = 3;
 /// The least time between two lookups. One takes about half of it.
 const LOOKUP: Duration = Duration::from_secs(60);
-
-/// The answer `peer` gave to the request for a part of `range`'s file.
+/// How long a provider whose requests failed waits.
+const RETRY: Duration = Duration::from_secs(10);
+/// The answer `peer` gave after `elapsed` to the request for the part of `range`'s file from
+/// `offset`.
 struct Part {
     range: u32,
+    offset: u32,
     peer: PeerId,
     response: Result<(Vec<u8>, ProtocolName), RequestFailure>,
+    elapsed: Duration,
 }
 
 /// The ranges with received files, the providers they are fetched from and the requests in flight.
@@ -49,36 +62,54 @@ pub(crate) struct Files {
     service: Arc<dyn NetworkService>,
     protocol: ProtocolName,
     key: KademliaKey,
+    /// The chain the files are of.
+    chain: Arc<Chain>,
     directory: PathBuf,
     /// The reserved nodes and the providers found.
-    providers: BTreeMap<PeerId, Standing>,
+    providers: BTreeMap<PeerId, Provider>,
     reserved: BTreeSet<PeerId>,
     /// When the last lookup started.
     looked_up: Instant,
+    /// When a range waiting for a provider can next have one or be looked up again.
+    wake: Option<Instant>,
     ranges: BTreeMap<u32, Range>,
     requests: FuturesUnordered<BoxFuture<'static, Part>>,
     events: BoxStream<'static, Event>,
 }
 
-/// What a provider can be asked for, the least the first to ask.
+/// A provider and what was learned of it.
+struct Provider {
+    standing: Standing,
+    /// The parts it may be sending at once, a number that no longer grows once it was `full`.
+    allowed: usize,
+    full: bool,
+    /// The range and offset of each part it was asked for and has not answered.
+    sending: BTreeSet<(u32, u32)>,
+}
+
+impl Provider {
+    /// A provider not asked yet.
+    const UNASKED: Self =
+        Self { standing: Standing::Idle, allowed: 1, full: false, sending: BTreeSet::new() };
+
+    /// Whether it can be asked for `range`'s file at `now`.
+    fn is_ready(&self, range: u32, now: Instant) -> bool {
+        let waited = match self.standing {
+            Standing::Idle => true,
+            Standing::Failed(at) => now - at >= RETRY,
+            Standing::Refused => false,
+        };
+        waited && self.sending.iter().all(|(asked, _)| *asked == range)
+    }
+}
+
+/// Whether a provider can be asked, the least the first to ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Standing {
     Idle,
     /// Its last request failed then.
     Failed(Instant),
-    /// It was asked for a part of this range's file.
-    Sending(u32),
     Refused,
-}
-
-impl Standing {
-    fn ready(self) -> bool {
-        match self {
-            Self::Idle => true,
-            Self::Failed(at) => at.elapsed() >= history::TIMEOUT,
-            Self::Sending(_) | Self::Refused => false,
-        }
-    }
 }
 
 struct Range {
@@ -122,43 +153,99 @@ struct Fetching {
     file: fs::File,
     /// The length the first answer gave.
     length: Option<u32>,
-    offset: u32,
+    /// The offsets of the parts still to receive, the first part's alone until it gave the length.
+    missing: BTreeSet<u32>,
+    asked: Asked,
+}
+
+/// The parts a fetch asks for, each only once those before it are written.
+enum Asked {
+    /// The first part, then those of the footer.
+    Footer,
+    /// Those of the directory, which starts at the offset.
+    Directory(u32),
+    /// All others, the directory checked.
+    Rest,
 }
 
 /// What an answer makes of its fetch.
 enum Written {
-    /// The next part starts at the offset.
-    Part(u32),
+    Part,
     Whole,
     /// The provider has no whole file, or not the one it began.
     Lacking,
-    Wrong(WrongSize),
+    /// An answer of the wrong size, or a file that is not its range's.
+    Refused(Box<dyn error::Error>),
+}
+
+impl Written {
+    /// The answer has `bytes` bytes where its length and offset make `expected`.
+    fn wrong(bytes: usize, expected: usize) -> Self {
+        Self::Refused(Box::new(WrongSize { bytes, expected }))
+    }
 }
 
 impl Fetching {
-    /// Writes the part `answer` carries, where it is the size its length and the offset make
-    /// and the length is the first answer's.
-    fn write(&mut self, answer: &[u8]) -> io::Result<Written> {
+    /// The missing parts to ask for, lowest first.
+    fn wanted(&self) -> impl Iterator<Item = &u32> {
+        let from = match self.asked {
+            Asked::Footer => {
+                self.length.map(|length| length.saturating_sub(replay::FOOTER_BYTES)).unwrap_or(0)
+            }
+            Asked::Directory(start) => start,
+            Asked::Rest => 0,
+        };
+        let from = from / history::FILE_BYTES * history::FILE_BYTES;
+        self.missing.iter().filter(move |offset| **offset >= from)
+    }
+
+    /// Writes the part from `offset` that `answer` carries, where it is the size its length and
+    /// the offset make and the length is the first answer's. The file is checked to be `chain`'s
+    /// over `blocks` once its directory is written.
+    fn write(
+        &mut self,
+        offset: u32,
+        answer: &[u8],
+        blocks: &RangeInclusive<u32>,
+        chain: &Chain,
+    ) -> Result<Written, WarpError> {
         let Some((length, bytes)) = answer.split_first_chunk() else {
-            return Ok(Written::Wrong(WrongSize {
-                bytes: answer.len(),
-                expected: size_of::<u32>(),
-            }));
+            return Ok(Written::wrong(answer.len(), size_of::<u32>()));
         };
         let length = u32::from_le_bytes(*length);
-        let count = history::count(length, self.offset);
+        let count = history::count(length, offset);
         let part = crate::cast::widen_u32_to_usize(count);
         if bytes.len() != part {
-            let expected = size_of::<u32>() + part;
-            return Ok(Written::Wrong(WrongSize { bytes: answer.len(), expected }));
+            return Ok(Written::wrong(answer.len(), size_of::<u32>() + part));
         }
         if length == 0 || self.length.is_some_and(|first| first != length) {
             return Ok(Written::Lacking);
         }
-        self.length = Some(length);
-        self.file.write_all_at(bytes, u64::from(self.offset))?;
-        self.offset += count;
-        Ok(if self.offset < length { Written::Part(self.offset) } else { Written::Whole })
+        self.file.write_all_at(bytes, u64::from(offset))?;
+        let _ = self.missing.remove(&offset);
+        if self.length.replace(length).is_none() {
+            let step = crate::cast::widen_u32_to_usize(history::FILE_BYTES);
+            self.missing.extend((count..length).step_by(step));
+            // reason: the checks read a part not received as zeros, not past the file's end.
+            self.file.set_len(u64::from(length))?;
+        }
+        // Bound: each pass asks for the parts after those written, and the rest are the last.
+        while self.wanted().next().is_none() {
+            let checked = match self.asked {
+                Asked::Footer => replay::directory_start(&self.file).map(|start| {
+                    Asked::Directory(u32::try_from(start).expect("it starts within the length"))
+                }),
+                Asked::Directory(_) => {
+                    replay::check(&self.file, blocks, chain).map(|()| Asked::Rest)
+                }
+                Asked::Rest => return Ok(Written::Whole),
+            };
+            match checked {
+                Ok(asked) => self.asked = asked,
+                Err(unread) => return Ok(Written::Refused(Box::new(cursor::refusal(unread)?))),
+            }
+        }
+        Ok(Written::Part)
     }
 }
 
@@ -179,16 +266,28 @@ impl core::fmt::Display for WrongSize {
 impl error::Error for WrongSize {}
 
 impl Files {
-    /// No file yet of history's `protocol` through `service`, with `directory` emptied and the
-    /// first lookup started.
+    /// The whole files `directory` kept, no other yet of history's `protocol` through `service`,
+    /// and the first lookup started.
+    ///
+    /// A kept file names this node as its provider: if it does not read, no peer is at fault.
     pub(crate) async fn open(
         service: Arc<dyn NetworkService>,
         protocol: &ProtocolName,
+        chain: Arc<Chain>,
         directory: PathBuf,
     ) -> Result<Self, WarpError> {
         fs::create_dir_all(&directory)?;
-        for entry in fs::read_dir(&directory)? {
-            fs::remove_file(entry?.path())?;
+        let mut ranges = BTreeMap::new();
+        let kept = fs::read_dir(&directory)?;
+        for entry in kept {
+            let path = entry?.path();
+            match path.file_name().and_then(OsStr::to_str).and_then(|name| name.parse().ok()) {
+                Some(range) => {
+                    let held = Held::Complete((path, service.local_peer_id()));
+                    let _ = ranges.insert(range, Range { lacking: BTreeSet::new(), held });
+                }
+                None => fs::remove_file(path)?,
+            }
         }
         let reserved = service.reserved_peers().await.map_err(|()| WarpError::Stopped)?;
         let events = service.event_stream("history-files");
@@ -196,11 +295,13 @@ impl Files {
             service,
             protocol: protocol.clone(),
             key: history::key(protocol),
+            chain,
             directory,
-            providers: reserved.iter().map(|node| (*node, Standing::Idle)).collect(),
+            providers: reserved.iter().map(|node| (*node, Provider::UNASKED)).collect(),
             reserved: reserved.into_iter().collect(),
             looked_up: Instant::now(),
-            ranges: BTreeMap::new(),
+            wake: None,
+            ranges,
             requests: FuturesUnordered::new(),
             events,
         };
@@ -218,56 +319,96 @@ impl Files {
 
     /// The providers sending a part of a file.
     pub(crate) fn sending(&self) -> usize {
-        self.providers.values().filter(|standing| matches!(standing, Standing::Sending(_))).count()
+        self.providers.values().filter(|provider| !provider.sending.is_empty()).count()
+    }
+
+    /// The providers known, then all of them each time the DHT names a new one, looked up again
+    /// while the stream is polled.
+    pub(crate) fn found(&mut self) -> impl Stream<Item = BTreeSet<PeerId>> {
+        futures::stream::unfold((self, 0), async |(files, known)| {
+            // Bound: each pass applies one network event or lookup, until a provider is new.
+            while files.providers.len() == known {
+                tokio::select! {
+                    Some(event) = files.events.next() => files.discovered(event),
+                    () = tokio::time::sleep_until(files.looked_up + LOOKUP) => files.look_up(),
+                }
+            }
+            let found: BTreeSet<PeerId> = files.providers.keys().copied().collect();
+            let count = found.len();
+            Some((found, (files, count)))
+        })
     }
 
     /// Follows the cursor into range `cursor`, the target in range `last`: drops the ranges below
-    /// it with their files, and asks a provider for each range without a complete file that no
-    /// provider is sending.
+    /// it with their files, and asks the provider of each range without a complete file for the
+    /// parts it still misses.
     pub(crate) fn follow(&mut self, cursor: u32, last: u32) -> io::Result<()> {
         let kept = self.ranges.split_off(&cursor);
         for mut left in core::mem::replace(&mut self.ranges, kept).into_values() {
             left.clear()?;
         }
+        let now = Instant::now();
+        self.wake = None;
         for number in cursor..=last.min(cursor + RANGES - 1) {
+            if self.requests.len() >= history::PARTS {
+                // reason: the ranges are followed again after the next answer.
+                break;
+            }
             let range = self
                 .ranges
                 .entry(number)
                 .or_insert(Range { lacking: BTreeSet::new(), held: Held::Nothing });
-            let sent = self.providers.values().any(|&held| held == Standing::Sending(number));
-            if sent || matches!(range.held, Held::Complete(_)) {
+            if matches!(range.held, Held::Complete(_)) {
                 continue;
             }
+            let current = range.provider();
             let next = (self.providers.iter())
-                .filter(|(provider, standing)| {
-                    standing.ready() && !range.lacking.contains(provider)
+                .filter(|(id, provider)| {
+                    provider.is_ready(number, now) && !range.lacking.contains(id)
                 })
-                .min_by_key(|(provider, standing)| (**standing, !self.reserved.contains(provider)))
-                .map(|(provider, _)| *provider);
+                .min_by_key(|(id, provider)| {
+                    (provider.standing, current != Some(**id), !self.reserved.contains(id))
+                })
+                .map(|(id, _)| *id);
             match next {
-                Some(provider) => self.start(number, &provider)?,
-                None if self.looked_up.elapsed() >= LOOKUP => self.look_up(),
-                None => {}
+                Some(provider) => self.ask(number, &provider)?,
+                None => {
+                    if now - self.looked_up >= LOOKUP {
+                        self.look_up();
+                    }
+                    let retries =
+                        self.providers.values().filter_map(|provider| match provider.standing {
+                            Standing::Failed(at) => Some(at + RETRY).filter(|retry| *retry > now),
+                            Standing::Idle | Standing::Refused => None,
+                        });
+                    self.wake = retries.chain([self.looked_up + LOOKUP]).min();
+                }
             }
         }
         Ok(())
     }
 
-    /// Applies the next answer to a part's request or network event; none once both have ended.
-    pub(crate) async fn step(&mut self) -> Option<io::Result<()>> {
-        let answers = self.requests.by_ref().map(Either::Left);
-        let mut next = futures::stream::select(answers, self.events.by_ref().map(Either::Right));
-        match next.next().await? {
-            Either::Left(part) => Some(self.answered(part)),
-            Either::Right(event) => {
-                self.discovered(event);
-                Some(Ok(()))
+    /// Applies the next answer to a part's request or network event, or ends where a range
+    /// waiting for a provider can be followed again.
+    pub(crate) async fn step(&mut self) -> Result<(), WarpError> {
+        let wake = async {
+            match self.wake {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => core::future::pending().await,
             }
+        };
+        tokio::select! {
+            Some(part) = self.requests.next() => self.answered(part),
+            Some(event) = self.events.next() => {
+                self.discovered(event);
+                Ok(())
+            }
+            () = wake => Ok(()),
         }
     }
 
     /// Refuses `provider` for the run over its file of `range`, for `reason`: what the ranges have
-    /// of it goes.
+    /// of it goes. A retained local file drops only its own range and blames no peer.
     pub(crate) fn refuse(
         &mut self,
         range: u32,
@@ -275,7 +416,15 @@ impl Files {
         reason: &(dyn error::Error + 'static),
     ) -> io::Result<()> {
         Receiving::Refused { peer: &format!("{provider}"), range, reason }.emit();
-        let _ = self.providers.insert(*provider, Standing::Refused);
+        if *provider == self.service.local_peer_id() {
+            if let Some(followed) = self.ranges.get_mut(&range)
+                && followed.provider().as_ref() == Some(provider)
+            {
+                followed.clear()?;
+            }
+            return Ok(());
+        }
+        self.providers.entry(*provider).or_insert(Provider::UNASKED).standing = Standing::Refused;
         for followed in self.ranges.values_mut() {
             if followed.provider().as_ref() == Some(provider) {
                 followed.clear()?;
@@ -289,90 +438,115 @@ impl Files {
     fn look_up(&mut self) {
         self.looked_up = Instant::now();
         self.service.get_providers(self.key.clone());
-        for (provider, standing) in &self.providers {
-            if matches!(standing, Standing::Failed(_)) {
-                self.service.find_closest_peers(*provider);
+        for (id, provider) in &self.providers {
+            if matches!(provider.standing, Standing::Failed(_)) {
+                self.service.find_closest_peers(*id);
             }
         }
     }
 
-    /// Adds the providers the DHT names under history's key.
+    /// Adds the providers the DHT names under history's key, which may name this node itself.
     fn discovered(&mut self, event: Event) {
         if let Event::Dht(DhtEvent::ProvidersFound(key, providers)) = event
             && key == self.key
         {
-            for provider in providers {
-                let _ = self.providers.entry(provider).or_insert(Standing::Idle);
+            let own = self.service.local_peer_id();
+            for provider in providers.into_iter().filter(|provider| *provider != own) {
+                let _ = self.providers.entry(provider).or_insert(Provider::UNASKED);
             }
         }
     }
 
-    /// Writes the part an answer carries and asks for the next. An answer of a provider refused
-    /// since it was asked is dropped, as is one for a range the cursor has left.
-    fn answered(&mut self, part: Part) -> io::Result<()> {
-        let Part { range: number, peer, response } = part;
-        let Some(standing) = self.providers.get_mut(&peer) else { return Ok(()) };
-        if *standing != Standing::Sending(number) {
+    /// Writes the part an answer carries. An answer of a provider refused since it was asked is
+    /// dropped, as is one for a range the cursor has left or that has another provider since.
+    fn answered(&mut self, part: Part) -> Result<(), WarpError> {
+        let Part { range: number, offset, peer, response, elapsed } = part;
+        let provider = self.providers.get_mut(&peer).expect("an asked provider is kept");
+        let _ = provider.sending.remove(&(number, offset));
+        if provider.standing == Standing::Refused {
             return Ok(());
         }
-        let Ok((answer, _)) = response else {
-            *standing = Standing::Failed(Instant::now());
-            return Ok(());
+        let (answer, _) = match response {
+            Ok(answer) => answer,
+            Err(RequestFailure::Refused) if !provider.sending.is_empty() => {
+                provider.allowed = provider.allowed.min(provider.sending.len());
+                provider.full = true;
+                return Ok(());
+            }
+            Err(_) => {
+                provider.allowed = 1;
+                provider.full = false;
+                if provider.sending.is_empty() {
+                    provider.standing = Standing::Failed(Instant::now());
+                }
+                return Ok(());
+            }
         };
-        *standing = Standing::Idle;
+        if !provider.full {
+            provider.allowed = crate::request::allowed(provider.allowed, elapsed, history::TIMEOUT);
+        }
         let Some(range) = self.ranges.get_mut(&number) else { return Ok(()) };
         let Held::Parts(fetching) = &mut range.held else { return Ok(()) };
-        match fetching.write(&answer)? {
-            Written::Part(offset) => self.send(number, &peer, offset),
+        if fetching.provider != peer {
+            return Ok(());
+        }
+        let blocks =
+            self.chain.changes_range(number).expect("a followed range ends below u32::MAX");
+        match fetching.write(offset, &answer, &blocks, &self.chain)? {
+            Written::Part => {}
             Written::Whole => {
-                let path = core::mem::take(&mut fetching.path);
+                let path = self.directory.join(format!("{number}"));
+                fs::rename(&fetching.path, &path)?;
                 range.held = Held::Complete((path, peer));
             }
             Written::Lacking => {
                 let _ = range.lacking.insert(peer);
                 range.clear()?;
             }
-            Written::Wrong(wrong) => self.refuse(number, &peer, &wrong)?,
+            Written::Refused(reason) => self.refuse(number, &peer, &*reason)?,
         }
         Ok(())
     }
 
-    /// Asks `provider` for the file of range `number`, from where its last part ended if the range
-    /// has parts of it.
-    fn start(&mut self, number: u32, provider: &PeerId) -> io::Result<()> {
+    /// Asks the provider `id` for the parts range `number` misses, as many at once as it is
+    /// allowed; what the range has of another provider goes.
+    fn ask(&mut self, number: u32, id: &PeerId) -> io::Result<()> {
         let range = self.ranges.get_mut(&number).expect("a fetched range is followed");
-        let offset = match &range.held {
-            Held::Parts(fetching) if fetching.provider == *provider => fetching.offset,
-            Held::Nothing | Held::Parts(_) | Held::Complete(_) => {
-                range.clear()?;
-                let path = self.directory.join(format!("{number}-{provider}"));
-                let file = fs::File::create_new(&path)?;
-                range.held = Held::Parts(Fetching {
-                    provider: *provider,
-                    path,
-                    file,
-                    length: None,
-                    offset: 0,
-                });
-                0
+        if range.provider().as_ref() != Some(id) {
+            range.clear()?;
+            let path = self.directory.join(format!("{number}-{id}"));
+            let file =
+                fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+            range.held = Held::Parts(Fetching {
+                provider: *id,
+                path,
+                file,
+                length: None,
+                missing: BTreeSet::from([0]),
+                asked: Asked::Footer,
+            });
+        }
+        let Held::Parts(fetching) = &range.held else { unreachable!("a followed range has parts") };
+        let provider = self.providers.get_mut(id).expect("an asked provider is kept");
+        for &offset in fetching.wanted() {
+            if self.requests.len() >= history::PARTS || provider.sending.len() >= provider.allowed {
+                break;
             }
-        };
-        self.send(number, provider, offset);
+            if !provider.sending.insert((number, offset)) {
+                continue;
+            }
+            provider.standing = Standing::Idle;
+            let (service, protocol) = (Arc::clone(&self.service), self.protocol.clone());
+            let (peer, payload) = (*id, (number, offset).encode());
+            // reason: a provider the DHT named may not be connected yet.
+            let connect = IfDisconnected::TryConnect;
+            self.requests.push(Box::pin(async move {
+                let started = Instant::now();
+                let response = service.request(peer, protocol, payload, None, connect).await;
+                Part { range: number, offset, peer, response, elapsed: started.elapsed() }
+            }));
+        }
         Ok(())
-    }
-
-    /// Asks `provider` for the part of `range`'s file from `offset`, dialling it if not connected.
-    fn send(&mut self, range: u32, provider: &PeerId, offset: u32) {
-        let peer = *provider;
-        let service = Arc::clone(&self.service);
-        let protocol = self.protocol.clone();
-        let payload = (range, offset).encode();
-        let _ = self.providers.insert(peer, Standing::Sending(range));
-        self.requests.push(Box::pin(async move {
-            let response =
-                service.request(peer, protocol, payload, None, IfDisconnected::TryConnect).await;
-            Part { range, peer, response }
-        }));
     }
 }
 

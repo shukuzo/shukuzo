@@ -11,10 +11,12 @@ use sp_core::H256;
 
 use crate::StoreError;
 pub(crate) use crate::availability::Provenance;
-use crate::file::raw::StorageRow;
+use crate::file::raw::{KeyRow, StorageRow};
 use crate::file::{self, Kind, Storage};
 use crate::import::cursor::FileReads;
 use crate::import::history::merge::{self, Heap};
+use crate::import::history::point::handout::Handout;
+use crate::import::history::point::page::{Columns, Page};
 use crate::state::held::{Branch, Cursor, Place, Trie};
 use crate::state::kept::HistoryAnchor;
 use crate::store::{Committed, Core, Published};
@@ -100,49 +102,10 @@ pub(crate) struct Request {
     pub prefixes: Arc<[Vec<u8>]>,
     /// The most one batch holds.
     pub limit: Limit,
-    /// Whether the rows carry the block that wrote them.
+    /// Whether the rows carry the block that wrote them; a snapshot's rows carry its own.
     pub provenance: Provenance,
     /// The admission each batch's workspace is charged to.
     pub admit: shukuzo_core::memory::Charge,
-}
-
-/// One admitted batch of rows, holding its memory charge until dropped.
-#[derive(Debug)]
-pub struct Admitted<R> {
-    rows: Vec<R>,
-    charge: shukuzo_core::memory::Charge,
-}
-
-/// One admitted batch step together with its per-file read counters.
-pub type AdmittedBatch<R> = Option<(Result<Admitted<R>, StoreError>, Vec<FileReads>)>;
-
-impl<R> Admitted<R> {
-    /// The rows in this batch.
-    pub fn as_slice(&self) -> &[R] {
-        &self.rows
-    }
-
-    /// Takes the rows together with the charge that keeps them admitted.
-    pub fn into_parts(self) -> (Vec<R>, shukuzo_core::memory::Charge) {
-        (self.rows, self.charge)
-    }
-}
-
-/// The bytes one returned batch and its read counters hold on the heap.
-fn batch_charge_bytes<R: StorageRow>(
-    rows: &[R],
-    capacity: usize,
-    reads: &Reads,
-) -> Result<usize, StoreError> {
-    let mut total = capacity.checked_mul(size_of::<R>()).ok_or(StoreError::SizeOverflow)?;
-    for row in rows {
-        total = total
-            .checked_add(file::raw::RowFacts::capacity(row))
-            .ok_or(StoreError::SizeOverflow)?;
-    }
-    let read_bytes =
-        reads.capacity().checked_mul(READ_ROW_BYTES).ok_or(StoreError::SizeOverflow)?;
-    total.checked_add(read_bytes).ok_or(StoreError::SizeOverflow)
 }
 
 /// Whether `key` belongs to `entry`.
@@ -231,17 +194,17 @@ struct Merge {
     boundary: u32,
     inputs: Vec<Input<'static>>,
     bytes: usize,
-    /// The buffer the next handed value is read into, unless the value it last held was kept.
-    spare: Vec<u8>,
     lent: Lent,
 }
 
 /// The one decoding a merge lends its file sources, which decode one at a time, and the share of
 /// it the merge admitted: the most the reader of any file opened so far takes, admitted once.
 #[derive(Default)]
-struct Lent {
+pub(crate) struct Lent {
     decoding: file::raw::paged::Decoding,
     admitted: usize,
+    /// The buffer the next long value is read into, unless the value it last held was kept.
+    spare: Vec<u8>,
 }
 
 /// A flat walk's head rows and, from its first long value on, its `values` rows, stepped beside
@@ -266,14 +229,6 @@ type FlatHead = Either<
         redb::AccessGuard<'static, crate::state::flat::Row<'static>>,
     ),
 >;
-
-/// The key a flat head holds, past its child trie's name where it is a child's.
-fn flat_key(row: &FlatHead) -> &[u8] {
-    match row {
-        Either::Left((key, _)) => key.value(),
-        Either::Right((key, _)) => key.value().1,
-    }
-}
 
 fn flat_value(row: &FlatHead) -> crate::state::flat::Row<'_> {
     match row {
@@ -307,7 +262,10 @@ pub(crate) struct FlatPosition {
 impl FlatPosition {
     /// The exact storage key, without the child trie's name.
     pub(crate) fn key(&self) -> &[u8] {
-        flat_key(&self.row)
+        match &self.row {
+            Either::Left((key, _)) => key.value(),
+            Either::Right((key, _)) => key.value().1,
+        }
     }
 
     /// The value and hash bit of the selected row.
@@ -341,7 +299,7 @@ pub(crate) struct Input<'file> {
     ended: bool,
 }
 
-const _: () = assert!(size_of::<Input<'static>>() == 728, "each merge input occupies 728 bytes");
+const _: () = assert!(size_of::<Input<'static>>() == 744, "each merge input occupies 744 bytes");
 
 impl fmt::Debug for Input<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -373,9 +331,9 @@ pub(crate) struct Flat {
     native: FlatRows,
     /// The view the rows are read through, whose `values` a long value is read from.
     view: Arc<crate::store::view::View>,
-    /// The least row, the block it reports and its length, its value read only if its key wins;
-    /// the length of a long value's row counts its hash.
-    head: Option<(FlatHead, u32, usize)>,
+    /// The block the row its walk stands at reports and the row's length, its value read only if
+    /// its key wins; the length of a long value's row counts its hash.
+    head: Option<(u32, usize)>,
 }
 
 /// The held part's writes walked in key order. A value is read only when its key wins.
@@ -405,12 +363,14 @@ struct Keys<'file> {
     /// The least run at or after the cursor with a version this source serves, with its chosen
     /// `(block, payload)`.
     head: Option<(file::raw::paged::Walked, u32, usize)>,
+    /// The most its pages kept after a step, admitted beside what its open holds.
+    kept: usize,
     capacity: usize,
 }
 
-/// A closed range's Keys or a snapshot's, not yet opened: its region's kept fences place its
-/// first key after the cursor's bound, so it opens only when the merge reaches that key, and one
-/// the merge never reaches costs no reader.
+/// A closed range's Keys or a snapshot's, not yet opened: its region's first key is after the
+/// cursor's bound, so it opens only when the merge reaches that key, and one the merge never
+/// reaches costs no reader.
 struct Fenced {
     /// The file's hold, its region and the reads finding it, which its opening takes.
     opening: Option<(crate::pin::Pin<'static>, Arc<crate::pin::CheckedRegion>, file::raw::Reads)>,
@@ -428,8 +388,10 @@ struct Indexed {
     head: Option<file::raw::paged::Selected>,
     /// The open segment's first block, its file and its reader.
     reader: Option<(u32, crate::File, file::raw::paged::Pages<'static>)>,
-    /// What its readers hold between reads, admitted for the largest.
+    /// What its readers hold from their open on, admitted for the largest.
     workspace: usize,
+    /// The most its readers' pages kept after a step.
+    kept: usize,
     capacity: usize,
     /// The counters of the readers released.
     reads: Reads,
@@ -442,7 +404,9 @@ impl<R: StorageRow> Rows<R> {
         publication: Arc<crate::state::kept::Publication>,
     ) -> Self {
         let Request { entry, block, prefixes, limit, provenance, admit } = request;
-        let seed = Seed::state(&publication.committed().published, &entry, block, provenance);
+        let facts = &publication.committed().published;
+        // reason: the seed before the retained writes would leave a source to each of their files.
+        let seed = Seed::state(facts, &entry, block, Provenance::Applied);
         let branch = Arc::clone(publication.layers(block).branch);
         Self {
             entry,
@@ -528,21 +492,21 @@ impl<R: StorageRow> Rows<R> {
         let Source::Keys(keys) = &mut input.source else {
             unreachable!("a walked run's source walks Keys")
         };
-        keys.pages.walked_position(&mut merge.lent.decoding, walked, &mut merge.spare)
+        keys.pages.walked_position(&mut merge.lent.decoding, walked, &mut merge.lent.spare)
     }
 
     /// Gives back a value this cursor handed out and its reader did not keep, for the next.
     pub(crate) fn recycle(&mut self, value: Vec<u8>) {
         if let Some(merge) = &mut self.merge {
-            merge.spare = value;
+            merge.lent.spare = value;
         }
     }
 
     /// The next batch, its Keys winners handed as walked runs whose values [`Rows::value`] reads
     /// when the key is handed out; stops before draining when `lower` is given and the least raw
     /// next key lies below it.
-    pub(crate) fn handed(&mut self, lower: Option<&[u8]>) -> Batch<Handed<R>> {
-        self.next_batch(lower)
+    pub(crate) fn handed(&mut self, lower: Option<&[u8]>) -> Batch<Vec<Handed<R>>> {
+        self.next_batch(lower, Vec::new())
     }
 
     /// Reads `branch` over the block's files in place of the publication's held part.
@@ -558,42 +522,56 @@ impl<R: StorageRow> Rows<R> {
         self
     }
 
-    fn next_admitted_row(&mut self) -> AdmittedBatch<R>
-    where
-        R: handout::Handout<R>,
-    {
-        let (rows, reads) = self.next_batch::<R>(None)?;
-        let rows = match rows {
-            Ok(rows) => rows,
-            Err(error) => return Some((Err(error), reads)),
-        };
-        let retained = match batch_charge_bytes(&rows, rows.capacity(), &reads) {
-            Ok(retained) => retained,
-            Err(error) => return Some((Err(error), reads)),
-        };
-        if retained <= self.reserved {
-            self.reserved -= retained;
-        } else {
-            if let Err(error) = self.admit.grow(retained - self.reserved) {
-                return Some((Err(StoreError::from(error)), reads));
-            }
-            self.reserved = 0;
-        }
-        let charge = self.admit.split(retained);
-        Some((Ok(Admitted { rows, charge }), reads))
-    }
-
-    fn next_batch<T: handout::Handout<R>>(&mut self, lower: Option<&[u8]>) -> Batch<T> {
+    /// The rows the next batch adds to `output`, the stream ended by an error or after the last
+    /// rows; an end that read something still hands out those reads.
+    fn next_batch<T: Handout>(&mut self, lower: Option<&[u8]>, mut output: T) -> Batch<T> {
         if self.ended {
             return None;
         }
-        let result = self.read(lower);
-        batch(&mut self.ended, result, mem::take(&mut self.reads))
+        let read = self.read(lower, &mut output);
+        self.ended = !matches!(read, Ok(true));
+        let reads = mem::take(&mut self.reads);
+        match read {
+            Ok(false) if reads.is_empty() => None,
+            Ok(_) => Some((Ok(output), reads)),
+            Err(error) => Some((Err(error), reads)),
+        }
     }
 
     /// The tables a batch reads, which the cursor's publication owns with their identities.
     fn tables(&self) -> Result<Arc<Committed>, StoreError> {
         Ok(Arc::clone(self.layers.0.at(self.block)?))
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    fn owned(&mut self, handed: Handed<R>) -> Result<R, StoreError> {
+        match handed {
+            Handed::Row(row) => Ok(row),
+            Handed::Flat { row, bytes: _ } => {
+                let block = match self.provenance {
+                    Provenance::Reported => flat_value(&row.row).history.block,
+                    Provenance::Applied => row.view.applied,
+                };
+                R::storage(row.key(), block, Some(row.value()?.get()), usize::MAX)
+            }
+            Handed::Held { place, bytes: _ } => {
+                let changes = self.layers.1.changes(place);
+                let value = crate::generation::value(changes, place.item());
+                R::storage(changes.storage_key(place.item()), place.number(), value, usize::MAX)
+            }
+            Handed::Walked { source, run } => {
+                let value = self.value(source, &run)?;
+                let (block, _) = run.chosen().expect("a handed run chose a version");
+                let value = value.as_ref().map(file::raw::paged::WalkedBytes::value);
+                let row = R::storage(run.key(), block, value, usize::MAX)?;
+                let merge = self.merge.as_ref().expect("the handed batch's merge");
+                let snapshot = matches!(
+                    merge.inputs.get(source).map(|input| &input.source),
+                    Some(Source::Keys(keys)) if keys.snapshot
+                );
+                Ok(if snapshot { row.seed() } else { row })
+            }
+        }
     }
 
     /// Moves the cursor past the last key a batch returned and doubles the next batch's rows.
@@ -604,10 +582,12 @@ impl<R: StorageRow> Rows<R> {
         }
     }
 
-    fn read<T: handout::Handout<R>>(
+    /// Reads a batch into `output`; false where no key is left to read.
+    fn read<T: Handout>(
         &mut self,
         continue_at: Option<&[u8]>,
-    ) -> Result<Option<Vec<T>>, StoreError> {
+        output: &mut T,
+    ) -> Result<bool, StoreError> {
         self.reads.clear();
         let tables = self.tables()?;
         let published = &*tables;
@@ -618,7 +598,10 @@ impl<R: StorageRow> Rows<R> {
         let mut resumed =
             self.merge.take().filter(|merge| core::ptr::eq(Arc::as_ptr(&merge.tables), published));
         let counters = self.reads.capacity() * READ_ROW_BYTES;
-        let (carried, spare, mut lent) = carried(resumed.as_deref_mut());
+        let (carried, mut lent) = match resumed.as_deref_mut() {
+            Some(merge) => (merge.bytes, mem::take(&mut merge.lent)),
+            None => (0, Lent::default()),
+        };
         let (mut used, mut handed) = (0_usize, 0_usize);
         batch_reserve(counters + carried, &mut used, &mut self.reserved, &mut self.admit)?;
         let (mut inputs, boundary, opened) = match resumed {
@@ -653,31 +636,25 @@ impl<R: StorageRow> Rows<R> {
             opened,
             Limit { rows: self.rows, bytes: self.limit.bytes },
             &mut lent,
-            &mut |bytes| batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit),
-            &mut handed,
+            &mut handout::Admission::new(
+                &mut |bytes| batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit),
+                &mut handed,
+            ),
+            output,
         );
-        let last = result.as_ref().ok().and_then(Option::as_ref).and_then(|output| output.last());
-        self.resume_after(last.map(|last| Vec::from(last.key(&self.layers.1))));
+        if matches!(result, Ok(true)) {
+            self.resume_after(output.last_key(&self.layers.1).map(Vec::from));
+        }
         measured(&mut inputs, &mut self.reads);
         // reason: the cursor holds its publication, so its sources stay open between batches. An
         // ended source stays: a run it handed reads its value through it.
-        if matches!(result, Ok(Some(_))) {
+        if matches!(result, Ok(true)) {
             let bytes = used - counters - handed;
-            self.merge = Some(Box::new(Merge { tables, boundary, inputs, bytes, spare, lent }));
-        } else if matches!(result, Ok(None)) {
+            self.merge = Some(Box::new(Merge { tables, boundary, inputs, bytes, lent }));
+        } else if result.is_ok() {
             self.held_cursor = inputs.into_iter().filter_map(Input::into_held).next();
         }
         result
-    }
-}
-
-/// The bytes a resumed merge holds, the buffer its next handed value is read into and the
-/// decoding it lends its sources.
-fn carried(resumed: Option<&mut Merge>) -> (usize, Vec<u8>, Lent) {
-    // reason: a merge opened afresh has no handed value to reuse.
-    match resumed {
-        Some(merge) => (merge.bytes, mem::take(&mut merge.spare), mem::take(&mut merge.lent)),
-        None => (0, Vec::new(), Lent::default()),
     }
 }
 
@@ -789,26 +766,22 @@ fn open_view<'published, Reserve: FnMut(usize) -> Result<(), StoreError>>(
     Ok((boundary, Opened { snapshot, flat, held: None }))
 }
 
-/// Merges a batch's sources and hands the rows they win, at most `limit`: the rows and the bytes
-/// of one batch. A batch that held any row admits its last key to the cursor's next bound.
-fn fill<
-    'frame,
-    R: StorageRow,
-    T: handout::Handout<R>,
-    F: FnMut(usize) -> Result<(), StoreError>,
->(
+/// Merges a batch's sources and hands `output` the rows they win, at most `limit`: the rows and
+/// the bytes of one batch. A batch that read any key admits its last to the cursor's next bound;
+/// false where no key was left.
+fn fill<'frame, R: StorageRow, T: Handout, F: FnMut(usize) -> Result<(), StoreError>>(
     frame: &Frame<'frame>,
     inputs: &mut Vec<Input<'static>>,
     opened: Option<Opened<'frame>>,
     limit: Limit,
     lent: &mut Lent,
-    reserve: &mut F,
-    handed: &mut usize,
-) -> Result<Option<Vec<T>>, StoreError> {
-    open_sources(frame, inputs, opened, lent, reserve)?;
+    admission: &mut handout::Admission<'_, F>,
+    output: &mut T,
+) -> Result<bool, StoreError> {
+    open_sources(frame, inputs, opened, lent, admission.reserve())?;
     for input in inputs.iter_mut() {
         if input.head().is_none() && !input.ended {
-            input.advance::<R, _>(frame, lent, reserve)?;
+            input.advance::<R, _>(frame, lent, admission.reserve())?;
         }
     }
     if let Some(lower) = frame.continue_at
@@ -818,16 +791,14 @@ fn fill<
             .min()
             .is_none_or(|head| head < lower)
     {
-        return Ok(None);
+        return Ok(false);
     }
-    let output = drain::<R, T, _>(frame, inputs, limit, lent, &mut *reserve, &mut *handed)?;
-    let Some(last) = output.last() else { return Ok(None) };
+    drain::<R, T, _>(frame, inputs, limit, lent, admission, output)?;
+    let Some(last) = output.last_key(frame.branch) else { return Ok(false) };
     // reason: the cursor's bound replaces the last one; it is not the sources' carried
     // workspace, so a later batch does not count it again.
-    let bytes = last.key(frame.branch).len();
-    reserve(bytes)?;
-    *handed += bytes;
-    Ok(Some(output))
+    admission.admit(last.len())?;
+    Ok(true)
 }
 
 /// Steps the source at the top of the heap to its next head and restores the heap.
@@ -845,23 +816,18 @@ fn step<R: StorageRow, F: FnMut(usize) -> Result<(), StoreError>>(
     Ok(())
 }
 
-/// Pops the rows the merge hands from the heap of the sources that have a head.
-fn drain<R: StorageRow, T: handout::Handout<R>, F: FnMut(usize) -> Result<(), StoreError>>(
+/// Pops the rows the merge hands to `output` from the heap of the sources that have a head.
+fn drain<R: StorageRow, T: Handout, F: FnMut(usize) -> Result<(), StoreError>>(
     frame: &Frame<'_>,
     inputs: &mut [Input<'static>],
     bounds: Limit,
     lent: &mut Lent,
-    reserve: &mut F,
-    handed: &mut usize,
-) -> Result<Vec<T>, StoreError> {
+    admission: &mut handout::Admission<'_, F>,
+    output: &mut T,
+) -> Result<(), StoreError> {
     let Limit { rows, bytes: limit } = bounds;
-    // reason: the rows a batch holds are admitted ahead in doubling steps, so a batch calls the
-    // admission once per doubling, not per row, and admits at most twice what it holds.
-    let (mut held, mut prepaid) = (0_usize, 0_usize);
-    let mut output = Vec::new();
-    let mut bytes: usize = 0;
-    reserve(inputs.len() * size_of::<usize>())?;
-    *handed += inputs.len() * size_of::<usize>();
+    admission.admit(inputs.len() * size_of::<usize>())?;
+    let (mut taken, mut bytes) = (0_usize, 0_usize);
     let mut heap = Heap::with_capacity(inputs.len())?;
     for (index, input) in inputs.iter().enumerate() {
         if input.head().is_some() {
@@ -875,33 +841,27 @@ fn drain<R: StorageRow, T: handout::Handout<R>, F: FnMut(usize) -> Result<(), St
         // reason: a fenced source opens once its first key is the least head; its fence orders
         // it before every version of that key.
         if matches!(input.source, Source::Fenced(_)) {
-            step::<R, _>(frame, &mut heap, inputs, first, lent, reserve)?;
+            step::<R, _>(frame, &mut heap, inputs, first, lent, admission.reserve())?;
             continue;
         }
         // reason: the heap holds exactly the sources that have a row.
         let length = input.length::<R>().expect("a heap source holds a row");
-        if !output.is_empty() && bytes.saturating_add(length) > limit {
+        if taken > 0 && bytes.saturating_add(length) > limit {
             break;
         }
-        let stop = output.len() + 1 >= rows || bytes.saturating_add(length) >= limit;
-        let row = T::take(input, first, length, &mut lent.decoding, reserve)?;
-        // reason: the row holds what its source walked, so it is admitted before that source
-        // walks its next head beside it.
-        let holds = 3 * size_of::<T>() + row.capacity(output.last());
-        if holds > prepaid {
-            let ahead = holds.max(held);
-            reserve(ahead)?;
-            *handed += ahead;
-            prepaid += ahead;
-        }
-        prepaid -= holds;
-        held += holds;
+        // reason: the output holds what the row's source walked, so it is admitted before that
+        // source walks its next head beside it.
+        let added = output.take(input, first, length, lent, admission)?;
+        taken += 1;
+        let Some(sum) = bytes.checked_add(added) else { return Err(StoreError::SizeOverflow) };
+        bytes = sum;
+        let stop = taken >= rows || bytes >= limit;
         // reason: a stepped source replaces the top in place and sinks to its next head's place;
         // one that ends, or a batch that stops, leaves the heap.
         if stop {
             heap.pop(inputs);
         } else {
-            step::<R, _>(frame, &mut heap, inputs, first, lent, reserve)?;
+            step::<R, _>(frame, &mut heap, inputs, first, lent, admission.reserve())?;
         }
         // reason: the top orders the newest version of the least key first, so every other
         // source at this key holds an older version; a source whose next head is back on top
@@ -910,42 +870,20 @@ fn drain<R: StorageRow, T: handout::Handout<R>, F: FnMut(usize) -> Result<(), St
         // heap empties or a step fails.
         while let Some(older) = heap.first()
             && older != first
-            && merge::head(inputs, older).0 == row.key(frame.branch)
+            && output.last_key(frame.branch) == Some(merge::head(inputs, older).0)
         {
             inputs.get_mut(older).expect("a heap entry indexes an input").release();
             if stop {
                 heap.pop(inputs);
             } else {
-                step::<R, _>(frame, &mut heap, inputs, older, lent, reserve)?;
+                step::<R, _>(frame, &mut heap, inputs, older, lent, admission.reserve())?;
             }
         }
-        bytes = bytes.checked_add(row.bytes()).ok_or(StoreError::SizeOverflow)?;
-        output.push(row);
-        if output.len() >= rows || bytes >= limit {
+        if stop {
             break;
         }
     }
-    Ok(output)
-}
-
-/// One batch of a stream from its read, ending the stream on an error or after the last rows; an
-/// end that read something still hands out those reads.
-fn batch<T, Counted: Default + PartialEq>(
-    ended: &mut bool,
-    result: Result<Option<Vec<T>>, StoreError>,
-    reads: Counted,
-) -> Option<(Result<Vec<T>, StoreError>, Counted)> {
-    match result {
-        Ok(Some(rows)) => Some((Ok(rows), reads)),
-        Ok(None) => {
-            *ended = true;
-            if reads != Counted::default() { Some((Ok(Vec::new()), reads)) } else { None }
-        }
-        Err(error) => {
-            *ended = true;
-            Some((Err(error), reads))
-        }
-    }
+    Ok(())
 }
 
 /// Opens the sources a batch merges above the frame's boundary the first time it reads: the
@@ -1020,8 +958,8 @@ fn open_files<'frame, F: FnMut(usize) -> Result<(), StoreError>>(
 }
 
 /// The source of a file opened as `opened`, its hold, region and the reads finding it, walked
-/// within the bounds of `frame` over the versions in `window`: fenced while the region's kept
-/// fences place its first key after `from`, none when they hold no key within the bounds.
+/// within the bounds of `frame` over the versions in `window`: fenced where the region's first
+/// key is after `from`, none when it holds no key within the bounds.
 fn file_source<F: FnMut(usize) -> Result<(), StoreError>>(
     opened: (crate::pin::Pin<'static>, Arc<crate::pin::CheckedRegion>, file::raw::Reads),
     frame: &Frame<'_>,
@@ -1029,36 +967,35 @@ fn file_source<F: FnMut(usize) -> Result<(), StoreError>>(
     lent: &mut Lent,
     reserve: &mut F,
 ) -> Result<Option<Source<'static>>, StoreError> {
-    // reason: the kept fences tell, with no reader, whether the region holds a key in the
-    // cursor's bounds and whether its first key is after the cursor's bound.
-    let fenced = match opened.1.bounds().get().map(Option::as_ref) {
-        None => false,
-        Some(None) => return Ok(None),
-        Some(Some(bounds)) => {
-            let (first, last) = (&*bounds.first, &*bounds.last);
-            let (past, from) = match frame.from {
-                Bound::Included(from) => (from > last, from),
-                Bound::Excluded(from) => (from >= last, from),
-                // reason: only a cursor of no prefix has no lower bound, and it reads no key.
-                Bound::Unbounded => return Ok(None),
-            };
-            let beyond = match frame.standing(from.max(first)) {
-                Standing::Within => false,
-                Standing::Before(prefix) => prefix > last,
-                Standing::Past => true,
-            };
-            if past || beyond {
-                return Ok(None);
-            }
-            from < first
-        }
+    let (held, region, mut opening) = opened;
+    // reason: the region's bounds tell, with no reader, whether it holds a key in the cursor's
+    // bounds and whether its first key is after the cursor's bound.
+    if region.bounds().get().is_none() {
+        grow(&mut lent.admitted, region.region().index_bytes()?, reserve)?;
+        held.learn_bounds(&region, &mut opening)?;
+    }
+    let Some(bounds) = region.bounds().get().and_then(Option::as_ref) else { return Ok(None) };
+    let (first, last) = (&*bounds.first, &*bounds.last);
+    let (past, from) = match frame.from {
+        Bound::Included(from) => (from > last, from),
+        Bound::Excluded(from) => (from >= last, from),
+        // reason: only a cursor of no prefix has no lower bound, and it reads no key.
+        Bound::Unbounded => return Ok(None),
     };
-    if fenced {
-        return Ok(Some(Source::Fenced(Fenced { opening: Some(opened), window })));
+    let beyond = match frame.standing(from.max(first)) {
+        Standing::Within => false,
+        Standing::Before(prefix) => prefix > last,
+        Standing::Past => true,
+    };
+    if past || beyond {
+        return Ok(None);
+    }
+    if from < first {
+        let opening = Some((held, region, opening));
+        return Ok(Some(Source::Fenced(Fenced { opening, window })));
     }
     reserve(frame.longest.len())?;
     let start = frame.from.map(Vec::from);
-    let (held, region, opening) = opened;
     Ok(Some(Source::Keys(Keys::open(held, &region, opening, start, window, lent, reserve)?)))
 }
 
@@ -1114,6 +1051,7 @@ fn open_indexed<F: FnMut(usize) -> Result<(), StoreError>>(
                 head: None,
                 reader: None,
                 workspace: 0,
+                kept: 0,
                 capacity: 0,
                 reads: Reads::new(),
             }),
@@ -1265,6 +1203,8 @@ impl Keys<'_> {
         let snapshot = matches!(pin.kind(), Kind::Storage(Storage::Snapshot(_)));
         let mut pages = pin.into_region(region, opening, workspace)?;
         let next = pages.walk_from(&mut lent.decoding, &from.as_ref().map(Vec::as_slice))?;
+        let mut kept = 0;
+        grow(&mut kept, pages.kept_bytes(), reserve)?;
         Ok(Keys {
             identity,
             snapshot,
@@ -1274,15 +1214,17 @@ impl Keys<'_> {
             from,
             window,
             head: None,
+            kept,
             capacity: 0,
         })
     }
 
     /// Walks to the next run with a version this source serves.
-    fn advance(
+    fn advance<F: FnMut(usize) -> Result<(), StoreError>>(
         &mut self,
         frame: &Frame<'_>,
         decoding: &mut file::raw::paged::Decoding,
+        reserve: &mut F,
     ) -> Result<(), StoreError> {
         let window = self.window;
         // Bound: pass runs and seek later prefixes until a wanted version, the upper bound, EOF
@@ -1335,7 +1277,7 @@ impl Keys<'_> {
             }
         };
         self.head = head;
-        Ok(())
+        grow(&mut self.kept, self.pages.kept_bytes(), reserve)
     }
 
     fn head(&self) -> Option<(&[u8], u32)> {
@@ -1345,31 +1287,13 @@ impl Keys<'_> {
     fn length(&self) -> Option<usize> {
         self.head.as_ref().map(|(walked, _, payload)| walked.key().len() + *payload)
     }
-
-    fn take<R: StorageRow, F: FnMut(usize) -> Result<(), StoreError>>(
-        &mut self,
-        decoding: &mut file::raw::paged::Decoding,
-        reserve: &mut F,
-    ) -> Result<R, StoreError> {
-        // reason: the merge takes only a source that has a head.
-        let (walked, _, payload) = self.head.take().expect("a merge source holds a row");
-        let required = walked
-            .key()
-            .len()
-            .checked_mul(3)
-            .and_then(|bytes| bytes.checked_add(payload))
-            .ok_or(StoreError::SizeOverflow)?;
-        grow(&mut self.capacity, required, reserve)?;
-        let row = self.pages.walked_row::<R>(decoding, &walked, required)?;
-        Ok(if self.snapshot { row.seed() } else { row })
-    }
 }
 
 impl Fenced {
     /// The source's first key, ordered before every version of that key.
     fn head(&self) -> Option<(&[u8], u32)> {
         let (_, region, _) = self.opening.as_ref()?;
-        // reason: a region is fenced only once its bounds are kept with a row.
+        // reason: a region is fenced only by the bounds of its rows.
         let bounds = region.bounds().get().and_then(Option::as_ref);
         Some((&bounds.expect("a fenced region holds its fences").first, u32::MAX))
     }
@@ -1393,17 +1317,16 @@ impl Flat {
         self.head = None;
         // Bound: each pass takes the next row or seeks a later prefix.
         loop {
-            let row = match &mut self.native {
-                Either::Left((rows, _)) => rows.next().transpose()?.map(Either::Left),
-                Either::Right((child, rows, _)) => match rows.next().transpose()? {
-                    Some((key, row)) if key.value().0 == child.as_slice() => {
-                        Some(Either::Right((key, row)))
-                    }
-                    Some(_) | None => None,
-                },
+            let stands = match &mut self.native {
+                Either::Left((rows, _)) => rows.advance()?,
+                Either::Right((child, rows, _)) => {
+                    rows.advance()? && rows.key().is_some_and(|(name, _)| name == child.as_slice())
+                }
             };
-            let Some(row) = row else { return Ok(()) };
-            let key = flat_key(&row);
+            if !stands {
+                return Ok(());
+            }
+            let (key, value) = self.row();
             match frame.standing(key) {
                 Standing::Within if frame.wanted(key) => {}
                 Standing::Within | Standing::Past => return Ok(()),
@@ -1417,7 +1340,6 @@ impl Flat {
                     continue;
                 }
             }
-            let value = flat_value(&row);
             // reason: a value-only row orders at the applied block, below every later indexed
             // or held write or deletion; only a block projection reads its write.
             let written = match frame.provenance {
@@ -1425,49 +1347,51 @@ impl Flat {
                 Provenance::Applied => frame.published.published.view.applied,
             };
             let held = StorageBytes { hashed: value.hashed, bytes: value.payload() };
-            let length = key.len() + R::payload_bytes(Some(held));
-            self.head = Some((row, written, length));
+            self.head = Some((written, key.len() + R::payload_bytes(Some(held))));
             return Ok(());
         }
     }
 
+    /// The key of the row the walk stands at, past its child trie's name where it is a child's.
+    fn key(&self) -> &[u8] {
+        let key = match &self.native {
+            Either::Left((rows, _)) => rows.key(),
+            Either::Right((_, rows, _)) => rows.key().map(|(_, key)| key),
+        };
+        key.expect("the walk stands at a row")
+    }
+
+    /// The key and head row the walk stands at.
+    fn row(&self) -> (&[u8], crate::state::flat::Row<'_>) {
+        let row = match &self.native {
+            Either::Left((rows, _)) => rows.value(),
+            Either::Right((_, rows, _)) => rows.value(),
+        };
+        (self.key(), row.expect("the walk stands at a row"))
+    }
+
     fn head(&self) -> Option<(&[u8], u32)> {
-        self.head.as_ref().map(|(row, written, _)| (flat_key(row), *written))
+        self.head.map(|(written, _)| (self.key(), written))
     }
 
     fn length(&self) -> Option<usize> {
-        self.head.as_ref().map(|(_, _, length)| *length)
+        self.head.map(|(_, length)| length)
     }
 
-    fn take<R: StorageRow, F: FnMut(usize) -> Result<(), StoreError>>(
+    /// The key and value of the row the walk stands at. A long value is the `values` walk's next
+    /// row at or after the key. Rows it steps over are of keys that lost the merge or were
+    /// filtered; a later row, another child's, or none leaves the key without its row.
+    fn read<F: FnMut(usize) -> Result<(), StoreError>>(
         &mut self,
         reserve: &mut F,
-    ) -> Result<R, StoreError> {
-        let (row, written, required) = self.take_head(reserve)?;
-        let key = flat_key(&row);
-        // reason: a key projection decodes no value.
-        if !R::VALUES {
-            return R::storage(key, written, Some(StorageBytes::default()), required);
-        }
-        let value = crate::state::flat::held(&flat_value(&row), || self.out(key, reserve))?;
-        let value = value.get();
-        // reason: the head's length counted a long value's hash; its value is admitted here.
-        let required =
-            projection_bytes(key.len(), key.len() + R::payload_bytes(Some(value)))?.max(required);
-        grow(&mut self.capacity, required, reserve)?;
-        R::storage(key, written, Some(value), required)
-    }
-
-    /// The `values` row of `key`, whose head row holds a long value: the walk's next row at or
-    /// after `key`. Rows it steps over are of keys that lost the merge or were filtered; a later
-    /// row, another child's, or none leaves `key` without its row.
-    fn out<F: FnMut(usize) -> Result<(), StoreError>>(
-        &mut self,
-        key: &[u8],
-        reserve: &mut F,
-    ) -> Result<Option<redb::AccessGuard<'static, &'static [u8]>>, StoreError> {
+    ) -> Result<(&[u8], &[u8]), StoreError> {
         match &mut self.native {
-            Either::Left((_, values)) => {
+            Either::Left((rows, values)) => {
+                let key = rows.key().expect("the walk stands at a row");
+                let row = rows.value().expect("the walk stands at a row");
+                if let crate::state::flat::Held::Inline(inline) = row.held {
+                    return Ok((key, inline));
+                }
                 let values = match values {
                     Some(values) => values,
                     None => {
@@ -1477,9 +1401,14 @@ impl Flat {
                         values.insert(Box::new(self.view.values()?.range::<&[u8]>(key..)?))
                     }
                 };
-                next_out(values.as_mut(), |at| at.value().cmp(key))
+                Ok((key, next_out(values, |at| at.cmp(key))?))
             }
-            Either::Right((child, _, values)) => {
+            Either::Right((child, rows, values)) => {
+                let (_, key) = rows.key().expect("the walk stands at a row");
+                let row = rows.value().expect("the walk stands at a row");
+                if let crate::state::flat::Held::Inline(inline) = row.held {
+                    return Ok((key, inline));
+                }
                 let values = match values {
                     Some(values) => values,
                     None => {
@@ -1490,38 +1419,47 @@ impl Flat {
                         values.insert(Box::new(range))
                     }
                 };
-                next_out(values.as_mut(), |at| at.value().cmp(&(child.as_slice(), key)))
+                Ok((key, next_out(values, |at| at.cmp(&(child.as_slice(), key)))?))
             }
         }
     }
 
-    /// Admits the row's storage projection before handing its guards to the cursor.
-    fn take_head<F: FnMut(usize) -> Result<(), StoreError>>(
+    /// The row the walk stands at, which outlives the walk's next step, once its storage
+    /// projection is admitted.
+    fn position<F: FnMut(usize) -> Result<(), StoreError>>(
         &mut self,
+        length: usize,
         reserve: &mut F,
-    ) -> Result<(FlatHead, u32, usize), StoreError> {
-        let (row, written, bytes) = self.head.take().expect("a merge source holds a row");
-        let required = projection_bytes(flat_key(&row).len(), bytes)?;
+    ) -> Result<FlatPosition, StoreError> {
+        let required = projection_bytes(self.key().len(), length)?;
         grow(&mut self.capacity, required, reserve)?;
-        Ok((row, written, required))
+        let row = match &self.native {
+            Either::Left((rows, _)) => rows.guards().map(Either::Left),
+            Either::Right((_, rows, _)) => rows.guards().map(Either::Right),
+        };
+        let row = row.expect("the walk stands at a row");
+        Ok(FlatPosition { row, view: Arc::clone(&self.view) })
     }
 }
 
-/// The next `values` row from `values` whose key `order` places at the wanted key, stepping over
-/// those before it; none where the next one is after it.
-fn next_out<K: redb::Key + 'static, F: Fn(&redb::AccessGuard<'static, K>) -> Ordering>(
-    values: &mut redb::Range<'static, K, &'static [u8]>,
+/// The value of the next row from `values` whose key `order` places at the wanted key, stepping
+/// over those before it. A long value without its row is missing.
+fn next_out<'walk, K: redb::Key + 'static, F: Fn(K::SelfType<'_>) -> Ordering>(
+    values: &'walk mut redb::Range<'static, K, &'static [u8]>,
     order: F,
-) -> Result<Option<redb::AccessGuard<'static, &'static [u8]>>, StoreError> {
-    for row in values {
-        let (at, value) = row?;
-        match order(&at) {
-            Ordering::Less => {}
-            Ordering::Equal => return Ok(Some(value)),
-            Ordering::Greater => return Ok(None),
+) -> Result<&'walk [u8], StoreError> {
+    // Bound: each pass takes the walk's next row.
+    while values.advance()? {
+        match values.key().map(&order) {
+            Some(Ordering::Less) => {}
+            Some(Ordering::Equal) => {
+                let Some(value) = values.value() else { break };
+                return Ok(value);
+            }
+            Some(Ordering::Greater) | None => break,
         }
     }
-    Ok(None)
+    Err(StoreError::MissingRecord)
 }
 
 /// The key at each side of the conversion and the selected row's own key and payload.
@@ -1588,40 +1526,6 @@ impl Held {
         self.release();
         Ok(place)
     }
-
-    fn take<R: StorageRow, F: FnMut(usize) -> Result<(), StoreError>>(
-        &mut self,
-        reserve: &mut F,
-    ) -> Result<R, StoreError> {
-        // reason: the merge takes only a source that has a head.
-        let (key, place) = self.served().expect("a merge source holds a row");
-        let mut capacity = self.capacity;
-        let row = held_row(&self.branch, key, place, &mut capacity, reserve)?;
-        self.capacity = capacity;
-        self.release();
-        Ok(row)
-    }
-}
-
-/// The row of `key`'s write at `place` in `branch`, admitted beyond `capacity`.
-fn held_row<R: StorageRow, F: FnMut(usize) -> Result<(), StoreError>>(
-    branch: &Branch,
-    key: &[u8],
-    place: Place,
-    capacity: &mut usize,
-    reserve: &mut F,
-) -> Result<R, StoreError> {
-    let value = crate::generation::value(branch.changes(place), place.item());
-    let required = key
-        .len()
-        .checked_mul(3)
-        .and_then(|bytes| bytes.checked_add(R::payload_bytes(value)))
-        .ok_or(StoreError::SizeOverflow)?;
-    let mut grown = *capacity;
-    grow(&mut grown, required, reserve)?;
-    let row = R::storage(key, place.number(), value, required)?;
-    *capacity = grown;
-    Ok(row)
 }
 
 impl Indexed {
@@ -1715,6 +1619,7 @@ impl Indexed {
                 Some(array) => pages.select_array(&mut lent.decoding, array, block)?,
                 None => pages.select_at(&mut lent.decoding, place.at, block)?,
             };
+            grow(&mut self.kept, pages.kept_bytes(), reserve)?;
             if let Some(chosen) = chosen.filter(|chosen| chosen.block() > boundary) {
                 break Some(chosen);
             }
@@ -1790,10 +1695,10 @@ impl Input<'_> {
         match &mut self.source {
             Source::Flat(flat) => flat.advance::<R>(frame)?,
             Source::Held(held) => held.advance(frame)?,
-            Source::Keys(keys) => keys.advance(frame, &mut lent.decoding)?,
+            Source::Keys(keys) => keys.advance(frame, &mut lent.decoding, reserve)?,
             Source::Fenced(fenced) => {
                 let mut keys = fenced.open(lent, reserve)?;
-                keys.advance(frame, &mut lent.decoding)?;
+                keys.advance(frame, &mut lent.decoding, reserve)?;
                 self.source = Source::Keys(keys);
             }
             Source::Indexed(indexed) => indexed.advance(frame, lent, reserve)?,
@@ -1821,22 +1726,6 @@ impl Input<'_> {
             Source::Keys(keys) => keys.head = None,
             Source::Indexed(indexed) => indexed.head = None,
             Source::Fenced(_) => {}
-        }
-    }
-
-    /// The row of the key this source won the merge with, its value read now.
-    fn take<R: StorageRow, F: FnMut(usize) -> Result<(), StoreError>>(
-        &mut self,
-        decoding: &mut file::raw::paged::Decoding,
-        reserve: &mut F,
-    ) -> Result<R, StoreError> {
-        match &mut self.source {
-            Source::Flat(flat) => flat.take(reserve),
-            Source::Held(held) => held.take(reserve),
-            Source::Keys(keys) => keys.take(decoding, reserve),
-            Source::Indexed(indexed) => indexed.take(decoding, reserve),
-            // reason: the merge opens a fenced source before its first key can win.
-            Source::Fenced(_) => unreachable!("a merge takes an opened source"),
         }
     }
 }
@@ -1878,37 +1767,45 @@ fn add<F: FnMut(usize) -> Result<(), StoreError>>(
 }
 
 impl Rows<file::Row> {
-    /// Whether the batches so far hold every row, which one ended by its limit does not tell.
-    pub fn finished(&self) -> bool {
-        self.merge.as_ref().is_none_or(|merge| merge.inputs.iter().all(|input| input.ended))
+    /// The next page of the live rows, holding `columns`, and the reads it made.
+    fn page(&mut self, columns: Columns) -> Batch<page::Filling> {
+        let charge = self.admit.split(0);
+        let empty = page::Filling { columns, page: Page::default(), charge };
+        let (mut filled, reads) = self.next_batch(None, empty)?;
+        // reason: a batch ended by its limit does not tell whether it holds every row.
+        if let Ok(filled) = &mut filled
+            && self.merge.as_ref().is_none_or(|merge| merge.inputs.iter().all(|input| input.ended))
+        {
+            filled.page.after = None;
+        }
+        Some((filled, reads))
     }
 
-    /// Returns the next batch together with the charge that keeps its rows admitted until dropped.
-    pub fn next_admitted(&mut self) -> AdmittedBatch<file::Row> {
-        self.next_admitted_row()
+    /// What this cursor read and its entry, once it holds nothing else.
+    fn into_read(self) -> (Arc<crate::state::kept::Publication>, Entry) {
+        (self.layers.0, self.entry)
     }
 }
 
+/// Each batch's rows with their values, a deletion included.
 #[cfg(any(test, feature = "testing"))]
-impl<R: StorageRow + handout::Handout<R>> Iterator for Rows<R> {
+impl<R: StorageRow> Iterator for Rows<R> {
     type Item = (Result<Vec<R>, StoreError>, Reads);
     fn next(&mut self) -> Option<Self::Item> {
-        let (batch, reads) = self.next_admitted_row()?;
-        match batch {
-            Ok(Admitted { rows, charge }) => {
-                self.reserved += charge.bytes();
-                self.admit.absorb(charge);
-                Some((Ok(rows), reads))
-            }
-            Err(error) => Some((Err(error), reads)),
+        let (batch, mut reads) = self.handed(None)?;
+        let rows = batch.and_then(|batch| batch.into_iter().map(|row| self.owned(row)).collect());
+        if let Some(merge) = &mut self.merge {
+            measured(&mut merge.inputs, &mut reads);
         }
+        Some((rows, reads))
     }
 }
 
 pub(crate) mod handout;
+pub(crate) mod page;
 
 /// A cursor's next batch and the reads it made, `None` once it ended.
-pub(crate) type Batch<T> = Option<(Result<Vec<T>, StoreError>, Reads)>;
+pub(crate) type Batch<T> = Option<(Result<T, StoreError>, Reads)>;
 
 /// Per-file read counters: the file, bytes read, payload decodes and metadata frame decodes.
 pub(crate) type Reads = Vec<FileReads>;
@@ -1918,8 +1815,8 @@ const READ_ROW_BYTES: usize = size_of::<FileReads>();
 
 /// The file or flat row [`select`] chooses for one key at a block under a held selection.
 pub(crate) enum Selected<'selection> {
-    /// A physical flat write and the snapshot it supplies, if unchanged since that snapshot.
-    Flat { row: crate::state::flat::Found, written: u32, snapshot: Option<u32> },
+    /// The key's flat row, whose write is not after the block.
+    Flat(crate::state::flat::Kept),
     /// A file a reader's selection holds, the block of the version it serves and, for a changes
     /// file, the version its open reader chose.
     Held {
@@ -1973,11 +1870,7 @@ pub(crate) fn select<'selection>(
         ControlFlow::Break(chosen) => return Ok(reading.materialize(selection, chosen)),
         ControlFlow::Continue(below) => below,
     };
-    let (last, before) = match reading.by_closed_range(selection, &mut stats, below)? {
-        ControlFlow::Break(chosen) => return Ok(reading.materialize(selection, chosen)),
-        ControlFlow::Continue(walked) => walked,
-    };
-    reading.by_flat(selection, &mut stats, last, before)
+    reading.by_flat(selection, &mut stats, below)
 }
 
 /// A key of an entry, which a point read reads.
@@ -2016,10 +1909,6 @@ struct HeldFile {
     index: usize,
     chosen: file::raw::paged::Selected,
 }
-
-/// How a step of the walk below the block ends: the hit that answers (`None` means the snapshot),
-/// or the last range left and the block below it, where the walk goes on.
-type Continued = ControlFlow<Option<HeldFile>, (Option<u32>, u32)>;
 
 /// The snapshot, which serves the point where no recorded version after it does.
 fn selected_snapshot(reader: &mut crate::state::kept::Selection) -> Option<Selected<'_>> {
@@ -2072,12 +1961,7 @@ impl Reading<'_> {
                 continue;
             }
             let file = kept.record().file;
-            let Some((reader, decoding)) = opened.open_if(self.core, |region, reads| {
-                reader_wanted(region, key, &file, reads, tally)
-            })?
-            else {
-                continue;
-            };
+            let (reader, decoding) = opened.open(self.core)?;
             let found = reader.select(decoding, key, below);
             counted(tally, &file, &mem::take(reader.reads_mut()))?;
             if let Some(version) = found?
@@ -2114,72 +1998,34 @@ impl Reading<'_> {
         Ok(ControlFlow::Break(Some(HeldFile { at, index, chosen })))
     }
 
-    /// A closed range's Keys hold its versions, so the block's range is read before the row when
-    /// no index holds it: a version there at or before the block answers, and a miss leaves the
-    /// earlier ranges. A range before it is applied, so its row answers first.
-    fn by_closed_range(
-        &self,
-        selection: &mut crate::state::kept::Selection,
-        stats: &mut Option<&mut Reads>,
-        below: u32,
-    ) -> Result<Continued, StoreError> {
-        let range = below / self.blocks_per_file;
-        if below != self.block {
-            return Ok(ControlFlow::Continue((Some(range), below)));
-        }
-        if let Some((at, index, chosen)) = self.open_version(selection, range, below, stats)? {
-            return Ok(ControlFlow::Break(Some(HeldFile { at, index, chosen })));
-        }
-        let before = (range * self.blocks_per_file).saturating_sub(1);
-        Ok(ControlFlow::Continue((range.checked_sub(1), before)))
-    }
-
-    /// The version the flat row names: its own where it is not after the block, else the
-    /// greatest range at or before `last` that the key was written in, unless that range holds
-    /// only later ones, when the range before it does.
+    /// The version the flat row names: its own where it is not after the block, else the one in
+    /// the greatest range the key was written in that holds a version at or before `below`.
     fn by_flat<'selection>(
         &mut self,
         selection: &'selection mut crate::state::kept::Selection,
         stats: &mut Option<&mut Reads>,
-        last: Option<u32>,
         below: u32,
     ) -> Result<Option<Selected<'selection>>, StoreError> {
         let EntryKey { entry, key } = self.point;
-        let (block, boundary, blocks_per_file) = (self.block, self.boundary, self.blocks_per_file);
         let Some(row) = selection.flat(self.published, entry, key, self.admit)? else {
             return Ok(None);
         };
-        let held = row.history();
-        if held.block <= block {
+        let history = row.history();
+        if history.block <= self.block {
             // A snapshot at or after a deletion holds the key's absence.
-            let written = held.block;
-            if row.value().is_none() && boundary.is_some_and(|at| at >= written) {
-                return Ok(None);
-            }
-            return Ok(Some(Selected::Flat { row, written, snapshot: None }));
+            let absent = matches!(row, crate::state::flat::Kept::Grave(_))
+                && self.boundary.is_some_and(|at| at >= history.block);
+            return Ok(if absent { None } else { Some(Selected::Flat(row)) });
         }
-        let mut range = last.and_then(|last| held.latest(last));
+        let walk = Walk { blocks_per_file: self.blocks_per_file, boundary: self.boundary, below };
+        let mut range = walk.first(&history);
         // Bound: visit strictly earlier written ranges until a version, the snapshot boundary,
         // exhaustion or an error.
         while let Some(at) = range {
-            if boundary.is_some_and(|bound| bound / blocks_per_file > at) {
-                return Ok(selected_snapshot(selection));
+            if let Some((at, index, chosen)) = self.open_version(selection, at, below, stats)? {
+                return Ok(self.materialize(selection, Some(HeldFile { at, index, chosen })));
             }
-            if let Some((opened, index, chosen)) = self.open_version(selection, at, below, stats)? {
-                return Ok(
-                    self.materialize(selection, Some(HeldFile { at: opened, index, chosen }))
-                );
-            }
-            if u64::from(at + 1) * u64::from(blocks_per_file) <= u64::from(below) + 1 {
-                // reason: a range whose every block is at or before `below` holds the version the
-                // row names it for; pruning drops a range's files below its snapshot, which the
-                // boundary names.
-                if boundary.is_some_and(|bound| bound >= at * blocks_per_file) {
-                    return Ok(selected_snapshot(selection));
-                }
-                return Err(StoreError::MissingVersion { block: at });
-            }
-            range = at.checked_sub(1).and_then(|before| held.latest(before));
+            range = walk.before(&history, at)?;
         }
         Ok(selected_snapshot(selection))
     }
@@ -2208,6 +2054,46 @@ impl Reading<'_> {
         let chosen = chosen?;
         recorded?;
         Ok((range, file, chosen))
+    }
+}
+
+/// The walk down the file ranges a flat row names, for the latest version at or before `below`,
+/// where the row's own write is later. It ends at the snapshot, whose block is `boundary`.
+#[derive(Clone, Copy)]
+struct Walk {
+    blocks_per_file: u32,
+    boundary: Option<u32>,
+    below: u32,
+}
+
+impl Walk {
+    /// The range to read first; the snapshot answers where there is none.
+    fn first(self, history: &crate::state::flat::History<'_>) -> Option<u32> {
+        self.latest(history, self.below / self.blocks_per_file)
+    }
+
+    /// The range to read after `range`, whose files hold no version at or before `below`; the
+    /// snapshot answers where there is none.
+    fn before(
+        self,
+        history: &crate::state::flat::History<'_>,
+        range: u32,
+    ) -> Result<Option<u32>, StoreError> {
+        // reason: a range whose every block is at or before `below` holds the version the row
+        // names it for; pruning drops a range's files below its snapshot, which the boundary
+        // names.
+        if u64::from(range + 1) * u64::from(self.blocks_per_file) <= u64::from(self.below) + 1 {
+            if self.boundary.is_some_and(|bound| bound >= range * self.blocks_per_file) {
+                return Ok(None);
+            }
+            return Err(StoreError::MissingVersion { block: range });
+        }
+        Ok(range.checked_sub(1).and_then(|last| self.latest(history, last)))
+    }
+
+    fn latest(self, history: &crate::state::flat::History<'_>, last: u32) -> Option<u32> {
+        let earliest = self.boundary.map(|bound| bound / self.blocks_per_file);
+        history.latest(last).filter(|range| earliest.is_none_or(|earliest| earliest <= *range))
     }
 }
 
@@ -2261,28 +2147,45 @@ fn child_prefixed(
     Ok([prefix, child].concat())
 }
 
-/// The flat state of `key` in `entry`, admitting a child entry's prefixed storage key first.
-pub(crate) fn flat<T: crate::state::flat::Lookup>(
+/// The flat row of `key` in `entry`, admitting a child entry's prefixed storage key first.
+pub(crate) fn flat(
     tables: &Committed,
     point: &EntryKey<'_>,
     admit: &mut shukuzo_core::memory::Charge,
-) -> Result<Option<T>, StoreError> {
+) -> Result<Option<crate::state::flat::Kept>, StoreError> {
     let EntryKey { entry, key } = *point;
     let view = &tables.published.view;
     match StorageEntry::try_from_entry(entry)? {
-        StorageEntry::Main => {
-            crate::state::flat::find(view.head()?, view.values()?, view.graves()?, &key)
-        }
+        StorageEntry::Main => crate::state::flat::find(view.head()?, view.graves()?, &key),
         StorageEntry::Child(child) => {
-            let child = child_prefixed(child, admit)?;
-            crate::state::flat::find(
-                view.child_head()?,
-                view.child_values()?,
-                view.child_graves()?,
-                &(child.as_slice(), key),
-            )
+            let mut held = admit.split(0);
+            let child = child_prefixed(child, &mut held)?;
+            let key = (child.as_slice(), key);
+            crate::state::flat::find(view.child_head()?, view.child_graves()?, &key)
         }
     }
+}
+
+/// The value of `row`, the flat row of `key` in the main trie or in `child`, `None` for a dead
+/// key. A long value is read here, a child's prefixed storage key admitted first.
+pub(crate) fn flat_payload<'row>(
+    tables: &Committed,
+    child: Option<&[u8]>,
+    key: &[u8],
+    row: &'row crate::state::flat::Kept,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<Option<crate::state::flat::Payload<'row>>, StoreError> {
+    let crate::state::flat::Kept::Head(head) = row else { return Ok(None) };
+    let view = &tables.published.view;
+    crate::state::flat::held(&head.value(), || match child {
+        None => Ok(view.values()?.get(key)?),
+        Some(child) => {
+            let mut held = admit.split(0);
+            let child = child_prefixed(child, &mut held)?;
+            Ok(view.child_values()?.get((child.as_slice(), key))?)
+        }
+    })
+    .map(Some)
 }
 
 /// The changes files of `entry` starting in file range `range`, oldest first.
@@ -2292,22 +2195,6 @@ pub(crate) fn sources<'catalogue>(
     range: u32,
 ) -> impl DoubleEndedIterator<Item = &'catalogue Arc<crate::pin::RangeFile>> {
     catalogue.sources(entry, range..=range)
-}
-
-/// Whether a reader opens for `key` in `region`, which it does not where the region's kept fences
-/// place the key on no page; the reads that found the region are then counted.
-fn reader_wanted(
-    region: &crate::pin::CheckedRegion,
-    key: &[u8],
-    file: &crate::File,
-    reads: &mut file::raw::Reads,
-    stats: &mut Option<&mut Reads>,
-) -> Result<bool, StoreError> {
-    if !region.excludes(key) {
-        return Ok(true);
-    }
-    counted(stats, file, &mem::take(reads))?;
-    Ok(false)
 }
 
 pub(crate) fn indexed_version(
@@ -2347,26 +2234,26 @@ fn counted(
 
 /// `key`'s version `value`, a deletion as its tombstone, reported at `written`, admitted before
 /// it is copied.
-fn flat_row(
+fn flat_row<R: StorageRow>(
     key: &[u8],
     written: u32,
     value: Option<&StorageBytes<&[u8]>>,
     admit: &mut shukuzo_core::memory::Charge,
-) -> Result<file::Row, StoreError> {
+) -> Result<R, StoreError> {
     let value = value.copied();
-    let bytes = file::raw::storage_bytes(key, value.as_ref())?;
-    let charged = bytes.checked_add(size_of::<file::Row>()).ok_or(StoreError::SizeOverflow)?;
+    let bytes = key.len().checked_add(R::payload_bytes(value)).ok_or(StoreError::SizeOverflow)?;
+    let charged = bytes.checked_add(size_of::<R>()).ok_or(StoreError::SizeOverflow)?;
     admit.grow(charged)?;
-    file::raw::storage(key, written, value, bytes)
+    R::storage(key, written, value, bytes)
 }
 
 /// Transfers the retained heap capacity of `row` from a temporary reader charge to `admit`.
-fn admit_retained(
-    row: &file::Row,
+fn admit_retained<R: StorageRow>(
+    row: &R,
     readers: &mut shukuzo_core::memory::Charge,
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<(), StoreError> {
-    let retained = file::raw::RowFacts::capacity(row);
+    let retained = row.capacity();
     if retained > readers.bytes() {
         readers.grow(retained - readers.bytes())?;
     }
@@ -2374,20 +2261,20 @@ fn admit_retained(
     Ok(())
 }
 
-enum BranchAnswer {
-    Hit(file::Row),
+enum BranchAnswer<R> {
+    Hit(R),
     Deleted,
     Miss,
 }
 
 /// Resolves `key` at `block` from the open branch when present, where a deletion is no row.
-fn branch_row(
+fn branch_row<R: StorageRow>(
     published: &Committed,
     child: Option<&[u8]>,
     key: &[u8],
     block: u32,
     admit: &mut shukuzo_core::memory::Charge,
-) -> Result<BranchAnswer, StoreError> {
+) -> Result<BranchAnswer<R>, StoreError> {
     let branch = published.branch_at(block);
     let Some(place) = branch.get(Trie::of(child), key) else { return Ok(BranchAnswer::Miss) };
     let value = crate::generation::value(branch.changes(place), place.item());
@@ -2395,24 +2282,6 @@ fn branch_row(
         return Ok(BranchAnswer::Deleted);
     }
     flat_row(key, place.number(), value.as_ref(), admit).map(BranchAnswer::Hit)
-}
-
-/// Formats a live flat row at `applied` or its write block depending on `provenance`.
-fn live_flat_row(
-    found: &crate::state::flat::Found,
-    key: &[u8],
-    applied: u32,
-    provenance: Provenance,
-    admit: &mut shukuzo_core::memory::Charge,
-) -> Result<Option<file::Row>, StoreError> {
-    let Some(value) = found.value() else { return Ok(None) };
-    // reason: a value-only read never reads `block`, left at the flat state's applied block; a
-    // statement selecting `block` reads the row's write.
-    let written = match provenance {
-        Provenance::Reported => found.history().block,
-        Provenance::Applied => applied,
-    };
-    flat_row(key, written, Some(&value), admit).map(Some)
 }
 
 /// The version of `key` at or before `block` that a reader's held `selection` serves from
@@ -2438,10 +2307,11 @@ pub(crate) fn select_files(
         return Err(StoreError::MissingHistory { block });
     }
     match selected {
-        Some(Selected::Flat { row, written, snapshot }) => {
-            let value = row.value();
-            let answer = flat_row(key, snapshot.unwrap_or(written), value.as_ref(), admit)?;
-            Ok(Some(if snapshot.is_some() { answer.seed() } else { answer }))
+        Some(Selected::Flat(row)) => {
+            let child = StorageEntry::try_from_entry(point.entry)?.child();
+            let value = flat_payload(published, child, key, &row, admit)?;
+            let value = value.as_ref().map(crate::state::flat::Payload::get);
+            flat_row(key, row.history().block, value.as_ref(), admit).map(Some)
         }
         Some(Selected::Held { opened, written, chosen }) => {
             read_held(core, opened, written, chosen, &KeyAt { key, block }, admit, &mut stats)
@@ -2490,11 +2360,11 @@ fn read_held(
     result.and_then(|row| recorded.map(|()| row))
 }
 
-/// The row of `key` at `written` that `reader`, the file `answering` names, holds, admitted
-/// before it is read. A changes file that history names holds that version at or before the
-/// query; anything else is a disagreement between history and the file, never absence (a
-/// snapshot's missing key is absence).
-fn read_version(
+/// The row of `key` at `written` that `reader`, the file `answering` names, holds, admitted before
+/// it is read, its value only where the row keeps one. A changes file that history names holds that
+/// version at or before the query; anything else is a disagreement between history and the file,
+/// never absence (a snapshot's missing key is absence).
+fn read_version<R: StorageRow>(
     reader: &mut file::raw::paged::Pages<'_>,
     decoding: &mut file::raw::paged::Decoding,
     chosen: Option<file::raw::paged::Selected>,
@@ -2502,7 +2372,7 @@ fn read_version(
     written: u32,
     point: &KeyAt<'_>,
     admit: &mut shukuzo_core::memory::Charge,
-) -> Result<Option<file::Row>, StoreError> {
+) -> Result<Option<R>, StoreError> {
     let KeyAt { key, block } = *point;
     let found = match chosen {
         Some(chosen) => Some(chosen),
@@ -2513,10 +2383,10 @@ fn read_version(
         return Err(StoreError::RecordMismatch);
     }
     let Some(selected) = found else { return Ok(None) };
-    let sum = key.len().checked_add(selected.payload());
-    let bytes = sum.ok_or(StoreError::SizeOverflow)?;
+    let payload = if R::VALUES { selected.payload() } else { 0 };
+    let bytes = key.len().checked_add(payload).ok_or(StoreError::SizeOverflow)?;
     admit.grow(bytes)?;
-    let row = reader.row::<file::Row>(decoding, key, &selected, bytes)?;
+    let row: R = reader.row(decoding, key, &selected, bytes)?;
     Ok(Some(if answering == Answering::Snapshot { row.seed() } else { row }))
 }
 
@@ -2595,9 +2465,7 @@ pub(crate) fn key_write_ranges(
     if let Some(first) = facts.complete {
         push_snapshot(facts, entry, &clipped, first, &mut ranges)?;
     }
-    if let Some(found) =
-        flat::<crate::state::flat::Found>(published, &EntryKey { entry, key }, admit)?
-    {
+    if let Some(found) = flat(published, &EntryKey { entry, key }, admit)? {
         let history = found.history();
         push_clipped(&mut ranges, history.block..=history.block, &clipped)?;
         for run in history.runs() {
@@ -2704,10 +2572,14 @@ struct OrderedPair<'key> {
     seed: Seed,
 }
 
+/// A key's flat row, once one of its pairs needed it.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one slot serves a key's pairs; boxing adds an allocation per key"
+)]
 enum FlatCache {
-    Unloaded,
-    Absent,
-    Found(Box<crate::state::flat::Found>),
+    Unread,
+    Read(Option<crate::state::flat::Kept>),
 }
 
 /// A pair whose batch ended before it was read.
@@ -2715,7 +2587,9 @@ enum FlatCache {
 pub struct Unread;
 
 /// The row of one pair, with `None` for an absent or deleted value.
-pub type Answer = Result<Option<file::Row>, Unread>;
+pub type Answer = Found<file::Row>;
+
+type Found<R> = Result<Option<R>, Unread>;
 
 /// The bytes of the rows a batch has read, and how many of them end it.
 struct Filled {
@@ -2728,35 +2602,28 @@ impl Filled {
         self.bytes >= self.end
     }
 
-    fn add(&mut self, row: &file::Row) {
-        self.bytes += file::raw::RowFacts::capacity(row);
+    fn add<R: StorageRow>(&mut self, row: &R) {
+        self.bytes += row.capacity();
     }
 
-    fn remove(&mut self, row: &file::Row) {
-        self.bytes -= file::raw::RowFacts::capacity(row);
+    fn remove<R: StorageRow>(&mut self, row: &R) {
+        self.bytes -= row.capacity();
     }
 }
 
-struct PairBatch<'batch> {
+struct PairBatch<'batch, R> {
     catalogue: &'batch crate::store::Catalogue,
     entry: &'batch Entry,
     child: Option<&'batch [u8]>,
     chain: H256,
     blocks_per_file: u32,
     provenance: Provenance,
-    resolved: Vec<Answer>,
+    resolved: Vec<Found<R>>,
     filled: Filled,
     stats: Reads,
     segments: BTreeMap<u32, Vec<SegmentWork<'batch>>>,
-    ranges: BTreeMap<u32, Vec<RangeWork<'batch>>>,
+    ranges: BTreeMap<u32, Vec<RangeWork<'batch, R>>>,
     snapshots: BTreeMap<u32, Vec<SnapshotWork<'batch>>>,
-}
-
-struct RangeTarget {
-    last: Option<u32>,
-    below: u32,
-    boundary: Option<u32>,
-    snapshot: Option<u32>,
 }
 
 struct SegmentWork<'key> {
@@ -2768,48 +2635,23 @@ struct SegmentWork<'key> {
     place: crate::state::index::KeyLocation,
 }
 
-struct RangeWork<'key> {
+struct RangeWork<'key, R> {
     slot: usize,
     key: &'key [u8],
     block: u32,
-    below: u32,
-    boundary: Option<u32>,
+    walk: Walk,
     snapshot: Option<u32>,
-    after_flat: bool,
-    history_ranges: Vec<u8>,
-    best: Option<(u32, file::Row, shukuzo_core::memory::Charge)>,
+    /// The flat row's ranges.
+    ranges: Vec<u8>,
+    best: Option<(u32, R, shukuzo_core::memory::Charge)>,
     unread: bool,
 }
 
-impl<'key> RangeWork<'key> {
-    fn from_pair(
-        pair: &OrderedPair<'key>,
-        below: u32,
-        boundary: Option<u32>,
-        snapshot: Option<u32>,
-        history_ranges: Option<&[u8]>,
-    ) -> Self {
-        Self {
-            slot: pair.slot,
-            key: pair.key,
-            block: pair.block,
-            below,
-            boundary,
-            snapshot,
-            after_flat: history_ranges.is_some(),
-            history_ranges: match history_ranges {
-                Some(ranges) => Vec::from(ranges),
-                None => Vec::new(),
-            },
-            best: None,
-            unread: false,
-        }
-    }
-
+impl<R> RangeWork<'_, R> {
     /// Whether a file of `blocks` may hold a later version than the one found.
     fn wants(&self, blocks: &RangeInclusive<u32>) -> bool {
         !self.unread
-            && *blocks.start() <= self.below
+            && *blocks.start() <= self.walk.below
             && self.best.as_ref().is_none_or(|(best, _, _)| blocks.end() > best)
     }
 }
@@ -2829,27 +2671,26 @@ fn push_bucket<V>(map: &mut BTreeMap<u32, Vec<V>>, key: u32, value: V) {
     }
 }
 
-fn scan_range_items(
+fn scan_range_items<R: StorageRow>(
     reader: &mut file::raw::paged::Pages<'_>,
     decoding: &mut file::raw::paged::Decoding,
-    region: &crate::pin::CheckedRegion,
     blocks: &RangeInclusive<u32>,
-    items: &mut [RangeWork<'_>],
+    items: &mut [RangeWork<'_, R>],
     readers: &mut shukuzo_core::memory::Charge,
     filled: &mut Filled,
 ) -> Result<(), StoreError> {
     for item in items {
         item.unread |= item.best.is_none() && filled.full();
-        if !item.wants(blocks) || region.excludes(item.key) {
+        if !item.wants(blocks) {
             continue;
         }
-        let Some(chosen) = reader.select(decoding, item.key, item.below)? else { continue };
+        let Some(chosen) = reader.select(decoding, item.key, item.walk.below)? else { continue };
         let written = chosen.block();
         if item.best.as_ref().is_some_and(|(best, _, _)| written <= *best) {
             continue;
         }
-        let point = KeyAt { key: item.key, block: item.below };
-        if let Some(row) = read_version(
+        let point = KeyAt { key: item.key, block: item.walk.below };
+        if let Some(row) = read_version::<R>(
             reader,
             decoding,
             Some(chosen),
@@ -2869,7 +2710,7 @@ fn scan_range_items(
     Ok(())
 }
 
-impl<'batch> PairBatch<'batch> {
+impl<'batch, R: StorageRow> PairBatch<'batch, R> {
     fn new(
         core: &Core,
         catalogue: &'batch crate::store::Catalogue,
@@ -2894,14 +2735,9 @@ impl<'batch> PairBatch<'batch> {
         }
     }
 
-    fn resolve(
-        &mut self,
-        published: &Committed,
-        admit: &mut shukuzo_core::memory::Charge,
-        scratch: &mut shukuzo_core::memory::Charge,
-    ) -> Result<(), StoreError> {
+    fn resolve(&mut self, admit: &mut shukuzo_core::memory::Charge) -> Result<(), StoreError> {
         self.resolve_segments(admit)?;
-        self.resolve_ranges(published, admit, scratch)?;
+        self.resolve_ranges(admit)?;
         self.resolve_snapshots(admit)
     }
 
@@ -2911,17 +2747,14 @@ impl<'batch> PairBatch<'batch> {
         key: &[u8],
         cache: &'loaded mut FlatCache,
         scratch: &mut shukuzo_core::memory::Charge,
-    ) -> Result<Option<&'loaded crate::state::flat::Found>, StoreError> {
-        if matches!(cache, FlatCache::Unloaded) {
+    ) -> Result<Option<&'loaded crate::state::flat::Kept>, StoreError> {
+        if matches!(cache, FlatCache::Unread) {
             let point = EntryKey { entry: self.entry, key };
-            *cache = match flat::<crate::state::flat::Found>(published, &point, scratch)? {
-                Some(found) => FlatCache::Found(Box::new(found)),
-                None => FlatCache::Absent,
-            };
+            *cache = FlatCache::Read(flat(published, &point, scratch)?);
         }
         Ok(match &*cache {
-            FlatCache::Found(found) => Some(found.as_ref()),
-            FlatCache::Unloaded | FlatCache::Absent => None,
+            FlatCache::Read(row) => row.as_ref(),
+            FlatCache::Unread => None,
         })
     }
 
@@ -2949,11 +2782,16 @@ impl<'batch> PairBatch<'batch> {
         if crate::state::kept::holding::flat_available(facts, block)
             && !crate::state::index::holds(&facts.indexes, self.entry, key, block)
         {
-            if let Some(found) = self.load_flat(published, key, flat_cache, scratch)?
-                && let Some(row) =
-                    live_flat_row(found, key, facts.view.applied, self.provenance, admit)?
-            {
-                self.store(slot, row);
+            let row = self.load_flat(published, key, flat_cache, scratch)?;
+            let Some(row) = row else { return Ok(()) };
+            // reason: a value-only read never reads `block`, left at the flat state's applied
+            // block; a statement selecting `block` reads the row's write.
+            let written = match self.provenance {
+                Provenance::Reported => row.history().block,
+                Provenance::Applied => facts.view.applied,
+            };
+            if let Some(answer) = self.flat_answer(published, key, written, row, admit)? {
+                self.store(slot, answer);
             }
             return Ok(());
         }
@@ -2967,11 +2805,8 @@ impl<'batch> PairBatch<'batch> {
         let below =
             match find_index_place(&facts.indexes, &point, block, boundary, self.blocks_per_file) {
                 ControlFlow::Break(Some((_, place))) => {
-                    push_bucket(
-                        &mut self.segments,
-                        place.segment,
-                        SegmentWork { slot, key, block, boundary, snapshot, place },
-                    );
+                    let work = SegmentWork { slot, key, block, boundary, snapshot, place };
+                    push_bucket(&mut self.segments, work.place.segment, work);
                     return Ok(());
                 }
                 ControlFlow::Break(None) => {
@@ -2980,55 +2815,47 @@ impl<'batch> PairBatch<'batch> {
                 }
                 ControlFlow::Continue(below) => below,
             };
-        let range = below / self.blocks_per_file;
-        if below == block && sources(self.catalogue, self.entry, range).next().is_some() {
-            let work = RangeWork::from_pair(pair, below, boundary, snapshot, None);
-            push_bucket(&mut self.ranges, range, work);
+        let row = self.load_flat(published, key, flat_cache, scratch)?;
+        let Some(row) = row else { return Ok(()) };
+        let history = row.history();
+        if history.block <= block {
+            let seeded = snapshot.filter(|at| *at >= history.block);
+            let written = seeded.unwrap_or(history.block);
+            if let Some(answer) = self.flat_answer(published, key, written, row, admit)? {
+                self.store(slot, if seeded.is_some() { answer.seed() } else { answer });
+            }
             return Ok(());
         }
-        let (last, before) = if below == block {
-            (range.checked_sub(1), (range * self.blocks_per_file).saturating_sub(1))
-        } else {
-            (Some(range), below)
+        let walk = Walk { blocks_per_file: self.blocks_per_file, boundary, below };
+        let Some(range) = walk.first(&history) else {
+            self.queue_snapshot(snapshot, slot, key, block);
+            return Ok(());
         };
-        let found = self.load_flat(published, key, flat_cache, scratch)?;
-        let Some(found) = found else { return Ok(()) };
-        let target = RangeTarget { last, below: before, boundary, snapshot };
-        self.queue_from_flat(found, pair, &target, admit, scratch)
+        scratch.grow(history.ranges.len())?;
+        let ranges = Vec::from(history.ranges);
+        let work =
+            RangeWork { slot, key, block, walk, snapshot, ranges, best: None, unread: false };
+        push_bucket(&mut self.ranges, range, work);
+        Ok(())
     }
 
-    fn queue_from_flat(
-        &mut self,
-        found: &crate::state::flat::Found,
-        pair: &OrderedPair<'batch>,
-        target: &RangeTarget,
+    /// The answer of `row`, the flat row of `key`, reported at `written`, `None` for a dead key.
+    fn flat_answer(
+        &self,
+        published: &Committed,
+        key: &[u8],
+        written: u32,
+        row: &crate::state::flat::Kept,
         admit: &mut shukuzo_core::memory::Charge,
-        scratch: &mut shukuzo_core::memory::Charge,
-    ) -> Result<(), StoreError> {
-        let OrderedPair { key, block, slot, seed: _ } = *pair;
-        let RangeTarget { last, below, boundary, snapshot } = *target;
-        let history = found.history();
-        let value = found.value();
-        if history.block <= block {
-            if value.is_none() {
-                return Ok(());
-            }
-            let seeded = snapshot.filter(|at| *at >= history.block);
-            let row = flat_row(key, seeded.unwrap_or(history.block), value.as_ref(), admit)?;
-            self.store(slot, if seeded.is_some() { row.seed() } else { row });
-            return Ok(());
+    ) -> Result<Option<R>, StoreError> {
+        if !R::VALUES {
+            let crate::state::flat::Kept::Head(_) = row else { return Ok(None) };
+            return flat_row(key, written, Some(&StorageBytes::default()), admit).map(Some);
         }
-        let range = last.and_then(|last| history.latest(last));
-        if let Some(range) = range
-            && boundary.is_none_or(|bound| bound / self.blocks_per_file <= range)
-        {
-            scratch.grow(history.ranges.len())?;
-            let work = RangeWork::from_pair(pair, below, boundary, snapshot, Some(history.ranges));
-            push_bucket(&mut self.ranges, range, work);
-        } else {
-            self.queue_snapshot(snapshot, slot, key, block);
-        }
-        Ok(())
+        let Some(value) = flat_payload(published, self.child, key, row, admit)? else {
+            return Ok(None);
+        };
+        flat_row(key, written, Some(&value.get()), admit).map(Some)
     }
 
     fn resolve_segments(
@@ -3081,7 +2908,7 @@ impl<'batch> PairBatch<'batch> {
                 continue;
             }
             let point = KeyAt { key: item.key, block: item.block };
-            let row = read_version(
+            let row = read_version::<R>(
                 reader,
                 decoding,
                 Some(chosen),
@@ -3091,7 +2918,7 @@ impl<'batch> PairBatch<'batch> {
                 readers,
             )?;
             if let Some(row) = row
-                && file::storage(row.payload())?.is_some()
+                && row.present()?
             {
                 admit_retained(&row, readers, admit)?;
                 self.store(item.slot, row);
@@ -3102,21 +2929,17 @@ impl<'batch> PairBatch<'batch> {
 
     fn resolve_ranges(
         &mut self,
-        published: &Committed,
         admit: &mut shukuzo_core::memory::Charge,
-        scratch: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
-        let mut fallback_flat: BTreeMap<&'batch [u8], Option<crate::state::flat::Found>> =
-            BTreeMap::new();
         // Bound: each pass pops the highest pending file range and only requeues strictly lower ranges.
         while let Some((range, mut items)) = self.ranges.pop_last() {
             crate::import::check(admit)?;
             if self.leaves(items.iter().map(|item| item.slot)) {
                 continue;
             }
-            self.scan_range(range, &mut items, admit, scratch)?;
+            self.scan_range(range, &mut items, admit)?;
             for item in items {
-                self.settle_range(published, &mut fallback_flat, item, range, admit, scratch)?;
+                self.settle_range(item, range, admit)?;
             }
         }
         Ok(())
@@ -3125,9 +2948,8 @@ impl<'batch> PairBatch<'batch> {
     fn scan_range(
         &mut self,
         range: u32,
-        items: &mut [RangeWork<'batch>],
+        items: &mut [RangeWork<'batch, R>],
         admit: &mut shukuzo_core::memory::Charge,
-        scratch: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
         for file in sources(self.catalogue, self.entry, range).rev() {
             crate::import::check(admit)?;
@@ -3144,13 +2966,6 @@ impl<'batch> PairBatch<'batch> {
                     (&*found.0, found.1)
                 }
             };
-            if !items.iter().any(|item| item.wants(&blocks) && !region.excludes(item.key)) {
-                if opening.requested_bytes > 0 || opening.unit_decodes > 0 || opening.cache_hits > 0
-                {
-                    self.merge_reads(&kept.record().file, &opening, scratch)?;
-                }
-                continue;
-            }
             let pin = kept.held(&self.chain, kind);
             let bytes = pin.region_bytes(region)?;
             let retained = bytes.checked_add(READ_ROW_BYTES).ok_or(StoreError::SizeOverflow)?;
@@ -3161,7 +2976,6 @@ impl<'batch> PairBatch<'batch> {
             let result = scan_range_items(
                 &mut reader,
                 &mut decoding,
-                region,
                 &blocks,
                 items,
                 &mut readers,
@@ -3176,18 +2990,15 @@ impl<'batch> PairBatch<'batch> {
 
     fn settle_range(
         &mut self,
-        published: &Committed,
-        fallback_flat: &mut BTreeMap<&'batch [u8], Option<crate::state::flat::Found>>,
-        mut item: RangeWork<'batch>,
+        mut item: RangeWork<'batch, R>,
         range: u32,
         admit: &mut shukuzo_core::memory::Charge,
-        scratch: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
         if let Some((written, row, held)) = item.best.take() {
             self.filled.remove(&row);
-            if item.boundary.is_some_and(|bound| written <= bound) {
+            if item.walk.boundary.is_some_and(|bound| written <= bound) {
                 self.queue_snapshot(item.snapshot, item.slot, item.key, item.block);
-            } else if file::storage(row.payload())?.is_some() {
+            } else if row.present()? {
                 admit.absorb(held);
                 self.store(item.slot, row);
             }
@@ -3200,50 +3011,10 @@ impl<'batch> PairBatch<'batch> {
         if self.leaves([item.slot]) {
             return Ok(());
         }
-        if !item.after_flat {
-            if !fallback_flat.contains_key(item.key) {
-                let point = EntryKey { entry: self.entry, key: item.key };
-                let loaded = flat::<crate::state::flat::Found>(published, &point, scratch)?;
-                let _ = fallback_flat.insert(item.key, loaded);
-            }
-            let Some(found) = fallback_flat
-                .get(item.key)
-                .expect("the fallback flat entry was just loaded")
-                .as_ref()
-            else {
-                return Ok(());
-            };
-            let pair = OrderedPair {
-                key: item.key,
-                block: item.block,
-                slot: item.slot,
-                seed: Seed::Unbounded,
-            };
-            let before = (range * self.blocks_per_file).saturating_sub(1);
-            let target = RangeTarget {
-                last: range.checked_sub(1),
-                below: before,
-                boundary: item.boundary,
-                snapshot: item.snapshot,
-            };
-            return self.queue_from_flat(found, &pair, &target, admit, scratch);
-        }
-        if u64::from(range + 1) * u64::from(self.blocks_per_file) <= u64::from(item.below) + 1 {
-            if item.boundary.is_some_and(|bound| bound >= range * self.blocks_per_file) {
-                self.queue_snapshot(item.snapshot, item.slot, item.key, item.block);
-                return Ok(());
-            }
-            return Err(StoreError::MissingVersion { block: range });
-        }
-        let history =
-            crate::state::flat::History { block: 0, ranges: item.history_ranges.as_slice() };
-        let previous = range.checked_sub(1).and_then(|before| history.latest(before));
-        if let Some(earlier) = previous
-            && item.boundary.is_none_or(|bound| bound / self.blocks_per_file <= earlier)
-        {
-            push_bucket(&mut self.ranges, earlier, item);
-        } else {
-            self.queue_snapshot(item.snapshot, item.slot, item.key, item.block);
+        let history = crate::state::flat::History { block: 0, ranges: item.ranges.as_slice() };
+        match item.walk.before(&history, range)? {
+            Some(earlier) => push_bucket(&mut self.ranges, earlier, item),
+            None => self.queue_snapshot(item.snapshot, item.slot, item.key, item.block),
         }
         Ok(())
     }
@@ -3272,7 +3043,6 @@ impl<'batch> PairBatch<'batch> {
             let result = self.read_snapshot_items(
                 &mut reader,
                 &mut decoding,
-                &region,
                 snap_block,
                 items,
                 &mut readers,
@@ -3285,26 +3055,21 @@ impl<'batch> PairBatch<'batch> {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "snapshot pass borrows the open reader, region, pending items and accounting"
-    )]
     fn read_snapshot_items(
         &mut self,
         reader: &mut file::raw::paged::Pages<'_>,
         decoding: &mut file::raw::paged::Decoding,
-        region: &crate::pin::CheckedRegion,
         snap_block: u32,
         items: Vec<SnapshotWork<'batch>>,
         readers: &mut shukuzo_core::memory::Charge,
         admit: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
         for item in items {
-            if region.excludes(item.key) || self.leaves([item.slot]) {
+            if self.leaves([item.slot]) {
                 continue;
             }
             let point = KeyAt { key: item.key, block: item.block };
-            let row = read_version(
+            let row = read_version::<R>(
                 reader,
                 decoding,
                 None,
@@ -3314,7 +3079,7 @@ impl<'batch> PairBatch<'batch> {
                 readers,
             )?;
             if let Some(row) = row
-                && file::storage(row.payload())?.is_some()
+                && row.present()?
             {
                 admit_retained(&row, readers, admit)?;
                 self.store(item.slot, row);
@@ -3335,12 +3100,12 @@ impl<'batch> PairBatch<'batch> {
         }
     }
 
-    fn store(&mut self, slot: usize, row: file::Row) {
+    fn store(&mut self, slot: usize, row: R) {
         self.filled.add(&row);
         *self.answer(slot) = Ok(Some(row));
     }
 
-    fn answer(&mut self, slot: usize) -> &mut Answer {
+    fn answer(&mut self, slot: usize) -> &mut Found<R> {
         self.resolved.get_mut(slot).expect("every pair slot is within resolved")
     }
 
@@ -3372,29 +3137,12 @@ impl<'batch> PairBatch<'batch> {
         );
         Ok(())
     }
-
-    fn merge_reads(
-        &mut self,
-        file: &crate::File,
-        reads: &file::Reads,
-        scratch: &mut shukuzo_core::memory::Charge,
-    ) -> Result<(), StoreError> {
-        if !self.stats.iter().any(|existing| existing.file == *file) {
-            scratch.reserve(&mut self.stats, 1)?;
-        }
-        count(
-            file,
-            &[reads.requested_bytes, reads.unit_decodes, 0, reads.cache_hits],
-            &mut self.stats,
-        );
-        Ok(())
-    }
 }
 
 /// Reads the `(key, block)` pairs of `entry` in this publication until their rows take
 /// `max_bytes`, looking up each distinct key's flat row once and opening at most one file reader
 /// at a time across the batch. At least one pair is read.
-pub(crate) fn pairs(
+pub(crate) fn pairs<R: StorageRow>(
     core: &Core,
     published: &Committed,
     entry: &Entry,
@@ -3402,7 +3150,7 @@ pub(crate) fn pairs(
     provenance: Provenance,
     max_bytes: usize,
     admit: &mut shukuzo_core::memory::Charge,
-) -> Result<(Vec<Answer>, Reads), StoreError> {
+) -> Result<(Vec<Found<R>>, Reads), StoreError> {
     if pairs.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -3426,14 +3174,14 @@ pub(crate) fn pairs(
     });
     let mut position = 0;
     for group in ordered.chunk_by(|left, right| left.key == right.key) {
-        let mut flat_cache = FlatCache::Unloaded;
+        let mut flat_cache = FlatCache::Unread;
         for pair in group {
             crate::import::check_batch(admit, position)?;
             position += 1;
             batch.classify(published, pair, &mut flat_cache, admit, &mut scratch)?;
         }
     }
-    batch.resolve(published, admit, &mut scratch)?;
+    batch.resolve(admit)?;
     Ok((batch.resolved, batch.stats))
 }
 
@@ -3458,10 +3206,11 @@ pub(crate) fn one(
     }
 }
 
-/// Constructs a [`Rows`] stream directly from a pinned publication without capturing history.
+/// One page of `entry`'s live rows at `block` from a pinned publication, without capturing
+/// history; `admit` keeps the charge of what it holds.
 #[expect(
     clippy::too_many_arguments,
-    reason = "constructor accepts the pinned publication, bounds, provenance and memory charge"
+    reason = "constructor accepts the pinned publication, bounds, columns and memory charge"
 )]
 pub(crate) fn as_of_rows(
     core: &Arc<Core>,
@@ -3470,11 +3219,11 @@ pub(crate) fn as_of_rows(
     block: u32,
     prefixes: Arc<[Vec<u8>]>,
     after: Option<&[u8]>,
+    columns: Columns,
     max_rows: usize,
     max_bytes: usize,
-    provenance: Provenance,
-    admit: shukuzo_core::memory::Charge,
-) -> Result<Rows<file::Row>, StoreError> {
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<(Page, Reads), StoreError> {
     if max_rows == 0 || max_bytes == 0 {
         return Err(StoreError::InvalidRange);
     }
@@ -3490,12 +3239,124 @@ pub(crate) fn as_of_rows(
     let hold = crate::store::Hold::Read(core.lease(block));
     let limit = Limit { rows: max_rows, bytes: max_bytes };
     let publication = Arc::new(crate::state::kept::Publication::new(core, published));
-    let mut rows =
-        Rows::new(Request { entry, block, prefixes, limit, provenance, admit }, hold, publication);
+    let workspace = admit.split(0);
+    let provenance = columns.blocks;
+    let request = Request { entry, block, prefixes, limit, provenance, admit: workspace };
+    let mut rows = Rows::<file::Row>::new(request, hold, publication);
     if let Some(key) = after {
         rows.seek(&Bound::Excluded(key), &Bound::Unbounded)?;
     }
-    Ok(rows)
+    // reason: a snapshot's rows carry its block; where the writes before it are kept, the rows'
+    // keys name theirs.
+    let facts = &rows.layers.0.committed().published;
+    let supplied = if let Seed::Snapshot(at) = rows.seed
+        && Seed::at(facts, at, provenance) != at
+    {
+        Some(at)
+    } else {
+        None
+    };
+    let keys = columns.keys || supplied.is_some();
+    let read = Columns { keys, blocks: provenance, values: columns.values };
+    let Some((filled, mut reads)) = rows.page(read) else { return Ok(Default::default()) };
+    let page::Filling { columns: _, mut page, mut charge } = filled?;
+    let (captured, wanted) = rows.into_read();
+    if let Some(at) = supplied {
+        name_writes(core, captured.committed(), &wanted, at, &mut page, &mut reads, &mut charge)?;
+        if !columns.keys {
+            charge.shrink(mem::take(&mut page.keys).capacity());
+        }
+    }
+    charge.grow(reads.capacity() * READ_ROW_BYTES)?;
+    admit.absorb(charge);
+    Ok((page, reads))
+}
+
+/// Gives each row of `page` that the snapshot at `at` supplied the block of its write, which the
+/// snapshot does not keep, from the files the key's flat row names, one open at a time.
+fn name_writes(
+    core: &Core,
+    published: &Committed,
+    entry: &Entry,
+    at: u32,
+    page: &mut Page,
+    reads: &mut Reads,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<(), StoreError> {
+    let mut held = admit.split(0);
+    let mut asked = Vec::new();
+    held.reserve(&mut asked, page.blocks.len())?;
+    for (row, block) in page.blocks.iter().enumerate() {
+        // reason: the merge's other sources serve only writes after the snapshot.
+        if *block == at {
+            asked.push((page.keys.get(row), at));
+        }
+    }
+    let provenance = Provenance::Reported;
+    let (rows, found) =
+        pairs::<KeyRow>(core, published, entry, &asked, provenance, usize::MAX, &mut held)?;
+    // reason: a batch answers one row for each pair asked, in their order.
+    for (block, row) in page.blocks.iter_mut().filter(|block| **block == at).zip(rows) {
+        let row = row.expect("a batch without an end reads every pair");
+        *block = row.ok_or(StoreError::MissingVersion { block: at })?.block;
+    }
+    // reason: the files serve only writes after the snapshot that seeds the reported ones.
+    page.seeded = None;
+    if let Seed::Snapshot(first) = Seed::state(&published.published, entry, at, provenance)
+        && first != 0
+        && page.blocks.contains(&first)
+    {
+        page.seeded = Some(first);
+    }
+    for FileReads { file, bytes, payloads, metadata, cached } in found {
+        count(&file, &[bytes, payloads, metadata, cached], reads);
+    }
+    Ok(())
+}
+
+/// How many more rows `entry` holds at `block` than in the flat state, from the writes after it,
+/// and the reads counting them.
+pub(crate) fn moved_rows(
+    core: &Core,
+    published: &Committed,
+    entry: &Entry,
+    block: u32,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<(i64, Reads), StoreError> {
+    let prefixes = [Vec::from(entry.prefix())];
+    let [prefix] = &prefixes;
+    let frame = Frame {
+        provenance: Provenance::Applied,
+        published,
+        branch: published.branch_at(block),
+        entry,
+        block,
+        prefixes: &prefixes,
+        from: Bound::Included(prefix),
+        to: Bound::Unbounded,
+        longest: prefix,
+        boundary: published.published.view.applied,
+        core,
+        continue_at: None,
+    };
+    let mut workspace = admit.split(0);
+    let reserve = &mut |bytes| workspace.grow(bytes).map_err(StoreError::from);
+    let (mut inputs, mut lent) = (Vec::new(), Lent::default());
+    open_held(&frame, &mut inputs, None, reserve)?;
+    open_indexed(&frame, &mut inputs, reserve)?;
+    for input in &mut inputs {
+        input.advance::<file::Row, _>(&frame, &mut lent, reserve)?;
+    }
+    let admit = admit.split(0);
+    let mut moved =
+        handout::Moved { tables: published, entry, admit, live: 0, last: Vec::new(), capacity: 0 };
+    let limit = Limit { rows: usize::MAX, bytes: usize::MAX };
+    let mut handed = 0;
+    let mut admission = handout::Admission::new(reserve, &mut handed);
+    drain::<file::Row, _, _>(&frame, &mut inputs, limit, &mut lent, &mut admission, &mut moved)?;
+    let mut reads = Reads::new();
+    measured(&mut inputs, &mut reads);
+    Ok((moved.live, reads))
 }
 
 #[cfg(test)]
@@ -3551,7 +3412,7 @@ pub(crate) mod tests {
     use crate::limits;
 
     /// The first batch of `Rows` for `request`, at its block over the store's current publication.
-    pub(crate) fn read(store: &crate::Store, request: Request) -> Batch<file::Row> {
+    pub(crate) fn read(store: &crate::Store, request: Request) -> Batch<Vec<file::Row>> {
         let hold = crate::store::Hold::Work(store.core().lease(request.block));
         let publication = Arc::new(crate::state::kept::Publication::current(store.core()));
         Rows::<file::Row>::new(request, hold, publication).next()
@@ -4131,16 +3992,15 @@ pub(crate) mod tests {
                         assert!(sources.is_subset(&BTreeSet::from(
                             [snapshot, changed].map(|file| (file.hash(), file.bytes()))
                         )));
-                        // The snapshot at its own block reads its page; a later block reads the
-                        // changes file's page holding the key, which holds the version or, missing
-                        // it, leaves the row, and a row written after the block leaves the
-                        // snapshot's page. The absent key follows both files' last keys and has
-                        // no row, so it reads none.
+                        // The snapshot at its own block reads its page. After it, the row of a
+                        // key last written at or before the block answers without a page. A row
+                        // written later leaves the changes file's page and, where that has no
+                        // version yet, the snapshot's. The absent key has no row.
                         let pages = match (key, block - base) {
                             (4, _) => 0,
-                            (_, 1) => 1,
+                            (_, 1) | (2, 3) => 1,
                             (2 | 3, 2) => 2,
-                            (1, _) | (2 | 3, 3..) => 1,
+                            (1, _) | (2, 4) | (3, 3..) => 0,
                             _ => unreachable!("keys 1 to 4 at blocks 1 to 4 after the base"),
                         };
                         assert_eq!(
@@ -4267,11 +4127,12 @@ pub(crate) mod tests {
         assert!(!store.core().shared.directory.join(file.name()).exists());
     }
 
-    /// A full fan-in read fits within one shared decoding buffer across one or multiple batches
-    /// and returns every admitted byte when the cursor drops.
+    /// A map read at an old block answers within a reader's memory through files whose pages at
+    /// their largest would not fit it together, and returns every admitted byte with its cursor.
     #[test]
-    fn paged_batches_admit_one_decoding_and_release_on_drop() {
-        let last = u32::try_from(crate::close::SNAPSHOT_FILES).unwrap();
+    fn a_map_of_many_files_reads_within_a_reader() {
+        let reader_bytes = 30 << 20;
+        let last = u32::try_from(reader_bytes / file::raw::paged::PAGE).unwrap() + 1;
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::open(
             directory.path(),
@@ -4282,13 +4143,22 @@ pub(crate) mod tests {
         let mut latest = BTreeMap::new();
         let mut published = store.core().facts();
         for block in 1..=last {
-            let (storage, range) = match block {
-                1 => (Storage::Snapshot(entry.clone()), file::Range::Snapshot(1)),
-                _ => (Storage::Changes(entry.clone()), file::Range::Changes(block..=block)),
+            // Every file holds the first and the last key, so the read keeps all of them open.
+            let (storage, range, indexes) = match block {
+                1 => (
+                    Storage::Snapshot(entry.clone()),
+                    file::Range::Snapshot(1),
+                    (0..=last + 1).collect(),
+                ),
+                _ => (
+                    Storage::Changes(entry.clone()),
+                    file::Range::Changes(block..=block),
+                    vec![0, block, last + 1],
+                ),
             };
             let kind = Kind::Storage(storage);
-            let rows = (0..256_u32)
-                .filter(|index| block == 1 || index % (last - 1) == block - 2)
+            let rows = indexes
+                .into_iter()
                 .map(|index| {
                     let key = [prefix.as_slice(), &index.to_be_bytes()].concat();
                     let value = [block.to_be_bytes().as_slice(), &[3; 60]].concat();
@@ -4323,48 +4193,102 @@ pub(crate) mod tests {
         }
         store.core().install(store.core().opened(published).unwrap());
         let expected: Vec<_> = latest.into_values().collect();
-        let chain = store.chain().genesis_hash();
-        let committed = store.core().published.load_full();
-        let (mut held, mut decoding) = (0, 0);
-        for block in 1..=last {
-            let kind = Kind::Storage(match block {
-                1 => Storage::Snapshot(entry.clone()),
-                _ => Storage::Changes(entry.clone()),
-            });
-            let (_, kept) = committed.published.catalogue.row(&(kind.clone(), block)).unwrap();
-            let pin = kept.held(&chain, &kind);
-            let (region, _) = pin.region().unwrap();
-            let reader = pin.held_bytes(&region).unwrap();
-            held += reader;
-            decoding = core::cmp::max(decoding, pin.region_bytes(&region).unwrap() - reader);
+        let reader = || Arc::new(shukuzo_core::memory::Budget::try_new(reader_bytes).unwrap());
+        // The last page starts past the first key of every file.
+        let blocks = Provenance::Reported;
+        for (columns, read, rows) in [
+            (Columns { keys: true, blocks, values: true }, 0, 5),
+            (Columns { keys: false, blocks: Provenance::Applied, values: false }, 0, usize::MAX),
+            (Columns { keys: false, blocks, values: false }, 1, usize::MAX),
+        ] {
+            let (before, expected) = expected.split_at(read);
+            let (page, _) = as_of_rows(
+                store.core(),
+                store.core().published.load_full(),
+                entry.clone(),
+                last,
+                Arc::from([prefix.clone()]),
+                before.last().map(file::Row::key),
+                columns,
+                rows,
+                512 << 10,
+                &mut reader().charge(0).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(page.rows as usize, rows.min(expected.len()));
+            for (row, block) in expected.iter().zip(page.blocks) {
+                assert_eq!(row.block, block);
+            }
         }
-        drop(committed);
-        let batch_bytes = 512 << 10;
-        for row_limit in [1_024, 128, 73] {
-            let budget = Arc::new(
-                shukuzo_core::memory::Budget::try_new(held + decoding + batch_bytes).unwrap(),
-            );
+        for rows in [1_024, 73] {
+            let budget = reader();
             let mut cursor = Rows::<file::Row>::new(
                 Request {
                     entry: entry.clone(),
                     block: last,
                     prefixes: Arc::from([prefix.clone()]),
-                    limit: Limit { rows: row_limit, bytes: batch_bytes },
+                    limit: Limit { rows, bytes: 512 << 10 },
                     provenance: Provenance::Reported,
                     admit: budget.charge(0).unwrap(),
                 },
                 crate::store::Hold::Work(store.core().lease(last)),
                 Arc::new(crate::state::kept::Publication::current(store.core())),
             );
-            let mut actual = Vec::new();
-            for (batch, _) in cursor.by_ref() {
-                actual.extend(batch.unwrap());
-            }
+            let (actual, peak) = crate::tests::allocated(|| {
+                cursor.by_ref().flat_map(|(batch, _)| batch.unwrap()).collect::<Vec<_>>()
+            });
             assert_eq!(actual, expected);
-            assert!(budget.remaining() < budget.limit());
+            assert!(peak <= budget.limit() - budget.remaining(), "{peak}");
             drop(cursor);
             assert_eq!(budget.remaining(), budget.limit());
         }
+    }
+
+    /// The write blocks a snapshot's rows get are read without the values, which together would not
+    /// fit a reader, and what the read keeps admitted is what its page holds.
+    #[test]
+    fn write_blocks_of_large_values_read_within_a_reader() {
+        let blocks_per_file = limits::SEGMENT_BLOCKS;
+        let mut history = crate::store::drain::tests::History::new(blocks_per_file, Vec::new());
+        let keys: Vec<_> = (0..40_u8).map(|id| [[7; 32].as_slice(), &[id]].concat()).collect();
+        let (snapshot, first) = (2 * blocks_per_file - 1, Some(vec![7; 1 << 20]));
+        for number in blocks_per_file..=snapshot + 1 {
+            let writes = match number {
+                _ if number == snapshot - 1 => {
+                    keys.iter().map(|key| (key.clone(), first.clone())).collect()
+                }
+                // Half of the keys have a later write, so a file names their first one.
+                _ if number == snapshot + 1 => {
+                    keys.iter().step_by(2).map(|key| (key.clone(), Some(vec![8]))).collect()
+                }
+                _ => Vec::new(),
+            };
+            let _ = history.commit(writes, Vec::new());
+            if number == snapshot {
+                history.store.close_all().unwrap();
+            }
+        }
+        crate::store::tests::drain(&history.store);
+        let budget = Arc::new(shukuzo_core::memory::Budget::try_new(30 << 20).unwrap());
+        let mut admit = budget.charge(0).unwrap();
+        let (page, reads) = history
+            .store
+            .read_view()
+            .as_of_rows(
+                history.store.authority_set().head().unwrap(),
+                Entry::Main(Entry::of(&keys[0]).into_owned()),
+                snapshot,
+                Arc::from([keys[0][..32].to_vec()]),
+                None,
+                Columns { keys: false, blocks: Provenance::Reported, values: false },
+                usize::MAX,
+                8 << 20,
+                &mut admit,
+            )
+            .unwrap();
+        assert_eq!((page.blocks.as_slice(), page.seeded), ([snapshot - 1; 40].as_slice(), None));
+        let held = page.blocks.capacity() * size_of::<u32>() + reads.capacity() * READ_ROW_BYTES;
+        assert!((held..held + 128).contains(&admit.bytes()), "{} of {held}", admit.bytes());
     }
 
     #[test]
@@ -4377,7 +4301,7 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 0 },
+                budgets: crate::Budgets { cache_bytes: 0, ..crate::Budgets::DEFAULT },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -4805,11 +4729,68 @@ pub(crate) mod tests {
         (history, entry, keys, head)
     }
 
+    /// A key last written at or before the block is answered by its row, and any other by the
+    /// files its row names, from the block's own down, then the snapshot.
+    #[test]
+    fn a_point_read_opens_no_file_but_those_the_row_names() {
+        let (history, entry, keys, head) = history_fixture();
+        let view = history.store.read_view();
+        for (key, block, value, opened) in [
+            (0, SECOND_WRITE_BLOCK + 5, Some(b"v0-135".as_slice()), 0),
+            (1, SECOND_WRITE_BLOCK + 5, None, 0),
+            (0, FIRST_WRITE_BLOCK + 5, Some(b"v0-70".as_slice()), 1),
+            (0, SECOND_WRITE_BLOCK - 5, Some(b"v0-70".as_slice()), 2),
+            (2, SECOND_WRITE_BLOCK - 5, None, 2),
+        ] {
+            let pairs = [(Some(keys[key].as_slice()), block)];
+            let mut admit = shukuzo_core::memory::Charge::default();
+            let provenance = Provenance::Reported;
+            let (rows, reads) = view
+                .point_pairs(&head, &entry, &pairs, provenance, usize::MAX, &mut admit)
+                .unwrap();
+            let row = rows[0].as_ref().unwrap().as_ref();
+            let read = row.map(|row| file::storage(row.payload()).unwrap().unwrap().bytes);
+            assert_eq!((read, reads.len()), (value, opened), "key {key} at {block}");
+        }
+    }
+
     type Model = BTreeMap<Vec<u8>, (u32, Vec<u8>)>;
     type Snapshots = BTreeMap<u32, (Model, Model)>;
 
+    /// The pages of `entry` under `prefixes` at `block`, each of at most two keys.
+    fn pages(
+        view: &crate::store::ReadView,
+        (head, entry, block): (&crate::finality::Finalized, &Entry, u32),
+        prefixes: &[Vec<u8>],
+        after: Option<&[u8]>,
+        provenance: Provenance,
+    ) -> Vec<Page> {
+        let mut pages: Vec<Page> = Vec::new();
+        loop {
+            let after = pages.last().map_or(after, |page| page.after.as_deref());
+            let (page, _) = view
+                .as_of_rows(
+                    head,
+                    entry.clone(),
+                    block,
+                    Arc::from(prefixes),
+                    after,
+                    Columns { keys: true, blocks: provenance, values: true },
+                    2,
+                    TEST_BATCH_BYTES,
+                    &mut shukuzo_core::memory::Charge::default(),
+                )
+                .unwrap();
+            let ended = page.after.is_none();
+            pages.push(page);
+            if ended {
+                return pages;
+            }
+        }
+    }
+
     /// Exact point reads, cursors, point_pairs and as_of_rows agree with a ground-truth model map
-    /// across open, indexed, closed and reopened states for both main and child entries.
+    /// across open, indexed, closed, reopened and pruned states for both main and child entries.
     #[test]
     fn point_reads_cursor_pairs_and_as_of_agree_with_model_across_close_and_reopen() {
         let prefix = [0x42_u8; 32];
@@ -4820,7 +4801,8 @@ pub(crate) mod tests {
         let main_entry = Entry::Main(Entry::of(&prefix).into_owned());
         let child_entry = Entry::Child(child.storage_key().to_vec().into());
 
-        let mut history = crate::store::drain::tests::History::new(
+        let long_seed = Vec::from([b's'; 40]);
+        let mut history = crate::store::drain::tests::History::kept(
             HISTORY_BLOCKS_PER_FILE,
             vec![
                 (
@@ -4828,7 +4810,7 @@ pub(crate) mod tests {
                     vec![
                         (main_keys[0].clone(), Some(Vec::from(b"seed-0"))),
                         (main_keys[1].clone(), Some(Vec::from(b"seed-1"))),
-                        (main_keys[2].clone(), Some(Vec::from(b"seed-2"))),
+                        (main_keys[2].clone(), Some(long_seed.clone())),
                     ],
                 ),
                 (
@@ -4839,12 +4821,13 @@ pub(crate) mod tests {
                     ],
                 ),
             ],
+            Some(HISTORY_BLOCKS_PER_FILE + limits::SEGMENT_BLOCKS),
         );
 
         let mut main_model: Model = BTreeMap::from([
             (main_keys[0].clone(), (63, b"seed-0".to_vec())),
             (main_keys[1].clone(), (63, b"seed-1".to_vec())),
-            (main_keys[2].clone(), (63, b"seed-2".to_vec())),
+            (main_keys[2].clone(), (63, long_seed)),
         ]);
         let mut child_model: Model = BTreeMap::from([
             (child_keys[0].clone(), (63, b"c-seed-0".to_vec())),
@@ -4900,6 +4883,10 @@ pub(crate) mod tests {
                     (&main_entry, prefix.as_slice(), &main_keys, expected_main),
                     (&child_entry, [].as_slice(), &child_keys, expected_child),
                 ] {
+                    let (live, _) = view.live_rows(&head, entry, block, &mut admit).unwrap();
+                    let counted = u64::try_from(model.len()).unwrap();
+                    assert!(live.is_none_or(|live| live == counted), "{entry:?} at {block}");
+                    assert!(live.is_some() || block < head.header().number, "{entry:?} at head");
                     for provenance in [Provenance::Applied, Provenance::Reported] {
                         let expected_live: Vec<(Vec<u8>, Vec<u8>)> = model
                             .iter()
@@ -4971,69 +4958,36 @@ pub(crate) mod tests {
                             assert_eq!(pairs_meta, exact_meta, "pairs seed {entry:?} at {block}");
                         }
 
-                        let mut as_of_live = Vec::new();
-                        let mut as_of_meta = Vec::new();
-                        let stream = view
-                            .as_of_rows(
-                                &head,
-                                entry.clone(),
-                                block,
-                                Arc::from([scan_prefix.to_vec()]),
-                                None,
-                                2,
-                                TEST_BATCH_BYTES,
-                                provenance,
-                                shukuzo_core::memory::Charge::default(),
-                            )
-                            .unwrap();
-                        for (batch, _) in stream {
-                            for row in batch.unwrap() {
-                                if let Some(stored) = file::storage(row.payload()).unwrap() {
-                                    as_of_live.push((row.key().to_vec(), stored.bytes.to_vec()));
-                                    if provenance == Provenance::Reported {
-                                        let expected_block = model[row.key()].0;
-                                        assert_eq!(
-                                            row.block, expected_block,
-                                            "as_of block {entry:?} at {block}"
-                                        );
-                                        as_of_meta.push((
-                                            row.key().to_vec(),
-                                            row.block,
-                                            row.write_block(),
-                                        ));
-                                    }
-                                }
-                            }
-                        }
+                        let read = |prefixes: &[Vec<u8>], after: Option<&[u8]>| {
+                            let pages =
+                                pages(&view, (&head, entry, block), prefixes, after, provenance);
+                            let rows = pages.iter().flat_map(|page| {
+                                (0..page.rows as usize).map(|row| {
+                                    let (key, value) = (page.keys.get(row), page.values.get(row));
+                                    (Vec::from(key.unwrap()), Vec::from(value.unwrap()))
+                                })
+                            });
+                            (rows.collect::<Vec<_>>(), pages)
+                        };
+                        let (as_of_live, whole) = read(&[scan_prefix.to_vec()], None);
                         assert_eq!(
                             as_of_live, expected_live,
                             "as_of {entry:?} at {block} {provenance:?}"
                         );
                         if provenance == Provenance::Reported {
-                            assert_eq!(as_of_meta, exact_meta, "as_of seed {entry:?} at {block}");
+                            let blocks = whole.iter().flat_map(|page| page.blocks.iter().copied());
+                            assert!(
+                                blocks.eq(exact_meta.iter().map(|(_, written, _)| *written)),
+                                "as_of blocks {entry:?} at {block}"
+                            );
+                            let seeds = exact_meta.iter().filter(|(_, _, write)| write.is_none());
+                            assert_eq!(
+                                whole.iter().filter_map(|page| page.seeded).max(),
+                                seeds.map(|(_, seed, _)| *seed).max(),
+                                "as_of seed {entry:?} at {block}"
+                            );
                         }
 
-                        let read = |prefixes: &[Vec<u8>], after: Option<&[u8]>| {
-                            let rows = view
-                                .as_of_rows(
-                                    &head,
-                                    entry.clone(),
-                                    block,
-                                    Arc::from(prefixes),
-                                    after,
-                                    2,
-                                    TEST_BATCH_BYTES,
-                                    provenance,
-                                    shukuzo_core::memory::Charge::default(),
-                                )
-                                .unwrap();
-                            rows.flat_map(|(batch, _)| batch.unwrap())
-                                .filter_map(|row| {
-                                    let stored = file::storage(row.payload()).unwrap()?;
-                                    Some((row.key().to_vec(), stored.bytes.to_vec()))
-                                })
-                                .collect::<Vec<_>>()
-                        };
                         // Every second key, all of them, and a prefix no key starts with.
                         let odd: Vec<_> = keys.iter().skip(1).step_by(2).cloned().collect();
                         let past = [scan_prefix, &[0xFF; 9]].concat();
@@ -5045,10 +4999,10 @@ pub(crate) mod tests {
                                 .filter(|(key, _)| prefixes.iter().any(|at| key.starts_with(at)))
                                 .cloned()
                                 .collect();
-                            assert_eq!(read(prefixes, None), named, "{prefixes:?} at {block}");
+                            assert_eq!(read(prefixes, None).0, named, "{prefixes:?} at {block}");
                             for (index, (after, _)) in named.iter().enumerate() {
                                 assert_eq!(
-                                    read(prefixes, Some(after)),
+                                    read(prefixes, Some(after)).0,
                                     named[index + 1..],
                                     "{prefixes:?} at {block} after {after:?}"
                                 );
@@ -5096,17 +5050,21 @@ pub(crate) mod tests {
             u32::try_from(seed >> 32).unwrap()
         };
 
+        // The values written in even blocks are too long for a flat row to hold.
+        let written = |name: &str, number: u32, index: usize| {
+            format!("{name}-{number}-{index}").repeat(if number.is_multiple_of(2) { 8 } else { 1 })
+        };
         for number in
-            HISTORY_BLOCKS_PER_FILE..2 * HISTORY_BLOCKS_PER_FILE + limits::SEGMENT_BLOCKS + 6
+            HISTORY_BLOCKS_PER_FILE..3 * HISTORY_BLOCKS_PER_FILE + limits::SEGMENT_BLOCKS + 6
         {
             let mut m_writes = Vec::new();
             let mut c_writes = Vec::new();
-            if number.is_multiple_of(5) || number == 65 || number == 127 {
+            if !number.is_multiple_of(5) {
                 let index = usize::try_from(next_u32() % 6).unwrap();
                 let value = if next_u32().is_multiple_of(3) {
                     None
                 } else {
-                    Some(format!("m-{number}-{index}").into_bytes())
+                    Some(written("m", number, index).into_bytes())
                 };
                 m_writes.push((main_keys[index].clone(), value));
             }
@@ -5115,7 +5073,7 @@ pub(crate) mod tests {
                 let value = if next_u32().is_multiple_of(3) {
                     None
                 } else {
-                    Some(format!("c-{number}-{index}").into_bytes())
+                    Some(written("c", number, index).into_bytes())
                 };
                 c_writes.push((child_keys[index].clone(), value));
             }
@@ -5142,6 +5100,29 @@ pub(crate) mod tests {
         let reopened = history.reopened();
         check(&reopened.store, &[63, 70, 127, tip], &snapshots);
 
+        // A value older than its entry's snapshot below the oldest kept block reads as written
+        // there.
+        let floor = reopened.store.prune().unwrap().unwrap();
+        let facts = reopened.store.core().facts();
+        let snapshot = |entry| {
+            crate::state::kept::holding::latest(&facts.catalogue, entry, floor).unwrap().key.1
+        };
+        let (main_seed, child_seed) = (snapshot(&main_entry), snapshot(&child_entry));
+        assert!(main_seed > HISTORY_BLOCKS_PER_FILE);
+        let kept: Snapshots = snapshots
+            .into_iter()
+            .filter(|(block, _)| *block >= floor)
+            .map(|(block, (mut main, mut child))| {
+                for (model, seed) in [(&mut main, main_seed), (&mut child, child_seed)] {
+                    for (written, _) in model.values_mut() {
+                        *written = seed.max(*written);
+                    }
+                }
+                (block, (main, child))
+            })
+            .collect();
+        check(&reopened.store, &[floor, floor + 1, 191, tip], &kept);
+
         // Refused admission fails cleanly on exact and cursor reads.
         let mut refuse = crate::tests::observed_charge(|_| false);
         let (row, _) = exact(
@@ -5166,10 +5147,10 @@ pub(crate) mod tests {
                 tip,
                 Arc::from(prefixes),
                 None,
+                Columns { keys: true, blocks: Provenance::Applied, values: true },
                 2,
                 TEST_BATCH_BYTES,
-                Provenance::Applied,
-                shukuzo_core::memory::Charge::default(),
+                &mut shukuzo_core::memory::Charge::default(),
             );
             assert!(matches!(rows, Err(StoreError::InvalidPrefix)));
         }
@@ -5225,89 +5206,41 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn as_of_rows_keep_memory_charge_until_rows_drop() {
+    fn a_page_leaves_what_it_holds_in_its_charge() {
         let (history, entry, [key0, _, _], head) = history_fixture();
         let view = history.store.read_view();
         let prefix = Entry::of(&key0).bytes().to_vec();
-
-        for block in [BEFORE_SECOND_BLOCK, HEAD_BLOCK] {
-            let budget = Arc::new(shukuzo_core::memory::Budget::try_new(1 << 20).unwrap());
-            let mut cursor = view
-                .as_of_rows(
-                    &head,
-                    entry.clone(),
-                    block,
-                    Arc::from([prefix.clone()]),
-                    None,
-                    2,
-                    TEST_BATCH_BYTES,
-                    Provenance::Reported,
-                    budget.charge(0).unwrap(),
-                )
-                .unwrap();
-            let (batch, _) = cursor.next_admitted().unwrap();
-            drop(cursor);
-            let batch = batch.unwrap();
-            assert_ne!(batch.as_slice().len(), 0, "block {block}");
-            let expected_min: usize = batch
-                .as_slice()
-                .iter()
-                .map(|row| size_of::<file::Row>() + file::raw::RowFacts::capacity(row))
-                .sum();
-            let charged = budget.limit() - budget.remaining();
-            assert!(
-                charged >= expected_min,
-                "batch at {block} must stay charged after cursor drop: charged={charged}, expected_min={expected_min}"
-            );
-            drop(batch);
-            assert_eq!(
-                budget.remaining(),
-                budget.limit(),
-                "dropping batch at {block} releases charge"
-            );
-        }
-
-        // Tight budget refuses cleanly before handing out a batch.
-        let tight = Arc::new(shukuzo_core::memory::Budget::try_new(128).unwrap());
-        let mut cursor = view
-            .as_of_rows(
+        let page = |block, bytes, budget: usize| {
+            let budget = Arc::new(shukuzo_core::memory::Budget::try_new(budget).unwrap());
+            let mut charge = budget.charge(0).unwrap();
+            let page = view.as_of_rows(
                 &head,
                 entry.clone(),
-                BEFORE_SECOND_BLOCK,
+                block,
                 Arc::from([prefix.clone()]),
                 None,
+                Columns { keys: true, blocks: Provenance::Reported, values: true },
                 2,
-                TEST_BATCH_BYTES,
-                Provenance::Reported,
-                tight.charge(0).unwrap(),
-            )
-            .unwrap();
-        let (result, _) = cursor.next_admitted().unwrap();
-        assert!(
-            matches!(result, Err(StoreError::InsufficientMemory)),
-            "expected memory refusal under tight budget, got {result:?}"
-        );
+                bytes,
+                &mut charge,
+            );
+            assert_eq!(budget.limit() - budget.remaining(), charge.bytes());
+            page.map(|(page, _)| (page, charge.bytes()))
+        };
+        for block in [BEFORE_SECOND_BLOCK, HEAD_BLOCK] {
+            let (page, charged) = page(block, TEST_BATCH_BYTES, 1 << 20).unwrap();
+            assert_ne!(page.rows, 0, "block {block}");
+            let strings = (0..page.rows as usize)
+                .flat_map(|row| [page.keys.get(row), page.values.get(row)])
+                .map(|string| string.expect("the page holds the row").len() + size_of::<u32>())
+                .sum::<usize>();
+            assert!(charged >= strings, "block {block}: {charged}");
+        }
+        let refused = page(BEFORE_SECOND_BLOCK, TEST_BATCH_BYTES, 128);
+        assert!(matches!(refused, Err(StoreError::InsufficientMemory)), "{refused:?}");
 
-        // Output byte limit splits batches by row bytes and resumes without skipping keys.
-        let mut byte_limited = view
-            .as_of_rows(
-                &head,
-                entry,
-                BEFORE_SECOND_BLOCK,
-                Arc::from([prefix]),
-                None,
-                16,
-                1,
-                Provenance::Reported,
-                shukuzo_core::memory::Charge::default(),
-            )
-            .unwrap();
-        let (first, _) = byte_limited.next_admitted().unwrap();
-        let first = first.unwrap();
-        assert_eq!(first.as_slice().len(), 1);
-        let (second, _) = byte_limited.next_admitted().unwrap();
-        let second = second.unwrap();
-        assert_eq!(second.as_slice().len(), 1);
-        assert_ne!(first.as_slice()[0].key(), second.as_slice()[0].key());
+        // A page's byte limit still lets one row through.
+        let (first, _) = page(BEFORE_SECOND_BLOCK, 1, 1 << 20).unwrap();
+        assert_eq!((first.rows, first.after.as_deref()), (1, first.keys.get(0)));
     }
 }

@@ -345,17 +345,112 @@ fn loaded_spec_answers_as_the_sdk_spec() {
     assert_eq!(loaded.boot_nodes(), [added.clone(), added]);
 }
 
-/// The built-in Finney spec is the file its provenance records, byte for byte.
+/// The built-in specs are the files their provenance records, byte for byte.
 #[test]
-fn the_built_in_finney_spec_is_the_recorded_file() {
-    let provenance: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../vectors/chain/finney/provenance.json"))
-            .unwrap();
-    let document = zstd::decode_all(cli::FINNEY).unwrap();
-    assert_eq!(provenance["bytes"], document.len());
-    assert_eq!(provenance["blake2_256"], hex::encode(sp_crypto_hashing::blake2_256(&document)));
+fn the_built_in_specs_are_the_recorded_files() {
+    for (spec, provenance, id) in [
+        (
+            cli::FINNEY,
+            include_str!("../../../../vectors/chain/finney/provenance.json"),
+            "bittensor",
+        ),
+        (
+            cli::TEST_FINNEY,
+            include_str!("../../../../vectors/chain/test-finney/provenance.json"),
+            "bittensor-testnet",
+        ),
+    ] {
+        let provenance: serde_json::Value = serde_json::from_str(provenance).unwrap();
+        let document = zstd::decode_all(spec).unwrap();
+        assert_eq!(provenance["bytes"], document.len());
+        assert_eq!(provenance["blake2_256"], hex::encode(sp_crypto_hashing::blake2_256(&document)));
+        assert_eq!(cli::chain_spec(&document).unwrap().id(), id);
+    }
+}
+
+/// A bare `--chain test_finney` follows the public test network as it does Finney, although its
+/// spec calls it a development chain.
+#[tokio::test]
+async fn the_test_network_is_followed_as_a_live_chain() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let base = directory.path().to_str().unwrap();
+    let line = ["shukuzo", "-d", base, "--chain", "test_finney"];
+    let cli::Command::Run(run) = parsed(&line).command else { panic!("the service command") };
+    let document = run.chain.document(None).unwrap().client().unwrap();
     let spec = cli::chain_spec(&document).unwrap();
-    assert_eq!(spec.id(), "bittensor");
+    assert_eq!(spec.chain_type(), sc_service::ChainType::Development);
+    let config = cli::configuration(&run, spec, tokio::runtime::Handle::current()).unwrap();
+    assert_eq!(config.network.sync_mode, SyncMode::Warp);
+    assert!(!config.network.allow_non_globals_in_dht);
+    assert_eq!(config.network.boot_nodes.len(), 1);
+}
+
+/// The built-in test network matches Finney's finality layout: genesis starts at set 0 so
+/// `--state-pruning archive-canonical` receives history from block 0, warp starts at block
+/// 5,534,451's parent, and a store created with Subtensor's uncheckpointed raw spec opens cleanly.
+#[test]
+fn the_test_network_matches_finney_sync_and_reopens_subtensor_stores() {
+    let bytes = zstd::decode_all(cli::TEST_FINNEY).unwrap();
+    let executor = shukuzo_test_support::runtime::executor();
+    let (request, _) =
+        shukuzo_store::chain::Request::try_new(&bytes, &executor, None, None).unwrap();
+    assert_eq!(request.first_hard_fork(), (request.genesis_hash(), 0));
+    assert_eq!(request.extension().hard_forks().len(), 2);
+    let (begin, checkpoint) = request.warp_start();
+    let checkpoint = checkpoint.unwrap();
+    assert_eq!(
+        format!("{begin:#x}"),
+        "0x9441f8bc2f3b8cd14f82903c9053642fe95a20f197ccea2b40973254e3209191"
+    );
+    assert_eq!(
+        (checkpoint.set_id, checkpoint.block.1, checkpoint.authorities.len()),
+        (3, 5_534_451, 6)
+    );
+    assert_eq!(
+        format!("{:#x}", checkpoint.block.0),
+        "0x4d643da5fd7cd2b9ceb795091643e7223819e2a01f942ac049c5b928f7e30dc4"
+    );
+
+    let open = |dir: &std::path::Path, chain, states| {
+        shukuzo_store::testing::open(
+            dir,
+            chain,
+            Some(shukuzo_store::pruning::Pruning { states, blocks: None }),
+            shukuzo_store::sync::testing::observed,
+        )
+    };
+    let archive_dir = shukuzo_test_utils::directory::scratch();
+    let archive = open(archive_dir.path(), request.clone(), None);
+    assert_eq!(
+        crate::history::start(SyncMode::Full, &archive, archive_dir.path()).unwrap(),
+        crate::history::Start::Full
+    );
+    assert_eq!(
+        crate::history::start(SyncMode::Warp, &archive, archive_dir.path()).unwrap(),
+        crate::history::Start::History(crate::history::ReceivedHistory::Archive)
+    );
+    let pruned_dir = shukuzo_test_utils::directory::scratch();
+    let pruned = open(pruned_dir.path(), request.clone(), NonZeroU32::new(256));
+    assert_eq!(
+        crate::history::start(SyncMode::Warp, &pruned, pruned_dir.path()).unwrap(),
+        crate::history::Start::Warp
+    );
+
+    // Subtensor's unmodified raw_spec_testfinney.json has id "bittensor" and no checkpoint.
+    let mut upstream: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    upstream["id"] = serde_json::json!("bittensor");
+    let _ = upstream.as_object_mut().unwrap().remove("grandpaWarpSyncCheckpoint").unwrap();
+    let (upstream_request, _) = shukuzo_store::chain::Request::try_new(
+        &serde_json::to_vec(&upstream).unwrap(),
+        &executor,
+        None,
+        None,
+    )
+    .unwrap();
+    let store_dir = shukuzo_test_utils::directory::scratch();
+    drop(open(store_dir.path(), upstream_request, None));
+    let reopened = open(store_dir.path(), request, None);
+    assert_eq!(reopened.chain().first_hard_fork(), (reopened.chain().genesis_hash(), 0));
 }
 
 #[test]
@@ -396,14 +491,15 @@ async fn a_bare_command_line_configures_the_derived_values() {
     assert_eq!(config.network.max_blocks_per_request, cli::MAX_BLOCKS_PER_REQUEST);
     assert!(matches!(
         config.network.transport,
-        sc_network::config::TransportConfig::Normal { enable_mdns: true, allow_private_ip: false }
+        sc_network::config::TransportConfig::Normal { enable_mdns: true, .. }
     ));
     assert!(!config.network.allow_non_globals_in_dht);
     assert_eq!(config.executor.max_runtime_instances, 8);
-    assert_eq!(config.executor.runtime_cache_size, 16);
+    assert_eq!(config.executor.runtime_cache_size, 2);
     assert_eq!(config.rpc.max_connections, cli::RPC_MAX_CONNECTIONS);
     assert_eq!(config.rpc.max_subs_per_conn, cli::RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION);
     assert_eq!(config.rpc.max_request_size, cli::RPC_MAX_REQUEST_MEGABYTES);
+    assert_eq!(config.rpc.message_buffer_capacity, 64);
     assert!(config.rpc.rate_limit.is_none());
     assert_eq!(config.rpc.rate_limit_whitelisted_ips, Vec::<IpNetwork>::new());
     assert!(!config.rpc.rate_limit_trust_proxy_headers);
@@ -471,7 +567,6 @@ async fn listeners_follow_the_line() {
         "--rpc-rate-limit-trust-proxy-headers",
         "--sync",
         "full",
-        "--allow-private-ip",
     ]);
     let expected_cors =
         Some(vec![String::from("http://a.example"), String::from("http://b.example")]);
@@ -498,16 +593,11 @@ async fn listeners_follow_the_line() {
     assert_eq!(custom.network.sync_mode, SyncMode::Full);
     assert!(matches!(
         custom.network.transport,
-        sc_network::config::TransportConfig::Normal { enable_mdns: true, allow_private_ip: true }
+        sc_network::config::TransportConfig::Normal { enable_mdns: true, .. }
     ));
     assert!(!custom.network.allow_non_globals_in_dht);
 
-    let local_all_cors = configured(&["--rpc-cors", "all", "--no-private-ip"]);
-    assert_eq!(local_all_cors.rpc.cors, None);
-    assert!(matches!(
-        local_all_cors.network.transport,
-        sc_network::config::TransportConfig::Normal { enable_mdns: true, allow_private_ip: false }
-    ));
+    assert_eq!(configured(&["--rpc-cors", "all"]).rpc.cors, None);
 
     let keystore_dir = directory.path().join("custom-keys");
     let pass_file = directory.path().join("secret.txt");
@@ -677,10 +767,7 @@ async fn development_flags_select_keys_discovery_and_workers() {
         );
         assert!(matches!(
             config.network.transport,
-            sc_network::config::TransportConfig::Normal {
-                enable_mdns: false,
-                allow_private_ip: true
-            }
+            sc_network::config::TransportConfig::Normal { enable_mdns: false, .. }
         ));
     }
     let (_, config) = configure(&["--dev", "--name=Custom", "--offchain-worker=never"]);
@@ -705,7 +792,7 @@ async fn development_flags_select_keys_discovery_and_workers() {
     assert!(config.role.is_authority() && config.force_authoring && config.disable_grandpa);
     assert!(matches!(
         config.network.transport,
-        sc_network::config::TransportConfig::Normal { enable_mdns: false, allow_private_ip: _ }
+        sc_network::config::TransportConfig::Normal { enable_mdns: false, .. }
     ));
     assert_eq!(
         configure(&["--sealing=manual"]).0.sealing,

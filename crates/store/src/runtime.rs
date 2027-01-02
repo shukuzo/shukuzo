@@ -25,18 +25,17 @@ use crate::chain::Spec;
 use crate::code::declared::compile::{self, Names};
 use crate::code::declared::{Duration, Resolution, Unread};
 use crate::code::history::Content;
+use crate::frame::Pass;
 use crate::{Store, StoreError};
 
 /// The length of a BLAKE2-256 digest in bytes: a code hash and a metadata identity.
 pub(crate) const DIGEST_BYTES: usize = crate::code::HASH_BYTES;
 
-/// A runtime's decoded metadata, identified by the hash of its encoding, with its admission outcomes and
-/// storage declarations.
+/// A runtime's decoded metadata, identified by the hash of its encoding, with its admission outcomes.
 #[derive(Debug, Clone)]
 pub struct Metadata {
     original: (Arc<RuntimeMetadataPrefixed>, [u8; DIGEST_BYTES]),
     resolution: Arc<Resolution>,
-    declarations: Option<Arc<crate::schema::Declarations>>,
 }
 
 impl Metadata {
@@ -53,6 +52,7 @@ impl Metadata {
     ///
     /// Its identity is the hash of `bytes`, the encoded metadata a runtime returned, so no
     /// metadata is encoded again to identify it.
+    #[cfg(any(test, feature = "testing"))]
     pub fn try_new(bytes: &[u8]) -> Result<Self, StoreError> {
         Self::decode(bytes, None, None)
     }
@@ -73,16 +73,6 @@ impl Metadata {
         self.original.1
     }
 
-    /// Compiles every declaration row through the same admission compiler.
-    pub(crate) fn names(&self) -> Result<Names, StoreError> {
-        let Some(pallets) = self.declarations.as_deref() else {
-            return Err(StoreError::UnsupportedMetadata);
-        };
-        let mut names = Names::new();
-        compile::rebuild(&self.original.0, pallets, &self.resolution, &mut names)?;
-        Ok(names)
-    }
-
     fn decode(
         bytes: &[u8],
         known: Option<Arc<Resolution>>,
@@ -95,8 +85,8 @@ impl Metadata {
                 "invalid metadata prefix",
             )));
         }
-        let declarations = crate::schema::pallets(&metadata.1).map(Arc::new);
-        let resolution = match (known, declarations.as_deref(), names) {
+        let declarations = crate::schema::pallets(&metadata.1);
+        let resolution = match (known, &declarations, names) {
             (Some(held), _, _) if held.is_err() => held,
             (Some(held), _, None) => held,
             (Some(held), Some(pallets), Some(names)) => {
@@ -110,42 +100,40 @@ impl Metadata {
             ),
             (_, None, _) => Arc::new(Err(Unread::Version(metadata.1.version()))),
         };
-        Ok(Self { original: (metadata, identity), resolution, declarations })
+        Ok(Self { original: (metadata, identity), resolution })
     }
 }
 
 // blake2_64(b"Metadata"), the SDK runtime API identity.
 pub(crate) const METADATA_API: [u8; 8] = [0x37, 0xE3, 0x97, 0xFC, 0x7C, 0x91, 0xF5, 0xE4];
 
-/// The SDK runtime instance a call selects: its `CallContext` and the `:heappages` its
-/// `RuntimeCode` carries, which together choose the heap strategy (`executor.rs:511-523`).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Instance {
-    /// The call's context.
-    context: CallContext,
-    /// The `:heappages` the call's runtime code carries.
-    heap_pages: Option<u64>,
-}
-
-/// The node's Offchain instance, under its default heap strategy.
-pub(crate) const OFFCHAIN: Instance = Instance { context: CallContext::Offchain, heap_pages: None };
-
 /// A code's storage-free metadata or version call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Call(Selector);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, parity_scale_codec::Encode)]
+pub struct Call(Selector);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Selector {
-    Metadata,
-    Versions,
-    Version(u32),
-    Core,
-}
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::disallowed_methods,
+    trivial_numeric_casts,
+    reason = "the SCALE derive casts variant indices to bytes and converts their tags"
+)]
+mod tags;
+use tags::Selector;
 
 impl Call {
     const METADATA: Self = Self(Selector::Metadata);
     const VERSIONS: Self = Self(Selector::Versions);
     const CORE: Self = Self(Selector::Core);
+
+    /// The metadata call that `method` with exactly `input` makes, whose response a store may hold.
+    pub fn metadata_of(method: &str, input: &[u8]) -> Option<Self> {
+        let version = scale::decode_all(input).ok().map(Self::version);
+        [Self::METADATA, Self::VERSIONS]
+            .into_iter()
+            .chain(version)
+            .find(|call| call.method() == method && call.input() == input)
+    }
 
     fn version(version: u32) -> Self {
         Self(Selector::Version(version))
@@ -239,7 +227,6 @@ pub(crate) const DURATIONS: TableDefinition<'_, [u8; DIGEST_BYTES], &[u8]> =
 pub(crate) struct Prepared {
     version: RuntimeVersion,
     selected: OnceLock<Selection<Arc<Resolution>>>,
-    typed: OnceLock<Metadata>,
     core: Response,
     legacy: Response,
     versions: Versions,
@@ -313,7 +300,6 @@ impl Admitted {
 }
 
 type Selection<T> = Result<(T, Option<u32>), Unread>;
-type Choice<T> = Option<Result<T, Unread>>;
 
 /// A selection names the legacy response or a particular metadata version.
 pub(crate) struct RuntimeRow<T> {
@@ -352,23 +338,16 @@ impl<T: Decode> Decode for RuntimeRow<T> {
 struct Preparation<'response> {
     responses: Vec<(Call, &'response Response, Arc<[u8]>)>,
     versions: Option<Result<Versioned, ScaleError>>,
-    typed: Choice<(Metadata, Option<u32>)>,
+    selected: Option<Selection<Arc<Resolution>>>,
     aura: Option<Aura>,
 }
 
 impl Prepared {
-    pub(crate) fn metadata(&self) -> Result<Option<&Metadata>, StoreError> {
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn metadata(&self) -> Result<Option<Metadata>, StoreError> {
         let Some(Ok((outcome, version))) = self.selected.get() else { return Ok(None) };
-        if let Some(metadata) = self.typed.get() {
-            return Ok(Some(metadata));
-        }
-        let _preparing_guard = self.preparing.lock();
-        if let Some(metadata) = self.typed.get() {
-            return Ok(Some(metadata));
-        }
-        let metadata =
-            Metadata::decode(self.selected_bytes(*version)?, Some(Arc::clone(outcome)), None)?;
-        Ok(Some(self.typed.get_or_init(|| metadata)))
+        let bytes = self.selected_bytes(*version)?;
+        Metadata::decode(bytes, Some(Arc::clone(outcome)), None).map(Some)
     }
 
     fn selected_bytes(&self, version: Option<u32>) -> Result<&[u8], StoreError> {
@@ -449,7 +428,6 @@ impl Prepared {
         Self {
             version,
             selected: OnceLock::new(),
-            typed: OnceLock::new(),
             core: Response::default(),
             legacy: Response::default(),
             versions: Versions::default(),
@@ -492,14 +470,15 @@ fn payload(mut bytes: &[u8], version: Option<u32>) -> Result<&[u8], StoreError> 
     Ok(metadata)
 }
 
-/// Reads the executing code's version and its RPC metadata when projected.
+/// Reads the executing code's version and its RPC metadata when projected. Metadata that no
+/// response holds is made outside the read gate of `pass`.
 pub fn record(
     view: &crate::ReadView,
     hash: &[u8; DIGEST_BYTES],
-    metadata: Option<&mut Charge>,
+    metadata: Option<(&Pass, &mut Charge)>,
 ) -> Result<(RuntimeVersion, Option<Vec<u8>>), StoreError> {
     let read = &view.committed().read;
-    let Some(charge) = metadata else {
+    let Some((pass, charge)) = metadata else {
         let facts = row::<Resolution, _>(read.open_table(PREPARED), hash, crate::error::scale)?
             .ok_or(StoreError::MissingRecord)?;
         return Ok((facts.version, None));
@@ -509,25 +488,50 @@ pub fn record(
     if let Some(Err(reason)) = facts.selected.get() {
         return Err(StoreError::UnreadDeclaration(Box::new(reason.clone())));
     }
-    let _preparing_guard = facts.preparing.lock();
     // reason: API 2 may have selected a different export for typing.
-    let value = match facts.legacy.get() {
-        Some(response) => admitted(response, charge)?,
-        None => {
-            let code = crate::code::history::runtime(store, hash, Some(Arc::clone(&facts)))?;
-            let response = code.call(&OFFCHAIN, Call::METADATA.method(), &[])?;
-            let value = admitted(&response, charge)?;
-            let responses = vec![(Call::METADATA, &facts.legacy, Arc::from(response))];
-            code.publish(&facts, Preparation { responses, ..Preparation::default() })?;
-            value
-        }
+    let response = match facts.legacy.get() {
+        Some(response) => Arc::clone(response),
+        None => pass.outside(|| legacy(store, hash, &facts, charge))?,
     };
+    let value = copied(payload(&response, None)?, charge)?;
     Ok((facts.version.clone(), Some(value)))
 }
 
-/// The metadata a legacy `response` carries, copied under `charge`.
-fn admitted(response: &[u8], charge: &mut Charge) -> Result<Vec<u8>, StoreError> {
-    let bytes = payload(response, None)?;
+/// Records the metadata of a code whose admission kept none. One code at a time is compiled, in
+/// memory, and dropped after its call.
+#[expect(
+    clippy::disallowed_types,
+    reason = "cached code holds the store weakly, so the cache does not keep it open"
+)]
+fn legacy(
+    store: &Store,
+    hash: &[u8; DIGEST_BYTES],
+    facts: &Arc<Prepared>,
+    charge: &Charge,
+) -> Result<Arc<[u8]>, StoreError> {
+    let cache = store.runtimes();
+    let _compiling_guard = cache.compiling.lock();
+    crate::import::check(charge)?;
+    if let Some(response) = facts.legacy.get() {
+        return Ok(Arc::clone(response));
+    }
+    let content = crate::code::history::content(store, hash)?;
+    let executor = cache.executor.in_memory()?;
+    let code = Code::authenticated(
+        content.bytes(),
+        hash,
+        Some(Arc::clone(facts)),
+        &executor,
+        Weak::clone(&cache.store),
+    )?;
+    let response = Arc::<[u8]>::from(code.call(Call::METADATA.method(), &[])?);
+    let responses = vec![(Call::METADATA, &facts.legacy, Arc::clone(&response))];
+    code.publish(facts, Preparation { responses, ..Preparation::default() })?;
+    Ok(response)
+}
+
+/// `bytes`, copied under `charge`.
+fn copied(bytes: &[u8], charge: &mut Charge) -> Result<Vec<u8>, StoreError> {
     let mut value = Vec::new();
     charge.reserve(&mut value, bytes.len())?;
     value.extend_from_slice(bytes);
@@ -535,6 +539,20 @@ fn admitted(response: &[u8], charge: &mut Charge) -> Result<Vec<u8>, StoreError>
 }
 
 impl Store {
+    /// The time that the store's chain gives a block, if its runtime declares one.
+    pub fn block_time(&self) -> Result<Option<core::time::Duration>, StoreError> {
+        let duration = if self.head().is_some() {
+            self.state()?.code().and_then(|code| code.code().block_time())
+        } else {
+            self.runtimes().attach(self.chain().code()).block_time()
+        };
+        match duration {
+            Ok(duration) => Ok(duration),
+            Err(StoreError::Unpreparable(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The version and metadata identity `runtimes` keeps for executed code `hash`, read without
     /// the code's bytes; `None` until a typed reader prepared that code.
     #[cfg(any(test, feature = "testing"))]
@@ -544,6 +562,17 @@ impl Store {
     ) -> Result<Option<(RuntimeVersion, [u8; DIGEST_BYTES])>, StoreError> {
         let Some(prepared) = stored_preparation(self, hash)? else { return Ok(None) };
         Ok(prepared.metadata()?.map(|metadata| (prepared.version.clone(), metadata.identity())))
+    }
+
+    /// The recorded response of `call` to the code `hash` names, copied under `charge`.
+    pub fn runtime_response(
+        &self,
+        hash: &[u8; DIGEST_BYTES],
+        call: Call,
+        charge: &mut Charge,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let table = self.core().published.load().read.open_table(RESPONSES)?;
+        table.get(call.key(hash))?.map(|response| copied(response.value(), charge)).transpose()
     }
 
     /// Queues the worker form of an authenticated code without retaining its bytes.
@@ -648,7 +677,7 @@ fn write_responses<'response, R: Iterator<Item = (Call, &'response [u8])>>(
     Ok(())
 }
 
-/// Keys are content hashes already, so the maps hash them deterministically, as the node cache does.
+/// Keys are content hashes already, so the maps hash them deterministically.
 type Map<K, V> = LruMap<K, V, ByLength, BuildHasherDefault<DefaultHasher>>;
 
 /// Runtime facts live as long as their readers or cached code.
@@ -667,6 +696,8 @@ fn map<K: core::hash::Hash + PartialEq, V>(capacity: u32) -> Map<K, V> {
 pub(crate) struct Cache {
     codes: Mutex<Map<[u8; DIGEST_BYTES], Arc<Code>>>,
     preparations: Mutex<Owners>,
+    /// Held while a read compiles a code, so that one is in memory at a time.
+    compiling: Mutex<()>,
     executor: Executor,
     #[expect(
         clippy::disallowed_types,
@@ -694,6 +725,7 @@ impl Cache {
         Self {
             codes: Mutex::new(codes),
             preparations: Mutex::new(Owners::default()),
+            compiling: Mutex::new(()),
             executor: chain.executor().clone(),
             store,
         }
@@ -721,12 +753,27 @@ impl Cache {
 
     /// The code named by `hash`, derived from `blob` only when the cache holds none. A miss
     /// derives outside the guard; the first insert wins.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "cached code holds the store weakly, so the cache does not keep it open"
+    )]
     pub(crate) fn code<B: AsRef<[u8]>, F: FnOnce() -> Result<B, StoreError>>(
         &self,
         hash: &[u8; DIGEST_BYTES],
         blob: F,
     ) -> Result<Arc<Code>, StoreError> {
-        self.code_with(hash, blob, || self.stored(hash))
+        if let Some(code) = self.cached(hash) {
+            return Ok(code);
+        }
+        let blob = blob()?;
+        let code = Code::authenticated(
+            blob.as_ref(),
+            hash,
+            self.stored(hash)?,
+            &self.executor,
+            Weak::clone(&self.store),
+        )?;
+        Ok(self.insert(hash, || code))
     }
 
     /// What `runtimes` records for the code `hash` names.
@@ -738,35 +785,6 @@ impl Cache {
             Some(store) => stored_preparation(&store, hash),
             None => Ok(None),
         }
-    }
-
-    /// A cache miss uses the caller's one lookup of prepared facts.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "cached code holds the store weakly, so the cache does not keep it open"
-    )]
-    pub(crate) fn code_with<
-        B: AsRef<[u8]>,
-        F: FnOnce() -> Result<B, StoreError>,
-        G: FnOnce() -> Result<Option<Arc<Prepared>>, StoreError>,
-    >(
-        &self,
-        hash: &[u8; DIGEST_BYTES],
-        blob: F,
-        facts: G,
-    ) -> Result<Arc<Code>, StoreError> {
-        if let Some(code) = self.cached(hash) {
-            return Ok(code);
-        }
-        let blob = blob()?;
-        let code = Code::authenticated(
-            blob.as_ref(),
-            hash,
-            facts()?,
-            &self.executor,
-            Weak::clone(&self.store),
-        )?;
-        Ok(self.insert(hash, || code))
     }
 
     /// The facts `runtimes` holds of the code `hash` in `write`, and beside them the code
@@ -794,7 +812,12 @@ impl Cache {
             }
             None => None,
         };
-        let code = Code::authenticated(blob.as_ref(), hash, held, &self.executor, Weak::new())?;
+        let executor = if self.executor.holds(hash)? {
+            self.executor.clone()
+        } else {
+            self.executor.in_memory()?
+        };
+        let code = Code::authenticated(blob.as_ref(), hash, held, &executor, Weak::new())?;
         Ok(Some(Admitted::Executable(code)))
     }
 
@@ -818,10 +841,7 @@ impl Cache {
                 return Ok(names);
             }
         };
-        let duration = match code.duration() {
-            Err(error @ StoreError::Unpreparable(_)) => return Err(error),
-            duration => duration.unwrap_or(Duration::None),
-        };
+        let duration = code.admitted_duration()?;
         let _ = write.open_table(DURATIONS)?.insert(code.hash, duration.encode().as_slice())?;
         let held = code.record()?;
         if let Some(selection) = held.selected.get() {
@@ -833,11 +853,18 @@ impl Cache {
             }
             return Ok(names);
         }
-        if let Err(error) = code.prepared(|| Ok(OFFCHAIN), Some(&mut names)) {
+        if let Err(error) = code.prepared(Some(&mut names)) {
             if held.selected.get().is_none() {
                 return Err(error);
             }
             names.clear();
+        }
+        // Metadata API 2 typing reads another export. Admission does not depend on this one.
+        if held.legacy.get().is_none()
+            && code.version.api_version(&METADATA_API) == Some(2)
+            && let Ok(response) = code.call(Call::METADATA.method(), &[])
+        {
+            let _ = held.legacy.get_or_init(|| Arc::from(response));
         }
         let aura = held.aura.get().map(|aura| aura.response.as_slice());
         write_row(write, &code.hash, &held.version, held.selected.get(), aura)?;
@@ -845,13 +872,6 @@ impl Cache {
         // Earlier readers may still hold facts without this selection.
         let _ = self.preparations.lock().remove(&code.hash);
         Ok(names)
-    }
-
-    /// Import depends only on the execution form.
-    pub(crate) fn warm(&self, hash: &H256, bytes: Arc<[u8]>) {
-        if let Err(error) = self.executor.worker_form(&hash.0, move || Ok(Arc::clone(&bytes))) {
-            log::warn!("Cannot queue runtime {hash:#x}: {error}");
-        }
     }
 
     /// Returns the version the executor prepared for this blob and heap without consulting
@@ -886,18 +906,20 @@ impl Cache {
         facts
     }
 
-    #[expect(
-        clippy::disallowed_types,
-        reason = "a queued read by hash does not keep its store alive"
-    )]
     fn worker_form(&self, hash: &[u8; DIGEST_BYTES]) -> Result<PendingForm, WasmError> {
-        let store = Weak::clone(&self.store);
+        if let Some(form) = self.executor.form(hash) {
+            return Ok(form);
+        }
+        let store = self.store.upgrade().ok_or(WasmError::CodeNotFound)?;
+        let _ = crate::code::history::find(&store, hash)
+            .map_err(|error| WasmError::Other(format!("cannot read runtime: {error}")))?;
+        let store = Arc::downgrade(&store);
         let identity = *hash;
         self.executor.worker_form(hash, move || {
             let store = store.upgrade().ok_or(WasmError::CodeNotFound)?;
             match crate::code::history::content(&store, &identity) {
                 Ok(Content::Code(code)) => Ok(Arc::clone(&code.blob)),
-                Ok(Content::Blob(blob)) => Ok(Arc::from(blob.bytes())),
+                Ok(Content::Blob(bytes)) => Ok(Arc::from(bytes)),
                 Err(error) => Err(WasmError::Other(format!("cannot read runtime: {error}"))),
             }
         })
@@ -921,9 +943,11 @@ impl Code {
         Self::authenticated(blob, &crate::code::history::hash(blob).0, None, executor, Weak::new())
     }
 
-    /// The runtime's metadata, derived on first use and kept.
+    /// The runtime's metadata, whose responses are derived on first use and kept.
+    #[cfg(any(test, feature = "testing"))]
     pub fn metadata(&self) -> Result<Metadata, StoreError> {
-        self.metadata_with(|| Ok(OFFCHAIN))
+        // reason: prepared succeeds only with a selected metadata response.
+        Ok(self.prepared(None)?.metadata()?.expect("prepared facts hold selected metadata"))
     }
 
     /// The runtime code as stored, possibly compressed.
@@ -951,43 +975,49 @@ impl Code {
         self.prepare_aura_slot_duration(&facts)
     }
 
+    /// The time that this runtime gives a block, if it declares one.
+    pub fn block_time(&self) -> Result<Option<core::time::Duration>, StoreError> {
+        let duration = match self.stored_duration()? {
+            Some(duration) => duration,
+            None => self.admitted_duration()?,
+        };
+        Ok(match duration {
+            Duration::Declared(slot) | Duration::Differ { aura: slot, babe: _ } => {
+                Some(core::time::Duration::from_millis(slot))
+            }
+            Duration::None => None,
+        })
+    }
+
     pub(crate) fn validate_execution(&self, heap_pages: Option<u64>) -> Result<(), StoreError> {
         let _ = version_of(&self.executor, &self.blob, &self.hash, heap_pages)?;
         Ok(())
     }
 
-    /// [`Self::metadata`], derived where `runtimes` lacks it on the instance that executed a block
-    /// whose parent state holds `heap_pages`: the SDK keys an instance by code and heap strategy
-    /// (`substrate/client/executor/src/wasm_runtime.rs:235-237`), which an Onchain call takes
-    /// from `:heappages` (`executor.rs:511-523`). `heap_pages` is read only for a derivation.
-    pub(crate) fn executed_metadata<F: FnOnce() -> Result<Option<u64>, StoreError>>(
-        &self,
-        heap_pages: F,
-    ) -> Result<Metadata, StoreError> {
-        self.metadata_with(|| {
-            Ok(Instance { context: CallContext::Onchain, heap_pages: heap_pages()? })
-        })
+    /// [`Self::validate_execution`] for a call the workers run: the form they ask for refuses code
+    /// they cannot run, so only a heap larger than theirs is judged here.
+    pub(crate) fn validate_call(&self, heap_pages: Option<u64>) -> Result<(), StoreError> {
+        if self.executor.heap_suffices(heap_pages) {
+            return Ok(());
+        }
+        self.validate_execution(heap_pages)
     }
 
     /// Executes an export against the already built state, including a genesis trie.
     pub(crate) fn call_with(
         &self,
         ext: &mut dyn sp_externalities::Externalities,
-        instance: &Instance,
         method: &str,
         input: &[u8],
     ) -> Result<Vec<u8>, StoreError> {
-        let Instance { context, heap_pages } = *instance;
-        let bytes = call(
+        call(
             &self.executor,
             ext,
-            &code(&self.hash, &WrappedRuntimeCode(Cow::Borrowed(&self.blob)), heap_pages),
+            &code(&self.hash, &WrappedRuntimeCode(Cow::Borrowed(&self.blob)), None),
             method,
             input,
-            context,
-        )?;
-
-        Ok(bytes)
+            CallContext::Offchain,
+        )
     }
 
     #[expect(
@@ -1048,18 +1078,31 @@ impl Code {
         })
     }
 
-    fn metadata_with<F: FnOnce() -> Result<Instance, StoreError>>(
-        &self,
-        instance: F,
-    ) -> Result<Metadata, StoreError> {
-        let facts = self.prepared(instance, None)?;
-        // reason: prepared succeeds only after a selected typed metadata value is present.
-        Ok(facts.metadata()?.expect("prepared facts hold typed metadata").clone())
+    fn configuration<T: Decode>(&self) -> Result<T, StoreError> {
+        let bytes = self.call("BabeApi_configuration", &[])?;
+        Ok(scale::decode_all(&bytes)?)
     }
 
-    fn configuration<T: Decode>(&self) -> Result<T, StoreError> {
-        let bytes = self.call(&OFFCHAIN, "BabeApi_configuration", &[])?;
-        Ok(scale::decode_all(&bytes)?)
+    fn stored_duration(&self) -> Result<Option<Duration>, StoreError> {
+        let Some(store) = self.store.upgrade() else { return Ok(None) };
+        let published = store.core().published.load();
+        let table = match published.read.open_table(DURATIONS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(StoreError::from(error)),
+        };
+        table
+            .get(self.hash)?
+            .map(|row| scale::decode_all(row.value()).map_err(StoreError::from))
+            .transpose()
+    }
+
+    /// The slot duration that admission records: none where the runtime fails to answer.
+    fn admitted_duration(&self) -> Result<Duration, StoreError> {
+        match self.duration() {
+            Err(error @ StoreError::Unpreparable(_)) => Err(error),
+            duration => Ok(duration.unwrap_or(Duration::None)),
+        }
     }
 
     fn duration(&self) -> Result<Duration, StoreError> {
@@ -1088,14 +1131,7 @@ impl Code {
     }
 
     fn publish(&self, facts: &Prepared, preparation: Preparation<'_>) -> Result<(), StoreError> {
-        let (typed, selected) = match preparation.typed {
-            Some(Ok((metadata, version))) => {
-                let selected = Ok((Arc::clone(&metadata.resolution), version));
-                (Some(metadata), Some(selected))
-            }
-            Some(Err(reason)) => (None, Some(Err(reason))),
-            None => (None, None),
-        };
+        let Preparation { responses, versions, selected, aura: prepared } = preparation;
         if let Some(store) = self.store.upgrade() {
             // Admission can settle the code while this caller still holds its earlier answers.
             let _writing_guard = store.core().writing.lock();
@@ -1108,18 +1144,18 @@ impl Code {
                 }
             };
             let new_selection = selection.is_none() && selected.is_some();
-            let new_aura = aura.is_none() && preparation.aura.is_some();
+            let new_aura = aura.is_none() && prepared.is_some();
             if recorded.is_none() || new_selection || new_aura {
                 if new_selection {
                     selection = selected.as_ref();
                 }
                 if new_aura {
-                    aura = preparation.aura.as_ref().map(|value| value.response.as_slice());
+                    aura = prepared.as_ref().map(|value| value.response.as_slice());
                 }
                 write_row(&write, &self.hash, &facts.version, selection, aura)?;
             }
             let held = if recorded.is_none() { Some(facts.responses()) } else { None };
-            let fresh = preparation.responses.iter().map(|(call, _, body)| (*call, body.as_ref()));
+            let fresh = responses.iter().map(|(call, _, body)| (*call, body.as_ref()));
             write_responses(&write, &self.hash, held.into_iter().flatten().chain(fresh))?;
             store.core().publish(
                 write,
@@ -1127,19 +1163,16 @@ impl Code {
                 crate::store::Durability::Unflushed,
             )?;
         }
-        for (_, slot, response) in preparation.responses {
+        for (_, slot, response) in responses {
             let _ = slot.get_or_init(|| response);
         }
-        if let Some(versions) = preparation.versions {
+        if let Some(versions) = versions {
             let _ = facts.versions.calls.get_or_init(|| versions);
-        }
-        if let Some(typed) = typed {
-            let _ = facts.typed.get_or_init(|| typed);
         }
         if let Some(selected) = selected {
             let _ = facts.selected.get_or_init(|| selected);
         }
-        if let Some(aura) = preparation.aura {
+        if let Some(aura) = prepared {
             let _ = facts.aura.get_or_init(|| aura);
         }
         Ok(())
@@ -1153,7 +1186,7 @@ impl Code {
         if let Some(duration) = facts.aura.get() {
             return Ok(duration.duration);
         }
-        let aura = Aura::decode(self.call(&OFFCHAIN, "AuraApi_slot_duration", &[])?)?;
+        let aura = Aura::decode(self.call("AuraApi_slot_duration", &[])?)?;
         let duration = aura.duration;
         self.publish(facts, Preparation { aura: Some(aura), ..Preparation::default() })?;
         Ok(duration)
@@ -1176,22 +1209,15 @@ impl Code {
     }
 
     /// The owned facts remain usable after the Store drops; their weak persistence owner keeps no
-    /// database open. A derivation calls the instance `instance` selects, read before the
-    /// preparation lock.
-    fn prepared<F: FnOnce() -> Result<Instance, StoreError>>(
-        &self,
-        instance: F,
-        names: Option<&mut Names>,
-    ) -> Result<Arc<Prepared>, StoreError> {
+    /// database open.
+    fn prepared(&self, names: Option<&mut Names>) -> Result<Arc<Prepared>, StoreError> {
         let facts = self.record()?;
         if facts.selected.get().is_none() {
-            let instance = instance()?;
             let _preparing_guard = facts.preparing.lock();
             if facts.selected.get().is_none() {
                 let mut versions = None;
                 let mut preparation = Preparation::default();
-                let selected =
-                    self.select(&facts, &instance, &mut preparation, &mut versions, names);
+                let selected = self.select(&facts, &mut preparation, &mut versions, names);
                 let (choice, failure) = match selected {
                     Ok(value) => (Ok(value), None),
                     Err(error @ StoreError::Unpreparable(_)) => return Err(error),
@@ -1199,7 +1225,7 @@ impl Code {
                         (Err(Unread::Invalid(shukuzo_core::error::report(&error))), Some(error))
                     }
                 };
-                preparation.typed = Some(choice);
+                preparation.selected = Some(choice);
                 self.publish(&facts, preparation)?;
                 if let Some(error) = failure {
                     return Err(error);
@@ -1215,19 +1241,17 @@ impl Code {
     fn select<'facts>(
         &self,
         facts: &'facts Prepared,
-        instance: &Instance,
         preparation: &mut Preparation<'facts>,
         supplied: &'facts mut Option<Result<Versioned, ScaleError>>,
         names: Option<&mut Names>,
-    ) -> Result<(Metadata, Option<u32>), StoreError> {
+    ) -> Result<(Arc<Resolution>, Option<u32>), StoreError> {
         let (call, selected, expected) = match self.version.api_version(&METADATA_API) {
             Some(1) => (Call::METADATA, &facts.legacy, None),
             Some(2) => {
                 let versions = match facts.versions.calls.get() {
                     Some(held) => held,
                     None => {
-                        let raw =
-                            Arc::<[u8]>::from(self.call(instance, Call::VERSIONS.method(), &[])?);
+                        let raw = Arc::<[u8]>::from(self.call(Call::VERSIONS.method(), &[])?);
                         let listed = supplied.insert(Versions::decode(&raw));
                         preparation.responses.push((Call::VERSIONS, &facts.versions.response, raw));
                         preparation.versions = Some(listed.clone());
@@ -1249,8 +1273,7 @@ impl Code {
         let raw = match selected.get() {
             Some(response) => Arc::clone(response),
             None => {
-                let response =
-                    Arc::<[u8]>::from(self.call(instance, call.method(), &call.input())?);
+                let response = Arc::<[u8]>::from(self.call(call.method(), &call.input())?);
                 preparation.responses.push((call, selected, Arc::clone(&response)));
                 response
             }
@@ -1259,11 +1282,11 @@ impl Code {
         if expected.is_some_and(|version| typed.original().1.version() != version) {
             return Err(StoreError::UnsupportedMetadata);
         }
-        Ok((typed, expected))
+        Ok((typed.resolution, expected))
     }
 
-    fn call(&self, instance: &Instance, method: &str, input: &[u8]) -> Result<Vec<u8>, StoreError> {
-        self.call_with(&mut BasicExternalities::new_empty(), instance, method, input)
+    fn call(&self, method: &str, input: &[u8]) -> Result<Vec<u8>, StoreError> {
+        self.call_with(&mut BasicExternalities::new_empty(), method, input)
     }
 }
 

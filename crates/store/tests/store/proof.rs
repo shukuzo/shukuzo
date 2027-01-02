@@ -7,7 +7,6 @@ use std::sync::Arc;
 use either::Either;
 use parity_scale_codec::{Decode as _, Encode as _};
 use shukuzo_core::block::Header;
-use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, MerkleValues};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::proof::Proof;
@@ -98,10 +97,10 @@ fn proof_point_preserves_sdk_proof_vectors() {
             },
             ..point.clone()
         };
-        let collapsed = Proof::read(&repeated[..], &mut Charge::default()).unwrap();
+        let collapsed = Proof::decode(&mut &repeated[..]).unwrap();
         assert_eq!(collapsed.encode(), once.encode());
         let bytes = point.encode();
-        let decoded = Proof::read(&bytes[..], &mut Charge::default()).unwrap();
+        let decoded = Proof::decode(&mut &bytes[..]).unwrap();
         assert_eq!(decoded.encode(), bytes);
         let Either::Left(verified) = decoded.verify(&chain, &budget).unwrap() else {
             panic!("point proof")
@@ -140,26 +139,23 @@ fn proof_point_preserves_sdk_proof_vectors() {
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(matches!(
-            Proof::read(&trailing[..], &mut Charge::default()),
+            shukuzo_store::proof::verify::verify(&trailing[..], &chain, &budget),
             Err(error) if error.kind() == ErrorKind::Source
         ));
         let mut altered = point.clone();
         altered.version = 2;
-        let error = Proof::read(&altered.encode()[..], &mut Charge::default()).unwrap_err();
+        let error = altered.verify(&chain, &budget).unwrap_err();
         assert_eq!(error.to_string(), "proof version 2 is unsupported, expected 1");
         assert_eq!(error.kind(), ErrorKind::Source);
         assert!(matches!(error, StoreError::UnsupportedProofVersion { version: 2 }));
-        assert!(
-            matches!(altered.verify(&chain, &budget), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedProofVersion { version: 2 }))
-        );
         let mut altered = point.clone();
         let Kind::Point { rows, block: _, child: _, proof: _ } = &mut altered.kind else {
             unreachable!()
         };
         rows.push(rows[0].clone());
-        assert!(matches!(Proof::read(&altered.encode()[..], &mut Charge::default())
-                .unwrap()
-                .verify(&chain, &budget), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::InvalidProof)));
+        assert!(
+            matches!(altered.verify(&chain, &budget), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::InvalidProof))
+        );
         let mut altered = point.clone();
         let Kind::Point { block, child: _, rows: _, proof: _ } = &mut altered.kind else {
             unreachable!()
@@ -239,10 +235,7 @@ fn proof_interval_refuses_inconsistent_claims() {
         files[0] = File::decode(&mut (file.hash(), length).encode().as_slice()).unwrap();
         // A byte claim authenticates no file and allocates none of its claimed payload.
         let budget = Arc::new(shukuzo_core::memory::Budget::try_new(1 << 20).unwrap());
-        let _ = Proof::read(&altered.encode()[..], &mut Charge::default())
-            .unwrap()
-            .verify(&chain, &budget)
-            .unwrap();
+        let _ = altered.verify(&chain, &budget).unwrap();
     }
     let mut altered = proof;
     altered.finality.clear();

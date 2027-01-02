@@ -30,7 +30,10 @@ use crate::{
     substream,
     transport::{
         common::listener::{graceful_shutdown, tcp_send_queue_unacked},
-        websocket::{stream::BufferedStream, substream::Substream},
+        websocket::{
+            stream::{self, BufferedStream},
+            substream::Substream,
+        },
         Endpoint,
     },
     types::{protocol::ProtocolName, ConnectionId, SubstreamId},
@@ -44,7 +47,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use url::Url;
 
-use std::time::Duration;
+use std::{io::ErrorKind, time::Duration};
 
 mod schema {
     pub(super) mod noise {
@@ -67,7 +70,7 @@ pub struct NegotiatedSubstream {
     protocol: ProtocolName,
 
     /// Yamux substream.
-    io: crate::yamux::Stream,
+    io: Negotiated<crate::yamux::Stream>,
 
     /// Permit.
     permit: Permit,
@@ -228,7 +231,6 @@ impl WebSocketConnection {
         ws_address: Url,
         yamux_config: crate::yamux::Config,
         max_read_ahead_factor: usize,
-        max_write_buffer_size: usize,
         substream_open_timeout: Duration,
     ) -> Result<NegotiatedConnection, NegotiationError> {
         tracing::trace!(
@@ -248,7 +250,6 @@ impl WebSocketConnection {
             keypair,
             yamux_config,
             max_read_ahead_factor,
-            max_write_buffer_size,
             substream_open_timeout,
         )
         .await
@@ -262,13 +263,12 @@ impl WebSocketConnection {
         address: Multiaddr,
         yamux_config: crate::yamux::Config,
         max_read_ahead_factor: usize,
-        max_write_buffer_size: usize,
         substream_open_timeout: Duration,
     ) -> Result<NegotiatedConnection, NegotiationError> {
         let stream = MaybeTlsStream::Plain(stream);
 
         Self::negotiate_connection(
-            tokio_tungstenite::accept_async(stream)
+            tokio_tungstenite::accept_async_with_config(stream, Some(stream::config()))
                 .await
                 .map_err(NegotiationError::WebSocket)?,
             None,
@@ -278,7 +278,6 @@ impl WebSocketConnection {
             keypair,
             yamux_config,
             max_read_ahead_factor,
-            max_write_buffer_size,
             substream_open_timeout,
         )
         .await
@@ -294,7 +293,6 @@ impl WebSocketConnection {
         keypair: Keypair,
         yamux_config: crate::yamux::Config,
         max_read_ahead_factor: usize,
-        max_write_buffer_size: usize,
         substream_open_timeout: Duration,
     ) -> Result<NegotiatedConnection, NegotiationError> {
         tracing::trace!(
@@ -305,6 +303,12 @@ impl WebSocketConnection {
             ?dialed_peer,
             "negotiate connection"
         );
+        let tcp = match stream.get_ref() {
+            MaybeTlsStream::Rustls(tls) => tls.get_ref().0,
+            MaybeTlsStream::Plain(tcp) => tcp,
+            _ => return Err(NegotiationError::IoError(ErrorKind::Unsupported)),
+        };
+        let ip = tcp.peer_addr()?.ip();
         let stream = match role {
             Role::Listener => BufferedStream::with_clean_close(stream, |io| match io {
                 MaybeTlsStream::Plain(tcp) => tcp_send_queue_unacked(tcp),
@@ -328,7 +332,6 @@ impl WebSocketConnection {
             &keypair,
             role,
             max_read_ahead_factor,
-            max_write_buffer_size,
             substream_open_timeout,
             noise::HandshakeTransport::WebSocket,
         )
@@ -349,7 +352,11 @@ impl WebSocketConnection {
                 .await?;
         tracing::trace!(target: LOG_TARGET, "`yamux` negotiated");
 
-        let connection = crate::yamux::Connection::new(stream.inner(), yamux_config, role.into());
+        let connection = crate::yamux::Connection::new(
+            stream.inner(),
+            crate::yamux::bounded(yamux_config),
+            role.into(),
+        );
         let (control, connection) = crate::yamux::Control::new(connection);
 
         let address = match role {
@@ -362,7 +369,11 @@ impl WebSocketConnection {
             control,
             connection,
             endpoint: match role {
-                Role::Dialer => Endpoint::dialer(address, connection_id),
+                Role::Dialer => Endpoint::Dialer {
+                    address,
+                    ip,
+                    connection_id,
+                },
                 Role::Listener => Endpoint::listener(address, connection_id),
             },
         })
@@ -394,7 +405,7 @@ impl WebSocketConnection {
         );
 
         Ok(NegotiatedSubstream {
-            io: io.inner(),
+            io,
             direction: Direction::Inbound,
             substream_id,
             protocol,
@@ -409,7 +420,6 @@ impl WebSocketConnection {
         substream_id: SubstreamId,
         protocol: ProtocolName,
         fallback_names: Vec<ProtocolName>,
-        substream_open_timeout: Duration,
     ) -> Result<NegotiatedSubstream, SubstreamError> {
         tracing::debug!(target: LOG_TARGET, ?protocol, ?substream_id, "open substream");
 
@@ -432,21 +442,27 @@ impl WebSocketConnection {
             }
         };
 
+        // The first message follows the only name at once. The answer is read before the first
+        // message of the remote.
+        let version = match fallback_names.is_empty() {
+            true => Version::V1Lazy,
+            false => Version::V1,
+        };
         // TODO: https://github.com/paritytech/litep2p/issues/346 protocols don't change after
         // they've been initialized so this should be done only once
-        let protocols = std::iter::once(&*protocol)
+        let protocols: Vec<_> = std::iter::once(&*protocol)
             .chain(fallback_names.iter().map(|protocol| &**protocol))
             .collect();
 
-        let (io, protocol) =
-            Self::negotiate_protocol(stream, &Role::Dialer, protocols, substream_open_timeout)
-                .await?;
+        let (protocol, io) = dialer_select_proto(stream, protocols, version)
+            .await
+            .map_err(NegotiationError::MultistreamSelectError)?;
 
         Ok(NegotiatedSubstream {
-            io: io.inner(),
+            io,
             substream_id,
             direction: Direction::Outbound(substream_id),
-            protocol,
+            protocol: ProtocolName::from(protocol.to_string()),
             permit,
         })
     }
@@ -535,6 +551,7 @@ impl WebSocketConnection {
                             let substream = substream::Substream::new_websocket(
                                 self.peer,
                                 substream_id,
+                                direction,
                                 Substream::new(socket, bandwidth_sink, substream.permit),
                                 self.protocol_set.protocol_codec(&protocol)
                             );
@@ -570,7 +587,6 @@ impl WebSocketConnection {
                                     substream_id,
                                     protocol.clone(),
                                     fallback_names,
-                                    substream_open_timeout
                                 ),
                             )
                             .await
@@ -638,7 +654,7 @@ impl WebSocketConnection {
 
 #[cfg(test)]
 mod tests {
-    use crate::transport::websocket::WebSocketTransport;
+    use crate::transport::{manager::address::AddressSource, websocket::WebSocketTransport};
 
     use super::*;
     use futures::AsyncWriteExt;
@@ -672,6 +688,7 @@ mod tests {
 
         let (_, stream) = WebSocketTransport::dial_peer(
             address.clone(),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -688,7 +705,6 @@ mod tests {
             url,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -739,7 +755,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -787,6 +802,7 @@ mod tests {
         let (url, peer) = WebSocketTransport::multiaddr_into_url(address.clone()).unwrap();
         let (_, stream) = WebSocketTransport::dial_peer(
             address.clone(),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -803,7 +819,6 @@ mod tests {
             url,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -863,7 +878,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -922,7 +936,6 @@ mod tests {
                 &keypair,
                 Role::Dialer,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::WebSocket,
             )
@@ -939,7 +952,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -1011,7 +1023,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -1058,6 +1069,7 @@ mod tests {
         let (url, peer) = WebSocketTransport::multiaddr_into_url(address.clone()).unwrap();
         let (_, stream) = WebSocketTransport::dial_peer(
             address.clone(),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -1074,7 +1086,6 @@ mod tests {
             url,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -1130,7 +1141,6 @@ mod tests {
                 &keypair,
                 Role::Dialer,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::WebSocket,
             )
@@ -1154,7 +1164,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -1199,7 +1208,6 @@ mod tests {
                 &keypair,
                 Role::Listener,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::WebSocket,
             )
@@ -1225,6 +1233,7 @@ mod tests {
         let (url, peer) = WebSocketTransport::multiaddr_into_url(address.clone()).unwrap();
         let (_, stream) = WebSocketTransport::dial_peer(
             address.clone(),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -1241,7 +1250,6 @@ mod tests {
             url,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -1299,7 +1307,6 @@ mod tests {
                 &keypair,
                 Role::Dialer,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::WebSocket,
             )
@@ -1316,7 +1323,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -1359,7 +1365,6 @@ mod tests {
                 &keypair,
                 Role::Listener,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::WebSocket,
             )
@@ -1378,6 +1383,7 @@ mod tests {
         let (url, peer) = WebSocketTransport::multiaddr_into_url(address.clone()).unwrap();
         let (_, stream) = WebSocketTransport::dial_peer(
             address.clone(),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -1394,7 +1400,6 @@ mod tests {
             url,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -1422,6 +1427,7 @@ mod tests {
         let dial_fut = async {
             let (_, dial_stream) = WebSocketTransport::dial_peer(
                 multiaddr.clone(),
+                AddressSource::Operator,
                 Default::default(),
                 Duration::from_secs(10),
                 false,
@@ -1437,7 +1443,6 @@ mod tests {
                 url,
                 Default::default(),
                 5,
-                2,
                 Duration::from_secs(10),
             )
             .await
@@ -1456,7 +1461,6 @@ mod tests {
                 peer_multiaddr,
                 Default::default(),
                 5,
-                2,
                 Duration::from_secs(10),
             )
             .await

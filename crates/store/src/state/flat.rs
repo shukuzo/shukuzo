@@ -11,6 +11,8 @@ use core::ops::RangeInclusive;
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use redb::{ReadableTable, TableDefinition, TableHandle as _};
 use shukuzo_core::merkle::StorageBytes;
+use sp_core::H256;
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
 
 use crate::StoreError;
 use crate::store::Stored;
@@ -208,14 +210,6 @@ impl<'bytes> Row<'bytes> {
         }
     }
 
-    /// The value where the row holds it.
-    pub(crate) fn inline(&self) -> Option<StorageBytes<&'bytes [u8]>> {
-        match self.held {
-            Held::Inline(bytes) => Some(StorageBytes { hashed: self.hashed, bytes }),
-            Held::Out(_) => None,
-        }
-    }
-
     fn decode<const CHECK: bool>(data: &'bytes [u8]) -> Result<Self, parity_scale_codec::Error> {
         let (&flags, rest) = data.split_first().ok_or("a flat row's flags")?;
         if !CHECK && flags & OUT != 0 {
@@ -357,13 +351,6 @@ fn check_graves_in<K: redb::Key + 'static>(
     Ok(())
 }
 
-/// A key's flat state a read got: its head row, with the `values` row of a long value, or its
-/// grave.
-pub(crate) struct Found {
-    row: Kept,
-    external: Option<redb::AccessGuard<'static, &'static [u8]>>,
-}
-
 /// The row a key's flat state is kept in.
 pub(crate) enum Kept {
     Head(redb::AccessGuard<'static, Row<'static>>),
@@ -379,85 +366,16 @@ impl Kept {
     }
 }
 
-/// What a lookup of a key's flat state reads from its row: the row, or with [`Found`] also a live
-/// key's long value.
-pub(crate) trait Lookup: Sized {
-    fn read<K: redb::Key + 'static>(
-        row: Kept,
-        values: &redb::ReadOnlyTable<K, &'static [u8]>,
-        key: &K::SelfType<'_>,
-    ) -> Result<Self, StoreError>;
-}
-
-impl Lookup for Kept {
-    fn read<K: redb::Key + 'static>(
-        row: Kept,
-        _: &redb::ReadOnlyTable<K, &'static [u8]>,
-        _: &K::SelfType<'_>,
-    ) -> Result<Self, StoreError> {
-        Ok(row)
-    }
-}
-
-impl Lookup for Found {
-    /// `row`, with the `values` row of a long value.
-    fn read<K: redb::Key + 'static>(
-        row: Kept,
-        values: &redb::ReadOnlyTable<K, &'static [u8]>,
-        key: &K::SelfType<'_>,
-    ) -> Result<Self, StoreError> {
-        let external = match &row {
-            Kept::Head(head) if matches!(head.value().held, Held::Out(_)) => {
-                Some(values.get(key)?.ok_or(StoreError::MissingRecord)?)
-            }
-            Kept::Head(_) | Kept::Grave(_) => None,
-        };
-        Ok(Self { row, external })
-    }
-}
-
-impl Found {
-    /// A dead key's state, its grave.
-    pub(crate) const fn dead(grave: redb::AccessGuard<'static, History<'static>>) -> Self {
-        Self { row: Kept::Grave(grave), external: None }
-    }
-
-    pub(crate) fn history(&self) -> History<'_> {
-        self.row.history()
-    }
-
-    /// The value, `None` for a dead key.
-    pub(crate) fn value(&self) -> Option<StorageBytes<&[u8]>> {
-        let Kept::Head(head) = &self.row else { return None };
-        let row = head.value();
-        Some(match &self.external {
-            Some(external) => StorageBytes { hashed: row.hashed, bytes: external.value() },
-            // reason: `read` reads the `values` row of every row that does not hold its value.
-            None => row.inline().expect("a head row without a read long value holds its value"),
-        })
-    }
-}
-
-/// `key`'s head row in `head`, with its long value from `values`, where the key is live.
-pub(crate) fn live<K: redb::Key + 'static>(
+/// `key`'s head row in `head`, or else its grave in `graves`.
+pub(crate) fn find<K: redb::Key + 'static>(
     head: &redb::ReadOnlyTable<K, Row<'static>>,
-    values: &redb::ReadOnlyTable<K, &'static [u8]>,
-    key: &K::SelfType<'_>,
-) -> Result<Option<Found>, StoreError> {
-    head.get(key)?.map(|row| Found::read(Kept::Head(row), values, key)).transpose()
-}
-
-/// `key`'s head row in `head`, or else its grave in `graves`, read as `T`.
-pub(crate) fn find<T: Lookup, K: redb::Key + 'static>(
-    head: &redb::ReadOnlyTable<K, Row<'static>>,
-    values: &redb::ReadOnlyTable<K, &'static [u8]>,
     graves: &redb::ReadOnlyTable<K, History<'static>>,
     key: &K::SelfType<'_>,
-) -> Result<Option<T>, StoreError> {
+) -> Result<Option<Kept>, StoreError> {
     if let Some(row) = head.get(key)? {
-        return T::read(Kept::Head(row), values, key).map(Some);
+        return Ok(Some(Kept::Head(row)));
     }
-    graves.get(key)?.map(|grave| T::read(Kept::Grave(grave), values, key)).transpose()
+    Ok(graves.get(key)?.map(Kept::Grave))
 }
 
 /// A live key's value: in its head row, or in `values`.
@@ -580,38 +498,28 @@ fn split(run: RangeInclusive<u32>, range: u32) -> impl Iterator<Item = RangeIncl
 }
 
 /// Writes `value` as `key`'s head row with `history`, and the value into `values` where it is
-/// longer than [`BOUND`]. Returns whether it is; a key whose long value `values` held before
-/// keeps that row, which a short value leaves to its caller to remove.
-fn put<K: redb::Key + 'static>(
+/// longer than [`BOUND`]. Returns whether the key held a value before, and the hash of a long
+/// value.
+pub(crate) fn put<K: redb::Key + 'static>(
     trie: &mut Trie<'_, K>,
     key: &K::SelfType<'_>,
     value: &StorageBytes<&[u8]>,
     history: &History<'_>,
-) -> Result<bool, StoreError> {
+) -> Result<(bool, Option<H256>), StoreError> {
     let StorageBytes { hashed, bytes } = *value;
-    if bytes.len() > BOUND {
-        let hash = sp_core::hashing::blake2_256(bytes);
-        let _ = trie.head.insert(key, Row { hashed, held: Held::Out(&hash), history: *history })?;
+    let hash = if bytes.len() > BOUND { Some(BlakeTwo256::hash(bytes)) } else { None };
+    let held = match &hash {
+        Some(hash) => Held::Out(hash.as_fixed_bytes()),
+        None => Held::Inline(bytes),
+    };
+    let external = (trie.head.insert(key, Row { hashed, held, history: *history })?)
+        .map(|before| matches!(before.value().held, Held::Out(_)));
+    if hash.is_some() {
         let _ = trie.values.insert(key, bytes)?;
-        return Ok(true);
-    }
-    let _ = trie.head.insert(key, Row { hashed, held: Held::Inline(bytes), history: *history })?;
-    Ok(false)
-}
-
-/// Writes `value` of `key`, a key of the state imported at `block`. Returns whether the key held
-/// a value before.
-pub(crate) fn import<K: redb::Key + 'static>(
-    trie: &mut Trie<'_, K>,
-    key: &K::SelfType<'_>,
-    value: &StorageBytes<&[u8]>,
-    block: u32,
-) -> Result<bool, StoreError> {
-    let before = trie.head.get(key)?.map(|row| matches!(row.value().held, Held::Out(_)));
-    if !put(trie, key, value, &History::at(block))? && before == Some(true) {
+    } else if external == Some(true) {
         let _ = trie.values.remove(key)?;
     }
-    Ok(before.is_some())
+    Ok((external.is_some(), hash))
 }
 
 /// Writes a drained generation's newest version of `key`: `value`, or its deletion, at `block`,
@@ -642,9 +550,7 @@ pub(crate) fn write<K: redb::Key + 'static>(
     let history = History::new(block, &ranges);
     match value {
         Some(value) => {
-            if !put(trie, key, value, &history)? && external {
-                let _ = trie.values.remove(key)?;
-            }
+            let _ = put(trie, key, value, &history)?;
             if dead {
                 let _ = trie.graves.remove(key)?;
             }
@@ -755,22 +661,14 @@ pub(crate) mod tests {
         value: Option<StorageBytes<&[u8]>>,
         history: History<'_>,
     ) {
-        let external = trie
-            .head
-            .remove(key)
-            .unwrap()
-            .is_some_and(|row| matches!(row.value().held, crate::state::flat::Held::Out(_)));
         match value {
             Some(value) => {
-                if !crate::state::flat::put(trie, key, &value, &history).unwrap() && external {
-                    let _ = trie.values.remove(key).unwrap();
-                }
+                let _ = crate::state::flat::put(trie, key, &value, &history).unwrap();
                 let _ = trie.graves.remove(key).unwrap();
             }
             None => {
-                if external {
-                    let _ = trie.values.remove(key).unwrap();
-                }
+                let _ = trie.head.remove(key).unwrap();
+                let _ = trie.values.remove(key).unwrap();
                 let _ = trie.graves.insert(key, history).unwrap();
             }
         }
@@ -812,14 +710,18 @@ pub(crate) mod tests {
         tables: crate::state::flat::Definitions<K>,
         key: K::SelfType<'_>,
     ) -> Option<Fact> {
-        let found = crate::state::flat::find::<crate::state::flat::Found, _>(
-            &read.open_table(tables.head).unwrap(),
-            &read.open_table(tables.values).unwrap(),
-            &read.open_table(tables.graves).unwrap(),
-            &key,
-        )
-        .unwrap()?;
-        Some(fact_of(found.value(), &found.history()))
+        let head = read.open_table(tables.head).unwrap();
+        let graves = read.open_table(tables.graves).unwrap();
+        let found = crate::state::flat::find(&head, &graves, &key).unwrap()?;
+        let values = read.open_table(tables.values).unwrap();
+        let value = match &found {
+            crate::state::flat::Kept::Head(row) => {
+                Some(crate::state::flat::value(&values, key, &row.value()).unwrap())
+            }
+            crate::state::flat::Kept::Grave(_) => None,
+        };
+        let value = value.as_ref().map(crate::state::flat::Payload::get);
+        Some(fact_of(value, &found.history()))
     }
 
     /// Every key's flat state in `tables` of `read`, by encoded key, with the `values` rows no

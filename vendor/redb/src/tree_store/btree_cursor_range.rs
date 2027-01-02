@@ -1,7 +1,7 @@
 use crate::Result;
-use crate::tree_store::btree_cursor::{Cursor, Position};
+use crate::tree_store::btree_cursor::{Cursor, EntryRef, Position};
 use crate::tree_store::btree_iters::{EntryGuard, bounds_are_empty, encode_bounds};
-use crate::tree_store::page_store::PageHint;
+use crate::tree_store::page_store::{Page, PageHint, PageImpl};
 use crate::tree_store::{PageNumber, PageResolver};
 use crate::types::{Key, Value};
 use Bound::{Excluded, Included, Unbounded};
@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::ops::Bound;
-use core::ops::RangeBounds;
+use core::ops::{Range, RangeBounds};
 
 #[derive(Clone)]
 enum Slot<C> {
@@ -53,6 +53,9 @@ pub(crate) struct BtreeCursorRange<K: Key + 'static, V: Value + 'static> {
     hint: PageHint,
     front: Slot<Cursor<K, V>>,
     back: Slot<Cursor<K, V>>,
+    // The entry `step` moved past last: the side it moved, whose cursor still
+    // holds the entry's leaf, and its key and value within that leaf.
+    entry: Option<(Side, Range<usize>, Range<usize>)>,
 }
 
 impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
@@ -85,6 +88,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
             hint,
             front: Slot::Uninitialized,
             back: Slot::Uninitialized,
+            entry: None,
         })
     }
 
@@ -97,6 +101,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
             hint,
             front: Slot::Exhausted,
             back: Slot::Exhausted,
+            entry: None,
         }
     }
 
@@ -104,6 +109,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
         self.root = None;
         self.front = Slot::Exhausted;
         self.back = Slot::Exhausted;
+        self.entry = None;
     }
 
     fn initialize_side(&mut self, side: Side) -> Result {
@@ -177,59 +183,80 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
         }
     }
 
-    fn advance_cursor(&mut self, side: Side) -> Result<Option<EntryGuard<K, V>>> {
+    fn advance_cursor(&mut self, side: Side) -> Result<Option<EntryRef<'_, K, V>>> {
         match side {
             Side::Front => self.active_cursor_mut(side).next(),
             Side::Back => self.active_cursor_mut(side).prev(),
         }
     }
 
-    fn entry_within_open_bound(&self, entry: &EntryGuard<K, V>, side: Side) -> bool {
-        let key = entry.key_bytes();
-        match side {
-            Side::Front => match self.upper_bound.as_ref().map(Vec::as_slice) {
-                Included(bound) => K::compare(key, bound).is_le(),
-                Excluded(bound) => K::compare(key, bound).is_lt(),
-                Unbounded => true,
-            },
-            Side::Back => match self.lower_bound.as_ref().map(Vec::as_slice) {
-                Included(bound) => K::compare(key, bound).is_ge(),
-                Excluded(bound) => K::compare(key, bound).is_gt(),
-                Unbounded => true,
-            },
+    // Whether the entry last moved past, if any, lies within the bound `side`
+    // moves towards.
+    fn within_open_bound(&self, side: Side) -> bool {
+        let (bound, within) = match side {
+            Side::Front => (&self.upper_bound, Ordering::Less),
+            Side::Back => (&self.lower_bound, Ordering::Greater),
+        };
+        let (bound, included) = match bound {
+            Included(bound) => (bound, true),
+            Excluded(bound) => (bound, false),
+            Unbounded => return true,
+        };
+        self.key_bytes().is_some_and(|key| {
+            let order = K::compare(key, bound);
+            order == within || (included && order.is_eq())
+        })
+    }
+
+    // Moves the front past the next entry, which `key` and `value` then read in
+    // its leaf. False once the range is over.
+    pub(crate) fn advance(&mut self) -> Result<bool> {
+        self.step(Side::Front)
+    }
+
+    fn step(&mut self, side: Side) -> Result<bool> {
+        self.entry = None;
+        if !self.prepare(side)? {
+            return Ok(false);
         }
+        if self.cursors_have_remaining()?
+            && let Some(entry) = self.advance_cursor(side)?
+        {
+            let (key, value) = entry.into_ranges();
+            self.entry = Some((side, key, value));
+            if !self.opposite_slot(side).is_uninitialized() || self.within_open_bound(side) {
+                return Ok(true);
+            }
+        }
+        self.close();
+        Ok(false)
+    }
+
+    fn page(&self, side: Side) -> &PageImpl {
+        let cursor = self.slot(side).active();
+        cursor.expect("an entry's cursor must be active").page()
+    }
+
+    pub(crate) fn key_bytes(&self) -> Option<&[u8]> {
+        let (side, key, _) = self.entry.as_ref()?;
+        Some(&self.page(*side).memory()[key.clone()])
+    }
+
+    pub(crate) fn value_bytes(&self) -> Option<&[u8]> {
+        let (side, _, value) = self.entry.as_ref()?;
+        Some(&self.page(*side).memory()[value.clone()])
+    }
+
+    pub(crate) fn guard(&self) -> Option<EntryGuard<K, V>> {
+        let (side, key, value) = self.entry.clone()?;
+        Some(EntryGuard::new(self.page(side).clone(), key, value))
     }
 
     fn next_from(&mut self, side: Side) -> Option<Result<EntryGuard<K, V>>> {
-        match self.prepare(side) {
-            Ok(true) => {}
-            Ok(false) => return None,
-            Err(err) => return Some(Err(err)),
+        match self.step(side) {
+            Ok(_) => self.guard().map(Ok),
+            Err(err) => Some(Err(err)),
         }
-        match self.cursors_have_remaining() {
-            Ok(true) => {}
-            Ok(false) => {
-                self.close();
-                return None;
-            }
-            Err(err) => return Some(Err(err)),
-        }
-
-        let entry = match self.advance_cursor(side) {
-            Ok(Some(entry)) => entry,
-            Ok(None) => {
-                self.close();
-                return None;
-            }
-            Err(err) => return Some(Err(err)),
-        };
-        if self.opposite_slot(side).is_uninitialized()
-            && !self.entry_within_open_bound(&entry, side)
-        {
-            self.close();
-            return None;
-        }
-        Some(Ok(entry))
     }
 }
 

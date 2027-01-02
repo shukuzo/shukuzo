@@ -436,15 +436,13 @@ fn observe(state: &BlockTrie, canonical: &BlockTrie, headers: &[Header]) -> Obse
     let Some(transitions) = state.transition_keys(canonical, headers[0].number).unwrap() else {
         panic!("both lineages' transitions are known")
     };
-    let mut changed = Vec::new();
-    let mut after = None;
-    // Bound: each key becomes the exclusive lower bound until the prefix ends.
-    while let Some(key) = transitions.next(None, &[0x51], after.as_deref()).unwrap() {
-        if state.storage(&key).unwrap() != canonical.storage(&key).unwrap() {
-            changed.push(key.clone());
-        }
-        after = Some(key);
-    }
+    let (keys, more) =
+        transitions.page(None, &[0x51], None, usize::MAX, &mut Charge::default()).unwrap();
+    assert!(!more);
+    let changed = keys
+        .into_iter()
+        .filter(|key| state.storage(key).unwrap() != canonical.storage(key).unwrap())
+        .collect();
     Observed { values: values(state), rows, versions: versions(state, headers[0].number), changed }
 }
 
@@ -459,11 +457,8 @@ fn transition_keys(
 }
 
 fn read_keys(keys: &crate::TransitionKeys<'_>) -> Result<Vec<Vec<u8>>, crate::StoreError> {
-    let mut read = Vec::new();
-    // Bound: each key becomes the exclusive lower bound until the prefix ends.
-    while let Some(key) = keys.next(None, &[0x51], read.last().map(Vec::as_slice))? {
-        read.push(key);
-    }
+    let (read, more) = keys.page(None, &[0x51], None, usize::MAX, &mut Charge::default())?;
+    assert!(!more);
     Ok(read)
 }
 
@@ -637,7 +632,7 @@ fn transition_keys_move_past_generations_a_drain_clears() {
 
 /// The key after `after` that `keys` return, or none at the end.
 fn next_key(keys: &crate::TransitionKeys<'_>, after: Option<&[u8]>) -> Option<Vec<u8>> {
-    keys.next(None, &[0x51], after).unwrap()
+    keys.page(None, &[0x51], after, 0, &mut Charge::default()).unwrap().0.pop()
 }
 
 #[test]

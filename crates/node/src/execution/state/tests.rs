@@ -69,13 +69,11 @@ async fn a_state_transport_hold_wakes_its_run_without_refunding_spent_sends() {
     for _ in 0..2 {
         assert!(counts.reserve(&peer.to_bytes(), header.number, &block, &[]).unwrap());
     }
-    let connected = Mutex::new(BTreeMap::from([(peer, None)]));
-    let mut served = BTreeSet::new();
-    let mut peers = Peers {
+    let connected = Mutex::new(BTreeMap::from([(peer, crate::request::Peer::Unasked)]));
+    let peers = Peers {
         network: receiver.network(),
         protocol: state::protocol(&ProtocolId::from("execution-test"), &header.hash(), None),
-        connected: &connected,
-        served: &mut served,
+        known: &connected,
         parallel: 1,
     };
     let timeout = peers.protocol.1;
@@ -97,7 +95,7 @@ async fn a_state_transport_hold_wakes_its_run_without_refunding_spent_sends() {
                     elapsed,
                     reply: Ok(Reply::Silent(failure)),
                 },
-                &mut peers,
+                &peers,
             )
             .await
             .unwrap();
@@ -112,12 +110,12 @@ async fn a_state_transport_hold_wakes_its_run_without_refunding_spent_sends() {
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
     drop(stop);
     assert_matches!(
-        reception.run(&counts, &mut peers, &mut stopped).await,
+        reception.run(&counts, &peers, &mut stopped).await,
         Err(crate::warp::WarpError::Stopped)
     );
     let (_wake, mut wake) = tokio::sync::watch::channel(false);
     let result = {
-        let mut running = Box::pin(reception.run(&counts, &mut peers, &mut wake));
+        let mut running = Box::pin(reception.run(&counts, &peers, &mut wake));
         assert!(
             futures::poll!(running.as_mut()).is_pending(),
             "a hold is not an unserved reception"
@@ -134,7 +132,6 @@ async fn a_state_transport_hold_wakes_its_run_without_refunding_spent_sends() {
     };
     assert!(!result);
     assert_eq!(counts.count(&peer.to_bytes(), &block, &[]).unwrap(), 2);
-    assert!(served.is_empty());
 }
 
 async fn receive<const N: usize>(
@@ -142,8 +139,7 @@ async fn receive<const N: usize>(
     receiver: &Peer,
     serving: [&Peer; N],
     protocol: ProtocolName,
-    connected: &Mutex<BTreeMap<PeerId, Option<Duration>>>,
-    served: &mut BTreeSet<PeerId>,
+    connected: &Mutex<BTreeMap<PeerId, crate::request::Peer>>,
 ) -> shukuzo_store::execution::Completed {
     let header = store.chain().genesis().clone();
     let requests = Arc::new(
@@ -157,11 +153,10 @@ async fn receive<const N: usize>(
     let (_stop, mut stopped) = tokio::sync::watch::channel(false);
     let mut reception =
         Reception::new(Pool::try_new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
-    let mut peers = Peers {
+    let peers = Peers {
         network: receiver.network(),
         protocol: (protocol, timeout),
-        connected,
-        served,
+        known: connected,
         parallel: 1,
     };
     let result = wait::value(
@@ -169,7 +164,7 @@ async fn receive<const N: usize>(
         shukuzo_test_utils::process::PROGRESS,
         || format!("connected peers: {:?}", connected.lock()),
         shukuzo_test_support::network::died(receiver, serving),
-        reception.run(&requests, &mut peers, &mut stopped),
+        reception.run(&requests, &peers, &mut stopped),
     )
     .await
     .unwrap();
@@ -511,7 +506,7 @@ fn reached_places_follow_the_sdk_traversal() {
     assert!(!child.finished());
     child.proven = Some(at(&[b"m"]));
     assert!(child.finished());
-    assert_eq!(child.split(), None);
+    assert_eq!(child.split(&BTreeSet::from([b"n".to_vec()])), None);
 }
 
 /// With every slot busy, the first interval's verified overshoot is recorded on each busy
@@ -561,7 +556,7 @@ async fn overshoot_is_proven_on_busy_intervals() {
             (4, Reached::At(main(0x80)), false, 0),
         ]
     );
-    assert!([1, 2].iter().all(|id| reception.intervals[id].split().is_none()));
+    assert!([1, 2].iter().all(|id| reception.intervals[id].split(&reception.subtrees).is_none()));
     assert!(!reception.unwritten(&[0x65]));
     assert!(!reception.unwritten(&[0x70]));
     assert!(reception.unwritten(&[0x72]));
@@ -589,37 +584,39 @@ async fn overshoot_is_proven_on_busy_intervals() {
     assert_eq!(frontiers(&reception), [(3, Reached::At(main(0x75)), false, 0)]);
 }
 
-/// Splits partition `(cursor, end]` exactly at a synthetic key; the empty key stays below, a child
-/// cursor and an interior-free interval never split, and an unbounded end splits at the midpoint.
+/// A cursor, an end and the expected split key.
+type Case<'case> = (&'case [&'case [u8]], Option<&'case [u8]>, Option<&'case [u8]>);
+
+/// Splits partition `(cursor, end]` at the start of a subtree strictly inside, the middle one of the
+/// shortest; without one, or in a child, there is no split.
 #[test]
-fn interval_split_partitions_overlap_empty_key_and_skew() {
+fn interval_split_partitions_at_the_largest_subtrees() {
     let interval = |cursor: &[&[u8]], end: Option<&[u8]>| {
         Interval::new(cursor.iter().map(|key| key.to_vec()).collect(), end.map(<[u8]>::to_vec))
     };
-    let check = |cursor: &[&[u8]], end: Option<&[u8]>, expected: Option<&[u8]>| {
-        let interval = interval(cursor, end);
-        let split = interval.split().map(|(_, key)| key);
+    let mut subtrees: BTreeSet<_> = (1..16).map(|nibble| vec![nibble << 4]).collect();
+    subtrees.extend([[0x10, 0x05], [0x12, 0x30], [0x12, 0x40]].map(Vec::from));
+    let cases: [Case<'_>; 9] = [
+        (&[], None, Some(&[0x80])),
+        (&[&[0x26, 0xAA]], None, Some(&[0x90])),
+        (&[&[0x80]], None, Some(&[0xC0])),
+        (&[&[0xF0]], None, None),
+        (&[&[0x0F]], Some(&[0x20]), Some(&[0x10])),
+        (&[&[0x10]], Some(&[0x20]), Some(&[0x12, 0x30])),
+        (&[&[0x12, 0x30]], Some(&[0x20]), Some(&[0x12, 0x40])),
+        (&[&[0x12, 0x30]], Some(&[0x12, 0x40]), None),
+        (&[&[0x10], &[0x01]], Some(&[0x20]), None),
+    ];
+    for (cursor, end, expected) in cases {
+        let split = interval(cursor, end).split(&subtrees).map(|(_, _, key)| key);
         assert_eq!(split.as_deref(), expected, "{cursor:?} {end:?}");
-        if let Some(key) = split {
-            if let Some(lower) = cursor.first() {
-                assert!(*lower < key.as_slice());
-            }
-            assert!(end.is_none_or(|end| key.as_slice() < end));
-        }
+    }
+    let order = |cursor: &[u8], end| {
+        let (length, count, _) = interval(&[cursor], end).split(&subtrees).unwrap();
+        (length, count)
     };
-    // Each case: the cursor, the end and the expected split key.
-    check(&[], None, Some(&[0x80]));
-    check(&[&[0x26, 0xAA]], None, Some(&[0x93]));
-    check(&[&[0xFE]], None, Some(&[0xFF]));
-    check(&[&[0xFF, 0x01]], None, Some(&[0xFF, 0x01, 0x80]));
-    check(&[&[0x10]], Some(&[0x20]), Some(&[0x18]));
-    check(&[&[0x10, 0x05]], Some(&[0x11]), Some(&[0x10, 0x05, 0x80]));
-    check(&[&[0x10]], Some(&[0x10, 0x40]), Some(&[0x10, 0x20]));
-    check(&[&[0x10]], Some(&[0x10, 0x00, 0x05]), Some(&[0x10, 0x00]));
-    check(&[&[0x10]], Some(&[0x10, 0x00]), None);
-    check(&[&[0x10], &[0x01]], Some(&[0x20]), None);
-    let widest = interval(&[], None).split().unwrap().0;
-    assert!(widest.0 == 0 && widest.1 > interval(&[&[0x26]], None).split().unwrap().0.1);
+    assert!(order(&[0x26], None) < order(&[0x80], None));
+    assert!(order(&[0xE0], None) < order(&[0x10], Some(&[0x20])));
     assert!(interval(&[&[0x18]], Some(&[0x18])).finished());
     assert!(!interval(&[&[0x18], &[0x01]], Some(&[0x18])).finished());
     assert!(interval(&[&[0x19], &[0x01]], Some(&[0x18])).finished());
@@ -627,6 +624,8 @@ fn interval_split_partitions_overlap_empty_key_and_skew() {
     assert!(!interval(&[&[0xFF]], None).finished());
 }
 
+/// Two state peers, the first asked before the second even where both failed, and a node connected
+/// to them.
 async fn two_peers(
     genesis: H256,
 ) -> (
@@ -636,15 +635,15 @@ async fn two_peers(
     Peer,
     async_channel::Receiver<IncomingRequest>,
     Peer,
-    Mutex<BTreeMap<PeerId, Option<Duration>>>,
+    Mutex<BTreeMap<PeerId, crate::request::Peer>>,
 ) {
-    let first_config = config(genesis);
-    let protocol = first_config.0.protocol_name().clone();
-    let first_requests = first_config.1;
-    let first = shukuzo_test_support::network::request_peer(&genesis, &[], first_config.0);
-    let second_config = config(genesis);
-    let second_requests = second_config.1;
-    let second = shukuzo_test_support::network::request_peer(&genesis, &[], second_config.0);
+    let protocol = config(genesis).0.protocol_name().clone();
+    let mut peers = [(); 2].map(|()| {
+        let (config, requests) = config(genesis);
+        (shukuzo_test_support::network::request_peer(&genesis, &[], config), requests)
+    });
+    peers.sort_by_key(|(peer, _)| peer.network().local_peer_id());
+    let [(first, first_requests), (second, second_requests)] = peers;
     let receiver = shukuzo_test_support::network::request_peer(
         &genesis,
         &[&first, &second],
@@ -653,8 +652,8 @@ async fn two_peers(
     connect(&receiver, &first, &protocol, &first_requests).await;
     connect(&receiver, &second, &protocol, &second_requests).await;
     let connected = Mutex::new(BTreeMap::from([
-        (first.network().local_peer_id(), None),
-        (second.network().local_peer_id(), Some(Duration::from_secs(3600))),
+        (first.network().local_peer_id(), crate::request::Peer::Unasked),
+        (second.network().local_peer_id(), crate::request::Peer::Failed),
     ]));
     (protocol, first, first_requests, second, second_requests, receiver, connected)
 }
@@ -668,10 +667,9 @@ async fn sdk_state_sync_keeps_its_cursor_after_refusal_and_bad_peer() {
         let genesis = header.hash();
         let (protocol, bad, bad_requests, honest, honest_requests, receiver, connected) =
             two_peers(genesis).await;
-        let mut served = BTreeSet::new();
         let before = sp_blockchain::HeaderBackend::info(&*store);
         let head = store.head();
-        let receiving = receive(Arc::clone(&store), &receiver, [&bad, &honest], protocol, &connected, &mut served);
+        let receiving = receive(Arc::clone(&store), &receiver, [&bad, &honest], protocol, &connected);
         tokio::pin!(receiving);
         let mut cursors = Vec::new();
         let mut honest_count = 0;
@@ -727,7 +725,6 @@ async fn streamed_state_splits_key_space_across_peers() {
         let genesis = header.hash();
         let (protocol, _lower, lower_requests, _upper, upper_requests, receiver, connected) =
             two_peers(genesis).await;
-        let mut served = BTreeSet::new();
         let counts = Arc::new(
             shukuzo_store::execution::Requests::open(
                 Arc::clone(&store),
@@ -738,18 +735,17 @@ async fn streamed_state_splits_key_space_across_peers() {
         let (_stop, mut stopped) = tokio::sync::watch::channel(false);
         let mut reception =
             Reception::new(Pool::try_new(&store, header.clone(), state::RECEPTION_CACHE_BYTES).unwrap());
-        let mut peers = Peers {
+        let peers = Peers {
             network: receiver.network(),
             protocol: (protocol, config(genesis).0.request_timeout),
-            connected: &connected,
-            served: &mut served,
+            known: &connected,
             parallel: 2,
         };
         let mut starts = (Vec::new(), Vec::new());
         {
             let mut lower_held: Option<(IncomingRequest, Vec<Vec<u8>>)> = None;
             let mut upper_held: Option<(IncomingRequest, Vec<Vec<u8>>)> = None;
-            let receiving = reception.run(&counts, &mut peers, &mut stopped);
+            let receiving = reception.run(&counts, &peers, &mut stopped);
             tokio::pin!(receiving);
             loop {
                 tokio::select! {
@@ -758,14 +754,14 @@ async fn streamed_state_splits_key_space_across_peers() {
                         let request = request.unwrap();
                         let start = StateRequest::decode(request.payload.as_slice()).unwrap().start;
                         starts.0.push(start.clone());
-                        // The lower peer answers only once the upper half is requested.
-                        if starts.1.is_empty() {
+                        // The first answer waits until both halves are requested.
+                        if starts.0.len() == 1 {
                             lower_held = Some((request, start));
                         } else {
                             answer(request, Ok(response(&source, &start, 1).encode_to_vec()));
-                        }
-                        if starts.0.len() > 1 && let Some((request, start)) = upper_held.take() {
-                            answer(request, Ok(response(&source, &start, usize::MAX).encode_to_vec()));
+                            if let Some((request, start)) = upper_held.take() {
+                                answer(request, Ok(response(&source, &start, usize::MAX).encode_to_vec()));
+                            }
                         }
                     }
                     request = upper_requests.recv() => {
@@ -775,17 +771,15 @@ async fn streamed_state_splits_key_space_across_peers() {
                         // The upper peer's first answer waits for the lower peer's next request:
                         // while it is in flight, the lower peer is the only free one, so the
                         // lower interval's rest goes to it.
-                        match lower_held.take() {
-                            Some((lower, from)) => {
-                                upper_held = Some((request, start));
-                                answer(lower, Ok(response(&source, &from, 1).encode_to_vec()));
-                            }
-                            None => answer(
-                                request,
-                                Ok(response(&source, &start, usize::MAX).encode_to_vec()),
-                            ),
+                        if starts.0.len() < 2 {
+                            upper_held = Some((request, start));
+                        } else {
+                            answer(request, Ok(response(&source, &start, usize::MAX).encode_to_vec()));
                         }
                     }
+                }
+                if upper_held.is_some() && let Some((request, start)) = lower_held.take() {
+                    answer(request, Ok(response(&source, &start, 1).encode_to_vec()));
                 }
             }
         }
@@ -826,21 +820,20 @@ async fn known_archive_peer_is_not_sent_a_third_identical_request() {
         let peer = shukuzo_test_support::network::request_peer(&genesis, &[], peer_config.0);
         let receiver = shukuzo_test_support::network::request_peer(&genesis, &[&peer], config(genesis).0);
         connect(&receiver, &peer, &protocol.0, &requests).await;
-        let connected = Mutex::new(BTreeMap::from([(peer.network().local_peer_id(), None)]));
-        let mut served = BTreeSet::from([peer.network().local_peer_id()]);
+        let connected = Mutex::new(BTreeMap::from([(peer.network().local_peer_id(), crate::request::Peer::Served { latency: Duration::ZERO, allowed: 1, full: false })]));
         let mut reception =
             Reception::new(Pool::try_new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
         let received = {
             let counts = Arc::new(shukuzo_store::execution::Requests::open(Arc::clone(&store), crate::service::STATE_REQUEST_CACHE_BYTES).unwrap());
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
-            let mut peers = Peers {
+            let peers = Peers {
                 network: receiver.network(),
-                protocol,
-                connected: &connected,
-                served: &mut served,
+                // reason: the hold after the second refusal lasts as long as a request may.
+                protocol: (protocol.0, Duration::from_millis(1)),
+                known: &connected,
                 parallel: 1,
             };
-            let mut receiving = Box::pin(reception.run(&counts, &mut peers, &mut stopped));
+            let mut receiving = Box::pin(reception.run(&counts, &peers, &mut stopped));
             let mut received = Vec::new();
             loop {
                 tokio::select! {
@@ -856,7 +849,7 @@ async fn known_archive_peer_is_not_sent_a_third_identical_request() {
             }
             assert!(!receiving.await.unwrap());
             // A later run keeps the cursor and sends no third identical request.
-            assert!(!reception.run(&counts, &mut peers, &mut stopped).await.unwrap());
+            assert!(!reception.run(&counts, &peers, &mut stopped).await.unwrap());
             assert_matches!(requests.try_recv(), Err(async_channel::TryRecvError::Empty));
             drop(stop);
             received
@@ -868,6 +861,123 @@ async fn known_archive_peer_is_not_sent_a_third_identical_request() {
     })
     .await
     .unwrap();
+}
+
+/// A peer that served the state is asked again however often it refuses, from starts it was sent at
+/// most twice, and no key is lost. One whose answers end before the cursor is given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_served_is_asked_from_earlier_starts() {
+    let (_directory, store, _) = open();
+    let keys: [&[u8]; 9] =
+        [&[], &[0], &[0; 4], &[0, 1], &[7], &[7, 0], &[7, 0, 0, 0], &[7, 0, 0, 1], &[7, 1]];
+    let rows = keys.map(|key| (key.to_vec(), Some([&[1; 40], key].concat()))).to_vec();
+    let child = ChildInfo::new_default(b"child");
+    let mut source = sp_state_machine::new_in_mem::<BlakeTwo256>();
+    source.insert(
+        [(None, rows.clone()), (Some(child.clone()), rows[1..].to_vec())],
+        StateVersion::V1,
+    );
+    let header =
+        shukuzo_test_support::history::header(1, store.chain().genesis_hash(), *source.root());
+    let genesis = store.chain().genesis_hash();
+    let (protocol, _) = state::protocol(&ProtocolId::from("execution-test"), &genesis, None);
+    let (serving, requests) = config(genesis);
+    let peer = shukuzo_test_support::network::request_peer(&genesis, &[], serving);
+    let receiver =
+        shukuzo_test_support::network::request_peer(&genesis, &[&peer], config(genesis).0);
+    connect(&receiver, &peer, &protocol, &requests).await;
+    let id = peer.network().local_peer_id();
+    let known = Mutex::new(BTreeMap::from([(id, crate::request::Peer::Unasked)]));
+    let peers = Peers {
+        network: receiver.network(),
+        // reason: the hold after a refusal lasts as long as a request may.
+        protocol: (protocol, Duration::from_millis(1)),
+        known: &known,
+        parallel: 1,
+    };
+    let (_wake, mut wake) = tokio::sync::watch::channel(false);
+    for (limit, complete) in [(1_000, true), (1, false)] {
+        let (_directory, counted, _) = open();
+        let counts = Arc::new(
+            shukuzo_store::execution::Requests::open(
+                counted,
+                crate::service::STATE_REQUEST_CACHE_BYTES,
+            )
+            .unwrap(),
+        );
+        let mut reception = Reception::new(
+            Pool::try_new(&store, header.clone(), state::RECEPTION_CACHE_BYTES).unwrap(),
+        );
+        let mut starts = Vec::new();
+        let received = {
+            let receiving = reception.run(&counts, &peers, &mut wake);
+            tokio::pin!(receiving);
+            loop {
+                tokio::select! {
+                    received = &mut receiving => break received.unwrap(),
+                    request = requests.recv() => {
+                        let request = request.unwrap();
+                        let start = StateRequest::decode(request.payload.as_slice()).unwrap().start;
+                        let sent = starts.iter().filter(|sent| **sent == start).count();
+                        assert!(sent < 2, "{start:?} was sent a third time");
+                        let result = if starts.len() % 5 == 0 {
+                            Ok(response(&source, &start, limit).encode_to_vec())
+                        } else {
+                            Err(())
+                        };
+                        starts.push(start);
+                        answer(request, result);
+                    }
+                }
+            }
+        };
+        assert_eq!(received, complete, "{starts:?}");
+        if !complete {
+            continue;
+        }
+        assert!(starts.len() > 10, "{starts:?}");
+        let received = reception.complete().unwrap();
+        for child in [None, Some(&child)] {
+            let args = || {
+                let mut args = sp_state_machine::IterArgs::default();
+                args.child_info = child.cloned();
+                args
+            };
+            assert_eq!(
+                received.pairs(args()).unwrap().map(Result::unwrap).collect::<Vec<_>>(),
+                source.pairs(args()).unwrap().map(Result::unwrap).collect::<Vec<_>>(),
+            );
+        }
+    }
+}
+
+/// The starts before one, each sent at most twice, end at the first key of the state.
+#[tokio::test]
+async fn the_starts_before_a_start_end_at_the_first_key() {
+    let (_directory, store, _) = open();
+    let peer = PeerId::random();
+    let header = store.chain().genesis().clone();
+    let mut reception =
+        Reception::new(Pool::try_new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
+    let _ = reception.served.insert(peer);
+    let counts = Arc::new(
+        shukuzo_store::execution::Requests::open(store, crate::service::STATE_REQUEST_CACHE_BYTES)
+            .unwrap(),
+    );
+    for cursor in [vec![vec![0x80]], vec![vec![7; 40], vec![1, 0]]] {
+        let mut starts = Vec::new();
+        while let Some(start) = reception.start(&counts, &peer, cursor.clone()).await.unwrap() {
+            starts.push(start);
+            assert!(starts.len() < 200, "{:?}", starts.last());
+        }
+        assert_eq!(starts[0], cursor);
+        assert!(
+            starts
+                .iter()
+                .rev()
+                .is_sorted_by_key(|start| { Reached::At(Cursor::from_vec(start.clone())) })
+        );
+    }
 }
 
 #[test]
@@ -966,6 +1076,7 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
     let peer = PeerId::random();
     let honest = PeerId::random();
     let measured = Duration::from_millis(9);
+    let known = |allowed| crate::request::Peer::Served { latency: measured, allowed, full: false };
     let mut source = sp_state_machine::new_in_mem::<BlakeTwo256>();
     source.insert(
         [(
@@ -986,14 +1097,13 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
         (Reply::Fault(ResponseFault::Empty), state::BAD_STATE),
         (Reply::Fault(ResponseFault::Stalled), state::BAD_STATE),
     ] {
-        let connected = Mutex::new(BTreeMap::from([(peer, Some(measured)), (honest, None)]));
+        let connected =
+            Mutex::new(BTreeMap::from([(peer, known(1)), (honest, crate::request::Peer::Unasked)]));
         let before = receiver.network().peer_reputation(&peer);
-        let mut served = BTreeSet::new();
-        let mut peers = Peers {
+        let peers = Peers {
             network: receiver.network(),
             protocol: (protocol.clone(), config(genesis).0.request_timeout),
-            connected: &connected,
-            served: &mut served,
+            known: &connected,
             parallel: 1,
         };
         let pool = Pool::try_new(&store, header.clone(), state::RECEPTION_CACHE_BYTES).unwrap();
@@ -1014,7 +1124,7 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
                     elapsed: measured,
                     reply: Ok(Reply::Verified(Box::new((verified, rows, size)))),
                 },
-                &mut peers,
+                &peers,
             )
             .await
             .unwrap();
@@ -1033,7 +1143,7 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
                     elapsed: Duration::from_millis(1),
                     reply: Ok(reply),
                 },
-                &mut peers,
+                &peers,
             )
             .await
             .unwrap();
@@ -1045,13 +1155,138 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
         assert!(interval.proven.is_none());
         assert!(interval.peer.is_none());
         assert_eq!(*reception.progress().borrow(), progress);
-        assert_eq!(connected.lock()[&peer], Some(measured));
-        assert_eq!(connected.lock()[&honest], Some(measured));
-        assert_eq!(served, BTreeSet::from([honest]));
+        assert_eq!(connected.lock()[&peer], known(1));
+        assert_eq!(connected.lock()[&honest], known(2));
         assert_eq!(
             reception.assign(&connected.lock()),
             Some((0, honest, Vec::from(cursor.as_slice())))
         );
-        assert!(reception.assign(&BTreeMap::from([(peer, Some(measured))])).is_none());
+        assert!(reception.assign(&BTreeMap::from([(peer, known(1))])).is_none());
     }
+}
+
+/// A refusal beside others in flight only lowers the peer's number to those, for good. One alone is
+/// reported, connected or not: a peer that has served is asked again at once, and rests after the
+/// next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_beside_others_only_lowers_the_number_in_flight() {
+    let (_directory, store, _) = open();
+    let header = store.chain().genesis().clone();
+    let receiver = shukuzo_test_support::network::peer(&header.hash());
+    let peer = PeerId::random();
+    let served =
+        |allowed, full| crate::request::Peer::Served { latency: Duration::ZERO, allowed, full };
+    let known = Mutex::new(BTreeMap::from([(peer, served(3, false))]));
+    let peers = Peers {
+        network: receiver.network(),
+        protocol: state::protocol(&ProtocolId::from("execution-test"), &header.hash(), None),
+        known: &known,
+        parallel: 5,
+    };
+    let mut reception =
+        Reception::new(Pool::try_new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
+    let mut asked = Vec::new();
+    while let Some((interval, _, cursor)) = reception.assign(&known.lock()) {
+        reception.intervals.get_mut(&interval).unwrap().peer = Some(peer);
+        asked.push((interval, cursor));
+    }
+    assert_eq!(asked, [(0, vec![]), (1, vec![vec![0x80]]), (2, vec![vec![0x40]])]);
+    let before = receiver.network().peer_reputation(&peer);
+    for (interval, cursor) in asked.into_iter().rev() {
+        let answer = Answer {
+            interval,
+            start: Cursor::from_vec(cursor),
+            peer,
+            elapsed: Duration::ZERO,
+            reply: Ok(Reply::Silent(RequestFailure::Refused)),
+        };
+        reception.answered(answer, &peers).await.unwrap();
+        if interval > 0 {
+            let lowered = served(interval as usize, true);
+            assert_eq!(known.lock()[&peer], lowered);
+            known.lock().get_mut(&peer).unwrap().accepted(Duration::ZERO, peers.protocol.1);
+            assert_eq!(known.lock()[&peer], lowered);
+            assert_eq!(receiver.network().peer_reputation(&peer), before);
+            assert!(reception.assign(&known.lock()).is_none());
+        }
+    }
+    assert!(receiver.network().peer_reputation(&peer) < before);
+    let (interval, _, _) = reception.assign(&known.lock()).unwrap();
+    reception.intervals.get_mut(&interval).unwrap().peer = Some(peer);
+    let start = reception.intervals[&interval].cursor.clone();
+    let reply = Ok(Reply::Silent(RequestFailure::Refused));
+    let answer = Answer { interval, start, peer, elapsed: Duration::ZERO, reply };
+    reception.answered(answer, &peers).await.unwrap();
+    assert!(reception.assign(&known.lock()).is_none());
+    assert!(reception.holds.pending());
+    let before = receiver.network().peer_reputation(&peer);
+    known.lock().clear();
+    reception.silent(&peer, Duration::ZERO, &RequestFailure::Refused, &peers);
+    assert!(receiver.network().peer_reputation(&peer) < before);
+}
+
+/// The requests in flight at once a node allows by default.
+const PARALLEL: usize = 5;
+
+/// One peer sends a state whose keys nearly all share a long prefix, as a pallet's do, in as many
+/// parts at once as it may. The parts end inside answers under way, which costs the same few
+/// answers whatever the state's size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_serving_peer_sends_the_parts_of_a_long_prefix_at_once() {
+    let (_directory, store, _) = open();
+    let mut source = sp_state_machine::new_in_mem::<BlakeTwo256>();
+    let hashed = |key: u32| sp_core::blake2_128(&key.to_le_bytes());
+    let mut rows: Vec<_> = (0..64).map(|key| (hashed(key).to_vec(), Some(vec![1; 64]))).collect();
+    let map = [hashed(100), hashed(101)].concat();
+    rows.extend((0..4096).map(|key| ([&map[..], &hashed(key)].concat(), Some(vec![2; 64]))));
+    source.insert([(None, rows)], StateVersion::V1);
+    let root = *source.root();
+    let header = shukuzo_test_support::history::header(1, store.chain().genesis_hash(), root);
+    let receiver = shukuzo_test_support::network::peer(&store.chain().genesis_hash());
+    let peer = PeerId::random();
+    let limit = 16 * 1024;
+
+    let mut received = Vec::new();
+    for parallel in [1, PARALLEL] {
+        let known = Mutex::new(BTreeMap::from([(peer, crate::request::Peer::Unasked)]));
+        let peers = Peers {
+            network: receiver.network(),
+            protocol: state::protocol(&ProtocolId::from("execution-test"), &root, None),
+            known: &known,
+            parallel,
+        };
+        let pool = Pool::try_new(&store, header.clone(), state::RECEPTION_CACHE_BYTES).unwrap();
+        let mut reception = Reception::new(pool);
+        let mut flying = std::collections::VecDeque::new();
+        let mut asked = BTreeSet::new();
+        let (mut waited, mut bytes) = (0, 0);
+        while !reception.intervals.is_empty() {
+            while flying.len() < parallel
+                && let Some((interval, _, cursor)) = reception.assign(&known.lock())
+            {
+                assert!(asked.insert(cursor.clone()), "asked twice from {cursor:?}");
+                reception.intervals.get_mut(&interval).unwrap().peer = Some(peer);
+                flying.push_back((interval, cursor));
+            }
+            waited += usize::from(flying.len() < parallel);
+            let (interval, start) = flying.pop_front().unwrap();
+            let response = response(&source, &start, limit);
+            let start = Cursor::from_vec(start);
+            let size = response.encoded_len() as u64;
+            bytes += size;
+            let reply = state::verify(&root, &response, &start, size);
+            let answer = Answer { interval, start, peer, elapsed: Duration::ZERO, reply };
+            reception.answered(answer, &peers).await.unwrap();
+        }
+        assert_eq!(
+            reception.complete().unwrap().storage_root(core::iter::empty(), StateVersion::V1).0,
+            root
+        );
+        received.push((asked.len(), bytes, waited));
+    }
+    let [(alone, bytes, _), (split, split_bytes, waited)] = received[..] else { unreachable!() };
+    assert!(alone > 4 * PARALLEL);
+    assert!(split < 2 * alone, "{split} requests for {alone}");
+    assert!(split_bytes < 2 * bytes, "{split_bytes} bytes for {bytes}");
+    assert!(waited <= 2 * PARALLEL, "{waited} answers left room");
 }

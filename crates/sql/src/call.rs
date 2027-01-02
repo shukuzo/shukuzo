@@ -1,5 +1,6 @@
 use core::fmt;
 use core::hash::{Hash, Hasher};
+use core::ops::RangeInclusive;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
@@ -22,12 +23,14 @@ use parity_scale_codec::{Compact, Decode as _, DecodeAll as _};
 use shukuzo_core::decode::DecodeError;
 use shukuzo_executor::Worker;
 use shukuzo_store::StoreError;
-use shukuzo_store::code::declared::Kind;
+use shukuzo_store::code::declared::{Held, Kind};
+use shukuzo_store::runtime::Call;
 use shukuzo_wasm_form::FormFile;
 
-use crate::boundary::{Calls, Client, Failure};
+use crate::boundary::{Calls, Client, Failure, Remote};
+use crate::error::{self, Place as _};
 use crate::session::control::StatementControl;
-use crate::{block, error, relation, storage};
+use crate::{block, relation, storage};
 
 mod declared;
 #[expect(
@@ -41,13 +44,13 @@ mod dispatch;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Function {
     Entry,
     Method(MethodKind),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MethodKind {
     Api,
     View,
@@ -89,6 +92,72 @@ struct Descriptor {
     conflict: Option<Function>,
 }
 
+/// What each kind of function declares through the head under a name the head itself lacks.
+struct Removed {
+    head: u32,
+    rows: Vec<(Function, storage::Rows<Held>)>,
+}
+
+impl Removed {
+    fn read(client: &Client, entry: &TableReference, head: u32) -> Result<Self> {
+        let owner = entry.schema().expect("a function has an owner");
+        let mut rows = Vec::new();
+        for (function, kind) in [
+            (Function::Entry, Kind::Storage),
+            (Function::Method(MethodKind::Api), Kind::Api),
+            (Function::Method(MethodKind::View), Kind::View),
+        ] {
+            let held = storage::Rows::declarations(client, kind, owner, entry.table(), head)?;
+            rows.push((function, held));
+        }
+        Ok(Self { head, rows })
+    }
+
+    /// The blocks whose runtimes declare the name, in order.
+    fn spans(&self) -> Vec<RangeInclusive<u32>> {
+        let through = 0..=self.head;
+        let rows = self.rows.iter().flat_map(|(_, rows)| rows.typed(&through));
+        let mut spans: Vec<_> =
+            rows.filter(|(_, _, held)| declares(held)).map(|(_, span, _)| span).collect();
+        spans.sort_unstable_by_key(|span| *span.start());
+        spans
+    }
+
+    /// The function `entry` names at `block`.
+    fn at(&self, entry: &TableReference, block: u32) -> Result<Arc<Descriptor>> {
+        let mut declared = self
+            .rows
+            .iter()
+            .filter(|(_, rows)| typing(rows, block).is_some_and(declares))
+            .map(|(function, _)| *function);
+        if let Some(function) = declared.next() {
+            let (name, entry) = (Arc::from(format!("{entry}")), entry.clone());
+            return match declared.next() {
+                Some(other) => Err(ambiguous(&name, function, other, block)),
+                None => Ok(Arc::new(Descriptor { name, entry, function, conflict: None })),
+            };
+        }
+        let stored = self.rows.first().and_then(|(_, rows)| typing(rows, block));
+        if matches!(stored, None | Some(Held::Untyped(None))) {
+            return Err(storage::unknown(entry, block));
+        }
+        Err(error::declared::absent(entry, block, None, self.spans().into_iter()))
+    }
+}
+
+fn ambiguous(name: &str, one: Function, other: Function, at: u32) -> DataFusionError {
+    let (one, other) = (one.kind(), other.kind());
+    DataFusionError::Plan(format!("{name} names both a {one} and a {other} at block {at}"))
+}
+
+fn typing(rows: &storage::Rows<Held>, block: u32) -> Option<&Held> {
+    rows.typed(&(block..=block)).next().map(|(_, _, held)| held)
+}
+
+const fn declares(held: &Held) -> bool {
+    matches!(held, Held::Typed { declared: Some(_), retained: _ })
+}
+
 /// Names are shared by sessions of one declaration key. Types and reads belong to a statement.
 #[derive(Default)]
 pub(crate) struct Functions(BTreeMap<Arc<str>, Arc<Descriptor>>);
@@ -100,7 +169,6 @@ pub(crate) struct Bindings<'plan> {
     statement: &'plan crate::tables::Statement,
     control: &'plan Arc<StatementControl>,
     executor: &'plan Arc<parking_lot::Mutex<Worker>>,
-    wasm_used: &'plan parking_lot::Mutex<bool>,
     parameters: Option<&'plan ParamValues>,
     scope: Option<Arc<Scope>>,
 }
@@ -112,22 +180,35 @@ impl<'plan> Bindings<'plan> {
         statement: &'plan crate::tables::Statement,
         control: &'plan Arc<StatementControl>,
         executor: &'plan Arc<parking_lot::Mutex<Worker>>,
-        wasm_used: &'plan parking_lot::Mutex<bool>,
         parameters: Option<&'plan ParamValues>,
     ) -> Self {
-        Self { functions, state, statement, control, executor, wasm_used, parameters, scope: None }
+        Self { functions, state, statement, control, executor, parameters, scope: None }
     }
 
     pub(crate) fn listing(&mut self) -> Arc<Listing> {
         Arc::new(Listing { functions: Arc::clone(self.functions), scope: self.scope() })
     }
 
-    pub(crate) fn get(&mut self, name: &str) -> Result<Option<Arc<ScalarUDF>>> {
+    /// The function `name`. A two-part name the head does not declare is typed at the last block
+    /// that declares it.
+    pub(crate) fn get(
+        &mut self,
+        name: &str,
+        entry: Option<&TableReference>,
+    ) -> Result<Option<Arc<ScalarUDF>>> {
         if let Some(udf) = self.state.scalar_functions().get(name) {
             return Ok(Some(Arc::clone(udf)));
         }
-        let Some(descriptor) = self.functions.0.get(name) else { return Ok(None) };
-        self.register(descriptor).map(Some)
+        let client = &self.statement.client;
+        let head = client.open().head.number;
+        if let Some(descriptor) = self.functions.0.get(name) {
+            return self.register(descriptor, head, None).map(Some);
+        }
+        let Some(entry) = entry else { return Ok(None) };
+        let removed = Removed::read(client, entry, head)?;
+        let last = removed.spans().iter().map(|span| *span.end()).max().unwrap_or(head);
+        let descriptor = removed.at(entry, last)?;
+        self.register(&descriptor, last, Some(removed)).map(Some)
     }
 
     fn scope(&mut self) -> Arc<Scope> {
@@ -152,15 +233,14 @@ impl<'plan> Bindings<'plan> {
         }))
     }
 
-    fn register(&mut self, descriptor: &Arc<Descriptor>) -> Result<Arc<ScalarUDF>> {
-        if matches!(descriptor.function, Function::Method(_))
-            || matches!(descriptor.conflict, Some(Function::Method(_)))
-        {
-            *self.wasm_used.lock() = true;
-        }
+    fn register(
+        &mut self,
+        descriptor: &Arc<Descriptor>,
+        at: u32,
+        removed: Option<Removed>,
+    ) -> Result<Arc<ScalarUDF>> {
         let scope = self.scope();
-        let head = scope.client.open().head.number;
-        let udf = Arc::new(ScalarUDF::from(Callable::new(descriptor, &scope, head)));
+        let udf = Arc::new(ScalarUDF::from(Callable::new(descriptor, &scope, at, removed)));
         let _ = self.state.register_udf(Arc::clone(&udf))?;
         Ok(udf)
     }
@@ -294,7 +374,7 @@ impl fmt::Display for Unbound {
 
 impl core::error::Error for Unbound {}
 
-/// Types each call whose constant block the session block's type does not read.
+/// Types each call whose constant block the function's type does not read.
 #[derive(Debug)]
 pub(crate) struct Planner;
 
@@ -327,6 +407,7 @@ struct Binding {
     scope: Arc<Scope>,
     /// The block whose declaration types the call.
     at: u32,
+    removed: Option<Removed>,
     #[expect(
         clippy::disallowed_types,
         reason = "the engine requests the same signature and result field throughout planning"
@@ -336,7 +417,7 @@ struct Binding {
 
 impl PartialEq for Binding {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.descriptor, &other.descriptor) && self.at == other.at
+        self.descriptor.name == other.descriptor.name && self.at == other.at
     }
 }
 
@@ -412,17 +493,13 @@ fn describe_target(name: &str, target: &Target) -> (Signature, Documentation, Fi
 fn resolve_target(scope: &Scope, descriptor: &Descriptor, at: u32) -> Result<Target> {
     crate::probe::count(crate::probe::Site::Resolve { control: &scope.control }, 1);
     if let Some(other) = descriptor.conflict {
-        return Err(DataFusionError::Plan(format!(
-            "{} names both a {} and a {} at block {at}",
-            descriptor.name,
-            descriptor.function.kind(),
-            other.kind()
-        )));
+        return Err(ambiguous(&descriptor.name, descriptor.function, other, at));
     }
     match descriptor.function {
         Function::Entry => {
             let name = &descriptor.entry;
-            let history = storage::Declared::load(Arc::clone(&scope.client), name, at)?;
+            let head = scope.client.open().head.number;
+            let history = storage::Declared::load(Arc::clone(&scope.client), name, head)?;
             let (chain, current) = history.point(name, at)?;
             let columns = storage::shape(name, 0..=at, &chain)?;
             Ok(Target::Entry { history, columns, current })
@@ -436,55 +513,42 @@ fn resolve_target(scope: &Scope, descriptor: &Descriptor, at: u32) -> Result<Tar
 }
 
 impl Callable {
-    fn new(descriptor: &Arc<Descriptor>, scope: &Arc<Scope>, at: u32) -> Self {
+    fn new(
+        descriptor: &Arc<Descriptor>,
+        scope: &Arc<Scope>,
+        at: u32,
+        removed: Option<Removed>,
+    ) -> Self {
         #[expect(
             clippy::disallowed_types,
             reason = "each binding resolves its declaration once for that statement"
         )]
         let declaration = OnceLock::new();
         let (descriptor, scope) = (Arc::clone(descriptor), Arc::clone(scope));
-        Self(Arc::new(Binding { descriptor, scope, at, declaration }))
+        Self(Arc::new(Binding { descriptor, scope, at, removed, declaration }))
     }
 
-    /// This call typed at its constant block, where that block has a declaration the session
-    /// block's type does not read. Every other call keeps its type, and its refusal.
+    /// This call typed at its constant block, where that block has a declaration this type does
+    /// not read. Every other call keeps its type, and its refusal. A name the head does not
+    /// declare is refused here at a block without a declaration, the head included.
     fn at_constant(&self, args: &[Expr]) -> Result<Option<Self>> {
-        let scope = &self.0.scope;
+        let Binding { descriptor, scope, at: _, removed, declaration: _ } = self.0.as_ref();
         let Ok(target) = self.target() else { return Ok(None) };
-        let arity = target.arity();
-        let (Some(first), Some(point @ ([written] | [_, written]))) =
-            (target.first(), args.get(arity..))
-        else {
-            return Ok(None);
-        };
-        if written.any_column_refs()
-            || written.contains_outer()
-            || written.contains_scalar_subquery()
-        {
+        let (arity, first) = (target.arity(), target.first());
+        if first.is_none() && removed.is_none() {
             return Ok(None);
         }
-        let written = match &scope.parameters {
-            Some(parameters) => relation::resolve_placeholders(written.clone(), parameters)?,
-            None if written.exists(|expr| Ok(matches!(expr, Expr::Placeholder(_))))? => {
-                return Err(DataFusionError::External(Box::new(Unbound)));
-            }
-            None => written.clone(),
+        let Some(point @ ([] | [_] | [_, _])) = args.get(arity..) else { return Ok(None) };
+        let Some(block) = scope.constant(point)? else { return Ok(None) };
+        let own = match removed {
+            // reason: the read itself refuses a block past the head.
+            Some(removed) if block <= removed.head => removed.at(&descriptor.entry, block)?,
+            Some(_) | None => Arc::clone(descriptor),
         };
-        let Ok(Expr::Literal(value, _)) = relation::fold_constant(&scope.simplify, written) else {
-            return Ok(None);
-        };
-        let block = if let [_] = point {
-            relation::block_number(&value).map(Some)
-        } else {
-            value
-                .cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, None))
-                .and_then(|time| scope.at(&time))
-        };
-        let Ok(Some(block)) = block else { return Ok(None) };
-        if block >= first {
+        if own.function == descriptor.function && first.is_none_or(|first| block >= first) {
             return Ok(None);
         }
-        let own = Self::new(&self.0.descriptor, scope, block);
+        let own = Self::new(&own, scope, block, None);
         let fits = own.target().is_ok_and(|earlier| earlier.arity() == arity);
         Ok(if fits { Some(own) } else { None })
     }
@@ -513,6 +577,35 @@ impl Callable {
 }
 
 impl Scope {
+    /// The block a constant coordinate names, or the head without one.
+    fn constant(&self, point: &[Expr]) -> Result<Option<u32>> {
+        let Some(written) = point.last() else { return Ok(Some(self.client.open().head.number)) };
+        if written.any_column_refs()
+            || written.contains_outer()
+            || written.contains_scalar_subquery()
+        {
+            return Ok(None);
+        }
+        let written = match &self.parameters {
+            Some(parameters) => relation::resolve_placeholders(written.clone(), parameters)?,
+            None if written.exists(|expr| Ok(matches!(expr, Expr::Placeholder(_))))? => {
+                return Err(DataFusionError::External(Box::new(Unbound)));
+            }
+            None => written.clone(),
+        };
+        let Ok(Expr::Literal(value, _)) = relation::fold_constant(&self.simplify, written) else {
+            return Ok(None);
+        };
+        let block = if let [_] = point {
+            relation::block_number(&value).map(Some)
+        } else {
+            value
+                .cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, None))
+                .and_then(|time| self.at(&time))
+        };
+        Ok(block.unwrap_or(None))
+    }
+
     fn at(&self, time: &ScalarValue) -> Result<Option<u32>> {
         if time.is_null() {
             return Ok(None);
@@ -588,7 +681,12 @@ impl ScalarUDFImpl for Callable {
                 if !matches!(time, DataType::Timestamp(_, _)) {
                     if matches!(
                         time,
-                        DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 | DataType::Null
+                        DataType::Utf8
+                            | DataType::Utf8View
+                            | DataType::LargeUtf8
+                            | DataType::Date32
+                            | DataType::Date64
+                            | DataType::Null
                     ) {
                         *time = DataType::Timestamp(TimeUnit::Nanosecond, None);
                     } else {
@@ -653,6 +751,7 @@ impl ScalarUDFImpl for Callable {
                     control: &scope.control,
                     history,
                     columns,
+                    removed: self.0.removed.is_some(),
                 }
                 .values(inputs, &points)?
             }
@@ -741,6 +840,35 @@ impl fmt::Display for Descriptor {
     }
 }
 
+/// Calls the runtime of the head once, so that the zygote's workers inherit it linked, with what
+/// the first call makes once in a process.
+pub(crate) fn call_head(client: &Arc<Client>, worker: &mut Worker) -> Result<()> {
+    let mut calls = Calls::new(Arc::clone(client));
+    let mut remote = calls.begin(client.open().head.number, None).map_err(Failure::into_error)?;
+    let _ = run(worker, &mut remote, "Core_version", &[])?;
+    Ok(())
+}
+
+/// Calls the runtime that `remote` opened, and links it before if the node sent its form.
+fn run(
+    worker: &mut Worker,
+    remote: &mut Remote<'_>,
+    method: &str,
+    input: &[u8],
+) -> Result<Vec<u8>> {
+    if let Some(file) = remote.take_form() {
+        // SAFETY: this private socket receives only immutable forms from Store::worker_form.
+        let form = unsafe { FormFile::received(file) };
+        worker.replace(&remote.opened().hash, form).map_err(error::external("runtime call"))?;
+    }
+    let (_, linked) = worker.head().expect("the node supplies every missing form");
+    let mut overlay = sp_state_machine::OverlayedChanges::default();
+    let mut extensions = sp_externalities::Extensions::default();
+    extensions.register(Worker::version_reader());
+    let mut ext = sp_state_machine::Ext::new(&mut overlay, &*remote, Some(&mut extensions));
+    worker.call(linked, &mut ext, method, input).map_err(error::external("runtime call"))
+}
+
 struct Runtime {
     calls: Calls,
     worker: Arc<parking_lot::Mutex<Worker>>,
@@ -759,6 +887,11 @@ impl Runtime {
         method: &str,
         input: &[u8],
     ) -> Result<Vec<u8>> {
+        if let Some(call) = Call::metadata_of(method, input)
+            && let Some(response) = client.response(block, call).map_err(Failure::into_error)?
+        {
+            return Ok(response);
+        }
         let mut worker = self.worker.lock();
         let have = worker.head().map(|(hash, _)| *hash);
         let mut remote = self.calls.begin(block, have.as_ref()).map_err(Failure::into_error)?;
@@ -783,18 +916,7 @@ impl Runtime {
                 request.name,
             )));
         }
-        if let Some(file) = remote.take_form() {
-            let hash = &remote.opened().hash;
-            // SAFETY: this private statement socket receives only immutable forms from Store::worker_form.
-            let form = unsafe { FormFile::received(file) };
-            worker.replace(hash, form).map_err(error::external("runtime call"))?;
-        }
-        let (_, linked) = worker.head().expect("the node supplies every missing form");
-        let mut overlay = sp_state_machine::OverlayedChanges::default();
-        let mut extensions = sp_externalities::Extensions::default();
-        extensions.register(Worker::version_reader());
-        let mut ext = sp_state_machine::Ext::new(&mut overlay, &remote, Some(&mut extensions));
-        worker.call(linked, &mut ext, method, input).map_err(error::external("runtime call"))
+        run(&mut worker, &mut remote, method, input)
     }
 }
 
@@ -818,7 +940,7 @@ fn values(
                 .client
                 .require_state_range(block..=block)
                 .map_err(Failure::into_error)
-                .map_err(|error| error.context(format!("{request} at block {block}")))?;
+                .map_err(|error| error.at(format!("{request} at block {block}")))?;
         }
         let Some((index, input)) = encoded? else {
             outputs.push(None);
@@ -828,7 +950,7 @@ fn values(
             .runtime
             .lock()
             .invoke(&scope.client, request, block, methods.method(), &input)
-            .map_err(|error| error.context(format!("{request} at block {block}")))?;
+            .map_err(|error| error.at(format!("{request} at block {block}")))?;
         outputs.push(Some((block, index, output)));
     }
     decode(methods, request, scope, &outputs)
@@ -870,9 +992,9 @@ fn decode(
             builder = builder.bind(program).map_err(error::external("runtime call"))?;
             active = (span.clone(), *sig);
         }
-        let (next, rest) = builder.append_with(value, resolver).map_err(|error| {
-            invalid_result(error).context(format!("{request} at block {block}"))
-        })?;
+        let (next, rest) = builder
+            .append_with(value, resolver)
+            .map_err(|error| invalid_result(error).at(format!("{request} at block {block}")))?;
         if !rest.is_empty() {
             return Err(DataFusionError::Execution(format!(
                 "{request} at block {block}: runtime call result leaves {} undecoded bytes",

@@ -74,7 +74,7 @@ pub struct NegotiatedSubstream {
     protocol: ProtocolName,
 
     /// Yamux substream.
-    io: crate::yamux::Stream,
+    io: Negotiated<crate::yamux::Stream>,
 
     /// Permit.
     permit: Permit,
@@ -219,7 +219,6 @@ impl TcpConnection {
         peer: Option<PeerId>,
         yamux_config: crate::yamux::Config,
         max_read_ahead_factor: usize,
-        max_write_buffer_size: usize,
         connection_open_timeout: Duration,
         substream_open_timeout: Duration,
     ) -> Result<NegotiatedConnection, NegotiationError> {
@@ -240,7 +239,6 @@ impl TcpConnection {
                 address,
                 yamux_config,
                 max_read_ahead_factor,
-                max_write_buffer_size,
                 substream_open_timeout,
             )
             .await
@@ -262,7 +260,6 @@ impl TcpConnection {
         permit: Permit,
         protocol: ProtocolName,
         fallback_names: Vec<ProtocolName>,
-        open_timeout: Duration,
     ) -> Result<NegotiatedSubstream, SubstreamError> {
         tracing::debug!(target: LOG_TARGET, ?protocol, ?substream_id, "open substream");
 
@@ -285,20 +282,27 @@ impl TcpConnection {
             }
         };
 
+        // The first message follows the only name at once. The answer is read before the first
+        // message of the remote.
+        let version = match fallback_names.is_empty() {
+            true => Version::V1Lazy,
+            false => Version::V1,
+        };
         // TODO: https://github.com/paritytech/litep2p/issues/346 protocols don't change after
         // they've been initialized so this should be done only once
-        let protocols = std::iter::once(&*protocol)
+        let protocols: Vec<_> = std::iter::once(&*protocol)
             .chain(fallback_names.iter().map(|protocol| &**protocol))
             .collect();
 
-        let (io, protocol) =
-            Self::negotiate_protocol(stream, &Role::Dialer, protocols, open_timeout).await?;
+        let (protocol, io) = dialer_select_proto(stream, protocols, version)
+            .await
+            .map_err(NegotiationError::MultistreamSelectError)?;
 
         Ok(NegotiatedSubstream {
-            io: io.inner(),
+            io,
             substream_id,
             direction: Direction::Outbound(substream_id),
-            protocol,
+            protocol: ProtocolName::from(protocol.to_string()),
             permit,
         })
     }
@@ -311,7 +315,6 @@ impl TcpConnection {
         address: SocketAddr,
         yamux_config: crate::yamux::Config,
         max_read_ahead_factor: usize,
-        max_write_buffer_size: usize,
         connection_open_timeout: Duration,
         substream_open_timeout: Duration,
     ) -> Result<NegotiatedConnection, NegotiationError> {
@@ -327,7 +330,6 @@ impl TcpConnection {
                 AddressType::Socket(address),
                 yamux_config,
                 max_read_ahead_factor,
-                max_write_buffer_size,
                 substream_open_timeout,
             )
             .await
@@ -364,7 +366,7 @@ impl TcpConnection {
         );
 
         Ok(NegotiatedSubstream {
-            io: io.inner(),
+            io,
             substream_id,
             direction: Direction::Inbound,
             protocol,
@@ -409,7 +411,6 @@ impl TcpConnection {
         address: AddressType,
         yamux_config: crate::yamux::Config,
         max_read_ahead_factor: usize,
-        max_write_buffer_size: usize,
         substream_open_timeout: Duration,
     ) -> Result<NegotiatedConnection, NegotiationError> {
         tracing::trace!(
@@ -418,6 +419,7 @@ impl TcpConnection {
             "negotiate connection",
         );
 
+        let ip = stream.peer_addr()?.ip();
         let stream = TokioAsyncReadCompatExt::compat(stream).into_inner();
         let stream = CleanCloseTcp::new(
             TokioAsyncWriteCompatExt::compat_write(stream),
@@ -439,7 +441,6 @@ impl TcpConnection {
             &keypair,
             role,
             max_read_ahead_factor,
-            max_write_buffer_size,
             substream_open_timeout,
             noise::HandshakeTransport::Tcp,
         )
@@ -460,7 +461,11 @@ impl TcpConnection {
                 .await?;
         tracing::trace!(target: LOG_TARGET, "`yamux` negotiated");
 
-        let connection = crate::yamux::Connection::new(stream.inner(), yamux_config, role.into());
+        let connection = crate::yamux::Connection::new(
+            stream.inner(),
+            crate::yamux::bounded(yamux_config),
+            role.into(),
+        );
         let (control, connection) = crate::yamux::Control::new(connection);
 
         let address = match address {
@@ -484,7 +489,11 @@ impl TcpConnection {
             },
         };
         let endpoint = match role {
-            Role::Dialer => Endpoint::dialer(address, connection_id),
+            Role::Dialer => Endpoint::Dialer {
+                address,
+                ip,
+                connection_id,
+            },
             Role::Listener => Endpoint::listener(address, connection_id),
         };
 
@@ -617,6 +626,7 @@ impl TcpConnection {
                 let substream = substream::Substream::new_tcp(
                     self.peer,
                     substream_id,
+                    direction,
                     Substream::new(socket, bandwidth_sink, substream.permit),
                     self.protocol_set.protocol_codec(&protocol),
                 );
@@ -671,7 +681,6 @@ impl TcpConnection {
                             permit,
                             protocol.clone(),
                             fallback_names,
-                            open_timeout,
                         ),
                     )
                     .await
@@ -759,11 +768,54 @@ impl TcpConnection {
 
 #[cfg(test)]
 mod tests {
-    use crate::transport::tcp::TcpTransport;
+    use crate::transport::{manager::address::AddressSource, tcp::TcpTransport};
 
     use super::*;
     use tokio::{io::AsyncWriteExt, net::TcpListener};
     use tokio_util::compat::Compat;
+
+    #[tokio::test]
+    async fn first_message_follows_the_only_protocol_name() {
+        use crate::yamux::{Connection, Control, Mode};
+        use futures::{AsyncReadExt, AsyncWriteExt};
+
+        let (near, far) = tokio::io::duplex(1024);
+        let (control, mut near) = Control::new(Connection::new(
+            TokioAsyncReadCompatExt::compat(near),
+            Default::default(),
+            Mode::Client,
+        ));
+        let (_control, mut far) = Control::new(Connection::new(
+            TokioAsyncReadCompatExt::compat(far),
+            Default::default(),
+            Mode::Server,
+        ));
+        tokio::spawn(async move { while near.next().await.is_some() {} });
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut substream = tokio::time::timeout(
+            Duration::from_secs(5),
+            TcpConnection::open_substream(
+                control,
+                SubstreamId::from(0usize),
+                Permit::new(tx),
+                ProtocolName::from("/request/1"),
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("no answer is needed")
+        .unwrap();
+        substream.io.write_all(b"request").await.unwrap();
+        substream.io.flush().await.unwrap();
+
+        let mut stream = far.next().await.unwrap().unwrap();
+        tokio::spawn(async move { while far.next().await.is_some() {} });
+        let expected = b"\x13/multistream/1.0.0\n\x0b/request/1\nrequest";
+        let mut received = vec![0u8; expected.len()];
+        stream.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, expected);
+    }
 
     #[tokio::test]
     async fn multistream_select_not_supported_dialer() {
@@ -783,6 +835,7 @@ mod tests {
             Multiaddr::empty()
                 .with(Protocol::from(address.ip()))
                 .with(Protocol::Tcp(address.port())),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -798,7 +851,6 @@ mod tests {
             None,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -840,7 +892,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -878,6 +929,7 @@ mod tests {
             Multiaddr::empty()
                 .with(Protocol::from(address.ip()))
                 .with(Protocol::Tcp(address.port())),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -893,7 +945,6 @@ mod tests {
             None,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -937,7 +988,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -984,7 +1034,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1020,6 +1069,7 @@ mod tests {
             Multiaddr::empty()
                 .with(Protocol::from(address.ip()))
                 .with(Protocol::Tcp(address.port())),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -1035,7 +1085,6 @@ mod tests {
             None,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1066,6 +1115,7 @@ mod tests {
             Multiaddr::empty()
                 .with(Protocol::from(address.ip()))
                 .with(Protocol::Tcp(address.port())),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -1081,7 +1131,6 @@ mod tests {
             None,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1121,7 +1170,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1164,7 +1212,6 @@ mod tests {
                 &keypair,
                 Role::Dialer,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::Tcp,
             )
@@ -1185,7 +1232,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1223,7 +1269,6 @@ mod tests {
                 &keypair,
                 Role::Listener,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::Tcp,
             )
@@ -1239,6 +1284,7 @@ mod tests {
             Multiaddr::empty()
                 .with(Protocol::from(address.ip()))
                 .with(Protocol::Tcp(address.port())),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -1254,7 +1300,6 @@ mod tests {
             None,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1298,7 +1343,6 @@ mod tests {
                 &keypair,
                 Role::Dialer,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::Tcp,
             )
@@ -1316,7 +1360,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1352,7 +1395,6 @@ mod tests {
                 &keypair,
                 Role::Listener,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::Tcp,
             )
@@ -1367,6 +1409,7 @@ mod tests {
             Multiaddr::empty()
                 .with(Protocol::from(address.ip()))
                 .with(Protocol::Tcp(address.port())),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -1382,7 +1425,6 @@ mod tests {
             None,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1411,7 +1453,6 @@ mod tests {
                 None,
                 Default::default(),
                 5,
-                2,
                 Duration::from_secs(10),
                 Duration::from_secs(10),
             ),
@@ -1422,7 +1463,6 @@ mod tests {
                 peer_addr,
                 Default::default(),
                 5,
-                2,
                 Duration::from_secs(10),
                 Duration::from_secs(10),
             ),

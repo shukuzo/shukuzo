@@ -8,7 +8,7 @@ use arrow::datatypes::SchemaRef;
 use datafusion::catalog::CatalogProviderList;
 use datafusion::common::metadata::ScalarAndMetadata;
 use datafusion::common::tree_node::TreeNode as _;
-use datafusion::common::{DataFusionError, ParamValues, TableReference};
+use datafusion::common::{DataFusionError, ParamValues};
 use datafusion::execution::context::SessionConfig;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -27,7 +27,6 @@ use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use futures::future::Either;
 use futures::{StreamExt as _, TryFutureExt as _};
 use shukuzo_executor::Worker;
-use shukuzo_store::code::declared::{Held, Kind};
 
 use crate::boundary::Client;
 use crate::call::Functions;
@@ -64,25 +63,22 @@ pub(crate) struct Declared {
     pub catalogs: Arc<dyn CatalogProviderList>,
     pub functions: Arc<Functions>,
     pub versions: Arc<planner::VersionPlanner>,
-    pub schemas: tables::PalletSchemas,
-    pub wasm_used: parking_lot::Mutex<bool>,
 }
 
 impl Declared {
     pub(crate) fn load(
-        client: &Client,
+        client: &Arc<Client>,
         versions: &Arc<planner::VersionPlanner>,
+        reading: tables::Reading,
     ) -> Result<Self, DataFusionError> {
         let key = client.open().declaration_key;
-        let tables::Declarations { catalogs, functions, schemas } =
-            tables::declare(DEFAULT_CATALOG, DEFAULT_SCHEMA, client, versions)?;
+        let tables::Declarations { catalogs, functions } =
+            tables::declare(DEFAULT_CATALOG, DEFAULT_SCHEMA, client, versions, reading)?;
         Ok(Self {
             key,
             catalogs: Arc::new(catalogs),
             functions: Arc::new(functions),
             versions: Arc::clone(versions),
-            schemas,
-            wasm_used: parking_lot::Mutex::new(false),
         })
     }
 
@@ -90,13 +86,9 @@ impl Declared {
         self.versions.bind(Arc::new(tables::Statement::new(
             Arc::clone(client),
             ParamValues::List(Vec::new()),
+            None,
             Relations::Declared,
         )));
-    }
-
-    pub(crate) fn finish_statement(&self) -> bool {
-        self.schemas.clear();
-        core::mem::take(&mut *self.wasm_used.lock())
     }
 }
 
@@ -148,6 +140,7 @@ pub(crate) fn template(
     let mut scalars = SessionStateDefaults::default_scalar_functions();
     scalars.push(Arc::new(ss58::encode(format)));
     scalars.push(Arc::new(ss58::decode(format)));
+    scalars.push(Arc::new(crate::export::to_json()));
     let comparisons = Arc::new(ss58::Comparisons);
     let first: Arc<dyn ExprPlanner> = Arc::<ss58::Comparisons>::clone(&comparisons);
     let mut existing_planners = SessionStateDefaults::default_expr_planners();
@@ -349,7 +342,6 @@ impl Session {
             prepared,
             &self.control,
             &self.executor,
-            &self.declared.wasm_used,
             parameters,
         );
         let listing = if information_schema
@@ -362,10 +354,7 @@ impl Session {
         } else {
             None
         };
-        let missing = ss58::expressions(ast, &mut bindings)?;
-        if let Some((owner, member)) = missing {
-            return Err(missing_call(prepared, &owner, &member)?);
-        }
+        ss58::expressions(ast, &mut bindings)?;
         Ok(listing)
     }
 
@@ -393,9 +382,10 @@ impl Session {
             Relations::Named
         };
         let references = self.state.resolve_table_references(&statement)?;
-        let catalog = &self.state.config_options().catalog;
-        let information_schema = discovery::requested(&references, &catalog.default_catalog);
-        let prepared = Arc::new(tables::Statement::new(Arc::clone(&self.client), parameters, mode));
+        let information_schema = discovery::requested(&references, self.state.catalog_list());
+        let started = self.state.execution_props().query_execution_start_time;
+        let client = Arc::clone(&self.client);
+        let prepared = Arc::new(tables::Statement::new(client, parameters, started, mode));
         let bound = if fields.is_some() { None } else { Some(&prepared.parameters) };
         if information_schema {
             self.state.config_mut().options_mut().catalog.information_schema = true;
@@ -422,31 +412,6 @@ impl Session {
     }
 }
 
-fn missing_call(
-    prepared: &tables::Statement,
-    owner: &str,
-    member: &str,
-) -> Result<DataFusionError, DataFusionError> {
-    let head = prepared.client.open().head.number;
-    let name = TableReference::partial(owner, member);
-    let mut spans = Vec::new();
-    for kind in [Kind::Storage, Kind::Api, Kind::View] {
-        let rows = crate::storage::Rows::declarations(&prepared.client, kind, owner, member, head)?;
-        if kind == Kind::Storage
-            && matches!(rows.typed(&(head..=head)).next(), None | Some((_, _, Held::Untyped(None))))
-        {
-            return Ok(crate::storage::unknown(&name, head));
-        }
-        for (_, span, held) in rows.typed(&(0..=head)) {
-            if matches!(held, Held::Typed { declared: Some(_), retained: _ }) {
-                spans.push(span);
-            }
-        }
-    }
-    spans.sort_unstable_by_key(|span| *span.start());
-    Ok(crate::error::declared::absent(&name, head, None, spans.into_iter()))
-}
-
 /// Whether `statement` is `DESCRIBE` or `DESC` of a table or of a statement.
 fn describes(statement: &Statement) -> bool {
     matches!(
@@ -471,10 +436,23 @@ fn statement(sql: &str, head: u32) -> Result<Statement, DataFusionError> {
     let dialect = &SqlDialect;
     let mut tokens =
         Tokenizer::new(dialect, sql).tokenize_with_location().map_err(ParserError::from)?;
+    let (mut marks, mut numbered) = (0_usize, false);
     for token in &mut tokens {
         if let Token::Number(text, _) = &mut token.token {
             positional(text)?;
+        } else if let Token::Placeholder(id) = &mut token.token {
+            if id == "?" {
+                marks += 1;
+                *id = format!("${marks}");
+            } else {
+                numbered = true;
+            }
         }
+    }
+    if marks > 0 && numbered {
+        return Err(DataFusionError::Plan(String::from(
+            "a statement writes its parameters as ? or as $1, $2, not as both",
+        )));
     }
     let mut parser = DFParserBuilder::new(tokens)
         .with_dialect(dialect)

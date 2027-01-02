@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::sync::Arc;
 
-use redb::{ReadableDatabase as _, ReadableTable as _};
+use redb::ReadableDatabase as _;
 use shukuzo_core::merkle::Entry;
 use sp_storage::well_known_keys;
 
@@ -709,47 +709,44 @@ pub(crate) fn unreferenced(store: &Store) -> Result<(), StoreError> {
             held.push(hash);
         }
     }
-    unlink(store, held)
+    if unlink(store, held)? {
+        crate::close::synced(&store.core().shared.directory, &store.core().writes);
+    }
+    Ok(())
 }
 
-/// Unlinks files that no catalogue row or pin names. A packed file holds
-/// the regions of several rows, so it leaves only with the last row naming it. Only a removal
-/// changes the directory's names, so only a removal syncs it. No files, no read.
+/// Unlinks files that no catalogue row or pin names, returning whether any file was removed. A
+/// packed file holds the regions of several rows, so it leaves only with the last row naming it.
+/// No files, no scan.
 pub(crate) fn unlink<Files: IntoIterator<Item = sp_core::H256>>(
     store: &Store,
     files: Files,
-) -> Result<(), StoreError> {
-    let mut files = files.into_iter().peekable();
-    if files.peek().is_none() {
-        return Ok(());
+) -> Result<bool, StoreError> {
+    let mut candidates: BTreeSet<sp_core::H256> = files.into_iter().collect();
+    if candidates.is_empty() {
+        return Ok(false);
     }
-    let read = store.core().db.begin_read()?;
-    let mut referenced = BTreeSet::new();
-    for row in read.open_table(crate::store::FILES)?.iter()? {
-        let (_, file) = row?;
-        let _ = referenced.insert(file.value().file.hash());
-    }
-    drop(read);
     {
         let pins = store.core().shared.pins.lock();
-        for (hash, identity) in pins.iter() {
-            if identity.strong_count() != 0 {
-                let _ = referenced.insert(*hash);
+        candidates
+            .retain(|hash| pins.get(hash).is_none_or(|identity| identity.strong_count() == 0));
+    }
+    if !candidates.is_empty() {
+        let published = store.core().published.load();
+        for (_, kept) in published.published.catalogue.iter() {
+            let _ = candidates.remove(&kept.record().file.hash());
+            if candidates.is_empty() {
+                break;
             }
         }
     }
     let mut removed = false;
-    for hash in files {
-        if !referenced.contains(&hash) {
-            crate::pin::remove(store, &hash)?;
-            store.core().shared.checked.lock().remove(&hash);
-            removed = true;
-        }
+    for hash in candidates {
+        crate::pin::remove(store, &hash)?;
+        store.core().shared.checked.lock().remove(&hash);
+        removed = true;
     }
-    if removed {
-        crate::close::synced(&store.core().shared.directory, &store.core().writes);
-    }
-    Ok(())
+    Ok(removed)
 }
 
 /// Drains only retired identities, unlinking through [`unlink`] each whose owner row no longer

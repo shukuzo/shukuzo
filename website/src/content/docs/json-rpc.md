@@ -38,6 +38,10 @@ After a forced change restores finality without a handoff signed by the previous
 3. Call `grandpa_genRecoveryWarpSyncCheckpoint` with the block hash and check the genesis hash, block hash, signing set ID, voters and weights against independent recovery records.
 4. Add the returned `grandpaWarpSyncCheckpoint` (with `finalizedJustification`) to the top level of the chain spec and distribute it to serving peers and joining nodes. Nodes verify its signatures on load. Confirm joining nodes finalize past the checkpoint under the recovered set ID.
 
+## Storage changes over a range
+
+`state_queryStorage` lists every change of the given keys between two blocks. It is an unsafe method, so `--rpc-external` refuses it. Start the node with `--enable-query-storage-rpc` to answer it for every caller where the node has the range's storage changes. No other unsafe method opens, and a range that needs a read of every block stays refused.
+
 ## Pin a finalized block
 
 Without a block hash, successive calls can observe different heads. Fetch a hash with `chain_getFinalizedHead` and pass it to every `state_*`, `chain_*`, `payment_*` and Subtensor read in the snapshot.

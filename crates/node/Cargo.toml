@@ -14,6 +14,7 @@ bench = false
 testing = []
 
 [dependencies]
+blake2b_simd.workspace = true
 foldhash = { workspace = true, features = ["std"] }
 signal-hook.workspace = true
 substrate-prometheus-endpoint.workspace = true
@@ -23,6 +24,7 @@ httparse.workspace = true
 soketto.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
+hyper-rustls.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true
 # Production builds compile trace-level events and records out of the whole graph; debug stays.
@@ -33,10 +35,13 @@ tracing-subscriber = { workspace = true, features = ["registry", "env-filter", "
 chrono = { workspace = true, features = ["clock", "std"] }
 fdlimit.workspace = true
 sp-panic-handler.workspace = true
+shukuzo-allocator.workspace = true
 shukuzo-store.workspace = true
 shukuzo-executor.workspace = true
 shukuzo-kernel.workspace = true
+shukuzo-platform.workspace = true
 shukuzo-wasm-form.workspace = true
+shukuzo-wasm-memory.workspace = true
 shukuzo-workers.workspace = true
 sc-executor-common.workspace = true
 futures = { workspace = true, features = ["std", "executor"] }
@@ -105,7 +110,7 @@ sp-consensus-aura = { workspace = true, features = ["std"] }
 sp-consensus-babe = { workspace = true, features = ["std"] }
 frame-system-rpc-runtime-api = { workspace = true, features = ["std"] }
 sp-version = { workspace = true, features = ["std"] }
-parity-scale-codec = { workspace = true }
+parity-scale-codec = { workspace = true, features = ["bytes"] }
 ethereum = { workspace = true, features = ["with-scale", "with-serde"] }
 sp-io = { workspace = true, features = ["std"] }
 frame-metadata = { workspace = true, features = ["current", "decode"] }
@@ -122,12 +127,9 @@ smallvec.workspace = true
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["net", "std"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-socket2.workspace = true
-
 [dev-dependencies]
+shukuzo-platform = { workspace = true, features = ["testing"] }
 nix = { workspace = true, features = ["fs", "signal", "term"] }
-rustix = { workspace = true, features = ["process"] }
 wat.workspace = true
 jsonrpsee = { workspace = true, features = ["async-client", "client-ws-transport-no-tls", "macros", "server"] }
 shukuzo-test-support = { workspace = true, features = ["node"] }

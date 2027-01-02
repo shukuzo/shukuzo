@@ -48,9 +48,9 @@ pub(crate) enum Input<'pin> {
 }
 
 impl Input<'_> {
-    pub(crate) fn file(&self) -> Result<&fs::File, StoreError> {
+    pub(crate) fn file(&self) -> Result<Arc<fs::File>, StoreError> {
         match self {
-            Self::Shared(input) => Ok(input),
+            Self::Shared(input) => Ok(Arc::clone(input)),
             Self::Identity(identity) => identity.input(),
         }
     }
@@ -213,13 +213,6 @@ pub struct Extrinsics<'payload> {
 impl fmt::Debug for Extrinsics<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Extrinsics").field("next", &self.next).finish_non_exhaustive()
-    }
-}
-
-impl Extrinsics<'_> {
-    /// The extrinsics the walk has left to yield, the empty body's one item counted.
-    pub(crate) fn left(&self) -> u32 {
-        self.walk.left() + u32::from(self.empty)
     }
 }
 

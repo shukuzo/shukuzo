@@ -13,7 +13,7 @@ lede: Every command and flag of the shukuzo binary, with defaults and exit statu
 | `--log`, `-l` | `DIRECTIVES` | none | Log filter directives, as `RUST_LOG` takes them |
 | `--disable-log-color` | | off | Write log lines without terminal colour |
 | `--help`, `-h` | | | Prints help (also `shukuzo help [COMMAND]`) |
-| `--version`, `-V` | | | Prints the version, as `shukuzo 0.1.4` |
+| `--version`, `-V` | | | Prints the version, as `shukuzo 0.1.5` |
 
 Commands that open a store take `--chain` (default `finney`) and `--base-path` or `-d` ([Base path](/docs/data#base-path)). `verify` takes only `--chain`. `query` and `status` connect to a running node with `--connect` and take neither.
 
@@ -27,7 +27,7 @@ Follow or author blocks and serve JSON-RPC and Flight SQL from one store.
 
 | Flag | Value | Default | Effect |
 |---|---|---|---|
-| `--chain` | `CHAIN` | `finney` | `finney`, `dev`, `local` or a chain spec file |
+| `--chain` | `CHAIN` | `finney` | `finney`, `test_finney`, `dev`, `local` or a chain spec file |
 | `--base-path`, `-d` | `PATH` | platform data dir | Data directory ([Backups](/docs/data#base-path)) |
 | `--dev` | | off | Default to the dev chain, Alice, forced authoring and a temporary base |
 | `--validator` | | off | Run as an authority with installed keys |
@@ -48,6 +48,7 @@ Follow or author blocks and serve JSON-RPC and Flight SQL from one store.
 | `--rpc-max-connections` | `COUNT` | up to `10000` | Shared connection limit for JSON-RPC and Flight SQL, sized to memory and open-file limit when omitted |
 | `--rpc-max-subscriptions-per-connection` | `COUNT` | `10000` | Maximum subscriptions per JSON-RPC connection |
 | `--enable-warp-sync-checkpoint-rpc` | | off | Export [GRANDPA recovery checkpoints](/docs/json-rpc#warp-sync-after-a-forced-grandpa-change) |
+| `--enable-query-storage-rpc` | | off | Answer [`state_queryStorage`](/docs/json-rpc#storage-changes-over-a-range) for every caller where the node has the range's storage changes |
 | `--rpc-cors` | `ORIGINS` | any with `--dev` or external RPC, local otherwise | Allowed browser origins, comma-separated, or `all` |
 | `--rpc-rate-limit` | `COUNT` | off | JSON-RPC calls per minute per connection |
 | `--rpc-rate-limit-whitelisted-ips` | `CIDR...` | none | CIDR ranges exempt from the JSON-RPC rate limit |
@@ -64,8 +65,6 @@ Follow or author blocks and serve JSON-RPC and Flight SQL from one store.
 | `--bootnodes` | `ADDR...` | spec's boot nodes | Peers to start from, beside the chain spec's |
 | `--reserved-nodes` | `ADDR...` | none | Peers to stay connected to |
 | `--reserved-only` | | off | Connect only to reserved peers |
-| `--allow-private-ip` | | chain default | Allow connections to private IP addresses (`--allow-private-ipv4` alias) |
-| `--no-private-ip` | | chain default | Forbid connections to private IP addresses (`--no-private-ipv4` alias) |
 | `--node-key-file` | `FILE` | `network/secret_ed25519` | The peer key file, created when absent |
 | `--node-key` | `KEY` | none | The peer key, 32 bytes of hex |
 | `--keystore-path` | `PATH` | `keystore` | The keystore directory under the chain's data directory |
@@ -76,6 +75,10 @@ See [Ports](/docs/ports#when-a-port-is-in-use) for busy listeners.
 
 Omitting pruning flags preserves an existing store's settings ([Pruning](/docs/keeping)).
 
+### Private addresses
+
+The node dials a private address when you name it (`--bootnodes`, `--reserved-nodes`), or when another node reports it and it lies in a network one of this host's interfaces is attached to. It never dials other private addresses, so a node on a rented server leaves the provider's network alone.
+
 ### Run a local chain
 
 Start a temporary chain with its Aura authority.
@@ -84,7 +87,7 @@ Start a temporary chain with its Aura authority.
 shukuzo --dev --one
 ```
 
-The dev authority is `//One` (local roster `//One` through `//Four`). Only roster keys can sign, so pass `--one` to override `--dev`'s Alice default. Run one process per authority with its own `--base-path`. `--dev` permits private IPs.
+The dev authority is `//One` (local roster `//One` through `//Four`). Only roster keys can sign, so pass `--one` to override `--dev`'s Alice default. Run one process per authority with its own `--base-path`.
 
 Set `SUBTENSOR_LOCALNET_RUNTIME_WASM` to a Wasm file to replace the embedded runtime for `dev` or `local`. Pass a clone spec by file.
 
@@ -96,8 +99,9 @@ Any other Substrate node option is either accepted with no effect, and named onc
 
 | Group | Accepted with no effect | What Shukuzo does instead |
 |---|---|---|
-| Storage and cache | `--database`, `--db`, `--db-cache`, `--trie-cache-size`, `--warm-up-trie-cache` | Keeps its own databases and fixed caches, 256 MiB for the store |
-| Runtime | `--execution`, `--execution-block-construction`, `--execution-import-block`, `--execution-offchain-worker`, `--execution-other`, `--execution-syncing`, `--wasm-execution`, `--wasmtime-instantiation-strategy`, `--max-runtime-instances`, `--runtime-cache-size` | Uses wasmtime with 8 node call slots, CPU-scaled serving call slots within `--query-memory`, and a 16-runtime cache |
+| Storage and cache | `--database`, `--db`, `--db-cache`, `--trie-cache-size`, `--warm-up-trie-cache` | Keeps its own databases and caches, 64 to 256 MiB for the store scaled to host memory |
+| Runtime | `--execution`, `--execution-block-construction`, `--execution-import-block`, `--execution-offchain-worker`, `--execution-other`, `--execution-syncing`, `--wasm-execution`, `--wasmtime-instantiation-strategy`, `--max-runtime-instances`, `--runtime-cache-size` | Uses wasmtime with 8 node call slots, CPU-scaled serving call slots within `--query-memory`, and a 2-runtime cache |
+| Private addresses | `--allow-private-ip`, `--allow-private-ipv4`, `--no-private-ip`, `--no-private-ipv4` | Decides by the networks this host is attached to. See [private addresses](#private-addresses) |
 | Network and peers | `--network-backend`, `--in-peers`, `--in-peers-light`, `--out-peers`, `--max-parallel-downloads`, `--max-blocks-per-request`, `--kademlia-disjoint-query-paths`, `--kademlia-replication-factor`, `--ipfs-server`, `--node-key-type`, `--unsafe-force-node-key-generation` | Uses litep2p with 8 outgoing, 32 incoming full and 100 incoming light peers, 128 blocks per request and no IPFS |
 | RPC and pool | `--rpc-disable-batch-requests`, `--rpc_no_batch_requests`, `--rpc-max-batch-request-len`, `--rpc-message-buffer-capacity-per-connection`, `--rpc-max-request-size`, `--rpc-max-response-size`, `--pool-kbytes`, `--pool-limit`, `--pool-type`, `--tx-ban-seconds` | Serves batches of any length, a 64-message buffer per connection, 15 MiB requests and 56 MiB answers. The transaction pool keeps the SDK's default limits |
 | Telemetry and logs | `--no-telemetry`, `--telemetry-url`, `--tracing-receiver`, `--tracing-targets`, `--detailed-log-output`, `--enable-log-reloading`, `--enable-offchain-indexing` | No telemetry or offchain indexing. Logs use tracing |
@@ -137,7 +141,7 @@ Runs SQL on the running node over Flight SQL. Without `SQL` it opens the interac
 
 | Flag | Value | Default | Effect |
 |---|---|---|---|
-| `--connect` | `URI` | `http://127.0.0.1:8815` | The running node's Flight SQL URI |
+| `--connect` | `URI` | `http://127.0.0.1:8815` | The running node's Flight SQL URI, `http://` or `https://` |
 | `--format` | `table`, `json`, `csv`, `parquet` | `table` | Output format |
 | `--output` | `PATH` | standard output | Output file (required for `parquet`) |
 
@@ -159,7 +163,7 @@ Prints the running node's chain, peers, kept blocks, history and sync state from
 
 | Flag | Value | Default | Effect |
 |---|---|---|---|
-| `--connect` | `URI` | `http://127.0.0.1:9944` | The running node's HTTP JSON-RPC URI |
+| `--connect` | `URI` | `http://127.0.0.1:9944` | The running node's JSON-RPC URI, `http://` or `https://` |
 
 ## shukuzo prove
 
@@ -180,9 +184,9 @@ Writes a state proof of storage values at one finalized block, or of entries' ch
 | `--to` | `BLOCK` | none | The last block, below the file range open at the head |
 | `--entry` | `ENTRY` | none | `Pallet.Entry`, a 0x-prefixed child trie key or an `a::b` type path, repeatable |
 | `--base-path`, `-d` | `PATH` | platform data dir | The stopped store's data directory |
-| `--chain` | `CHAIN` | `finney` | `finney`, `dev`, `local` or a chain spec file |
+| `--chain` | `CHAIN` | `finney` | `finney`, `test_finney`, `dev`, `local` or a chain spec file |
 
-`prove` refuses any proof exceeding `verify`'s 256 MiB verification budget.
+`prove` refuses any proof that needs more memory than `verify`'s 256 MiB budget, which holds [one block at a time](/docs/proofs#prove-changes-over-a-range).
 
 ## shukuzo verify
 
@@ -221,7 +225,7 @@ Checks `store.redb` and `state.redb` exclusively (stop the node first), printing
 | The block is pruned, not yet imported, or has no kept history or checked header | `NotFound` |
 | A malformed or unserved request, or one that conflicts with the store | `InvalidArgument` |
 | A memory, concurrency or row limit reached | `ResourceExhausted` |
-| The node is stopping | `Unavailable` |
+| The node is stopping, or another client waited a block time for a query worker | `Unavailable` |
 | The client read no output for 10 seconds | `DeadlineExceeded` |
 | The store's disk failing, or the store missing a record | `Internal` |
 | Login, transactions or an unsupported SQL or Flight feature | `Unimplemented` |

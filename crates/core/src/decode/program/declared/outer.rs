@@ -89,7 +89,8 @@ impl Encoded {
                 .split_at_checked(report.range().len())
                 .expect("the reported call belongs to this row");
             *input = rest;
-            let Values::UInt32(values) = run.column(target, row)? else {
+            let Values::UInt32(values) = run.column(target, row).map_err(DecodeError::Memory)?
+            else {
                 unreachable!("call positions are unsigned integers")
             };
             values.append_value(u32::try_from(position).expect("a call has at least two bytes"));
@@ -114,7 +115,7 @@ impl Encoded {
         selected: [Option<u32>; 2],
     ) -> Result<(), DecodeError> {
         let target = if let Some(columns) = &self.columns {
-            run.valid(self.node, At::From(row), 1)?;
+            run.valid(self.node, At::From(row), 1).map_err(DecodeError::Memory)?;
             for (target, id) in [(columns.pallet, selected[0]), (columns.name, selected[1])] {
                 if let (Some(node), Some(id)) = (target, id) {
                     run.write_text(node, row, columns.outer.label(id))?;
@@ -125,9 +126,6 @@ impl Encoded {
         } else {
             self.node
         };
-        let Values::Binary(values) = run.column(target, row)? else {
-            unreachable!("encoded calls are binary")
-        };
-        crate::decode::program::bytes::append(values, bytes)
+        run.write_binary(target, row, bytes)
     }
 }

@@ -69,7 +69,7 @@ impl AsRef<[u8]> for Key {
 
 impl From<Vec<u8>> for Key {
     fn from(v: Vec<u8>) -> Key {
-        Key(Bytes::from(v))
+        Key(Bytes::from(v.into_boxed_slice()))
     }
 }
 

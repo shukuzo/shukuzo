@@ -1,36 +1,22 @@
 //! The single-threaded parent declares once. Only it signals and reaps its children.
 
-#[cfg(target_os = "linux")]
 use core::ffi::c_void;
-#[cfg(target_os = "linux")]
 use core::ptr;
-#[cfg(target_os = "linux")]
 use core::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(target_os = "linux")]
 use std::fs::File;
-use std::io::{self, Error, ErrorKind};
-#[cfg(target_os = "linux")]
-use std::io::{Read as _, Write as _};
-#[cfg(target_os = "linux")]
-use std::os::fd::{AsFd as _, AsRawFd as _, RawFd};
+use std::io::{self, Error, ErrorKind, Read as _, Write as _};
+use std::os::fd::{AsRawFd as _, RawFd};
 use std::os::unix::net::UnixStream;
 
-#[cfg(target_os = "linux")]
 use rustix::event::{self, PollFd, PollFlags};
-#[cfg(target_os = "linux")]
 use rustix::fs::{self, Dir, Mode, OFlags};
-#[cfg(target_os = "linux")]
 use rustix::io::Errno;
-#[cfg(target_os = "linux")]
 use rustix::mm::{self, MapFlags, ProtFlags};
-#[cfg(target_os = "linux")]
-use rustix::process::{self, DumpableBehavior, Pid, Resource, Rlimit, Signal, WaitOptions};
-#[cfg(target_os = "linux")]
-use rustix::{stdio, thread};
-#[cfg(target_os = "linux")]
+use rustix::net::{self, RecvFlags};
+use rustix::process::{self, Pid, Resource, Signal, WaitOptions};
+use rustix::stdio;
 use signal_hook::low_level;
 
-#[cfg(target_os = "linux")]
 use crate::control::{self, Command};
 
 /// The inherited control socket occupies standard input in the new process.
@@ -40,41 +26,34 @@ pub const SOCKET: &str = "SHUKUZO_ZYGOTE_FD";
 pub const EXIT_STACK: i32 = 76;
 
 pub(crate) const QUERY: &str = "SHUKUZO_QUERY_BYTES";
-pub(crate) const STACK: &str = "SHUKUZO_QUERY_STACK";
-pub(crate) const BUDGET: &str = "SHUKUZO_QUERY_BUDGET";
 
 /// The worker failed to install its inherited process policy.
-#[cfg(target_os = "linux")]
 const EXIT_SETUP: i32 = 71;
 
+/// A worker's last word on a statement: a frame of no bytes. Its calls are free for the next.
+const RETURNED: [u8; 4] = [0; 4];
+
 /// Chunk size for draining the `SIGCHLD` self-pipe.
-#[cfg(target_os = "linux")]
 const NOTIFICATIONS: usize = 256;
 
 /// Alternate signal stack size for recognizing stack guard-page faults.
-#[cfg(target_os = "linux")]
 const ALT_STACK_BYTES: usize = 256 << 10;
 
 /// Main-stack cushion pre-faulted before freeze so normal recursive planning stays within the
 /// frozen image without growing `VmStk`.
-#[cfg(target_os = "linux")]
 const WARM_STACK_BYTES: usize = 1 << 20;
 
 /// Per-frame size used by [`warm_stack`], strictly below Clippy's large-array limit.
-#[cfg(target_os = "linux")]
 const WARM_STACK_FRAME_BYTES: usize = 8 << 10;
 
-#[cfg(target_os = "linux")]
 struct Depth(usize);
 
-#[cfg(target_os = "linux")]
 impl Depth {
     fn descend(self) -> Option<Self> {
         self.0.checked_sub(1).map(Self)
     }
 }
 
-#[cfg(target_os = "linux")]
 // reason: barrier so each 8 KiB stack frame stays distinct while pre-faulting the main stack.
 #[inline(never)]
 fn warm_stack(depth: Depth) {
@@ -95,34 +74,17 @@ fn warm_stack(depth: Depth) {
     let _ = unsafe { ptr::read_volatile(buffer.as_ptr()) };
 }
 
-#[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
     reason = "cached once on the single-threaded zygote for async-signal-safe fault checks"
 )]
 static PAGE_BYTES: AtomicUsize = AtomicUsize::new(4096);
 
-#[cfg(target_os = "linux")]
-fn extract_sp(uc: &libc::ucontext_t) -> Option<usize> {
-    cfg_select! {
-        target_arch = "x86_64" => {
-            let index = usize::try_from(libc::REG_RSP).ok()?;
-            let reg = *uc.uc_mcontext.gregs.get(index)?;
-            usize::try_from(reg.cast_unsigned()).ok()
-        }
-        target_arch = "aarch64" => {
-            usize::try_from(uc.uc_mcontext.sp).ok()
-        }
-        _ => None,
-    }
-}
-
 /// Checks whether a signal delivered with `info` and `context` hit the stack guard page.
 ///
 /// # Safety
 ///
 /// `info` and `context` must be the pointers supplied by the kernel for `SA_SIGINFO` delivery.
-#[cfg(target_os = "linux")]
 unsafe fn is_stack_guard_fault(info: *const libc::siginfo_t, context: *const c_void) -> bool {
     if info.is_null() || context.is_null() {
         return false;
@@ -132,14 +94,14 @@ unsafe fn is_stack_guard_fault(info: *const libc::siginfo_t, context: *const c_v
     // SAFETY: `si_addr` is valid for `SIGSEGV` signal info records.
     let addr = unsafe { info_ref.si_addr() }.addr();
     // SAFETY: the kernel supplies a valid `ucontext_t` for `SA_SIGINFO` delivery.
-    let uc = unsafe { &*context.cast::<libc::ucontext_t>() };
-    let Some(sp) = extract_sp(uc) else { return false };
+    let Some(sp) = (unsafe { shukuzo_platform::process::stack_pointer(context.cast()) }) else {
+        return false;
+    };
     // reason: cached once before installing the handler on the single-threaded process.
     let page = PAGE_BYTES.load(Ordering::Relaxed);
     addr.abs_diff(sp) <= page
 }
 
-#[cfg(target_os = "linux")]
 extern "C" fn stack_fault(signum: libc::c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
     // SAFETY: `info` and `context` are supplied directly by the kernel for `SA_SIGINFO`.
     if unsafe { is_stack_guard_fault(info.cast_const(), context.cast_const()) } {
@@ -151,7 +113,6 @@ extern "C" fn stack_fault(signum: libc::c_int, info: *mut libc::siginfo_t, conte
     let _ = unsafe { libc::signal(signum, libc::SIG_DFL) };
 }
 
-#[cfg(target_os = "linux")]
 fn arm_altstack(buffer: &mut [u8]) -> io::Result<()> {
     let stack = libc::stack_t {
         ss_sp: buffer.as_mut_ptr().cast::<c_void>(),
@@ -165,7 +126,6 @@ fn arm_altstack(buffer: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn install_signal(signum: libc::c_int, action: &libc::sigaction) -> io::Result<()> {
     // SAFETY: `action` points to a valid `libc::sigaction` with an async-signal-safe handler.
     if unsafe { libc::sigaction(signum, action, ptr::null_mut()) } != 0_i32 {
@@ -174,7 +134,6 @@ fn install_signal(signum: libc::c_int, action: &libc::sigaction) -> io::Result<(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn install_stack_handler() -> io::Result<Box<[u8]>> {
     // reason: cached once on the single-threaded zygote before any signal handler runs.
     PAGE_BYTES.store(rustix::param::page_size(), Ordering::Relaxed);
@@ -199,16 +158,12 @@ fn install_stack_handler() -> io::Result<Box<[u8]>> {
     if unsafe { libc::sigemptyset(&raw mut action.sa_mask) } != 0_i32 {
         return Err(Error::last_os_error());
     }
+    // macOS reports the guard page of a main stack as either.
     install_signal(libc::SIGSEGV, action)?;
+    install_signal(libc::SIGBUS, action)?;
     Ok(buffer)
 }
 
-#[cfg(target_os = "linux")]
-fn name_process(name: &core::ffi::CStr) -> io::Result<()> {
-    Ok(thread::set_name(name)?)
-}
-
-#[cfg(target_os = "linux")]
 fn ignore_stop_signals() -> io::Result<()> {
     for signum in [libc::SIGTERM, libc::SIGINT] {
         // SAFETY: `SIG_IGN` is a valid signal disposition requiring no handler pointer.
@@ -219,23 +174,14 @@ fn ignore_stop_signals() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn apply_rlimit(resource: Resource, soft: usize, hard: usize) -> io::Result<()> {
-    let current = Some(u64::try_from(soft).map_err(Error::other)?);
-    let maximum = Some(u64::try_from(hard).map_err(Error::other)?);
-    Ok(process::setrlimit(resource, Rlimit { current, maximum })?)
-}
-
-#[cfg(target_os = "linux")]
 fn read_env_usize(name: &str) -> io::Result<usize> {
     #[expect(clippy::disallowed_methods, reason = "the node passes its limits before startup")]
     let text = std::env::var(name).map_err(|error| Error::other(format!("{name}: {error}")))?;
     text.parse().map_err(|error| Error::other(format!("{name}: {error}")))
 }
 
-#[cfg(target_os = "linux")]
 fn close_inherited() -> io::Result<()> {
-    let mut descriptors = Dir::new(File::open("/proc/self/fd")?)?;
+    let mut descriptors = Dir::new(File::open("/dev/fd")?)?;
     let directory = descriptors.fd()?.as_raw_fd();
     for entry in &mut descriptors {
         let entry = entry?;
@@ -252,7 +198,6 @@ fn close_inherited() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn map_probe(query_bytes: usize) -> io::Result<()> {
     let size = query_bytes + rustix::param::page_size();
     let protection = ProtFlags::READ | ProtFlags::WRITE;
@@ -268,18 +213,6 @@ fn map_probe(query_bytes: usize) -> io::Result<()> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn enter_idle_class() -> io::Result<()> {
-    let param = libc::sched_param { sched_priority: 0 };
-    // SAFETY: pid 0 targets the calling process; param is a valid sched_param for SCHED_IDLE.
-    let status = unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &raw const param) };
-    if status != 0_i32 {
-        return Err(Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
 fn redirect_output() -> io::Result<()> {
     let null = fs::open(c"/dev/null", OFlags::WRONLY | OFlags::CLOEXEC, Mode::empty())?;
     stdio::dup2_stdout(&null)?;
@@ -287,40 +220,23 @@ fn redirect_output() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn harden_child(parent: Pid) -> io::Result<()> {
-    process::set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
-    process::set_parent_process_death_signal(Some(Signal::KILL))?;
-    if process::getppid() != Some(parent) {
-        return Err(Error::from(ErrorKind::BrokenPipe));
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
 pub(crate) fn enter_child(name: &core::ffi::CStr) -> io::Result<UnixStream> {
     ignore_stop_signals()?;
-    name_process(name)?;
+    shukuzo_platform::process::name(name)?;
+    shukuzo_platform::process::refuse_huge_pages()?;
     close_inherited()?;
     let socket = UnixStream::from(stdio::stdin().try_clone_to_owned()?);
     stdio::dup2_stdin(File::open("/dev/null")?)?;
     Ok(socket)
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn install_isolation(grants: UnixStream) -> io::Result<usize> {
+pub(crate) fn install_isolation(grants: UnixStream) -> io::Result<()> {
     let query = read_env_usize(QUERY)?;
-    let stack = read_env_usize(STACK)?;
-    apply_rlimit(Resource::Data, query, read_env_usize(BUDGET)?)?;
-    apply_rlimit(Resource::Stack, stack, stack)?;
-    // `oom_score_adj` must be written before `NotDumpable` reassigns `/proc/self/*` to root.
-    File::options().write(true).open("/proc/self/oom_score_adj")?.write_all(b"1000")?;
-    map_probe(query)?;
+    shukuzo_platform::process::die_first()?;
     shukuzo_allocator::install(grants, query)?;
-    Ok(stack)
+    map_probe(query)
 }
 
-#[cfg(target_os = "linux")]
 fn write_node(node: &mut UnixStream, bytes: &[u8]) -> io::Result<bool> {
     match node.write_all(bytes) {
         Ok(()) => Ok(true),
@@ -333,56 +249,65 @@ fn write_node(node: &mut UnixStream, bytes: &[u8]) -> io::Result<bool> {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn declare<T, E: core::fmt::Display>(
     load: fn(UnixStream) -> Result<T, E>,
     socket: UnixStream,
     grants: UnixStream,
 ) -> io::Result<(T, Box<[u8]>)> {
-    enter_idle_class()?;
-    let stack = install_isolation(grants)?;
+    shukuzo_platform::process::enter_idle_class()?;
+    install_isolation(grants)?;
     let altstack = install_stack_handler()?;
     let declaration = load(socket).map_err(|error| Error::other(format!("{error}")))?;
-    let warm_bytes = WARM_STACK_BYTES.min(stack / 4);
+    let stack = process::getrlimit(Resource::Stack).current.unwrap_or(u64::MAX);
+    let warm_bytes = WARM_STACK_BYTES.min(usize::try_from(stack / 4).map_err(Error::other)?);
     warm_stack(Depth(warm_bytes / WARM_STACK_FRAME_BYTES));
     Ok((declaration, altstack))
 }
 
-#[cfg(target_os = "linux")]
 fn ready(node: &mut UnixStream) -> io::Result<bool> {
     let image = u64::try_from(shukuzo_allocator::freeze()?).map_err(Error::other)?;
     write_node(node, &image.to_le_bytes())
 }
 
-#[cfg(target_os = "linux")]
+/// Waits for the next call on `calls` and leaves it unread, since a worker that waits has no
+/// memory. False once the node has none for it.
+fn await_call(calls: &UnixStream) -> io::Result<bool> {
+    let (_, count) =
+        rustix::io::retry_on_intr(|| net::recv(calls, &mut [0_u8; 1], RecvFlags::PEEK))?;
+    Ok(count > 0)
+}
+
 fn prepare_child(
     parent: Pid,
     exits_write: RawFd,
+    altstack: &mut [u8],
+    calls: &UnixStream,
     grants: UnixStream,
-) -> io::Result<Option<UnixStream>> {
-    name_process(c"shukuzo-worker")?;
+) -> io::Result<bool> {
+    shukuzo_platform::process::name(c"shukuzo-worker")?;
     redirect_output()?;
-    harden_child(parent)?;
+    shukuzo_platform::process::harden_child(parent)?;
+    // A forked child keeps the handlers, and on macOS not the stack they run on.
+    arm_altstack(altstack)?;
     // SAFETY: reset SIGCHLD before closing the child's self-pipe descriptor.
     let _ = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     // SAFETY: only the child closes its inherited copy of this descriptor.
     unsafe { rustix::io::close(exits_write) };
-    let Some(calls) = control::receive_fd(grants.as_fd())? else { return Ok(None) };
+    if !await_call(calls)? {
+        return Ok(false);
+    }
     shukuzo_allocator::arm(grants)?;
-    Ok(Some(calls))
+    Ok(true)
 }
 
-#[cfg(target_os = "linux")]
 struct Children {
     node: UnixStream,
     exits: UnixStream,
     exits_write: RawFd,
-    #[expect(dead_code, reason = "keeps the inherited sigaltstack buffer mapped until child exit")]
     altstack: Box<[u8]>,
     slots: Vec<Option<Pid>>,
 }
 
-#[cfg(target_os = "linux")]
 fn drain_notifications(exits: &mut UnixStream) -> io::Result<()> {
     let mut buffer = [0_u8; NOTIFICATIONS];
     // Bound: reads pending signal-pipe bytes in chunks until the non-blocking socket is empty.
@@ -397,7 +322,6 @@ fn drain_notifications(exits: &mut UnixStream) -> io::Result<()> {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Children {
     fn reap(&mut self) -> io::Result<bool> {
         drain_notifications(&mut self.exits)?;
@@ -425,17 +349,19 @@ impl Children {
     }
 
     fn child<T, E>(
-        self,
+        mut self,
         parent: Pid,
+        calls: UnixStream,
         grants: UnixStream,
-        declaration: T,
-        serve: fn(T, UnixStream) -> Result<(), E>,
+        declaration: &T,
+        serve: fn(&T, UnixStream) -> Result<(), E>,
     ) -> ! {
         drop(self.node);
         drop(self.exits);
-        let status = match prepare_child(parent, self.exits_write, grants) {
-            Ok(Some(socket)) => i32::from(serve(declaration, socket).is_err()),
-            Ok(None) => 0_i32,
+        let ready = prepare_child(parent, self.exits_write, &mut self.altstack, &calls, grants);
+        let status = match ready {
+            Ok(true) => i32::from(serve(declaration, calls).is_err()),
+            Ok(false) => 0_i32,
             Err(_) => EXIT_SETUP,
         };
         // SAFETY: _exit ends only the child without running inherited destructors.
@@ -444,10 +370,23 @@ impl Children {
 
     fn run<T, E>(
         mut self,
-        declaration: T,
-        serve: fn(T, UnixStream) -> Result<(), E>,
+        declaration: &T,
+        serve: fn(&T, UnixStream) -> Result<(), E>,
     ) -> io::Result<()> {
         let parent = process::getpid();
+        let ended = self.supervise();
+        if let Ok(Some((calls, grants))) = ended {
+            self.child(parent, calls, grants, declaration, serve)
+        }
+        for pid in self.slots.into_iter().flatten() {
+            process::kill_process(pid, Signal::KILL)?;
+        }
+        ended.map(drop)
+    }
+
+    /// Forks and kills for the node until it closes the socket. Returns a second time in each
+    /// child, there with the sockets of its calls and its grants.
+    fn supervise(&mut self) -> io::Result<Option<(UnixStream, UnixStream)>> {
         // Bound: each turn consumes a command or child notifications up to control EOF.
         loop {
             let mut pipes =
@@ -455,7 +394,7 @@ impl Children {
             let _ = rustix::io::retry_on_intr(|| event::poll(&mut pipes, None))?;
             if !pipes[1].revents().is_empty() {
                 if !self.reap()? {
-                    return Ok(());
+                    return Ok(None);
                 }
                 continue;
             }
@@ -466,17 +405,14 @@ impl Children {
                         ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
                     ) =>
                 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 command => command?,
             };
             let index = usize::try_from(slot).map_err(Error::other)?;
             let child = self.slots.get_mut(index).ok_or(ErrorKind::InvalidData)?;
-            let grants = match command {
-                Command::Single(grants) => grants,
-                Command::Pair { calls: _, grants: _ } => {
-                    return Err(Error::from(ErrorKind::InvalidData));
-                }
+            let sockets = match command {
+                Command::Pair { calls, grants } => (calls, grants),
                 Command::Kill => {
                     if let Some(pid) = *child {
                         process::kill_process(pid, Signal::KILL)?;
@@ -492,12 +428,12 @@ impl Children {
             }
             if let Some(pid) = Pid::from_raw(raw) {
                 *child = Some(pid);
-                drop(grants);
+                drop(sockets);
                 if !write_node(&mut self.node, &slot.to_le_bytes())? {
-                    return Ok(());
+                    return Ok(None);
                 }
             } else {
-                self.child(parent, grants, declaration, serve)
+                return Ok(Some(sockets));
             }
         }
     }
@@ -505,17 +441,14 @@ impl Children {
 
 /// Enter from the fresh executable before argument parsing. Loading must leave the process
 /// single-threaded with no open connection. Each worker owns its copy of the declaration.
-#[cfg(target_os = "linux")]
 pub fn run<T, E: core::fmt::Display>(
     load: fn(UnixStream) -> Result<T, E>,
-    serve: fn(T, UnixStream) -> Result<(), E>,
+    serve: fn(&T, UnixStream) -> Result<(), E>,
 ) -> io::Result<()> {
     let mut node = enter_child(c"shukuzo-zygote")?;
     let (count, declaration_socket, grants) = match control::receive(&node) {
         Ok((count, Command::Pair { calls, grants })) => (count, calls, grants),
-        Ok((_, Command::Kill | Command::Single(_))) => {
-            return Err(Error::from(ErrorKind::InvalidData));
-        }
+        Ok((_, Command::Kill)) => return Err(Error::from(ErrorKind::InvalidData)),
         Err(error)
             if matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) =>
         {
@@ -532,71 +465,37 @@ pub fn run<T, E: core::fmt::Display>(
     if !ready(&mut node)? {
         return Ok(());
     }
-    Children { node, exits, exits_write, altstack, slots }.run(declaration, serve)
+    Children { node, exits, exits_write, altstack, slots }.run(&declaration, serve)
 }
 
-/// Refuses zygote entry off Linux, where process memory enforcement is unavailable.
-#[cfg(not(target_os = "linux"))]
-pub fn run<T, E: core::fmt::Display>(
-    _load: fn(UnixStream) -> Result<T, E>,
-    _serve: fn(T, UnixStream) -> Result<(), E>,
-) -> io::Result<()> {
-    Err(Error::new(ErrorKind::Unsupported, "query workers require Linux"))
-}
-
-/// Attempts to return a cleanly finished worker to the warm pool and await a fresh calls socket.
+/// Gives a cleanly finished worker back to the pool and waits for its next call on `calls`.
 ///
-/// Returns `None` outside a forked worker or when allocator state cannot reset to the frozen
-/// baseline. Once reset succeeds, if the supervisor instructs the worker to retire instead of
-/// re-admitting it, this exits immediately via `_exit(0)` without running destructors under the
-/// frozen `RLIMIT_DATA`.
-#[cfg(target_os = "linux")]
+/// Returns `false` outside a forked worker or when allocator state cannot reset to the frozen
+/// baseline. Once reset succeeds, a worker without a next call exits here via `_exit` without
+/// running destructors under the frozen `RLIMIT_DATA`.
 #[must_use]
-pub fn try_reuse() -> Option<UnixStream> {
-    let grants = shukuzo_allocator::grants_fd()?;
+pub fn try_reuse(mut calls: &UnixStream) -> bool {
     if !shukuzo_allocator::reset_to_frozen() {
-        return None;
+        return false;
     }
-    if shukuzo_allocator::send_message(grants, shukuzo_allocator::OP_IDLE, 0, 0).is_none() {
-        // SAFETY: supervisor closed grants or retired this worker after statement completion.
-        unsafe { libc::_exit(0) }
-    }
-    let calls = match control::receive_fd(grants) {
-        Ok(Some(calls)) => calls,
-        Ok(None) => {
-            // SAFETY: retire without running destructors under the frozen limit.
-            unsafe { libc::_exit(0) }
-        }
-        Err(_) => {
-            // SAFETY: the next call could not be admitted under the frozen limit.
-            unsafe { libc::_exit(EXIT_SETUP) }
-        }
+    let next = calls.write_all(&RETURNED).and_then(|()| await_call(calls));
+    let status = match next {
+        Ok(true) if shukuzo_allocator::rearm().is_ok() => return true,
+        Ok(true) => EXIT_SETUP,
+        // The node ended the calls, before the word or after it.
+        Ok(false) | Err(_) => 0_i32,
     };
-    if shukuzo_allocator::rearm().is_err() {
-        // SAFETY: re-arming RLIMIT_DATA or reading statm failed before serving the next call.
-        unsafe { libc::_exit(EXIT_SETUP) }
-    }
-    Some(calls)
-}
-
-/// Query worker reuse is only available on Linux.
-#[cfg(not(target_os = "linux"))]
-#[must_use]
-pub const fn try_reuse() -> Option<UnixStream> {
-    None
+    // SAFETY: retire without running destructors under the frozen limit.
+    unsafe { libc::_exit(status) }
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
     use std::io::{ErrorKind, Read as _, Write as _};
-    #[cfg(target_os = "linux")]
     use std::os::unix::net::UnixStream;
 
-    #[cfg(target_os = "linux")]
     use crate::zygote;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn drain_notifications_empties_more_than_one_chunk() {
         let (mut reader, mut writer) = UnixStream::pair().unwrap();

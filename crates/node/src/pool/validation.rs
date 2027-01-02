@@ -3,7 +3,6 @@ use std::sync::{Arc, OnceLock};
 
 use futures::FutureExt as _;
 use parity_scale_codec::{Decode as _, Encode as _, Input};
-use parking_lot::Mutex;
 use sc_client_api::HeaderBackend as _;
 use sc_client_api::backend::Backend as _;
 use sc_transaction_pool_api::InPoolTransaction;
@@ -33,20 +32,15 @@ const WORKERS: usize = 2;
 const JOBS: usize = WORKERS * 2;
 // reason: includes completion, watch state, shared validity and their Arc allocations.
 const COMPLETION_BYTES: usize = 1024;
+/// What a valid answer keeps of its completion, beside its tags: `Valid` and its shared charge
+/// with their Arc headers.
+const VALID_BYTES: usize = size_of::<Valid>() + size_of::<Charge>() + 4 * size_of::<usize>();
 const _: () = assert!(
-    COMPLETION_BYTES
-        >= size_of::<Validation>()
-            + size_of::<Valid>()
-            + size_of::<Mutex<Charge>>()
-            + 6 * size_of::<usize>(),
-    "a completion covers Validation, Valid, the shared charge and their three Arc headers"
+    COMPLETION_BYTES >= size_of::<Validation>() + VALID_BYTES + 2 * size_of::<usize>(),
+    "a completion covers Validation, its Arc header and the valid answer"
 );
 // reason: provisional common ceiling for validation facts, fork admissions and ready publications.
 const METADATA_BYTES: usize = 64 << 20;
-// reason: a wasm32 return fits u32; SDK initialization can clone it into a decoding error.
-const OUTPUT_BYTES: usize = 2 * crate::cast::widen_u32_to_usize(u32::MAX);
-// reason: older transaction APIs initialize a child header before encoding the transaction.
-const ARGUMENT_BYTES: usize = size_of::<Header>() + 1 + size_of::<H256>();
 const METHOD: &str = "TaggedTransactionQueue_validate_transaction";
 /// Minimum supported version of the transaction queue API.
 const MIN_API_VERSION: u32 = 2;
@@ -62,6 +56,21 @@ struct Key {
 
 type Validity = Result<Arc<Valid>, TransactionValidityError>;
 
+/// What a pool entry keeps of the runtime's answer in the state of one block.
+pub(crate) struct Judgement {
+    pub at: H256,
+    pub source: TransactionSource,
+    /// Whether the runtime could not say if the transaction is valid.
+    pub unknown: bool,
+}
+
+impl Judgement {
+    fn new(key: &Key, validity: &Validity) -> Self {
+        let unknown = matches!(validity, Err(TransactionValidityError::Unknown(_)));
+        Self { at: key.at, source: key.source, unknown }
+    }
+}
+
 /// A transaction the runtime found valid in the state of one block, with what it said of it.
 #[derive(Clone)]
 pub struct Valid {
@@ -71,7 +80,7 @@ pub struct Valid {
     validity: ValidTransaction,
     valid_till: u64,
     #[expect(dead_code, reason = "keeps the shared validation answer charged for its lifetime")]
-    charge: Arc<Mutex<Charge>>,
+    charge: Arc<Charge>,
 }
 
 impl fmt::Debug for Valid {
@@ -165,7 +174,8 @@ pub(crate) struct Validation {
     )]
     result: OnceLock<Result<Validity, ApiError>>,
     completed: watch::Receiver<()>,
-    charge: Arc<Mutex<Charge>>,
+    #[expect(dead_code, reason = "keeps the completion charged for its lifetime")]
+    charge: Charge,
     /// The table of the queue that made it, which the tests count and hold at a named point.
     counts: crate::Counted,
 }
@@ -173,7 +183,6 @@ pub(crate) struct Validation {
 #[derive(Clone)]
 pub(crate) struct Completed(Arc<Validation>);
 
-#[derive(Clone)]
 pub(crate) struct Validated(Completed);
 
 impl Validation {
@@ -210,7 +219,7 @@ impl Validation {
         }
     }
 
-    fn valid(&self, validity: ValidTransaction) -> Valid {
+    fn valid(&self, validity: ValidTransaction, charge: Charge) -> Valid {
         let valid_till = u64::from(self.at.block.number).saturating_add(validity.longevity);
         Valid {
             transaction: Arc::clone(&self.transaction),
@@ -218,17 +227,18 @@ impl Validation {
             source: self.key.source,
             validity,
             valid_till,
-            charge: Arc::clone(&self.charge),
+            charge: Arc::new(charge),
         }
     }
 }
 
 impl Completed {
-    pub(crate) fn source(&self) -> TransactionSource {
-        self.0.key.source
-    }
     pub(crate) fn at(&self) -> H256 {
         self.0.key.at
+    }
+    /// What the runtime said, unless its call failed.
+    pub(crate) fn judgement(&self) -> Option<Judgement> {
+        Some(Judgement::new(&self.0.key, self.result().as_ref().ok()?))
     }
     pub(crate) fn result(&self) -> &Result<Validity, ApiError> {
         // reason: only wait, after reading the completed result, constructs Completed.
@@ -251,11 +261,11 @@ impl Validated {
     pub(crate) fn hash(&self) -> H256 {
         self.0.0.key.hash
     }
-    pub(crate) fn source(&self) -> TransactionSource {
-        self.0.source()
-    }
     pub(crate) fn at(&self) -> H256 {
         self.0.at()
+    }
+    pub(crate) fn judgement(&self) -> Judgement {
+        Judgement::new(&self.0.0.key, self.result())
     }
     pub(crate) fn result(&self) -> &Validity {
         // reason: only a runtime validity answer reaches Validated in Completed::validated.
@@ -273,7 +283,6 @@ pub(crate) struct Queue {
     jobs: Arc<Semaphore>,
     work: Arc<Semaphore>,
     metadata: Arc<Budget>,
-    workspace: Arc<Budget>,
     /// The validations' calls, which the tests count and hold at a named point.
     counts: crate::Counted,
 }
@@ -297,13 +306,6 @@ impl Queue {
         validators: Arc<rayon::ThreadPool>,
         max_input_bytes: usize,
     ) -> Result<Self, PoolError> {
-        let Some(workspace) = OUTPUT_BYTES
-            .checked_add(max_input_bytes)
-            .and_then(|bytes| bytes.checked_add(ARGUMENT_BYTES))
-            .and_then(|bytes| bytes.checked_mul(WORKERS))
-        else {
-            return Err(PoolError::LimitOverflow);
-        };
         let metadata =
             Arc::new(Budget::try_new(METADATA_BYTES).map_err(shukuzo_store::StoreError::from)?);
         Ok(Self {
@@ -313,9 +315,6 @@ impl Queue {
             jobs: Arc::new(Semaphore::new(JOBS)),
             work: Arc::new(Semaphore::new(WORKERS)),
             metadata,
-            workspace: Arc::new(
-                Budget::try_new(workspace).map_err(shukuzo_store::StoreError::from)?,
-            ),
             counts: crate::Counted::default(),
         })
     }
@@ -371,9 +370,10 @@ impl Queue {
         at: Arc<At>,
         job: OwnedSemaphorePermit,
     ) -> Result<Arc<Validation>, Error> {
-        let Ok(charge) = self.metadata.charge(COMPLETION_BYTES) else {
+        let Ok(mut charge) = self.metadata.charge(COMPLETION_BYTES) else {
             return Err(Error::ImmediatelyDropped);
         };
+        let answer = charge.split(VALID_BYTES);
         let (sender, receiver) = watch::channel(());
         #[expect(
             clippy::disallowed_types,
@@ -385,23 +385,23 @@ impl Queue {
             transaction: Arc::clone(transaction),
             result: OnceLock::new(),
             completed: receiver,
-            charge: Arc::new(Mutex::new(charge)),
+            charge,
             counts: self.shared_counts(),
         });
-        self.dispatch(&validation, sender, job);
+        self.dispatch(&validation, answer, sender, job);
         Ok(validation)
     }
 
     fn dispatch(
         &self,
         validation: &Arc<Validation>,
+        answer: Charge,
         completed: watch::Sender<()>,
         job: OwnedSemaphorePermit,
     ) {
         let queued = Arc::downgrade(validation);
         let work = Arc::clone(&self.work);
         let validators = Arc::clone(&self.validators);
-        let workspace = Arc::clone(&self.workspace);
         let store = Arc::downgrade(&validation.at.store);
         self.spawn.spawn(
             "transaction-validation",
@@ -418,7 +418,7 @@ impl Queue {
                 };
                 let (done, finished) = oneshot::channel();
                 validators.spawn(move || {
-                    let result = complete(&running, &workspace)
+                    let result = complete(&running, answer)
                         .map_err(|error| ApiError::Application(Box::new(error)));
                     drop((job, slot));
                     // reason: release the worker's Arc before waking waiters or the task so callers
@@ -454,14 +454,22 @@ impl Drop for Queue {
     }
 }
 
-fn complete(running: &Validation, workspace: &Arc<Budget>) -> Result<Validity, PoolError> {
-    let _output_guard =
-        workspace.charge(OUTPUT_BYTES + running.transaction.encoded_len() + ARGUMENT_BYTES)?;
+/// Runs the validation. A valid answer keeps `charge`, grown by its tags.
+fn complete(running: &Validation, charge: Charge) -> Result<Validity, PoolError> {
     running.reach(crate::probe::Site::Validating);
-    validate(running).map(|result| result.map(|validity| Arc::new(running.valid(validity))))
+    let encoded = validate(running)?;
+    let mut input = Charged { input: &encoded, charge, refused: None };
+    match TransactionValidity::decode(&mut input) {
+        Ok(result) => Ok(result.map(|validity| Arc::new(running.valid(validity, input.charge)))),
+        Err(error) => Err(match input.refused {
+            Some(refused) => PoolError::from(refused),
+            None => PoolError::MalformedValidity(error),
+        }),
+    }
 }
 
-fn validate(validation: &Validation) -> Result<TransactionValidity, PoolError> {
+/// The runtime's encoded answer.
+fn validate(validation: &Validation) -> Result<Vec<u8>, PoolError> {
     let at = &validation.at;
     let api = at.client.runtime_api();
     let Some(version) = api
@@ -488,28 +496,16 @@ fn validate(validation: &Validation) -> Result<TransactionValidity, PoolError> {
         _ => (validation.key.source, validation.transaction.data.as_ref(), at.block.hash).encode(),
     };
     validation.count(crate::probe::Site::ValidationCall, 1);
-    let encoded = <<Client as ProvideRuntimeApi<Block>>::Api as TaggedTransactionQueue<Block>>::__runtime_api_internal_call_api_at(
+    <<Client as ProvideRuntimeApi<Block>>::Api as TaggedTransactionQueue<Block>>::__runtime_api_internal_call_api_at(
         &*api,
         at.block.hash,
         arguments,
         &|_| METHOD,
     )
-    .map_err(|error| PoolError::ValidateTransaction(Box::new(error)))?;
-    let mut input =
-        Charged { input: &encoded, charge: validation.charge.lock().split(0), refused: None };
-    match TransactionValidity::decode(&mut input) {
-        Ok(result) => {
-            validation.charge.lock().absorb(input.charge);
-            Ok(result)
-        }
-        Err(error) => Err(match input.refused {
-            Some(refused) => PoolError::from(refused),
-            None => PoolError::MalformedValidity(error),
-        }),
-    }
+    .map_err(|error| PoolError::ValidateTransaction(Box::new(error)))
 }
 
-/// Validity bytes whose decoded allocations are charged to the validation before they are made.
+/// Validity bytes whose decoded allocations are charged to the answer before they are made.
 struct Charged<'bytes> {
     input: &'bytes [u8],
     charge: Charge,

@@ -5,13 +5,13 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use ethereum::{BlockV3, ReceiptV4};
-#[cfg(target_os = "linux")]
 use futures::StreamExt as _;
 use jsonrpsee::RpcModule;
 use jsonrpsee::core::client::{ReceivedMessage, TransportReceiverT, TransportSenderT};
 use jsonrpsee::core::server::MethodsError;
 use parity_scale_codec::{Decode as _, Encode as _};
 use parking_lot::Mutex;
+use sc_client_api::Finalizer as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, TrieCacheContext};
 use sc_consensus::{
     BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult, StateAction,
@@ -24,11 +24,7 @@ use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_store::frame::FrameError;
 use shukuzo_test_support::{history, runtime};
-#[cfg(not(target_os = "linux"))]
-use shukuzo_workers::shared_page::SharedPageReader;
-use shukuzo_workers::shared_page::Snapshot;
-#[cfg(target_os = "linux")]
-use shukuzo_workers::shared_page::{SharedPageWriter, StoreStateUpdate};
+use shukuzo_workers::shared_page::{SharedPageWriter, Snapshot, StoreStateUpdate};
 use sp_blockchain::HeaderBackend as _;
 use sp_consensus::BlockOrigin;
 use sp_runtime::Digest;
@@ -37,9 +33,7 @@ use sp_storage::StateVersion;
 use tokio::sync::Semaphore;
 
 use crate::boundary::wire::{Request, ServiceCallReply};
-use crate::boundary::{
-    BoundaryClient, BoundaryError, BoundaryTransport, CallLane, PendingFlightHandle,
-};
+use crate::boundary::{BoundaryClient, BoundaryError, BoundaryTransport, CallLane};
 use crate::rpc::answer::ResponseLimit;
 use crate::rpc::concurrency::Connection;
 use crate::rpc::eth::tests::block::receipts::receipts;
@@ -49,7 +43,7 @@ use crate::rpc::remote::client::{HeadRole, ImportSync, RemoteClient};
 use crate::rpc::remote::executor::RemoteCallExecutor;
 use crate::rpc::remote::services::{RemotePool, RemoteSystem};
 use crate::rpc::server::tests::{SubscriptionAccounting, SubscriptionProbe};
-use crate::rpc::{RuntimeCalls, memo};
+use crate::rpc::{RuntimeCalls, memo, remote};
 
 const METHOD: &str = "eth_getLogs";
 
@@ -198,6 +192,36 @@ async fn a_missing_middle_receipt_fails_the_whole_log_range() {
 }
 
 #[tokio::test]
+async fn a_finalized_range_answers_as_the_walk_and_skips_blocks_before_ethereum() {
+    let node = tests::native();
+    let first = installed(&node, 11, Some(receipts(11)));
+    let _ = installed(&node, 12, Some(receipts(12)));
+    let finalized = tests::read::import_storage(&node, code(13, Some(receipts(13))));
+    let middle = finalized.number;
+    let _ = installed(&node, 14, Some(receipts(14)));
+    let topic = sp_core::H256::repeat_byte(2);
+    let ranges = [
+        json!([{"fromBlock":first,"toBlock":middle}]),
+        json!([{"fromBlock":first,"toBlock":middle,"topics":[null,topic]}]),
+        json!([{"fromBlock":first,"toBlock":middle,"address":sp_core::H160::repeat_byte(12)}]),
+        json!([{"fromBlock":first,"toBlock":middle,"address":[]}]),
+        json!([{"blockHash":mined(12).header.hash()}]),
+        json!([{"fromBlock":first}]),
+    ];
+    let mut walked = Vec::new();
+    for range in &ranges {
+        walked.push(tests::response(&node.module, METHOD, range.clone()).await);
+    }
+    node.client.finalize_block(finalized.hash(), None, true).unwrap();
+    node.remote.sync_chain();
+    for (range, walked) in ranges.into_iter().zip(&walked) {
+        assert_eq!(&tests::response(&node.module, METHOD, range).await, walked);
+    }
+    let whole = json!([{"fromBlock":"earliest","toBlock":middle}]);
+    assert_eq!(&tests::response(&node.module, METHOD, whole).await, &walked[0]);
+}
+
+#[tokio::test]
 async fn log_filters_reject_contradictory_selectors_and_overlong_alternatives() {
     let node = tests::native();
     let too_many = vec![sp_core::H256::zero(); 1025];
@@ -217,18 +241,7 @@ async fn log_filters_reject_contradictory_selectors_and_overlong_alternatives() 
 async fn polling_a_fork_retracts_only_delivered_logs_and_enacts_the_new_branch_in_order() {
     let mut node = tests::native();
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-    let filters = crate::rpc::eth::filters::module(
-        node.calls(),
-        Arc::clone(&node.remote.pool),
-        Arc::new(tasks.spawn_handle()),
-        crate::rpc::eth::filters::Owner {
-            maximum: 4,
-            budget: crate::rpc::server::tests::input().unwrap(),
-        },
-        crate::rpc::tests::clock,
-        [7, 19],
-    )
-    .unwrap();
+    let filters = node.filters(&tasks);
     node.module.merge(filters).unwrap();
     let common = tests::read::import_storage(&node, code(11, Some(receipts(11))));
     let _ = installed(&node, 12, Some(receipts(12)));
@@ -347,7 +360,7 @@ fn subscriptions_with(
     clock: fn() -> std::time::Instant,
 ) -> sc_service::TaskManager {
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-    let subscriptions = crate::rpc::eth::subscriptions::module(
+    let mut subscriptions = crate::rpc::eth::subscriptions::module(
         node.calls(),
         Arc::clone(&node.remote.pool),
         Arc::clone(&node.remote.system),
@@ -358,17 +371,17 @@ fn subscriptions_with(
         clock,
     )
     .unwrap();
+    crate::rpc::server::outlet::tests::serve(&mut subscriptions, "eth_subscribe");
     node.module.merge(subscriptions).unwrap();
     tasks
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_syncing_subscription_admits_the_status_request_and_samples_the_best_block() {
     let mut node = tests::native();
     let height = installed(&node, 11, Some(receipts(11)));
     let _tasks = subscriptions(&mut node);
-    let held = node.pool.try_acquire().unwrap();
+    let held = node.pool.calls().try_acquire().unwrap();
     let mut subscription = node.module.subscribe("eth_subscribe", ["syncing"], 2).await.unwrap();
     let idle = next_json("initial syncing=false", &mut subscription).await;
     assert_eq!(idle, false);
@@ -397,7 +410,7 @@ async fn a_syncing_subscription_admits_the_status_request_and_samples_the_best_b
             "startingBlock": height, "currentBlock": height, "highestBlock": 42
         })
     );
-    assert_eq!(node.pool.available_permits(), 1);
+    assert_eq!(node.pool.calls().available_permits(), 1);
 }
 
 #[tokio::test]
@@ -439,15 +452,8 @@ fn gated() -> std::time::Instant {
 async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
     let node = tests::native();
     let number = installed(&node, 11, Some(receipts(11)));
-    let pool = Arc::new(Semaphore::new(2));
-    let input = crate::rpc::server::tests::input().unwrap();
-    let simulation = crate::rpc::tests::simulation(
-        node.calls(),
-        Arc::clone(&node.remote.pool),
-        Arc::clone(&pool),
-        input,
-    );
-    let mut module = crate::rpc::eth::read::stored(simulation, gated).unwrap();
+    let pool = Arc::new(crate::rpc::concurrency::Pool::new(2, None));
+    let mut module = RpcModule::new(());
     let _ = module.register_method("ping", |_, _, _| true).unwrap();
     let runtime = tokio::runtime::Handle::current();
     let configuration = crate::rpc::server::tests::configuration();
@@ -455,7 +461,7 @@ async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
         crate::rpc::server::bind(&configuration, core::num::NonZero::<usize>::MIN).unwrap(),
         &runtime,
         module,
-        Vec::new(),
+        vec![crate::rpc::eth::logs::entry(node.calls(), gated)],
         Arc::clone(&pool),
     );
     let address = server.listen_addrs()[0];
@@ -471,7 +477,7 @@ async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
     let block = format!("{number:#x}");
     let logs = tokio::spawn(post(METHOD, json!([{"fromBlock":block,"toBlock":block}])));
     tokio::time::timeout(tests::ANSWER, ENTERED.notified()).await.unwrap();
-    assert_eq!(pool.available_permits(), 1);
+    assert_eq!(pool.calls().available_permits(), 1);
     let ping = tokio::time::timeout(tests::ANSWER, post("ping", json!([]))).await.unwrap();
     let ping: Value = serde_json::from_slice(ping.body()).unwrap();
     assert_eq!(ping["result"], true, "{ping}");
@@ -491,7 +497,7 @@ fn subscription_server(
     let mut config = crate::rpc::server::tests::configuration();
     config.max_subs_per_conn = 7;
     config.message_buffer_capacity = 3;
-    node.pool.add_permits(permits - 1);
+    node.pool.calls().add_permits(permits - 1);
     crate::rpc::tests::start_test_server(
         crate::rpc::server::bind(&config, core::num::NonZero::<usize>::MIN).unwrap(),
         &runtime,
@@ -558,7 +564,7 @@ async fn a_drained_subscription_reply_releases_the_request_answer_account() {
     let before = answers.remaining();
     let id = subscribe(&mut ws, 1, "eth_subscribe", json!(["newHeads"])).await;
     shukuzo_test_utils::wait::completed("the idle subscription releases its answer", async {
-        while answers.remaining() != before {
+        while answers.remaining() != before - crate::rpc::server::call::SUBSCRIPTION_BYTES {
             tokio::task::yield_now().await;
         }
     })
@@ -572,7 +578,10 @@ async fn a_drained_subscription_reply_releases_the_request_answer_account() {
 #[tokio::test(start_paused = true)]
 async fn an_in_process_subscription_waits_while_the_serving_pool_is_busy() {
     let mut node = tests::native();
-    let _ = installed(&node, 11, Some(receipts(11)));
+    let (_, mut heads) = node.remote.client.subscribe_best_heads();
+    let first = installed(&node, 11, Some(receipts(11)));
+    while heads.recv().await.unwrap().0 != first {}
+    drop(heads);
     let _tasks = subscriptions(&mut node);
     let rpc = sc_service::RpcHandlers::new(Arc::new(node.module.clone()), Vec::new());
     let (answer, mut events) = rpc
@@ -582,7 +591,7 @@ async fn an_in_process_subscription_waits_while_the_serving_pool_is_busy() {
     let answer: Value = serde_json::from_str(&answer).unwrap();
     assert!(answer.get("result").is_some(), "{answer}");
 
-    let held = node.pool.try_acquire().unwrap();
+    let held = node.pool.calls().try_acquire().unwrap();
     let _ = installed(&node, 12, Some(receipts(12)));
     let _ =
         tokio::time::timeout(2 * crate::rpc::concurrency::TARGET, events.recv()).await.unwrap_err();
@@ -681,7 +690,7 @@ async fn one_log_update_counts_work_across_its_blocks_but_excludes_admission() {
     let answer: Value = serde_json::from_str(&answer).unwrap();
     assert!(answer.get("result").is_some(), "{answer}");
 
-    let held = node.pool.try_acquire().unwrap();
+    let held = node.pool.calls().try_acquire().unwrap();
     let _ = tests::read::import_storage_at(&node, &side, code(23, Some(receipts(23))), Vec::new());
     let wait = crate::rpc::eth::logs::TIMEOUT + Duration::from_secs(1);
     let _ = tokio::time::timeout(wait, events.recv()).await.unwrap_err();
@@ -737,7 +746,7 @@ async fn closing_a_socket_releases_an_accepted_subscription_waiting_to_read() {
             let _ = subscribe(&mut ws, 1, "eth_subscribe", json!(["newHeads"])).await;
             wait_slots(&connection, 3).await;
         }
-        let held = connection.pool().try_acquire().unwrap();
+        let held = connection.pool().calls().try_acquire().unwrap();
         if accepted {
             let _ = installed(&node, 12, Some(receipts(12)));
         } else {
@@ -761,9 +770,9 @@ async fn closing_a_socket_releases_an_accepted_subscription_waiting_to_read() {
             },
         )
         .await;
-        assert_eq!(connection.pool().available_permits(), 0);
+        assert_eq!(connection.pool().calls().available_permits(), 0);
         drop(held);
-        assert_eq!(connection.pool().available_permits(), 1);
+        assert_eq!(connection.pool().calls().available_permits(), 1);
     }
 }
 
@@ -925,40 +934,29 @@ async fn reorg_emits_removed_true_logs_and_canonical_replacement_to_multiple_sub
 async fn pool_exempt_reads_wait_for_serving_pool_permits() {
     let mut node = tests::native();
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-    let filters = crate::rpc::eth::filters::module(
-        node.calls(),
-        Arc::clone(&node.remote.pool),
-        Arc::new(tasks.spawn_handle()),
-        crate::rpc::eth::filters::Owner {
-            maximum: 4,
-            budget: crate::rpc::server::tests::input().unwrap(),
-        },
-        crate::rpc::tests::clock,
-        [7, 19],
-    )
-    .unwrap();
+    let filters = node.filters(&tasks);
     crate::rpc::replace(&mut node.module, filters).unwrap();
     let _ = tests::read::import_storage(&node, tests::block::code(10, None));
 
     // `eth_getBlockReceipts` on a block with no Ethereum block runs only `RuntimeCalls::read`.
-    let held = node.pool.try_acquire().unwrap();
+    let held = node.pool.calls().try_acquire().unwrap();
     let mut receipts_call =
         Box::pin(tests::result(&node.module, "eth_getBlockReceipts", json!(["latest"])));
     let _ = tokio::time::timeout(Duration::from_millis(50), &mut receipts_call).await.unwrap_err();
     drop(held);
     assert_eq!(receipts_call.await, Value::Null);
-    assert_eq!(node.pool.available_permits(), 1);
+    assert_eq!(node.pool.calls().available_permits(), 1);
 
     // `eth_getFilterChanges` on a log filter runs both `RuntimeCalls::read` and `concurrency::read`.
     let _ = installed(&node, 11, Some(receipts(11)));
     let id = tests::result(&node.module, "eth_newFilter", json!([{}])).await;
-    let held = node.pool.try_acquire().unwrap();
+    let held = node.pool.calls().try_acquire().unwrap();
     let mut filter_call =
         Box::pin(tests::result(&node.module, "eth_getFilterChanges", json!([id])));
     let _ = tokio::time::timeout(Duration::from_millis(50), &mut filter_call).await.unwrap_err();
     drop(held);
     assert_eq!(filter_call.await.as_array().unwrap().len(), 4);
-    assert_eq!(node.pool.available_permits(), 1);
+    assert_eq!(node.pool.calls().available_permits(), 1);
 }
 
 #[tokio::test]
@@ -974,7 +972,7 @@ async fn log_subscription_with_symbolic_from_block_keeps_burst_blocks() {
 
     // Hold the serving permit while importing blocks 12 and 13 so best_number is already 13
     // before the subscriber processes block 12.
-    let held = node.pool.try_acquire().unwrap();
+    let held = node.pool.calls().try_acquire().unwrap();
     let _ = installed(&node, 12, Some(receipts(12)));
     let _ = installed(&node, 13, Some(receipts(13)));
     drop(held);
@@ -1023,7 +1021,7 @@ impl BoundaryTransport for CountingEthTransport {
         match request {
             Request::Header(op) => {
                 let _ = self.counters.header.fetch_add(1, Ordering::Relaxed);
-                Ok(state.headers.get(&op.block).cloned().encode())
+                Ok(remote::tests::unfinalized(state.headers.get(&op.block).cloned()))
             }
             Request::StateGet(op) => {
                 let _ = self.counters.state_get.fetch_add(1, Ordering::Relaxed);
@@ -1031,7 +1029,7 @@ impl BoundaryTransport for CountingEthTransport {
                     let _ = self.counters.receipt_reads.fetch_add(1, Ordering::Relaxed);
                 }
                 let value = state.storage.get(&(op.block, op.key)).cloned();
-                Ok(value.encode())
+                Ok(remote::tests::unfinalized(value))
             }
             Request::ServiceCall(op) if op.method == "system_syncState" => {
                 let _ = self.counters.sync_state.fetch_add(1, Ordering::Relaxed);
@@ -1051,25 +1049,17 @@ impl BoundaryTransport for CountingEthTransport {
         Err(BoundaryError::Unsupported)
     }
 
-    fn open_flight(
-        &self,
-        _encoded_request: &[u8],
-    ) -> Result<Box<dyn PendingFlightHandle>, BoundaryError> {
-        Err(BoundaryError::Unsupported)
-    }
-
     fn notify_fatal(&self, _error: &BoundaryError) {}
 }
 
 struct EthHarness {
     client: Arc<RemoteClient>,
     system: Arc<RemoteSystem>,
-    serving: Arc<Semaphore>,
+    serving: Arc<crate::rpc::concurrency::Pool>,
     rpc: RpcModule<()>,
     state: Arc<Mutex<MockEthChain>>,
     counters: Arc<EthCounters>,
     genesis: Header,
-    #[cfg(target_os = "linux")]
     writer: SharedPageWriter,
 }
 
@@ -1092,7 +1082,6 @@ impl EthHarness {
                 block_receipts.encode(),
             );
         }
-        #[cfg(target_os = "linux")]
         self.writer.publish_store_state(&StoreStateUpdate {
             best_hash: hash.0,
             best_number: header.number,
@@ -1110,6 +1099,7 @@ impl EthHarness {
                 HeadRole::NewBest,
                 None,
                 ImportSync::Live,
+                None,
             )
             .unwrap();
         eth_hash
@@ -1133,15 +1123,8 @@ fn eth_harness() -> EthHarness {
         counters: Arc::clone(&counters),
     });
     let initial = Snapshot::initial(&genesis_hash.0, 0);
-    #[cfg(target_os = "linux")]
-    let (writer, reader) = {
-        let writer = SharedPageWriter::try_new(&initial).unwrap();
-        let reader = writer.reader().unwrap();
-        (writer, reader)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let reader = SharedPageReader::from_snapshot(&initial);
-    let reader = Arc::new(reader);
+    let writer = SharedPageWriter::try_new(&initial).unwrap();
+    let reader = Arc::new(writer.reader().unwrap());
     let boundary = BoundaryClient::new(transport);
     let backend = Arc::new(RemoteBackend::new(boundary.clone(), Arc::clone(&reader)));
     let executor = RemoteCallExecutor::try_new(
@@ -1150,9 +1133,10 @@ fn eth_harness() -> EthHarness {
     )
     .unwrap();
     let client = Arc::new(RemoteClient::new(backend, executor, Arc::clone(&reader)));
-    let pool = Arc::new(RemotePool::new(boundary.clone(), Arc::clone(&reader)));
+    let pool =
+        Arc::new(RemotePool::new(&remote::tests::memory(), boundary.clone(), Arc::clone(&reader)));
     let system = Arc::new(RemoteSystem::new(boundary, reader));
-    let serving = Arc::new(Semaphore::new(8));
+    let serving = Arc::new(crate::rpc::concurrency::Pool::new(8, None));
     let memo = Arc::new(memo::Memo::new(
         1 << 20,
         Arc::clone(&serving),
@@ -1172,18 +1156,9 @@ fn eth_harness() -> EthHarness {
         crate::rpc::tests::clock,
     )
     .unwrap();
+    crate::rpc::server::outlet::tests::serve(&mut rpc, "eth_subscribe");
     let _ = rpc.extensions_mut().insert(ResponseLimit::new(10 << 20, 0));
-    EthHarness {
-        client,
-        system,
-        serving,
-        rpc,
-        state,
-        counters,
-        genesis,
-        #[cfg(target_os = "linux")]
-        writer,
-    }
+    EthHarness { client, system, serving, rpc, state, counters, genesis, writer }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1356,4 +1331,118 @@ async fn concurrent_eth_syncing_subscribers_share_one_sync_state_ipc() {
         1,
         "{count} syncing subscribers must share exactly one system_syncState IPC"
     );
+}
+
+#[test]
+fn stored_rollback_releases_room_held_for_earlier_steps() {
+    let first_number = crate::boundary::step_end(0, u32::MAX);
+    let second_number = first_number + 1;
+    let first_header = Header {
+        parent_hash: sp_core::H256::zero(),
+        number: first_number,
+        state_root: sp_core::H256::repeat_byte(1),
+        extrinsics_root: sp_core::H256::repeat_byte(2),
+        digest: Digest::default(),
+    };
+    let first_hash = first_header.hash();
+    let second_header = Header {
+        parent_hash: first_hash,
+        number: second_number,
+        state_root: sp_core::H256::repeat_byte(3),
+        extrinsics_root: sp_core::H256::repeat_byte(4),
+        digest: Digest::default(),
+    };
+    let second_hash = second_header.hash();
+    let first_block_bytes = mined(11).encode();
+    let first_receipt_bytes = receipts(11).encode();
+    let second_block_bytes = ethereum(12, None).encode();
+    let second_receipt_bytes = Vec::<ReceiptV4>::new().encode();
+    let steps = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&steps);
+    let transport = remote::tests::scripted(move |request, _| match request {
+        Request::EthLogs(_) => match seen.fetch_add(1, Ordering::Relaxed) {
+            0 => Ok(Some(crate::boundary::wire::EthLogsReply {
+                blocks: vec![first_hash],
+                next: None,
+            })
+            .encode()),
+            _ => Ok(None::<crate::boundary::wire::EthLogsReply>.encode()),
+        },
+        Request::BlockHash(query) if query.number == second_number => {
+            Ok(Some(second_hash).encode())
+        }
+        Request::Header(query) if query.block == first_hash => {
+            Ok(remote::tests::unfinalized(Some(first_header.clone())))
+        }
+        Request::Header(query) if query.block == second_hash => {
+            Ok(remote::tests::unfinalized(Some(second_header.clone())))
+        }
+        Request::StateGet(get)
+            if get.block == first_hash
+                && get.key == shukuzo_core::block::ethereum::CURRENT_BLOCK =>
+        {
+            Ok(remote::tests::unfinalized(Some(first_block_bytes.clone())))
+        }
+        Request::StateGet(get)
+            if get.block == first_hash
+                && get.key == shukuzo_core::block::ethereum::CURRENT_RECEIPTS =>
+        {
+            Ok(remote::tests::unfinalized(Some(first_receipt_bytes.clone())))
+        }
+        Request::StateGet(get)
+            if get.block == second_hash
+                && get.key == shukuzo_core::block::ethereum::CURRENT_BLOCK =>
+        {
+            Ok(remote::tests::unfinalized(Some(second_block_bytes.clone())))
+        }
+        Request::StateGet(get)
+            if get.block == second_hash
+                && get.key == shukuzo_core::block::ethereum::CURRENT_RECEIPTS =>
+        {
+            Ok(remote::tests::unfinalized(Some(second_receipt_bytes.clone())))
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let mut snapshot = Snapshot::initial(&[0; 32], 0);
+    snapshot.best_hash = second_hash.0;
+    snapshot.best_number = second_number;
+    snapshot.finalized_hash = second_hash.0;
+    snapshot.finalized_number = second_number;
+    let reader = remote::tests::make_reader(&snapshot);
+    let backend = Arc::new(RemoteBackend::new(BoundaryClient::new(transport), Arc::clone(&reader)));
+    let executor = RemoteCallExecutor::try_new(
+        Arc::clone(&backend),
+        Arc::new(|_, _| panic!("unexpected form")),
+    )
+    .unwrap();
+    let client = Arc::new(RemoteClient::new(backend, executor, reader));
+    let memo = Arc::new(memo::Memo::new(
+        1 << 20,
+        Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
+        Arc::new(Semaphore::new(1)),
+        shukuzo_store::SeedableRandomState::fixed(),
+    ));
+    let calls = RuntimeCalls { client, memo, chain_spec_id: Arc::from("test") };
+    let response = crate::rpc::answer::tests::response(1 << 20, &jsonrpsee::types::Id::Number(1));
+    let mut ext = jsonrpsee::Extensions::new();
+    let _ = ext.insert(response.clone());
+    let filter = serde_json::from_value::<crate::rpc::eth::logs::RawFilter>(json!({
+        "fromBlock": format!("{first_number:#x}"),
+        "toBlock": format!("{second_number:#x}"),
+    }))
+    .unwrap()
+    .into_filter()
+    .unwrap();
+    let output =
+        crate::rpc::eth::logs::query(&calls, &ext, &filter, crate::rpc::tests::clock).unwrap();
+    let (rows, _bytes, room) = output.into_parts();
+    assert_eq!(steps.load(Ordering::Relaxed), 2);
+    assert_eq!(rows.len(), 4);
+    let expected: usize = rows
+        .iter()
+        .map(|row| size_of::<Box<serde_json::value::RawValue>>() + row.get().len())
+        .sum();
+    assert_eq!(room.bytes(), expected);
+    drop(room);
+    assert_eq!(response.budget().remaining(), response.budget().bytes());
 }

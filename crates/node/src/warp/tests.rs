@@ -10,7 +10,7 @@ use prost_sdk::Message as _;
 use sc_client_api::backend::{
     Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
 };
-use sc_network::request_responses::RequestFailure;
+use sc_network::request_responses::{OutboundFailure, RequestFailure};
 use sc_network::service::traits::RequestResponseConfig as _;
 use sc_network::{PeerId, ProtocolName};
 use sc_network_common::sync::message::{
@@ -22,13 +22,13 @@ use sc_network_sync::service::network::{NetworkServiceHandle, NetworkServiceProv
 use sc_network_sync::service::syncing_service::ToServiceCommand;
 use sc_network_sync::strategy::chain_sync::{ChainSync, ChainSyncMode};
 use sc_network_sync::strategy::warp::{
-    EncodedProof, VerificationResult, WarpProofRequest, WarpSync, WarpSyncConfig, WarpSyncPhase,
-    WarpSyncProvider,
+    EncodedProof, VerificationResult, WarpProofRequest, WarpSyncPhase, WarpSyncProvider,
 };
 use sc_network_sync::strategy::{SyncingAction, SyncingStrategy as _};
 use sc_network_sync::types::{ExtendedPeerInfo, SyncState};
 use sc_utils::mpsc::TracingUnboundedReceiver;
 use shukuzo_core::block::Block;
+use shukuzo_store::finality::WarpSyncProof;
 use sp_blockchain::HeaderBackend as _;
 use sp_consensus_grandpa::{AuthorityList, SetId};
 use sp_core::Pair as _;
@@ -1541,6 +1541,58 @@ async fn another_connected_peer_takes_over_a_rejected_sdk_download() {
     )));
 }
 
+/// A peer that greets with another number than its best block has is dropped once it sends the
+/// block, whether or not it announced a later one meanwhile.
+#[tokio::test]
+async fn a_peer_greets_with_the_number_of_its_best_block() {
+    for announces in [false, true] {
+        let client = Warped::new();
+        client.imported.store(true, Ordering::Relaxed);
+        let responses = BlockResponses::new(&client);
+        let (_directory, store, _) = crate::execution::state::tests::starting();
+        let mut strategy = bounded_full_strategy(&client, &responses, &store, 1);
+        let peer = PeerId::random();
+        let next = header(105, client.target.hash());
+        strategy.add_peer(peer, next.hash(), 101);
+        let handle = NetworkServiceProvider::new().handle();
+        *responses.response.lock() = block_response(core::slice::from_ref(&client.target));
+        let ancestry = one_block_request(strategy.actions(&handle).unwrap());
+        answer_block_request(&mut strategy, ancestry).await;
+        *responses.response.lock() = block_response(core::slice::from_ref(&next));
+        let download = one_block_request(strategy.actions(&handle).unwrap());
+        if announces {
+            let _ =
+                strategy.on_validated_block_announce(true, peer, &best(&header(106, next.hash())));
+        }
+        answer_block_request(&mut strategy, download).await;
+        assert_eq!(responses.requested.lock()[1].1.from, FromBlock::Hash(next.hash()));
+        let actions = strategy.actions(&handle).unwrap();
+        assert!(actions.iter().any(|action| matches!(action,
+            SyncingAction::DropPeer(sc_network_sync::types::BadPeer(id, _)) if *id == peer
+        )));
+        assert!(!actions.iter().any(|action| matches!(action, SyncingAction::ImportBlocks { .. })));
+    }
+}
+
+/// An announced block numbered above every chain is not taken for its peer's best.
+#[test]
+fn an_announced_block_has_a_number_a_chain_reaches() {
+    let client = Warped::new();
+    client.imported.store(true, Ordering::Relaxed);
+    let (_directory, store, _) = crate::execution::state::tests::starting();
+    let mut strategy = bounded_full_strategy(&client, &BlockResponses::new(&client), &store, 1);
+    let handle = NetworkServiceProvider::new().handle();
+    let peer = PeerId::random();
+    let (known, target) = (client.target.number, client.target.hash());
+    strategy.add_peer(peer, target, known);
+    for (number, requests) in [(u32::MAX, 0), (known + 1, 1)] {
+        let next = header(number, target);
+        let taken = strategy.on_validated_block_announce(true, peer, &best(&next));
+        let actions = strategy.actions(&handle).unwrap();
+        assert_eq!((taken.is_some(), actions.len()), (requests == 1, requests));
+    }
+}
+
 fn conversion_matches_sdk(
     ordinary: &dyn BlockDownloader<Block>,
     bounded: &dyn BlockDownloader<Block>,
@@ -1560,6 +1612,11 @@ fn conversion_matches_sdk(
             Err(BlockResponseError::ExtractionFailed(_)),
             Err(BlockResponseError::ExtractionFailed(_)),
         ) => true,
+        (Ok(expected), Err(BlockResponseError::ExtractionFailed(_)))
+            if crate::request::consecutive(request, &expected).is_err() =>
+        {
+            true
+        }
         (expected, actual) => {
             panic!("SDK conversion {expected:?} differs from bounded conversion {actual:?}")
         }
@@ -2053,11 +2110,11 @@ fn best_blocks_below_the_warp_target_keep_every_peer_held() {
 }
 
 /// A connected peer whose identical-request counts are spent leaves the reception in typed
-/// Waiting with nothing in flight; a newly eligible peer resumes the same target to its root, and
-/// the spent peer is never sent its spent cursor.
+/// Waiting with nothing in flight; a newly eligible peer, of sync or a provider found, resumes the
+/// same target to its root, and the spent peer is never sent its spent cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warp_target_exhausted_waits_for_peers() {
-    for spent_first in [false, true] {
+    for (spent_first, provider) in [(false, false), (true, false), (false, true)] {
         tokio::time::timeout(core::time::Duration::from_secs(60), async {
             let (_directory, store, source) = crate::execution::state::tests::starting();
             let target = store.chain().genesis().clone();
@@ -2119,7 +2176,8 @@ async fn warp_target_exhausted_waits_for_peers() {
                 fetch: (64, core::time::Duration::from_secs(10)),
             };
             let (status, mut shown) = tokio::sync::watch::channel(None);
-            let receiving = crate::warp::receive(&store, target.clone(), &network, &status);
+            let (find, found) = futures::channel::mpsc::unbounded();
+            let receiving = crate::warp::receive(&store, target.clone(), &network, found, &status);
             tokio::pin!(receiving);
             let waiting = Warping::Waiting { number: 0, hash: genesis };
             tokio::select! {
@@ -2139,7 +2197,13 @@ async fn warp_target_exhausted_waits_for_peers() {
                     seen = shown.wait_for(|status| status.as_ref() == Some(&waiting)) => { let _ = seen.unwrap(); }
                 }
             }
-            peers.lock().push((fresh.network().local_peer_id(), info));
+            let joining = fresh.network().local_peer_id();
+            if provider {
+                // One provider that cannot be dialled holds up nobody.
+                find.unbounded_send(std::collections::BTreeSet::from([PeerId::random(), joining])).unwrap();
+            } else {
+                peers.lock().push((joining, info));
+            }
             let mut served = 0;
             let completed = loop {
                 tokio::select! {
@@ -2149,7 +2213,7 @@ async fn warp_target_exhausted_waits_for_peers() {
                         let start = sc_network_sync::StateRequest::decode(request.payload.as_slice())
                             .unwrap()
                             .start;
-                        if served == 0 {
+                        if served == 0 && !provider {
                             assert!(start.is_empty(), "the new peer resumes the spent cursor");
                         }
                         served += 1;
@@ -2188,50 +2252,8 @@ async fn warp_target_exhausted_waits_for_peers() {
     }
 }
 
-/// An SDK client with no block beyond the genesis hash it names, so SDK warp sync waits for
-/// peers.
-struct Empty(sp_core::H256);
-
-impl sp_blockchain::HeaderBackend<Block> for Empty {
-    fn header(
-        &self,
-        _: sp_core::H256,
-    ) -> sp_blockchain::Result<Option<shukuzo_core::block::Header>> {
-        Ok(None)
-    }
-
-    fn info(&self) -> sp_blockchain::Info<Block> {
-        sp_blockchain::Info {
-            best_hash: self.0,
-            best_number: 0,
-            genesis_hash: self.0,
-            finalized_hash: self.0,
-            finalized_number: 0,
-            finalized_state: None,
-            number_leaves: 0,
-            block_gap: None,
-        }
-    }
-
-    fn status(&self, _: sp_core::H256) -> sp_blockchain::Result<sp_blockchain::BlockStatus> {
-        Ok(sp_blockchain::BlockStatus::Unknown)
-    }
-
-    fn number(&self, _: sp_core::H256) -> sp_blockchain::Result<Option<u32>> {
-        Ok(None)
-    }
-
-    fn hash(&self, _: u32) -> sp_blockchain::Result<Option<sp_core::H256>> {
-        Ok(None)
-    }
-}
-
-/// A warp proof provider reading each response as one step of a proof: `bad` fails verification,
-/// `page` verifies one more authority set ending at the block named by the new set id, and `last`
-/// completes the proof at `target`.
-struct Steps {
-    target: shukuzo_core::block::Header,
-}
+/// A warp proof provider reading each proof's last block as `step` marks it.
+struct Steps;
 
 impl WarpSyncProvider<Block> for Steps {
     fn generate(
@@ -2247,13 +2269,16 @@ impl WarpSyncProvider<Block> for Steps {
         set_id: u64,
         authorities: AuthorityList,
     ) -> Result<VerificationResult<Block>, Box<dyn core::error::Error + Send + Sync>> {
-        match proof.0.as_slice() {
-            b"page" => {
-                Ok(VerificationResult::Partial(set_id + 1, authorities, set_end(set_id + 1)))
-            }
-            b"last" => Ok(VerificationResult::Complete(set_id, authorities, self.target.clone())),
-            _ => Err("bad warp proof".into()),
+        let (mut header, _) = WarpSyncProof::try_new(&proof.0)?.last().unwrap()?;
+        let header = shukuzo_core::block::Header::decode_all(&mut header)?;
+        if header.state_root == unproven() {
+            return Err("bad warp proof".into());
         }
+        Ok(if proof.0.last() == Some(&1) {
+            VerificationResult::Complete(set_id, authorities, header)
+        } else {
+            VerificationResult::Partial(set_id + 1, authorities, header.hash())
+        })
     }
 
     fn current_authorities(&self) -> AuthorityList {
@@ -2261,53 +2286,23 @@ impl WarpSyncProvider<Block> for Steps {
     }
 }
 
+/// A warp proof whose one block is `header`, which completes it where `finished`.
+fn step(header: &shukuzo_core::block::Header, finished: bool) -> Vec<u8> {
+    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]);
+    let justification = shukuzo_test_support::justification::justification(header, &[key], 1, 1);
+    let fragment =
+        shukuzo_store::finality::WarpSyncFragment { header: header.clone(), justification };
+    (vec![fragment], finished).encode()
+}
+
+/// The state root of a block whose proof `Steps` refuses.
+fn unproven() -> sp_core::H256 {
+    sp_core::H256::repeat_byte(9)
+}
+
 /// The block the test's proofs end authority set `set_id` at.
-fn set_end(set_id: u64) -> sp_core::H256 {
-    sp_core::H256::from_low_u64_be(set_id)
-}
-
-/// A downloader serving the warp target block to whichever peer is asked, recording each.
-#[derive(Debug)]
-struct Target {
-    header: shukuzo_core::block::Header,
-    body: Mutex<Vec<sp_runtime::OpaqueExtrinsic>>,
-    asked: Mutex<Vec<PeerId>>,
-}
-
-static TARGET_PROTOCOL: std::sync::LazyLock<ProtocolName> =
-    std::sync::LazyLock::new(|| "/blocks/1".into());
-
-#[jsonrpsee::core::async_trait]
-impl BlockDownloader<Block> for Target {
-    fn protocol_name(&self) -> &ProtocolName {
-        &TARGET_PROTOCOL
-    }
-
-    async fn download_blocks(
-        &self,
-        who: PeerId,
-        _: BlockRequest<Block>,
-    ) -> Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, oneshot::Canceled> {
-        self.asked.lock().push(who);
-        Ok(Ok((Vec::new(), self.protocol_name().clone())))
-    }
-
-    fn block_response_into_blocks(
-        &self,
-        _: &BlockRequest<Block>,
-        _: Vec<u8>,
-    ) -> Result<Vec<BlockData<Block>>, BlockResponseError> {
-        Ok(vec![BlockData::<Block> {
-            hash: self.header.hash(),
-            header: Some(self.header.clone()),
-            body: Some(self.body.lock().clone()),
-            indexed_body: None,
-            receipt: None,
-            message_queue: None,
-            justification: None,
-            justifications: None,
-        }])
-    }
+fn set_end(set_id: u32) -> shukuzo_core::block::Header {
+    header(set_id, sp_core::H256::zero())
 }
 
 /// The peers the test's sync service lists, with their best blocks.
@@ -2442,51 +2437,27 @@ fn declared() -> sp_core::H256 {
     sp_core::H256::repeat_byte(5)
 }
 
-/// `Steps`' warp from `declared` under set 2, waiting for `required` peers, and SDK warp sync
-/// downloading its target block through `target`.
-fn proving(
-    required: usize,
-    protocol: &ProtocolName,
-    header: &shukuzo_core::block::Header,
-    target: &Arc<Target>,
-) -> (Proving, impl FnOnce(shukuzo_core::block::Header) -> WarpSync<Block, Empty> + use<>) {
-    let genesis = shukuzo_test_support::generated::genesis().hash();
-    let downloader: Arc<dyn BlockDownloader<Block>> = target.clone();
-    let protocol = protocol.clone();
-    (
-        Proving {
-            provider: Arc::new(Steps { target: header.clone() }),
-            begin: declared(),
-            set_id: 2,
-            authorities: Vec::new(),
-            protocol: protocol.clone(),
-            required,
-        },
-        move |proven| {
-            WarpSync::new(
-                Arc::new(Empty(genesis)),
-                WarpSyncConfig::WithTarget(proven),
-                Some(protocol),
-                downloader,
-                None,
-            )
-        },
-    )
+/// `Steps`' warp from `declared` under set 2, waiting for `required` peers.
+fn proving(required: usize, protocol: &ProtocolName) -> Proving {
+    Proving {
+        provider: Arc::new(Steps),
+        begin: declared(),
+        set_id: 2,
+        authorities: Vec::new(),
+        protocol: protocol.clone(),
+        required,
+    }
 }
 
-/// The warp asks one peer at a time from the declared start, then from its last verified
-/// authority set: a peer that refuses, one without the warp protocol and one whose proof fails
-/// verification are each asked once and keep their reputation, and the peer whose proof failed
-/// then serves the target block and answers a later request. With all three gone the warp waits through several
-/// reads of the sync peers without asking any again, and says it waits for a peer that proves
-/// finality; the serving peer listed then is asked once per page.
-const PAGES: u64 = 3;
+/// The warp asks its peers from the declared start, then from its last verified authority set: a
+/// peer that refuses, one without the warp protocol and one whose proof fails verification are each
+/// asked once and keep their reputation, and the peer whose proof failed answers a later request.
+/// With all three gone the warp waits through several reads of the sync peers without asking any
+/// again, and says it waits for a peer that proves finality; the serving peer listed then is asked
+/// once per page.
+const PAGES: u32 = 3;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test connects protocol peers before exercising the warp request path"
-)]
 async fn warp_asks_each_unusable_peer_once_and_keeps_it_as_a_sync_peer() {
     tokio::time::timeout(core::time::Duration::from_secs(60), async {
         let (directory, store, _) = crate::execution::state::tests::starting();
@@ -2532,16 +2503,12 @@ async fn warp_asks_each_unusable_peer_once_and_keeps_it_as_a_sync_peer() {
             listing(&bad, 1),
             listing(&unsupported, 0),
         ];
-        let header = shukuzo_test_support::history::header(1, genesis, sp_core::H256::zero());
-        let target = Arc::new(Target {
-            header: header.clone(),
-            body: Mutex::new(Vec::new()),
-            asked: Mutex::new(Vec::new()),
-        });
-        let (proving, sdk) = proving(2, &protocol, &header, &target);
+        let header = shukuzo_test_support::history::header(100, genesis, sp_core::H256::zero());
+        let proving = proving(2, &protocol);
         let (status, shown) = tokio::sync::watch::channel(None);
-        let proved = crate::warp::prove(proving, sdk, &requester.network, &status);
+        let proved = crate::warp::proofs(proving, 0, &requester.network, &status);
         tokio::pin!(proved);
+        let bad_proof = shukuzo_test_support::history::header(200, genesis, unproven());
         let (mut refused, mut bad_proofs, mut served) = (0, 0, Vec::new());
         let mut listed = false;
         let mut waited = core::pin::pin!(tokio::time::sleep(core::time::Duration::from_secs(3600)));
@@ -2558,13 +2525,13 @@ async fn warp_asks_each_unusable_peer_once_and_keeps_it_as_a_sync_peer() {
                     let request = request.unwrap();
                     assert_eq!(begin(&request), declared());
                     bad_proofs += 1;
-                    crate::execution::state::tests::answer(request, Ok(b"bad".to_vec()));
+                    crate::execution::state::tests::answer(request, Ok(step(&bad_proof, true)));
                 }
                 request = serving_requests.recv() => {
                     let request = request.unwrap();
                     served.push(begin(&request));
-                    let page = served.len() as u64;
-                    crate::execution::state::tests::answer(request, Ok(if page < PAGES { b"page".to_vec() } else { b"last".to_vec() }));
+                    let page = served.len() as u32;
+                    crate::execution::state::tests::answer(request, Ok(if page < PAGES { step(&set_end(2 + page), false) } else { step(&header, true) }));
                 }
                 () = &mut waited => {
                     assert_eq!(*shown.borrow(), Some(Warping::Unproven));
@@ -2581,11 +2548,10 @@ async fn warp_asks_each_unusable_peer_once_and_keeps_it_as_a_sync_peer() {
         };
         assert_eq!((refused, bad_proofs), (1, 1));
         let expected = core::iter::once(declared())
-            .chain((3..2 + PAGES).map(set_end))
+            .chain((3..2 + PAGES).map(|set_id| set_end(set_id).hash()))
             .collect::<Vec<_>>();
         assert_eq!(served, expected);
-        assert_eq!(result.target_header, header);
-        assert_eq!(*target.asked.lock(), vec![bad.network().local_peer_id()]);
+        assert_eq!(result, header);
         for peer in [&refusing, &bad, &unsupported] {
             assert_eq!(receiver.peer_reputation(&peer.network().local_peer_id()), 0);
         }
@@ -2601,62 +2567,6 @@ async fn warp_asks_each_unusable_peer_once_and_keeps_it_as_a_sync_peer() {
             Ok::<_, RequestFailure>(())
         };
         let _ = futures::future::try_join(asking, answering).await.unwrap();
-    })
-    .await
-    .unwrap();
-}
-
-/// A peer whose warp proof request timed out is reported as SDK sync reports a timeout, and is
-/// asked again once the peers are read again while the disconnect leaves it connected, as the
-/// network backend leaves a reserved peer: its next answer completes the warp.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn warp_asks_a_peer_that_timed_out_again_while_it_stays_connected() {
-    tokio::time::timeout(core::time::Duration::from_secs(60), async {
-        let (directory, store, _) = crate::execution::state::tests::starting();
-        let genesis = store.chain().genesis().hash();
-        let (serving_config, serving_requests) =
-            warp_config(genesis, core::time::Duration::from_secs(10));
-        let protocol = serving_config.protocol_name().clone();
-        let serving = shukuzo_test_support::network::request_peer(&genesis, &[], serving_config);
-        let (asking_config, _) = warp_config(genesis, core::time::Duration::from_millis(500));
-        let requester = requester(genesis, &[&serving], asking_config, directory, store);
-        crate::execution::state::tests::connect(
-            &requester.receiver,
-            &serving,
-            &protocol,
-            &serving_requests,
-        )
-        .await;
-        *requester.peers.lock() = vec![listing(&serving, 1)];
-        let header = shukuzo_test_support::history::header(1, genesis, sp_core::H256::zero());
-        let target = Arc::new(Target {
-            header: header.clone(),
-            body: Mutex::new(Vec::new()),
-            asked: Mutex::new(Vec::new()),
-        });
-        let (proving, sdk) = proving(1, &protocol, &header, &target);
-        let (status, _shown) = tokio::sync::watch::channel(None);
-        let proved = crate::warp::prove(proving, sdk, &requester.network, &status);
-        tokio::pin!(proved);
-        let mut held = Vec::new();
-        let result = loop {
-            tokio::select! {
-                proved = &mut proved => break proved.unwrap(),
-                request = serving_requests.recv() => {
-                    let request = request.unwrap();
-                    assert_eq!(begin(&request), declared());
-                    if held.is_empty() {
-                        held.push(request);
-                    } else {
-                        crate::execution::state::tests::answer(request, Ok(b"last".to_vec()));
-                    }
-                }
-            }
-        };
-        assert_eq!((held.len(), result.target_header), (1, header));
-        assert!(
-            requester.receiver.network().peer_reputation(&serving.network().local_peer_id()) < 0
-        );
     })
     .await
     .unwrap();
@@ -2711,6 +2621,7 @@ async fn a_local_warp_proof_failure_is_returned_without_costing_its_peer() {
                 protocol,
                 required: 1,
             },
+            0,
             &requester.network,
             &status,
         );
@@ -2719,7 +2630,7 @@ async fn a_local_warp_proof_failure_is_returned_without_costing_its_peer() {
             result = &mut proving => panic!("proof verification preceded its response: {result:?}"),
             request = incoming.recv() => request.unwrap(),
         };
-        crate::execution::state::tests::answer(request, Ok(b"last".to_vec()));
+        crate::execution::state::tests::answer(request, Ok(step(&set_end(1), true)));
         let result = tokio::time::timeout(core::time::Duration::from_secs(1), &mut proving)
             .await
             .expect("a local verifier failure must not become waiting for another peer");
@@ -2841,6 +2752,7 @@ async fn a_peer_proving_from_an_undeclared_checkpoint_is_refused_by_name() {
                 protocol,
                 required: 1,
             },
+            0,
             &requester.network,
             &status,
         );
@@ -2865,151 +2777,6 @@ async fn a_peer_proving_from_an_undeclared_checkpoint_is_refused_by_name() {
     let line =
         format!("Debug shukuzo::sync: Refused finality proof peer=\"{peer}\" reason={refusal}");
     assert_eq!(text.matches(&line).count(), 1, "{text}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn warp_rejects_a_decodable_body_that_differs_from_the_proven_root() {
-    tokio::time::timeout(core::time::Duration::from_secs(5), async {
-        let (directory, store, _) = crate::execution::state::tests::starting();
-        let genesis = store.chain().genesis().hash();
-        let head = store.head();
-        let requester = requester(
-            genesis,
-            &[],
-            crate::execution::state::tests::config(genesis).0,
-            directory,
-            Arc::clone(&store),
-        );
-        let peer = PeerId::random();
-        let header = shukuzo_test_support::history::header(1, genesis, sp_core::H256::zero());
-        requester.peers.lock().push((
-            peer,
-            ExtendedPeerInfo {
-                roles: sc_network::Roles::FULL,
-                best_hash: header.hash(),
-                best_number: header.number,
-            },
-        ));
-        let encoded = Encode::encode(&vec![7_u8; 64]);
-        for version in [StateVersion::V0, StateVersion::V1] {
-            assert_ne!(
-                BlakeTwo256::ordered_trie_root(vec![encoded.clone()], version),
-                header.extrinsics_root
-            );
-        }
-        let target = Arc::new(Target {
-            header: header.clone(),
-            body: Mutex::new(vec![sp_runtime::OpaqueExtrinsic::from_bytes(&encoded).unwrap()]),
-            asked: Mutex::new(Vec::new()),
-        });
-        let mut warp = WarpSync::new(
-            Arc::new(Empty(genesis)),
-            WarpSyncConfig::WithTarget(header.clone()),
-            None,
-            target.clone(),
-            None,
-        );
-        warp.add_peer(peer, header.hash(), header.number);
-        let (status, shown) = tokio::sync::watch::channel(None);
-        {
-            let downloading =
-                crate::warp::download(&header, &mut warp, &requester.network, &status);
-            tokio::pin!(downloading);
-            loop {
-                tokio::select! {
-                    result = &mut downloading => match result {
-                        Ok(_) => panic!("warp accepted a body that differs from the proven root"),
-                        Err(error) => panic!("a peer's invalid body failed the node: {error}"),
-                    },
-                    () = tokio::task::yield_now() => {
-                        if requester.receiver.network().peer_reputation(&peer) < 0 {
-                            break;
-                        }
-                    }
-                }
-            }
-            assert_eq!(*target.asked.lock(), [peer]);
-            assert_eq!(store.head(), head);
-            assert_eq!(
-                *shown.borrow(),
-                Some(Warping::Proving(WarpSyncPhase::DownloadingTargetBlock))
-            );
-            let serving = PeerId::random();
-            target.body.lock().clear();
-            requester.peers.lock().push((
-                serving,
-                ExtendedPeerInfo {
-                    roles: sc_network::Roles::FULL,
-                    best_hash: header.hash(),
-                    best_number: header.number,
-                },
-            ));
-            let result = downloading.await.unwrap();
-            assert_eq!(result.target_header, header);
-            assert_eq!(result.target_body, Some(Vec::new()));
-            assert_eq!(*target.asked.lock(), [peer, serving]);
-            assert_eq!(requester.receiver.network().peer_reputation(&serving), 0);
-        }
-        assert_eq!(store.head(), head);
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn warp_accepts_a_body_matching_either_extrinsics_layout() {
-    tokio::time::timeout(core::time::Duration::from_secs(5), async {
-        let (directory, store, _) = crate::execution::state::tests::starting();
-        let genesis = store.chain().genesis().hash();
-        let requester = requester(
-            genesis,
-            &[],
-            crate::execution::state::tests::config(genesis).0,
-            directory,
-            store,
-        );
-        let encoded = Encode::encode(&vec![3_u8; 64]);
-        let roots = [StateVersion::V0, StateVersion::V1]
-            .map(|version| BlakeTwo256::ordered_trie_root(vec![encoded.clone()], version));
-        assert_ne!(roots[0], roots[1]);
-        for root in roots {
-            let peer = PeerId::random();
-            let mut header =
-                shukuzo_test_support::history::header(1, genesis, sp_core::H256::zero());
-            header.extrinsics_root = root;
-            *requester.peers.lock() = vec![(
-                peer,
-                ExtendedPeerInfo {
-                    roles: sc_network::Roles::FULL,
-                    best_hash: header.hash(),
-                    best_number: header.number,
-                },
-            )];
-            let target = Arc::new(Target {
-                header: header.clone(),
-                body: Mutex::new(vec![sp_runtime::OpaqueExtrinsic::from_bytes(&encoded).unwrap()]),
-                asked: Mutex::new(Vec::new()),
-            });
-            let mut warp = WarpSync::new(
-                Arc::new(Empty(genesis)),
-                WarpSyncConfig::WithTarget(header.clone()),
-                None,
-                target.clone(),
-                None,
-            );
-            warp.add_peer(peer, header.hash(), header.number);
-            let (status, _shown) = tokio::sync::watch::channel(None);
-            let result = crate::warp::download(&header, &mut warp, &requester.network, &status)
-                .await
-                .unwrap();
-            assert_eq!(result.target_header, header);
-            assert_eq!(result.target_body, Some(target.body.lock().clone()));
-            assert_eq!(*target.asked.lock(), [peer]);
-            assert_eq!(requester.receiver.network().peer_reputation(&peer), 0);
-        }
-    })
-    .await
-    .unwrap();
 }
 
 fn list(
@@ -3046,8 +2813,11 @@ fn request(
     reply
 }
 
+/// The warp asks every peer at once from the last proven block, and the target is the highest block
+/// a peer proves, whoever answers first. A peer that has not finalized the lowest target or did not
+/// answer is asked again later, for the same start.
 #[tokio::test(start_paused = true)]
-async fn warp_proofs_wait_for_required_peers_then_follow_the_median_and_cursor() {
+async fn the_warp_target_is_the_highest_block_a_peer_proves() {
     let (_directory, store, _) = crate::tests::closing_store();
     let service = shukuzo_test_support::network::unbound_peer(&store.chain().genesis_hash());
     let (sync_commands, mut sync_received) = sc_utils::mpsc::tracing_unbounded("warp-peers", 16);
@@ -3103,13 +2873,14 @@ async fn warp_proofs_wait_for_required_peers_then_follow_the_median_and_cursor()
     let (status, shown) = tokio::sync::watch::channel(None);
     let proving = crate::warp::proofs(
         Proving {
-            provider: Arc::new(Steps { target: target.clone() }),
+            provider: Arc::new(Steps),
             begin: declared(),
             set_id: 2,
             authorities: Vec::new(),
             protocol: "/warp/1".into(),
             required: 3,
         },
+        target.number,
         &network,
         &status,
     );
@@ -3135,37 +2906,54 @@ async fn warp_proofs_wait_for_required_peers_then_follow_the_median_and_cursor()
             assert!(network_received.next().now_or_never().is_none());
         }
     }
-    request(&mut network_received, peers[1], declared())
-        .send(Ok((b"page".to_vec(), "/warp/1".into())))
-        .unwrap();
-    assert!(futures::poll!(&mut proving).is_pending());
-    request(&mut network_received, peers[2], set_end(3))
-        .send(Err(RequestFailure::Refused))
-        .unwrap();
-    assert!(futures::poll!(&mut proving).is_pending());
-    let pending = request(&mut network_received, peers[1], set_end(3));
-
-    tokio::time::advance(crate::warp::PEERS).await;
-    assert!(futures::poll!(&mut proving).is_pending());
-    list(&mut sync_received, &listed[..1]);
+    let ends = |number| {
+        let header = header(number, sp_core::H256::repeat_byte(1));
+        Ok((step(&header, true), "/warp/1".into()))
+    };
+    // The partial proof is gone on from, although another peer's ends higher below the target.
+    let [page, below, slow] = peers.map(|peer| request(&mut network_received, peer, declared()));
+    below.send(ends(target.number - 1)).unwrap();
+    page.send(Ok((step(&set_end(3), false), "/warp/1".into()))).unwrap();
     assert!(futures::poll!(&mut proving).is_pending());
     assert!(network_received.next().now_or_never().is_none());
-    pending.send(Ok((b"page".to_vec(), "/warp/1".into()))).unwrap();
+    slow.send(Err(RequestFailure::Network(OutboundFailure::Timeout))).unwrap();
     assert!(futures::poll!(&mut proving).is_pending());
-    let pending = request(&mut network_received, peers[0], set_end(4));
+    assert!(matches!(
+        network_received.next().now_or_never().unwrap().unwrap(),
+        sc_network_sync::service::network::ToServiceCommand::ReportPeer(peer, change)
+            if peer == peers[2] && change == crate::request::rep::TIMEOUT
+    ));
+    assert!(matches!(
+        network_received.next().now_or_never().unwrap().unwrap(),
+        sc_network_sync::service::network::ToServiceCommand::DisconnectPeer(peer, _)
+            if peer == peers[2]
+    ));
 
-    tokio::time::advance(crate::warp::PEERS).await;
+    for reply in peers.map(|peer| request(&mut network_received, peer, set_end(3).hash())) {
+        reply.send(ends(target.number - 1)).unwrap();
+    }
+    for _ in 0..crate::warp::AGAIN.as_secs() {
+        assert!(futures::poll!(&mut proving).is_pending());
+        assert!(network_received.next().now_or_never().is_none());
+        assert_eq!(*shown.borrow(), Some(Warping::Unproven));
+        tokio::time::advance(crate::warp::PEERS).await;
+        assert!(futures::poll!(&mut proving).is_pending());
+        list(&mut sync_received, &listed);
+    }
     assert!(futures::poll!(&mut proving).is_pending());
-    list(&mut sync_received, &[listed[0], listed[2]]);
+
+    let [first, higher, unprovable] =
+        peers.map(|peer| request(&mut network_received, peer, set_end(3).hash()));
+    first.send(ends(target.number)).unwrap();
     assert!(futures::poll!(&mut proving).is_pending());
-    pending.send(Ok((b"page".to_vec(), "/warp/1".into()))).unwrap();
+    let mut claimed = header(target.number + 2, sp_core::H256::zero());
+    claimed.state_root = unproven();
+    unprovable.send(Ok((step(&claimed, true), "/warp/1".into()))).unwrap();
     assert!(futures::poll!(&mut proving).is_pending());
-    request(&mut network_received, peers[0], set_end(5))
-        .send(Ok((b"last".to_vec(), "/warp/1".into())))
-        .unwrap();
+    higher.send(ends(target.number + 1)).unwrap();
     assert!(matches!(
         futures::poll!(&mut proving),
-        core::task::Poll::Ready(Ok(header)) if header == target
+        core::task::Poll::Ready(Ok(header)) if header.number == target.number + 1
     ));
     assert!(network_received.next().now_or_never().is_none());
 }
@@ -3213,13 +3001,14 @@ async fn warp_proofs_wake_on_peer_connected_without_waiting_for_poll_interval() 
     let (status, shown) = tokio::sync::watch::channel(None);
     let proving = crate::warp::proofs(
         Proving {
-            provider: Arc::new(Steps { target: target.clone() }),
+            provider: Arc::new(Steps),
             begin: declared(),
             set_id: 2,
             authorities: Vec::new(),
             protocol: "/warp/1".into(),
             required: 1,
         },
+        0,
         &network,
         &status,
     );
@@ -3275,7 +3064,7 @@ async fn warp_proofs_wake_on_peer_connected_without_waiting_for_poll_interval() 
     };
     assert_eq!(asked, peer);
     assert_eq!(protocol, ProtocolName::from("/warp/1"));
-    reply.send(Ok((b"last".to_vec(), "/warp/1".into()))).unwrap();
+    reply.send(Ok((step(&target, true), "/warp/1".into()))).unwrap();
     assert!(matches!(
         futures::poll!(&mut proving),
         core::task::Poll::Ready(Ok(proven)) if proven == target
@@ -3322,7 +3111,15 @@ async fn warp_follow_wakes_on_peer_connected_without_waiting_for_poll_interval()
     let (wake, mut woken) = tokio::sync::watch::channel(false);
     let (_progress_tx, shown) = tokio::sync::watch::channel(0);
     let (status, _status_rx) = tokio::sync::watch::channel(None);
-    let following = crate::warp::follow(&network, 100, &connected, &wake, &shown, &status);
+    let following = crate::warp::follow(
+        &network,
+        100,
+        futures::stream::pending(),
+        &connected,
+        &wake,
+        &shown,
+        &status,
+    );
     tokio::pin!(following);
     assert!(futures::poll!(&mut following).is_pending());
     let ToServiceCommand::EventStream(events) =
@@ -3416,4 +3213,33 @@ async fn failed_block_response_does_not_readd_budgeted_peer() {
         action,
         SyncingAction::StartRequest { peer_id: _, key: _, request: _, remove_obsolete: _ }
     )));
+}
+
+/// The import of a received target reads the runtime of its state and the authority change the
+/// state holds, if any.
+#[test]
+fn a_received_target_gives_its_runtime_and_its_scheduled_change() {
+    let (_directory, store, _) = crate::execution::state::tests::starting();
+    let row = |key: &[u8], value| (key.to_vec(), vec![value]);
+    let code = row(b":code", 1);
+    let change = [b"Grandpa".as_slice(), b"PendingChange"].map(sp_core::twox_128).concat();
+    let change = row(&change, 2);
+    let other = row(b"other", 3);
+    for (state, entries) in [
+        (vec![&code, &other], Some(vec![&code])),
+        (vec![&code, &change, &other], Some(vec![&code, &change])),
+        (vec![&change, &other], None),
+    ] {
+        let mut source = sp_state_machine::new_in_mem::<BlakeTwo256>();
+        let rows = state.iter().map(|(key, value)| (key.clone(), Some(value.clone())));
+        source.insert([(None, rows.collect())], StateVersion::V1);
+        let (storage, root) = (source.backend_storage(), *source.root());
+        let parent = store.chain().genesis().hash();
+        let target = shukuzo_core::block::Header { state_root: root, ..header(1, parent) };
+        let pool = shukuzo_store::execution::Pool::try_new(&store, target, 1 << 20).unwrap();
+        pool.insert(&shukuzo_store::execution::Response::whole(storage, &root).unwrap()).unwrap();
+        let target = shukuzo_store::prepare::Target::Received(Arc::new(pool.complete().unwrap()));
+        let imported = crate::warp::imported(&store, &target, 1).ok();
+        assert_eq!(imported, entries.map(|rows| rows.into_iter().cloned().collect()));
+    }
 }

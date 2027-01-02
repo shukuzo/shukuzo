@@ -56,9 +56,16 @@ impl Head {
         else {
             return Ok(None);
         };
+        self.session_with_client(client).map(Some)
+    }
+
+    pub(crate) fn session_with_client(
+        &self,
+        client: Arc<Client>,
+    ) -> Result<Session, DataFusionError> {
         let control = Arc::new(StatementControl::default());
         let versions = Arc::new(planner::VersionPlanner::default());
-        let declared = Arc::new(Declared::load(&client, &versions)?);
+        let declared = Arc::new(Declared::load(&client, &versions, tables::Reading::Named)?);
         declared.bind_catalog(&client);
         let relation: Arc<dyn RelationPlanner> = Arc::<planner::VersionPlanner>::clone(&versions);
         let mut state = SessionStateBuilder::new_from_existing(self.state.clone())
@@ -73,9 +80,7 @@ impl Head {
                 Arc::new(tables::TableFunction { name, versions: Arc::clone(&versions) }),
             );
         }
-        let session =
-            Session::from_state(state, control, Arc::clone(&self.executor), declared, client);
-        Ok(Some(session))
+        Ok(Session::from_state(state, control, Arc::clone(&self.executor), declared, client))
     }
 
     pub(crate) const fn state_mut(&mut self) -> &mut SessionState {
@@ -311,12 +316,11 @@ fn arguments_use_datafusion_constants() {
         (logical_expr::lit(2_i64) + logical_expr::lit(5_i64), 7),
         (logical_expr::lit(7_i64) * logical_expr::lit(3_i64), 21),
     ] {
-        let value = crate::relation::simplified(options, expression).unwrap();
-        assert_eq!(value, ScalarValue::Int64(Some(expected)));
+        let value = crate::relation::simplified(options, None, expression).unwrap();
+        assert_eq!(value, Some(ScalarValue::Int64(Some(expected))));
     }
     for expression in [logical_expr::placeholder("$1"), logical_expr::col("row_value")] {
-        let error = crate::relation::simplified(options, expression).unwrap_err();
-        assert!(error.to_string().contains("bound constants"), "{error}");
+        assert_eq!(crate::relation::simplified(options, None, expression).unwrap(), None);
     }
     for value in [
         ScalarValue::UInt8(Some(7)),
@@ -344,12 +348,13 @@ fn arguments_use_datafusion_constants() {
             datafusion::prelude::SessionConfig::new()
                 .set_str("datafusion.execution.time_zone", zone),
         );
-        let mut state = context.state();
-        state.execution_props_mut().query_execution_start_time =
-            Some("1970-01-01T00:00:00Z".parse().unwrap());
-        let expression = datafusion::functions::datetime::expr_fn::current_date();
-        let error = crate::relation::simplified(state.config_options(), expression).unwrap_err();
-        assert!(error.to_string().contains("bound constants"), "{error}");
+        let state = context.state();
+        let options = state.config_options();
+        let today = datafusion::functions::datetime::expr_fn::current_date;
+        assert_eq!(crate::relation::simplified(options, None, today()).unwrap(), None);
+        let started = "1970-01-02T12:00:00Z".parse().unwrap();
+        let value = crate::relation::simplified(options, Some(started), today()).unwrap();
+        assert_eq!(value, Some(ScalarValue::Date32(Some(1))));
     }
 }
 

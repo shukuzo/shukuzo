@@ -2,13 +2,13 @@
 use std::sync::Arc;
 
 use ethereum::{EIP658ReceiptData, ReceiptV4};
-use serde_json::{Value, json};
+use serde::Serialize;
 use shukuzo_core::block::Header;
-use sp_core::{H256, U256};
+use sp_core::{H160, H256, U256};
 
 use crate::rpc::eth::logs::Bloom;
 use crate::rpc::eth::{EthError, stored};
-use crate::rpc::{RpcError, RuntimeCalls};
+use crate::rpc::{Hex, RpcError, RuntimeCalls};
 
 pub(crate) mod format;
 
@@ -51,16 +51,36 @@ impl LogInclusion {
     }
 }
 
-impl Log<'_> {
-    pub(crate) fn json(&self, inclusion: LogInclusion) -> Value {
-        let removed = inclusion.removed();
-        json!({
-            "address":self.source.address, "topics":self.source.topics,
-            "data":sp_core::bytes::to_hex(&self.source.data, false), "blockHash":self.block_hash,
-            "blockNumber":self.block_number, "transactionHash":self.transaction_hash,
-            "transactionIndex":U256::from(self.transaction_index), "logIndex":U256::from(self.log_index),
-            "transactionLogIndex":U256::from(self.transaction_log_index), "removed":removed,
-        })
+/// A log in an answer.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LogRow<'block> {
+    address: &'block H160,
+    topics: &'block [H256],
+    data: Hex<&'block [u8]>,
+    block_hash: H256,
+    block_number: U256,
+    transaction_hash: H256,
+    transaction_index: U256,
+    log_index: U256,
+    transaction_log_index: U256,
+    removed: bool,
+}
+
+impl<'block> Log<'block> {
+    pub(crate) fn json(&self, inclusion: LogInclusion) -> LogRow<'block> {
+        LogRow {
+            address: &self.source.address,
+            topics: &self.source.topics,
+            data: Hex(&self.source.data),
+            block_hash: self.block_hash,
+            block_number: self.block_number,
+            transaction_hash: self.transaction_hash,
+            transaction_index: U256::from(self.transaction_index),
+            log_index: U256::from(self.log_index),
+            transaction_log_index: U256::from(self.transaction_log_index),
+            removed: inclusion.removed(),
+        }
     }
 }
 

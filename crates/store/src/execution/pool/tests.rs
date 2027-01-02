@@ -1,6 +1,7 @@
 use core::iter;
+use core::ops::Bound;
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
@@ -198,6 +199,7 @@ fn with_database(
     db: redb::Database,
 ) -> Pool {
     Pool {
+        write: db.begin_scratch_write().unwrap(),
         db,
         writes: store.core().writes.database("reception"),
         header,
@@ -384,7 +386,7 @@ fn received_state_requires_every_row_in_its_form() {
     let (_wrong_directory, wrong_store) = at(wrong);
     assert!(refused(&wrong_store, &Response::default(), wrong));
     let completed = received(&store, &Response::default(), shukuzo_core::merkle::EMPTY_TRIE_ROOT);
-    assert!(completed.rows().unwrap().next().is_none());
+    assert!(completed.trie(None, &Bound::Unbounded).unwrap().next().is_none());
     assert_eq!(
         completed.storage_root(iter::empty(), StateVersion::V1).0,
         shukuzo_core::merkle::EMPTY_TRIE_ROOT
@@ -460,6 +462,28 @@ fn checked(root: H256, proof: &[u8], cursor: &[Vec<u8>]) -> Checked {
             .unwrap();
     let rows = Response::proved(backend.backend_storage(), &root, &values.0, cursor).unwrap();
     (rows, values)
+}
+
+/// The subtrees a proof names past its last main row hold every key still to come, and each holds
+/// one.
+#[test]
+fn a_proof_names_the_subtrees_still_to_come() {
+    let source = sized(300);
+    let main: Vec<_> = whole(&source).main.into_iter().map(|row| row.key).collect();
+    let mut named = 0;
+    for (cursor, proof) in proofs(&source, 1024) {
+        let mut rows = checked(*source.root(), &proof, &cursor).0;
+        let Some(last) = rows.main.last().map(|row| row.key.clone()) else { continue };
+        let starts: BTreeSet<_> = rows.beyond().into_iter().collect();
+        let held: BTreeSet<_> = main
+            .iter()
+            .filter(|key| **key > last)
+            .map(|key| starts.range(..=key.clone()).next_back().expect("a key in no subtree"))
+            .collect();
+        assert!(held.into_iter().eq(&starts), "after {last:?}");
+        named = named.max(starts.len());
+    }
+    assert!(named > 15);
 }
 
 #[test]
@@ -562,7 +586,7 @@ fn completed_reception_preserves_local_read_errors() {
     armed.store(true, Ordering::Relaxed);
     let before = crate::store::tests::finalization::snapshot(&store);
     let error = completed
-        .rows()
+        .trie(None, &Bound::Unbounded)
         .and_then(|mut rows| rows.try_for_each(|row| row.map(drop)))
         .map_err(sp_blockchain::Error::from)
         .expect_err("a local failure reading the received rows");

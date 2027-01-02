@@ -324,12 +324,13 @@ fn moved_packed_regions_preserve_encoded_content() {
                     wanted.sort_by(|left, right| {
                         left.block.cmp(&right.block).then_with(|| left.key().cmp(right.key()))
                     });
+                    let prefixes = prefix.map(|prefix| Arc::from([prefix]));
                     for direction in [Direction::Forward, Direction::Reverse] {
                         if direction == Direction::Reverse {
                             wanted.reverse();
                         }
                         let rows =
-                            BlockRows::new(open(), blocks.clone(), prefix.clone(), direction);
+                            BlockRows::new(open(), blocks.clone(), prefixes.clone(), direction);
                         assert_eq!(crate::tests::read_rows(rows).unwrap(), wanted);
                     }
                 }
@@ -355,7 +356,7 @@ fn moved_packed_regions_preserve_encoded_content() {
     )
     .unwrap();
     assert_eq!(opened.footer.height, 1);
-    let binding = b"a different, longer outer binding moves every encoded region";
+    let binding = b"a longer binding moves every encoded region";
     let delta = (binding.len() - crate::file::packed::tests::BINDING.len()) as u64;
     let mut leaf = vec![0_u8];
     leaf.extend((opened.len() as u32).to_le_bytes());
@@ -484,7 +485,7 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
 fn packed_binding_is_one_charged_span() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = crate::store::tests::open(directory.path(), &[spec::small_genesis()]);
-    let binding = vec![37; 8193];
+    let binding = vec![37; crate::file::packed::Binding::BYTES];
     let (bytes, footer) = wide_directory(&store, &binding);
     let (claim, identity) = kept(&store, &bytes, &binding);
     let reader = selected(&store, &identity, &claim, &crate::file::packed::tests::child(127))

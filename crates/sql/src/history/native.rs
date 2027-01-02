@@ -2,29 +2,35 @@ use core::iter::Peekable;
 use core::mem;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::vec;
 
-use arrow::array::{BinaryArray, BooleanArray, RecordBatch, UInt32Array};
+use arrow::array::{
+    ArrayRef, AsArray as _, BinaryArray, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array,
+};
 use arrow::buffer::{BooleanBuffer, Buffer, OffsetBuffer};
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::{DataType, Field, SchemaRef};
 use bytes::Bytes;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::metrics::Count;
+use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::availability::Provenance;
-use shukuzo_store::file::{Row, Storage, Version};
-use shukuzo_store::import::{Direction, Unread, cursor};
+use shukuzo_store::file::{Storage, Version};
+use shukuzo_store::import::{Columns, Direction, Page, Unread, cursor};
 use shukuzo_store::{StoreError, schema};
 
 use crate::block::set::BlockSet;
-use crate::boundary::{self, Client, Failure};
+use crate::boundary::scan::{self, Versions};
+use crate::boundary::{self, Client, Failure, Handle, Sought, Wanted};
+use crate::error::{self, Place as _};
 use crate::history::keys::Target;
-use crate::history::{self, Capture, Input, Read, Scan, Typed};
+use crate::history::{self, Input, Read, Scan, batches};
+use crate::lookup;
+use crate::predicate::Predicate;
 use crate::session::control::StatementControl;
-use crate::{error, lookup};
 
 /// Number of read counters of a scan: bytes, payloads, metadata and cached reads.
 const READ_COUNTERS: usize = 4;
@@ -33,6 +39,8 @@ pub(crate) enum Source {
     Owned(Box<PointRows>),
     File(Box<FileRows>),
     Indexed(Box<IndexedRows>),
+    /// The rows of an entry the store keeps the count of.
+    Counted(usize),
 }
 
 /// The counters a scan reports: what its reads cost, and the stored rows they returned.
@@ -69,9 +77,59 @@ impl Counters {
     }
 }
 
+/// The deliveries of one scan, of which the answer that opened it brought the first.
+#[clippy::has_significant_drop]
+struct Deliveries {
+    client: Arc<Client>,
+    first: Option<scan::Delivery>,
+    /// The node's scan while it has blocks left to read.
+    rest: Option<Handle>,
+}
+
+impl Deliveries {
+    /// Opens the scan `storage`, `sought` and `wanted` describe over the part of `remaining` that
+    /// holds the first of them in reading order, which it takes out of them.
+    fn open(
+        client: &Arc<Client>,
+        storage: Storage,
+        remaining: &mut BlockSet,
+        direction: Direction,
+        sought: Sought,
+        wanted: Wanted,
+        rows: NonZeroUsize,
+    ) -> Result<Self, Failure> {
+        let rows = history::row_limit(rows);
+        let (covered, first) =
+            client.scan(storage, remaining.clone(), direction, sought, wanted, rows)?;
+        let _ = remaining.take(usize::MAX, &covered, direction);
+        let rest = first.rest;
+        Ok(Self { client: Arc::clone(client), first: Some(first), rest })
+    }
+
+    /// The next delivery, of at most `rows` rows unless it is the first; none past the last.
+    fn next(&mut self, rows: NonZeroUsize) -> Result<Option<scan::Delivery>, Failure> {
+        if let Some(first) = self.first.take() {
+            return Ok(Some(first));
+        }
+        let Some(id) = self.rest else { return Ok(None) };
+        let next = self.client.visit(id, history::row_limit(rows))?;
+        self.rest = next.rest;
+        Ok(Some(next))
+    }
+}
+
+impl Drop for Deliveries {
+    fn drop(&mut self) {
+        if let Some(id) = self.rest {
+            let (Ok(()) | Err(_)) = self.client.release(id);
+        }
+    }
+}
+
 pub(crate) struct FileRows {
     index: usize,
-    cursor: Capture,
+    deliveries: Deliveries,
+    wanted: Wanted,
     delivery: Delivery,
     last_block: Option<u32>,
 }
@@ -91,24 +149,15 @@ impl FileRows {
         self.index
     }
 
-    pub(crate) fn countable(&self) -> bool {
-        self.delivery.countable
+    pub(crate) const fn counts(&self) -> bool {
+        matches!(self.wanted, Wanted::Count)
     }
 
-    pub(crate) fn count_versions(&self, bound: NonZeroUsize) -> Result<Option<usize>> {
-        let (count, reads) = self
-            .cursor
-            .client
-            .count_storage(self.cursor.id, history::row_limit(bound))
-            .map_err(|error| error.into_error().context("history"))?;
-        self.count_reads(reads)?;
-        let Ok(count) = count.map(usize::try_from).transpose() else {
-            return Err(exhausted("row count"));
-        };
-        if let Some(count) = count {
-            self.delivery.counters.rows.add(count);
-        }
-        Ok(count)
+    /// How many the next rows are; none past the last.
+    pub(crate) fn count(&mut self, bound: NonZeroUsize) -> Result<Option<usize>> {
+        let Some((_, read)) = self.next(bound)? else { return Ok(None) };
+        self.delivery.counters.rows.add(read);
+        Ok(Some(read))
     }
 
     /// Visits the next delivery that keeps a row, its versions checked and admitted, until
@@ -118,25 +167,27 @@ impl FileRows {
         bound: NonZeroUsize,
         mut receive: Receive,
     ) -> Result<Option<T>> {
-        // Bound: each pass consumes one cursor delivery until the cursor ends or receive answers.
-        loop {
-            let (rows, progress) = self
-                .cursor
-                .client
-                .visit(self.cursor.id, history::row_limit(bound))
-                .map_err(|error| error.into_error().context("history"))?;
-            self.count_reads(progress.reads)?;
-            if !progress.continued {
-                return Ok(None);
-            }
-            let Ok(read) = usize::try_from(progress.read) else {
-                return Err(exhausted("row count"));
-            };
+        // Bound: each pass consumes one delivery until the scan ends or receive answers.
+        while let Some((rows, read)) = self.next(bound)? {
             let batch = self.delivery.deliver(&rows, read, &mut self.last_block, &mut receive)?;
             if batch.is_some() {
                 return Ok(batch);
             }
         }
+        Ok(None)
+    }
+
+    /// The next delivery's versions and the rows read for it.
+    fn next(&mut self, bound: NonZeroUsize) -> Result<Option<(Versions, usize)>> {
+        let next = self.deliveries.next(bound);
+        let Some(scan::Delivery { versions, read, reads, rest: _ }) =
+            next.map_err(|error| error.into_error().at("history"))?
+        else {
+            return Ok(None);
+        };
+        self.count_reads(reads)?;
+        let Ok(read) = usize::try_from(read) else { return Err(exhausted("row count")) };
+        Ok(Some((versions, read)))
     }
 
     fn count_reads(&self, reads: Reads) -> Result<()> {
@@ -149,12 +200,12 @@ impl Delivery {
     /// is left. `read` is the rows the cursor's passes read for it.
     fn deliver<'row, T, Receive: FnMut(&[Version<'row>]) -> Result<Option<T>>>(
         &self,
-        rows: &'row [boundary::scan::Version],
+        rows: &'row Versions,
         read: usize,
         last_block: &mut Option<u32>,
         receive: &mut Receive,
     ) -> Result<Option<T>> {
-        let versions = held(rows);
+        let versions: Vec<_> = rows.iter().collect();
         undeclared(&versions, self.removed.as_deref())?;
         self.counters.rows.add(if self.countable { read } else { versions.len() });
 
@@ -173,18 +224,6 @@ impl Delivery {
     }
 }
 
-fn held(rows: &[boundary::scan::Version]) -> Vec<Version<'_>> {
-    let mut versions = Vec::with_capacity(rows.len());
-    for row in rows {
-        let value = row
-            .value
-            .as_ref()
-            .map(|(hashed, value)| StorageBytes { hashed: *hashed, bytes: value.as_slice() });
-        versions.push(Version { key: &row.key, block: row.block, value });
-    }
-    versions
-}
-
 /// Refuses a value written under a prefix that `removed`, the name last declaring it, left only
 /// for clean-up deletes.
 fn undeclared(versions: &[Version<'_>], removed: Option<&str>) -> Result<()> {
@@ -199,12 +238,13 @@ fn undeclared(versions: &[Version<'_>], removed: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The cursor of a run holds the postings of its blocks alone.
+const EVERY_BLOCK: RangeInclusive<u32> = 0..=u32::MAX;
+
 /// The extrinsics a run's postings name, in the order its scan reads blocks.
 pub(crate) struct IndexedRows {
     index: usize,
     client: Arc<Client>,
-    blocks: RangeInclusive<u32>,
-    bodies: Option<Capture>,
     cursor: lookup::GroupedCursor,
     /// The blocks and positions named and not yet read.
     posted: VecDeque<(u32, u32)>,
@@ -217,15 +257,10 @@ impl IndexedRows {
         self.index
     }
 
-    /// How many of the next extrinsics, at least up to `bound`, are passed over unread; none once
-    /// all are.
-    pub(crate) fn count(&mut self, bound: NonZeroUsize) -> Result<Option<usize>> {
-        let mut count: usize = 0;
-        // Bound: consumes one block's postings per pass until `bound` is reached or the cursor ends.
-        while count < bound.get() {
-            let Some(group) = self.cursor.next_group()? else { break };
-            count += group.rows.len();
-        }
+    /// How many of the next extrinsics are passed over unread; none once all are.
+    pub(crate) fn count(&self) -> Result<Option<usize>> {
+        let count = usize::try_from(self.cursor.count()?)
+            .expect("a page of postings fits the address space");
         if count == 0 {
             return Ok(None);
         }
@@ -233,33 +268,84 @@ impl IndexedRows {
         Ok(Some(count))
     }
 
-    /// The raw bodies of the next extrinsics, bounded by `bound` rows and `BATCH_BYTES`; none once
-    /// all are read.
+    /// Builds a batch directly from `(block, extrinsic)` postings without reading block bodies,
+    /// evaluating any posting-only `predicate` directly on the postings.
+    pub(crate) fn postings(
+        &mut self,
+        bound: NonZeroUsize,
+        schema: &SchemaRef,
+        predicate: Option<&Predicate>,
+    ) -> Result<Option<RecordBatch>> {
+        let direction = self.cursor.direction();
+        // Bound: each pass consumes a finite page of postings until rows pass `predicate` or end.
+        loop {
+            if self.posted.is_empty() {
+                let page = self.cursor.page(&EVERY_BLOCK)?;
+                let positions = lookup::ordered(&page, direction);
+                self.posted.extend(positions.map(|posting| (posting.block, posting.index)));
+            }
+            let rows = bound.get().min(self.posted.len());
+            if rows == 0 {
+                return Ok(None);
+            }
+            let mut blocks = Vec::with_capacity(rows);
+            let mut ordinals = Vec::with_capacity(rows);
+            for _ in 0..rows {
+                let (block, ordinal) =
+                    self.posted.pop_front().expect("rows bounded by posted.len()");
+                blocks.push(block);
+                ordinals.push(ordinal);
+            }
+            self.counters.rows.add(rows);
+            let needs_time = has_column(schema, "timestamp")
+                || predicate.is_some_and(|predicate| has_column(&predicate.schema, "timestamp"));
+            let times = if needs_time {
+                Some(crate::block::time::gather(
+                    &self.client,
+                    blocks.len(),
+                    blocks.iter().copied().map(Some),
+                )?)
+            } else {
+                None
+            };
+            let block_col: ArrayRef = Arc::new(UInt32Array::from(blocks));
+            let ordinal_col: ArrayRef = Arc::new(UInt32Array::from(ordinals));
+            let output = posting_batch(schema, rows, &block_col, &ordinal_col, times.as_ref())?;
+            let Some(predicate) = predicate else { return Ok(Some(output)) };
+            let input =
+                posting_batch(&predicate.schema, rows, &block_col, &ordinal_col, times.as_ref())?;
+            let mask = predicate.expression.evaluate(&input)?.into_array(rows)?;
+            let mask = mask.as_boolean();
+            let kept = mask.true_count();
+            if kept == 0 {
+                continue;
+            }
+            if schema.fields().is_empty() {
+                return Ok(Some(RecordBatch::try_new_with_options(
+                    Arc::clone(schema),
+                    Vec::new(),
+                    &RecordBatchOptions::new().with_row_count(Some(kept)),
+                )?));
+            }
+            return Ok(Some(arrow::compute::filter_record_batch(&output, mask)?));
+        }
+    }
+
+    /// The raw bodies of the next extrinsics, bounded by `BATCH_BYTES` and by `bound` rows or those
+    /// of one block; none once all are read.
     pub(crate) fn bodies(&mut self, bound: NonZeroUsize) -> Result<Option<RecordBatch>> {
         let direction = self.cursor.direction();
-        // Bound: consumes one block's postings per pass until the row limit is reached.
-        while self.posted.len() < bound.get()
-            && let Some(lookup::Group { block, rows }) = self.cursor.next_group()?
-        {
-            let positions = lookup::ordered(rows, direction).map(|posting| (block, posting.index));
-            self.posted.extend(positions);
-        }
         if self.posted.is_empty() {
-            return Ok(None);
+            let page = self.cursor.page(&EVERY_BLOCK)?;
+            let positions = lookup::ordered(&page, direction);
+            self.posted.extend(positions.map(|posting| (posting.block, posting.index)));
         }
-        let bodies = match &self.bodies {
-            Some(bodies) => bodies,
-            None => self.bodies.insert(Capture::history(
-                &self.client,
-                &Entry::Extrinsics,
-                self.blocks.clone(),
-                "indexed body",
-            )?),
-        };
+        let Some(&(first, _)) = self.posted.front() else { return Ok(None) };
+        let together = self.posted.iter().take_while(|(block, _)| *block == first).count();
         let (lengths, values, read) = self
             .client
-            .extrinsics(bodies.id, self.posted.iter().copied().collect())
-            .map_err(|error| error.into_error().context("indexed body"))?;
+            .extrinsics(self.posted.iter().copied().take(bound.get().max(together)).collect())
+            .map_err(|error| error.into_error().at("indexed body"))?;
         let rows = lengths.len();
         let sizes = lengths.iter().flatten();
         let offsets = OffsetBuffer::from_lengths(
@@ -296,12 +382,43 @@ impl IndexedRows {
     }
 }
 
-fn require_writes(rows: &[Row], first: u32) -> Result<()> {
-    // The imported state writes every value at its own block.
-    if rows
-        .iter()
-        .any(|row| row.block < first || (row.block != first && row.write_block().is_none()))
-    {
+fn has_column(schema: &SchemaRef, name: &str) -> bool {
+    schema.fields().iter().any(|field| field.name() == name)
+}
+
+fn posting_batch(
+    schema: &SchemaRef,
+    rows: usize,
+    blocks: &ArrayRef,
+    ordinals: &ArrayRef,
+    times: Option<&ArrayRef>,
+) -> Result<RecordBatch> {
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        let column = match field.name().as_str() {
+            "block" => Arc::clone(blocks),
+            "extrinsic" => Arc::clone(ordinals),
+            "timestamp" => Arc::clone(times.expect("timestamp column was gathered")),
+            other => {
+                return Err(error::defect(&format!(
+                    "unexpected index-only extrinsic column {other}"
+                )));
+            }
+        };
+        columns.push(column);
+    }
+    Ok(RecordBatch::try_new_with_options(
+        Arc::clone(schema),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(rows)),
+    )?)
+}
+
+/// Refuses a page with a row whose write block the store does not hold: the imported state writes
+/// every value at its own block, `first`.
+fn require_writes(page: &Page, first: u32) -> Result<()> {
+    let early = page.blocks.iter().any(|block| *block < first);
+    if early || page.seeded.is_some_and(|block| block != first) {
         return Err(DataFusionError::Execution(format!(
             "storage row has no held write; writes are held from block {first}"
         )));
@@ -314,12 +431,12 @@ pub(crate) struct PointRows {
     client: Arc<Client>,
     entry: Entry,
     block: u32,
-    provenance: Provenance,
     targets: Peekable<vec::IntoIter<Target>>,
     /// The whole keys or the prefixes being read, and the last key read under the prefixes.
     keys: Vec<Vec<u8>>,
     exact: bool,
     after: Option<Vec<u8>>,
+    columns: Columns,
     batch_size: NonZeroUsize,
     blocks: Option<BlockSet>,
     first_write: Option<u32>,
@@ -328,33 +445,53 @@ pub(crate) struct PointRows {
 }
 
 impl PointRows {
-    pub(crate) fn advance(&mut self) -> Result<Option<(usize, Vec<Row>)>> {
-        // Bound: each pass consumes one point-row batch from the finite iterator until it ends.
+    pub(crate) const fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Hands `receive` the next rows, a column the scan does not read left empty, until it answers
+    /// or the input ends.
+    pub(crate) fn visit<T, Receive: for<'row> FnMut(&[Version<'row>]) -> Result<Option<T>>>(
+        &mut self,
+        mut receive: Receive,
+    ) -> Result<Option<T>> {
+        // Bound: each pass consumes one page of the finite targets until they end or receive
+        // answers.
         loop {
-            let Some((mut rows, reads)) = self.read()? else { return Ok(None) };
+            let Some((page, reads)) = self.read()? else { return Ok(None) };
             self.count_reads(reads)?;
-            self.counters.rows.add(rows.len());
-            // Authenticated winners keep tombstones until all older versions lose.
-            rows.retain(|row| row.payload() != [0]);
-            if let Some(control) = &self.control
-                && !rows.is_empty()
-            {
-                control.record_blocks(rows.iter().map(|row| row.block));
+            let count = usize::try_from(page.rows).expect("a page fits memory");
+            self.counters.rows.add(count);
+            if count == 0 {
+                continue;
+            }
+            if let Some(control) = &self.control {
+                match self.columns.blocks {
+                    Provenance::Reported => control.record_blocks(page.blocks.iter().copied()),
+                    Provenance::Applied => control.record_blocks([self.block]),
+                }
             }
             if let Some(first) = self.first_write {
-                require_writes(&rows, first)?;
+                require_writes(&page, first)?;
             }
-            if let Some(blocks) = &self.blocks {
-                rows.retain(|row| blocks.contains(row.block));
+            let mut versions = Vec::with_capacity(count);
+            for row in 0..count {
+                let key = page.keys.get(row).unwrap_or(&[]);
+                let bytes = page.values.get(row).unwrap_or(&[]);
+                let block = page.blocks.get(row).copied().unwrap_or(self.block);
+                if self.blocks.as_ref().is_none_or(|asked| asked.contains(block)) {
+                    let value = Some(StorageBytes { hashed: false, bytes });
+                    versions.push(Version { key, block, value });
+                }
             }
-            if !rows.is_empty() {
-                return Ok(Some((self.index, rows)));
+            if !versions.is_empty() {
+                return receive(&versions);
             }
         }
     }
 
     /// The next page of the rows under the targets. Whole keys go out together, and so do prefixes.
-    fn read(&mut self) -> Result<Option<(Vec<Row>, Reads)>> {
+    fn read(&mut self) -> Result<Option<(Page, Reads)>> {
         if self.keys.is_empty() {
             let Some(first) = self.targets.next() else { return Ok(None) };
             let mut bytes = first.key.len();
@@ -373,45 +510,46 @@ impl PointRows {
         }
         if self.exact { self.read_keys() } else { self.read_prefixes() }
             .map(Some)
-            .map_err(|error| error.into_error().context("storage"))
+            .map_err(|error| error.into_error().at("storage"))
     }
 
-    fn read_keys(&mut self) -> Result<(Vec<Row>, Reads), Failure> {
+    fn read_keys(&mut self) -> Result<(Page, Reads), Failure> {
         let keys = self.keys.iter();
         let (answers, reads) = self.client.point_pairs(
             self.entry.clone(),
             keys.map(|key| (Some(Bytes::copy_from_slice(key)), self.block)).collect(),
             false,
-            self.provenance,
+            self.columns.blocks,
         )?;
-        let mut rows = Vec::new();
+        let mut page = Page::default();
+        let mut charge = Charge::default();
         let mut unread = Vec::new();
         // reason: the node answers every key sent.
         for (key, answer) in mem::take(&mut self.keys).into_iter().zip(answers) {
             match answer {
-                Ok(row) => rows.extend(row),
+                Ok(Some(row)) => page.push(&row, &mut charge)?,
+                Ok(None) => {}
                 Err(Unread) => unread.push(key),
             }
         }
         self.keys = unread;
-        Ok((rows, reads))
+        Ok((page, reads))
     }
 
-    fn read_prefixes(&mut self) -> Result<(Vec<Row>, Reads), Failure> {
-        let (rows, reads, finished) = self.client.as_of_rows(
+    fn read_prefixes(&mut self) -> Result<(Page, Reads), Failure> {
+        let (mut page, reads) = self.client.as_of_rows(
             self.entry.clone(),
             self.block,
             self.keys.clone(),
             self.after.take(),
+            self.columns,
             history::row_limit(self.batch_size),
-            self.provenance,
         )?;
-        if finished {
+        self.after = page.after.take();
+        if self.after.is_none() {
             self.keys.clear();
-        } else {
-            self.after = rows.last().map(|row| Vec::from(row.key()));
         }
-        Ok((rows, reads))
+        Ok((page, reads))
     }
 
     fn count_reads(&self, reads: Reads) -> Result<()> {
@@ -453,22 +591,11 @@ pub(crate) fn rows(
             }))
         }
         Read::Range { kind, blocks: _ } => {
-            let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
             crate::probe::reach(crate::probe::Site::BeforeHistory {
                 config: reading.context.session_config(),
             });
-            let relation =
-                if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
-            let (captured, covered) =
-                Capture::entered(client, entry, remaining, direction, relation)?;
-            let blocks = remaining.take(usize::MAX, &covered, direction);
-            if !has_writes(client, typed, &blocks.hull())? {
-                client
-                    .require(captured.id, BTreeSet::from([entry.clone()]), blocks.hull())
-                    .map_err(|error| error.into_error().context("history"))?;
-                return Ok(None);
-            }
-            file_rows(&FileInput { index, view: &captured, kind, typed }, blocks, reading).map(Some)
+            let rows = file_rows(index, input, kind, remaining, reading)?;
+            Ok(Some(Source::File(Box::new(rows))))
         }
         Read::Indexed { postings: _, blocks: _ } => unreachable!("postings open with their run"),
         Read::Point { entry, block, blocks, provenance } => {
@@ -476,6 +603,22 @@ pub(crate) fn rows(
             let targets = reading.scan.targets(entry, typed)?;
             if targets.is_empty() {
                 return Ok(None);
+            }
+            let control = reading.context.session_config().get_extension::<StatementControl>();
+            if reading.scan.counts()
+                && let (Some(count), reads) = client
+                    .live_rows(entry.clone(), *block)
+                    .map_err(|error| error.into_error().at("storage"))?
+            {
+                let count = usize::try_from(count).expect("a count fits memory");
+                if let Some(control) = &control
+                    && count > 0
+                {
+                    control.record_blocks([*block]);
+                }
+                reading.counters.count(reads, control.as_deref())?;
+                reading.counters.rows.add(count);
+                return Ok(Some(Source::Counted(count)));
             }
             let first_write = if reported && typed.is_some() {
                 Some(client.open().starting_state.clone().map_err(Failure::into_error)?)
@@ -489,60 +632,70 @@ pub(crate) fn rows(
                 client: Arc::clone(client),
                 entry: entry.clone(),
                 block: *block,
-                provenance: *provenance,
                 targets: targets.into_iter().peekable(),
                 keys: Vec::new(),
                 exact: false,
                 after: None,
+                columns: reading.scan.columns(*provenance),
                 batch_size: reading.batch_size.min(decoded),
                 blocks: if reported { Some(blocks.clone()) } else { None },
                 first_write,
                 counters: reading.counters,
-                control: reading.context.session_config().get_extension::<StatementControl>(),
+                control,
             }))))
         }
     }
 }
 
-fn has_writes(client: &Client, typed: Option<&Typed>, span: &RangeInclusive<u32>) -> Result<bool> {
-    let Some(typed) = typed else { return Ok(true) };
-    let history::Declared::Storage(declared) = &typed.declared else { return Ok(true) };
-    if typed.keys.len() < declared.hasher_count() {
-        return Ok(true);
-    }
-    let key = history::slot(&declared.entry, &typed.prefix);
-    let ranges = client
-        .key_write_ranges(declared.entry.clone(), key, span.clone())
-        .map_err(|error| error.into_error().context("history"))?;
-    Ok(!ranges.is_empty())
-}
-
-struct FileInput<'input> {
+/// The writes of `input` in the part of `remaining` that holds the first of them in reading order.
+fn file_rows(
     index: usize,
-    view: &'input Capture,
-    kind: &'input Storage,
-    typed: Option<&'input Typed>,
-}
-
-fn file_rows(file: &FileInput<'_>, blocks: BlockSet, reading: Reading<'_>) -> Result<Source> {
-    let FileInput { index, view, kind, typed } = *file;
-    let Reading { context, scan, counters, batch_size: _ } = reading;
+    input: &Input,
+    kind: &Storage,
+    remaining: &mut BlockSet,
+    reading: Reading<'_>,
+) -> Result<FileRows> {
+    let Reading { context, scan, counters, batch_size } = reading;
+    let typed = input.typed.as_deref();
     let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
     let relation = if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
-    let direction = scan.reverse;
-    let prefix = typed
-        .filter(|typed| !typed.prefix.is_empty())
-        .map(|typed| history::slot(entry, &typed.prefix));
-    let cursor = view.scan(kind.clone(), blocks, direction, prefix, relation)?;
+    let targets = scan.targets(entry, typed)?;
+    let exact = targets.iter().all(|target| target.exact);
+    let keys: Vec<_> = targets.into_iter().map(|target| target.key).collect();
+    let sought = if keys.iter().map(Vec::len).sum::<usize>() > boundary::MAX_REQUEST_BYTES / 2 {
+        // reason: a list that fills a request is left to the filter that named it.
+        let sought = typed.map(|typed| typed.prefix.as_slice()).unwrap_or(&[]);
+        Sought::Prefixes(vec![history::slot(entry, sought)])
+    } else if exact {
+        Sought::Keys(keys)
+    } else {
+        Sought::Prefixes(keys)
+    };
     let storage_input = matches!(entry, Entry::Main(_) | Entry::Child(_))
         && typed.is_some_and(|typed| {
             matches!(typed.declared, history::Declared::Storage(_)) && typed.removed.is_none()
         });
     let countable = storage_input && scan.fetch.is_none();
+    let (wanted, rows) = if countable && scan.counts() {
+        (Wanted::Count, batch_size)
+    } else {
+        (Wanted::Rows, batches::window(input, scan, batch_size))
+    };
+    let deliveries = Deliveries::open(
+        &scan.source.client,
+        kind.clone(),
+        remaining,
+        scan.reverse,
+        sought,
+        wanted,
+        rows,
+    )
+    .map_err(|error| error.into_error().at(relation))?;
     let control = context.session_config().get_extension::<StatementControl>();
-    let reader = Box::new(FileRows {
+    Ok(FileRows {
         index,
-        cursor,
+        deliveries,
+        wanted,
         delivery: Delivery {
             counters,
             control,
@@ -550,8 +703,7 @@ fn file_rows(file: &FileInput<'_>, blocks: BlockSet, reading: Reading<'_>) -> Re
             countable,
         },
         last_block: None,
-    });
-    Ok(Source::File(reader))
+    })
 }
 
 /// The extrinsics `postings` name within `blocks`, read in the scan's order.
@@ -559,56 +711,32 @@ pub(crate) fn indexed_rows(
     index: usize,
     postings: &mut lookup::Prepared,
     blocks: RangeInclusive<u32>,
-    member: Option<&[u8]>,
+    members: &[Vec<u8>],
     reading: Reading<'_>,
 ) -> Result<Source> {
-    let Reading { context, scan: _, counters, batch_size: _ } = reading;
+    let Reading { context, scan, counters, batch_size } = reading;
     let control = context.session_config().get_extension::<StatementControl>();
-    let cursor = postings.enter(blocks, Some(Entry::Extrinsics), member, control.clone())?;
-    let (client, covered) = cursor.source();
+    let cursor = postings.enter(blocks, Some(Entry::Extrinsics), members, control.clone())?;
     Ok(Source::Indexed(Box::new(IndexedRows {
         index,
-        client,
-        blocks: covered,
-        bodies: None,
-        cursor: cursor.grouped(),
+        client: Arc::clone(cursor.client()),
+        cursor: cursor.grouped(scan.fetch, batch_size),
         posted: VecDeque::new(),
         counters,
         control,
     })))
 }
 
-/// Streams stored writes and removals of `entry`'s own key across D1 sub-spans in `Forward` or
-/// `Reverse` order, counting bytes and distinct blocks once into `StatementControl`.
+/// Streams stored writes and removals of `entry`'s own key in `Forward` or `Reverse` order,
+/// counting bytes and distinct blocks once into `StatementControl`.
 pub(crate) struct KeyWrites {
-    captured: Capture,
+    client: Arc<Client>,
     entry: Entry,
+    /// The blocks no scan has entered.
+    remaining: BlockSet,
     direction: Direction,
-    spans: Vec<RangeInclusive<u32>>,
-    cursor: Option<Capture>,
+    deliveries: Option<Deliveries>,
     control: Option<Arc<StatementControl>>,
-}
-
-/// Opens a bounded D1 write stream for the key of `entry` across `blocks`.
-pub(crate) fn key_writes(
-    captured: Capture,
-    entry: Entry,
-    blocks: RangeInclusive<u32>,
-    direction: Direction,
-    control: Option<Arc<StatementControl>>,
-) -> Result<KeyWrites> {
-    let mut spans = if blocks.is_empty() {
-        Vec::new()
-    } else {
-        captured
-            .client
-            .key_write_ranges(entry.clone(), Vec::from(history::entry_prefix(&entry)), blocks)
-            .map_err(|error| error.into_error().context("events"))?
-    };
-    if direction == Direction::Forward {
-        spans.reverse();
-    }
-    Ok(KeyWrites { captured, entry, direction, spans, cursor: None, control })
 }
 
 /// One stored write of a key: its block and optional raw bytes (`None` for a deletion).
@@ -618,46 +746,60 @@ pub(crate) struct KeyWrite {
 }
 
 impl KeyWrites {
-    /// Returns the next bounded delivery of writes of this key, or `None` when every D1 sub-span
-    /// has ended.
+    /// The writes of the key of `entry` in `blocks`.
+    pub(crate) fn new(
+        client: Arc<Client>,
+        entry: Entry,
+        blocks: RangeInclusive<u32>,
+        direction: Direction,
+        control: Option<Arc<StatementControl>>,
+    ) -> Self {
+        let remaining = BlockSet::from(blocks);
+        Self { client, entry, remaining, direction, deliveries: None, control }
+    }
+
+    /// Returns the next bounded delivery of writes of this key, or `None` once every one is read.
     pub(crate) fn next_batch(&mut self, bound: NonZeroUsize) -> Result<Option<Vec<KeyWrite>>> {
-        let key = history::entry_prefix(&self.entry);
-        // Bound: each pass advances the open cursor or pops one finite D1 span until output or EOF.
+        let key = self.entry.prefix();
+        // Bound: each pass takes a delivery or enters blocks until output or their end.
         loop {
-            if self.cursor.is_none() {
-                let Some(span) = self.spans.pop() else { return Ok(None) };
-                let cursor = self.captured.scan(
+            let next = match &mut self.deliveries {
+                Some(deliveries) => {
+                    deliveries.next(bound).map_err(|error| error.into_error().at("events"))?
+                }
+                None => None,
+            };
+            let Some(scan::Delivery { versions, read: _, reads, rest: _ }) = next else {
+                if self.remaining.is_empty() {
+                    return Ok(None);
+                }
+                let opened = Deliveries::open(
+                    &self.client,
                     Storage::Changes(self.entry.clone()),
-                    BlockSet::from(span),
+                    &mut self.remaining,
                     self.direction,
-                    Some(Vec::from(key)),
-                    "events",
-                )?;
-                self.cursor = Some(cursor);
-            }
-            let Some(cursor) = self.cursor.as_mut() else { return Ok(None) };
-            let (rows, progress) = cursor
-                .client
-                .visit(cursor.id, history::row_limit(bound))
-                .map_err(|error| error.into_error().context("events"))?;
+                    Sought::Keys(vec![Vec::from(key)]),
+                    Wanted::Rows,
+                    bound,
+                );
+                self.deliveries = Some(opened.map_err(|error| error.into_error().at("events"))?);
+                continue;
+            };
             if let Some(control) = &self.control {
-                for read in progress.reads {
+                for read in reads {
                     control.add_bytes_fetched(read.bytes);
                 }
             }
             let mut batch = Vec::new();
-            for row in rows {
+            for row in versions.iter() {
                 if row.key != key {
                     continue;
                 }
-                let bytes = row.value.map(|(_, bytes)| bytes);
+                let bytes = row.value.map(|value| Vec::from(value.bytes));
                 batch.push(KeyWrite { block: row.block, bytes });
             }
             if let Some(control) = &self.control {
                 control.record_blocks(batch.iter().map(|write| write.block));
-            }
-            if !progress.continued {
-                self.cursor = None;
             }
             if !batch.is_empty() {
                 return Ok(Some(batch));
@@ -668,22 +810,29 @@ impl KeyWrites {
 
 #[cfg(test)]
 mod tests {
+    use shukuzo_store::file::Row;
     use shukuzo_store::file::raw::StorageRow as _;
 
     use super::*;
 
+    fn page(row: &Row) -> Page {
+        let mut page = Page::default();
+        page.push(row, &mut Charge::default()).unwrap();
+        page
+    }
+
     #[test]
     fn only_the_imported_snapshot_carries_its_own_write_block() {
-        let snapshot = |at| Row::try_new(b"key", at, b"value", 64).unwrap().seed();
-        require_writes(&[snapshot(4092)], 4092).unwrap();
-        let error = require_writes(&[snapshot(4093)], 4092).unwrap_err();
+        let snapshot = |at| page(&Row::try_new(b"key", at, b"\x01\0\0\0\0", 64).unwrap().seed());
+        require_writes(&snapshot(4092), 4092).unwrap();
+        let error = require_writes(&snapshot(4093), 4092).unwrap_err();
         assert!(format!("{error}").contains("writes are held from block 4092"), "{error}");
     }
 
     #[test]
     fn writes_before_the_imported_state_are_refused() {
-        let early = Row::try_new(b"key", 4091, b"value", 64).unwrap();
-        let error = require_writes(&[early], 4092).unwrap_err();
+        let early = page(&Row::try_new(b"key", 4091, b"\x01\0\0\0\0", 64).unwrap());
+        let error = require_writes(&early, 4092).unwrap_err();
         assert!(format!("{error}").contains("writes are held from block 4092"), "{error}");
     }
 }

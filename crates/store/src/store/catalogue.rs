@@ -1,6 +1,6 @@
 //! The immutable native file rows of one publication.
 
-use core::ops::{Bound, RangeBounds, RangeInclusive};
+use core::ops::{Bound, Range, RangeBounds, RangeInclusive};
 use std::collections::{BTreeMap, btree_map};
 use std::sync::Arc;
 
@@ -59,20 +59,35 @@ impl Row {
     }
 }
 
+/// The rows of a partition that a selection covers, without `before` rows at its start and
+/// `after` at its end. The catalogue of a publication covers every row.
+#[derive(Clone)]
+struct Rows {
+    #[expect(
+        clippy::rc_buffer,
+        reason = "Arc::make_mut updates a touched kind's row vector in place when unshared"
+    )]
+    partition: Arc<Vec<Row>>,
+    before: usize,
+    after: usize,
+}
+
+impl Rows {
+    fn new(partition: Vec<Row>) -> Self {
+        Self { partition: Arc::new(partition), before: 0, after: 0 }
+    }
+
+    fn covered(&self) -> &[Row] {
+        self.partition.get(self.before..self.partition.len() - self.after).unwrap_or(&[])
+    }
+}
+
 /// One kind's rows in key order; each row's `reach` is the prefix maximum of `blocks.last` within
 /// its partition.
 #[derive(Clone, Default)]
 struct Partitions {
-    #[expect(
-        clippy::rc_buffer,
-        reason = "Arc::make_mut updates a touched kind's row vector in place when unshared"
-    )]
-    public: Option<Arc<Vec<Row>>>,
-    #[expect(
-        clippy::rc_buffer,
-        reason = "Arc::make_mut updates a touched kind's row vector in place when unshared"
-    )]
-    replay: Option<Arc<Vec<Row>>>,
+    public: Option<Rows>,
+    replay: Option<Rows>,
 }
 
 impl Partitions {
@@ -81,11 +96,11 @@ impl Partitions {
     }
 
     fn public(&self) -> &[Row] {
-        self.public.as_deref().map(Vec::as_slice).unwrap_or(&[])
+        self.public.as_ref().map(Rows::covered).unwrap_or(&[])
     }
 
     fn replay(&self) -> &[Row] {
-        self.replay.as_deref().map(Vec::as_slice).unwrap_or(&[])
+        self.replay.as_ref().map(Rows::covered).unwrap_or(&[])
     }
 }
 
@@ -108,15 +123,18 @@ fn keyed<'map, R: RangeBounds<u32>>(rows: &'map [Row], from: &R) -> &'map [Row] 
     rows.get(low..high).unwrap_or(&[])
 }
 
-fn window<'map>(rows: &'map [Row], last_key: u32, blocks: &RangeInclusive<u32>) -> &'map [Row] {
+fn bounds(rows: &[Row], last_key: u32, blocks: &RangeInclusive<u32>) -> Range<usize> {
     if blocks.is_empty() {
-        return &[];
+        return 0..0;
     }
     let (start, end) = (*blocks.start(), *blocks.end());
     let low = rows.partition_point(|row| row.reach < start);
     let high = rows.partition_point(|row| row.blocks.first <= end);
-    let high = rows.get(..high).unwrap_or(&[]).partition_point(|row| row.key.1 <= last_key);
-    rows.get(low..high).unwrap_or(&[])
+    low..rows.get(..high).unwrap_or(&[]).partition_point(|row| row.key.1 <= last_key)
+}
+
+fn window<'map>(rows: &'map [Row], last_key: u32, blocks: &RangeInclusive<u32>) -> &'map [Row] {
+    rows.get(bounds(rows, last_key, blocks)).unwrap_or(&[])
 }
 
 fn refresh_reach(rows: &mut [Row]) {
@@ -140,66 +158,48 @@ fn update_reach(rows: &mut [Row], from: usize) {
     }
 }
 
-#[expect(
-    clippy::rc_buffer,
-    reason = "select shares a whole partition vector by Arc::clone or copies the filtered subslice"
-)]
-fn select(
-    source: Option<&Arc<Vec<Row>>>,
-    last_key: u32,
-    blocks: &RangeInclusive<u32>,
-) -> Option<Arc<Vec<Row>>> {
+fn select(source: Option<&Rows>, last_key: u32, blocks: &RangeInclusive<u32>) -> Option<Rows> {
     let source = source?;
-    let candidates = window(source, last_key, blocks);
-    if candidates.is_empty() {
-        return None;
-    }
+    let rows = source.covered();
+    let bounds = bounds(rows, last_key, blocks);
+    let candidates = rows.get(bounds.clone()).filter(|candidates| !candidates.is_empty())?;
     let start = *blocks.start();
     // reason: rows are in key order and a domain starts at its key or the block before, so `first`
     // never decreases; a row starting at or after `start` reaches it.
-    if candidates.len() == source.len()
-        && candidates
-            .iter()
-            .take_while(|row| row.blocks.first < start)
-            .all(|row| row.blocks.last >= start)
+    if candidates
+        .iter()
+        .take_while(|row| row.blocks.first < start)
+        .all(|row| row.blocks.last >= start)
     {
-        return Some(Arc::clone(source));
+        return Some(Rows {
+            partition: Arc::clone(&source.partition),
+            before: source.before + bounds.start,
+            after: source.after + rows.len() - bounds.end,
+        });
     }
-    let mut kept = Vec::with_capacity(candidates.len());
-    kept.extend(candidates.iter().filter(|row| row.blocks.last >= start).cloned());
-    if kept.is_empty() {
-        return None;
-    }
-    refresh_reach(&mut kept);
-    Some(Arc::new(kept))
+    // reason: the first candidate reaches `start` and no row before it does, so each kept row's
+    // `reach` is the maximum over the kept rows too.
+    Some(Rows::new(candidates.iter().filter(|row| row.blocks.last >= start).cloned().collect()))
 }
 
-#[expect(
-    clippy::rc_buffer,
-    reason = "build wraps each non-empty sorted partition vector in an Arc once"
-)]
-fn finalize_partition(mut partition: Vec<Row>) -> Option<Arc<Vec<Row>>> {
+fn finalize_partition(mut partition: Vec<Row>) -> Option<Rows> {
     if partition.is_empty() {
         return None;
     }
     partition.sort_unstable_by_key(|row| row.key.1);
     refresh_reach(&mut partition);
     partition.shrink_to_fit();
-    Some(Arc::new(partition))
+    Some(Rows::new(partition))
 }
 
-#[expect(
-    clippy::rc_buffer,
-    reason = "Arc::make_mut updates the partition vector in place when unshared"
-)]
-fn insert_into(slot: &mut Option<Arc<Vec<Row>>>, mut row: Row) {
+fn insert_into(slot: &mut Option<Rows>, mut row: Row) {
     let Some(rows) = slot else {
         row.reach = row.blocks.last;
-        *slot = Some(Arc::new(vec![row]));
+        *slot = Some(Rows::new(vec![row]));
         return;
     };
-    let place = rows.binary_search_by_key(&row.key.1, |item| item.key.1);
-    let target = Arc::make_mut(rows);
+    let place = rows.partition.binary_search_by_key(&row.key.1, |item| item.key.1);
+    let target = Arc::make_mut(&mut rows.partition);
     let (Ok(at) | Err(at)) = place;
     let previous =
         at.checked_sub(1).and_then(|before| target.get(before)).map(|item| item.reach).unwrap_or(0);
@@ -225,14 +225,10 @@ fn insert_into(slot: &mut Option<Arc<Vec<Row>>>, mut row: Row) {
     update_reach(target, at + 1);
 }
 
-#[expect(
-    clippy::rc_buffer,
-    reason = "Arc::make_mut updates the partition vector in place when unshared"
-)]
-fn remove_from(slot: &mut Option<Arc<Vec<Row>>>, from: u32) -> Option<Row> {
+fn remove_from(slot: &mut Option<Rows>, from: u32) -> Option<Row> {
     let rows = slot.as_mut()?;
-    let at = rows.binary_search_by_key(&from, |row| row.key.1).ok()?;
-    let target = Arc::make_mut(rows);
+    let at = rows.partition.binary_search_by_key(&from, |row| row.key.1).ok()?;
+    let target = Arc::make_mut(&mut rows.partition);
     #[expect(clippy::disallowed_methods, reason = "the binary search found the row here")]
     let removed = target.remove(at);
     if target.is_empty() {
@@ -337,10 +333,11 @@ impl Catalogue {
             .len()
             .checked_mul(size_of::<(Kind, Partitions)>())
             .ok_or(StoreError::SizeOverflow)?;
-        for rows in self.kinds.values() {
-            for partition in [&rows.public, &rows.replay].into_iter().flatten() {
-                if Arc::strong_count(partition) == 1 {
-                    let owned = partition
+        for partitions in self.kinds.values() {
+            for rows in [&partitions.public, &partitions.replay].into_iter().flatten() {
+                if Arc::strong_count(&rows.partition) == 1 {
+                    let owned = rows
+                        .partition
                         .len()
                         .checked_mul(size_of::<Row>())
                         .ok_or(StoreError::SizeOverflow)?;

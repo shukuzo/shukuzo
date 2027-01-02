@@ -1,3 +1,4 @@
+use core::error::Error;
 use core::net::SocketAddr;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -7,13 +8,15 @@ use std::io;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, Shared, WeakShared};
 use futures::stream::FuturesUnordered;
-use futures::{FutureExt as _, StreamExt as _};
+use futures::{FutureExt as _, StreamExt as _, TryFutureExt as _};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use jsonrpsee::core::BoxError;
+use parking_lot::Mutex;
+use shukuzo_core::memory::Budget;
 use substrate_prometheus_endpoint::Registry;
 use substrate_prometheus_endpoint::prometheus::{Encoder as _, TextEncoder};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -23,7 +26,8 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use crate::boundary::BoundaryClient;
 use crate::boundary::wire::MetricsGatherRequest;
 use crate::listener::{self, CleanClose, SendCap};
-use crate::rpc::concurrency;
+use crate::rpc::concurrency::{self, Pool};
+use crate::rpc::server::connection::ChargedChunk;
 
 /// Scrapers hold their places between requests; excess sockets close before HTTP parsing.
 const MAX_CONNECTIONS: usize = 64;
@@ -40,11 +44,17 @@ enum Route {
     Missing,
 }
 
+/// The metrics as text, or why there are none.
+type Collecting = BoxFuture<'static, Result<Bytes, Arc<dyn Error + Send + Sync>>>;
+
 struct Scrape {
     registry: Registry,
     boundary: BoundaryClient,
-    serving: Arc<Semaphore>,
+    root: Arc<Budget>,
+    serving: Arc<Pool>,
     collecting: Arc<Semaphore>,
+    /// The latest snapshot, while a request waits for it.
+    snapshot: Mutex<Option<WeakShared<Collecting>>>,
 }
 
 fn encode_metrics(registry: &Registry, boundary: &BoundaryClient) -> Result<Vec<u8>, BoxError> {
@@ -54,25 +64,70 @@ fn encode_metrics(registry: &Registry, boundary: &BoundaryClient) -> Result<Vec<
 }
 
 impl Scrape {
-    fn new(registry: Registry, boundary: BoundaryClient, serving: Arc<Semaphore>) -> Self {
-        Self { registry, boundary, serving, collecting: Arc::new(Semaphore::new(1)) }
+    fn new(
+        registry: Registry,
+        boundary: BoundaryClient,
+        root: Arc<Budget>,
+        serving: Arc<Pool>,
+    ) -> Self {
+        let collecting = Arc::new(Semaphore::new(1));
+        Self { registry, boundary, root, serving, collecting, snapshot: Mutex::new(None) }
     }
 
     async fn bytes(&self, route: Route) -> Result<Bytes, BoxError> {
         let Route::Metrics = route else { return Ok(Bytes::from_static(b"Not found.")) };
-        let collecting = concurrency::owned_permit(&self.collecting).await;
-        let serving = concurrency::owned_permit(&self.serving).await;
-        let registry = self.registry.clone();
-        let boundary = self.boundary.clone();
-        crate::blocking::run(move || {
-            // reason: a collector panic must unwind into the join and the listener's supervisor.
-            let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
-            let _collecting_guard = collecting;
-            let _serving_guard = serving;
-            Ok(Bytes::from(encode_metrics(&registry, &boundary)?))
-        })
-        .await?
+        let snapshot = self.snapshot();
+        Ok(snapshot.await?)
     }
+
+    /// The snapshot being collected, or a new one.
+    fn snapshot(&self) -> Shared<Collecting> {
+        let mut latest = self.snapshot.lock();
+        if let Some(snapshot) = latest.as_ref().and_then(WeakShared::upgrade)
+            && snapshot.peek().is_none()
+        {
+            return snapshot;
+        }
+        let collected = collect(
+            self.registry.clone(),
+            self.boundary.clone(),
+            Arc::clone(&self.root),
+            Arc::clone(&self.serving),
+            Arc::clone(&self.collecting),
+        );
+        let snapshot = collected.map_err(Arc::from).boxed().shared();
+        *latest = snapshot.downgrade();
+        snapshot
+    }
+}
+
+/// Collects the metrics, whose text stays charged until its last reader has it.
+async fn collect(
+    registry: Registry,
+    boundary: BoundaryClient,
+    root: Arc<Budget>,
+    serving: Arc<Pool>,
+    collecting: Arc<Semaphore>,
+) -> Result<Bytes, BoxError> {
+    let collecting = concurrency::owned_permit(&collecting).await;
+    let serving = serving.acquire().await;
+    let mut bytes = crate::blocking::run(move || {
+        // reason: a collector panic must unwind into the join and the listener's supervisor.
+        let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
+        let _collecting_guard = collecting;
+        let _serving_guard = serving;
+        encode_metrics(&registry, &boundary)
+    })
+    .await??;
+    if bytes.capacity() > bytes.len().saturating_add(64 << 10) {
+        bytes.shrink_to_fit();
+    }
+    let charge = tokio::time::timeout(
+        crate::sockets::KEEPALIVE_TIMEOUT,
+        root.charge_wait(bytes.capacity().saturating_add(size_of::<ChargedChunk>())),
+    )
+    .await??;
+    Ok(Bytes::from_owner(ChargedChunk { bytes, charge }))
 }
 
 pub(crate) fn bind(address: &SocketAddr) -> io::Result<std::net::TcpListener> {
@@ -135,11 +190,12 @@ pub async fn serve_remote(
     listener: std::net::TcpListener,
     registry: Registry,
     boundary: BoundaryClient,
+    root: Arc<Budget>,
     first_request: Duration,
-    serving: Arc<Semaphore>,
+    serving: Arc<Pool>,
 ) -> Result<(), BoxError> {
     let listener = TcpListener::from_std(listener)?;
-    let scrape = Arc::new(Scrape::new(registry, boundary, serving));
+    let scrape = Arc::new(Scrape::new(registry, boundary, root, serving));
     let sockets = crate::sockets::Sockets::new(MAX_CONNECTIONS, first_request);
     let (sender, mut receiver) = mpsc::channel(MAX_CONNECTIONS * usize::from(STREAMS));
     let mut server = hyper_util::server::conn::auto::Builder::new(Executor(sender));
@@ -369,6 +425,6 @@ impl AsyncWrite for Socket {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
-        this.closing.poll(&mut this.io, crate::sockets::KEEPALIVE_TIMEOUT, cx)
+        this.closing.poll(&this.io, crate::sockets::KEEPALIVE_TIMEOUT, cx)
     }
 }

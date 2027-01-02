@@ -25,7 +25,10 @@ use crate::{
     error::{AddressError, Error, NegotiationError},
     transport::{
         common::listener::{DialAddresses, GetSocketAddr, SocketListener, WebSocketAddress},
-        manager::TransportHandle,
+        manager::{
+            address::{AddressRecord, AddressSource},
+            TransportHandle,
+        },
         websocket::{
             config::Config,
             connection::{NegotiatedConnection, WebSocketConnection},
@@ -43,16 +46,17 @@ use futures::{
     Stream, StreamExt, TryFutureExt,
 };
 use multiaddr::{Multiaddr, Protocol};
-use socket2::{Domain, Socket, Type};
+use rustls::{ClientConfig, RootCertStore};
 use std::net::SocketAddr;
 use tokio::net::TcpStream;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use url::Url;
 
 use std::{
     collections::HashMap,
     pin::Pin,
+    sync::{Arc, LazyLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -67,6 +71,14 @@ pub mod config;
 
 /// Logging target for the file.
 const LOG_TARGET: &str = "litep2p::websocket";
+
+/// TLS with the root certificates of the system.
+static TLS: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+
+    Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth())
+});
 
 /// Pending inbound connection.
 struct PendingInboundConnection {
@@ -146,7 +158,6 @@ impl WebSocketTransport {
         let yamux_config = self.config.yamux_config.clone();
         let connection_open_timeout = self.config.connection_open_timeout;
         let max_read_ahead_factor = self.config.noise_read_ahead_frame_count;
-        let max_write_buffer_size = self.config.noise_write_buffer_size;
         let substream_open_timeout = self.config.substream_open_timeout;
         let address = Multiaddr::empty()
             .with(Protocol::from(address.ip()))
@@ -162,7 +173,6 @@ impl WebSocketTransport {
                     address,
                     yamux_config,
                     max_read_ahead_factor,
-                    max_write_buffer_size,
                     substream_open_timeout,
                 )
                 .await
@@ -221,6 +231,7 @@ impl WebSocketTransport {
     /// Dial remote peer over `address`.
     async fn dial_peer(
         address: Multiaddr,
+        source: AddressSource,
         dial_addresses: DialAddresses,
         connection_open_timeout: Duration,
         nodelay: bool,
@@ -228,83 +239,25 @@ impl WebSocketTransport {
         let (url, _) = Self::multiaddr_into_url(address.clone())?;
 
         let (socket_address, _) = WebSocketAddress::multiaddr_to_socket_address(&address)?;
-        let remote_address =
-            match tokio::time::timeout(connection_open_timeout, socket_address.lookup_ip()).await {
-                Err(_) => return Err(DialError::Timeout),
-                Ok(Err(error)) => return Err(error.into()),
-                Ok(Ok(address)) => address,
-            };
 
-        let domain = match remote_address.is_ipv4() {
-            true => Domain::IPV4,
-            false => Domain::IPV6,
-        };
-        let socket = Socket::new(domain, Type::STREAM, Some(socket2::Protocol::TCP))?;
-        if remote_address.is_ipv6() {
-            socket.set_only_v6(true)?;
-        }
-        socket.set_nonblocking(true)?;
-        socket.set_nodelay(nodelay)?;
-
-        match dial_addresses.local_dial_address(&remote_address.ip()) {
-            Ok(Some(dial_address)) => {
-                socket.set_reuse_address(true)?;
-                #[cfg(unix)]
-                socket.set_reuse_port(true)?;
-                socket.bind(&dial_address.into())?;
-            }
-            Ok(None) => {}
-            Err(()) => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    ?remote_address,
-                    "tcp listener not enabled for remote address, using ephemeral port",
-                );
-            }
-        }
-
-        let future = async move {
-            match socket.connect(&remote_address.into()) {
-                Ok(()) => {}
-                Err(error) if error.raw_os_error() == Some(libc::EINPROGRESS) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                // The last connection from the listen port to this address is not gone yet:
-                // `AddrNotAvailable` on Linux, `AddrInUse` on macOS.
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::AddrInUse
-                    ) && matches!(dial_addresses, DialAddresses::Reuse { .. }) =>
-                    return Box::pin(Self::dial_peer(
-                        address,
-                        DialAddresses::NoReuse,
-                        connection_open_timeout,
-                        nodelay,
-                    ))
-                    .await,
-                Err(err) => return Err(DialError::from(err)),
-            }
-
-            let stream = TcpStream::try_from(Into::<std::net::TcpStream>::into(socket))?;
-            stream.writable().await?;
-            if let Some(e) = stream.take_error()? {
-                return Err(DialError::from(e));
-            }
-
-            Ok((
-                address,
-                tokio_tungstenite::client_async_tls(url, stream)
-                    .await
-                    .map_err(NegotiationError::WebSocket)?
-                    .0,
-            ))
+        let connector = (url.scheme() == "wss").then(|| Connector::Rustls(TLS.clone()));
+        let connect = async {
+            let stream = socket_address.connect(source, dial_addresses, nodelay).await?;
+            let (stream, _) = tokio_tungstenite::client_async_tls_with_config(
+                url,
+                stream,
+                Some(stream::config()),
+                connector,
+            )
+            .await
+            .map_err(NegotiationError::WebSocket)?;
+            Ok(stream)
         };
 
-        match tokio::time::timeout(connection_open_timeout, future).await {
-            Err(_) => Err(DialError::Timeout),
-            Ok(Err(error)) => Err(error),
-            Ok(Ok((address, stream))) => Ok((address, stream)),
-        }
+        tokio::time::timeout(connection_open_timeout, connect)
+            .await
+            .map_err(|_| DialError::Timeout)?
+            .map(|stream| (address, stream))
     }
 }
 
@@ -357,7 +310,6 @@ impl Transport for WebSocketTransport {
         let (ws_address, peer) = Self::multiaddr_into_url(address.clone())?;
         let connection_open_timeout = self.config.connection_open_timeout;
         let max_read_ahead_factor = self.config.noise_read_ahead_frame_count;
-        let max_write_buffer_size = self.config.noise_write_buffer_size;
         let substream_open_timeout = self.config.substream_open_timeout;
         let dial_addresses = self.dial_addresses.clone();
         let nodelay = self.config.nodelay;
@@ -369,6 +321,7 @@ impl Transport for WebSocketTransport {
         let future = async move {
             let (_, stream) = WebSocketTransport::dial_peer(
                 address.clone(),
+                AddressSource::Operator,
                 dial_addresses,
                 connection_open_timeout,
                 nodelay,
@@ -385,7 +338,6 @@ impl Transport for WebSocketTransport {
                 ws_address,
                 yamux_config,
                 max_read_ahead_factor,
-                max_write_buffer_size,
                 substream_open_timeout,
             )
             .await
@@ -480,12 +432,13 @@ impl Transport for WebSocketTransport {
     fn open(
         &mut self,
         connection_id: ConnectionId,
-        addresses: Vec<Multiaddr>,
+        addresses: Vec<AddressRecord>,
     ) -> crate::Result<()> {
         let num_addresses = addresses.len();
         let mut futures: FuturesUnordered<_> = addresses
             .into_iter()
-            .map(|address| {
+            .map(|record| {
+                let (address, source) = (record.address().clone(), record.source());
                 let connection_open_timeout = self.config.connection_open_timeout;
                 let dial_addresses = self.dial_addresses.clone();
                 let nodelay = self.config.nodelay;
@@ -493,6 +446,7 @@ impl Transport for WebSocketTransport {
                 async move {
                     WebSocketTransport::dial_peer(
                         address.clone(),
+                        source,
                         dial_addresses,
                         connection_open_timeout,
                         nodelay,
@@ -552,7 +506,6 @@ impl Transport for WebSocketTransport {
         };
         let yamux_config = self.config.yamux_config.clone();
         let max_read_ahead_factor = self.config.noise_read_ahead_frame_count;
-        let max_write_buffer_size = self.config.noise_write_buffer_size;
         let connection_open_timeout = self.config.connection_open_timeout;
         let substream_open_timeout = self.config.substream_open_timeout;
         let keypair = self.context.keypair.clone();
@@ -577,7 +530,6 @@ impl Transport for WebSocketTransport {
                     keypair,
                     yamux_config,
                     max_read_ahead_factor,
-                    max_write_buffer_size,
                     substream_open_timeout,
                 )
                 .await
@@ -607,28 +559,6 @@ impl Stream for WebSocketTransport {
     type Item = TransportEvent;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Poll::Ready(Some(Ok((connection, address)))) = self.listener.poll_next_unpin(cx) {
-            let connection_id = self.context.next_connection_id();
-            tracing::trace!(
-                target: LOG_TARGET,
-                ?connection_id,
-                ?address,
-                "pending inbound Websocket connection",
-            );
-
-            self.pending_inbound_connections.insert(
-                connection_id,
-                PendingInboundConnection {
-                    connection,
-                    address,
-                },
-            );
-
-            return Poll::Ready(Some(TransportEvent::PendingInboundConnection {
-                connection_id,
-            }));
-        }
-
         while let Poll::Ready(Some(result)) = self.pending_raw_connections.poll_next_unpin(cx) {
             tracing::trace!(target: LOG_TARGET, ?result, "raw connection result");
 
@@ -719,6 +649,28 @@ impl Stream for WebSocketTransport {
                     }
                 }
             }
+        }
+
+        if let Poll::Ready(Some(Ok((connection, address)))) = self.listener.poll_next_unpin(cx) {
+            let connection_id = self.context.next_connection_id();
+            tracing::trace!(
+                target: LOG_TARGET,
+                ?connection_id,
+                ?address,
+                "pending inbound Websocket connection",
+            );
+
+            self.pending_inbound_connections.insert(
+                connection_id,
+                PendingInboundConnection {
+                    connection,
+                    address,
+                },
+            );
+
+            return Poll::Ready(Some(TransportEvent::PendingInboundConnection {
+                connection_id,
+            }));
         }
 
         Poll::Pending

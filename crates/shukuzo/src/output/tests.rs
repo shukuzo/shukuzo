@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Error, ErrorKind};
+use std::io::{Error, ErrorKind, Write as _};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 
@@ -651,24 +651,13 @@ async fn empty_exports_and_persistence_refusals_keep_their_contract() {
     let directory = shukuzo_test_utils::directory::scratch();
     let destination = directory.path().join("proof.scale");
     fs::write(&destination, b"previous").unwrap();
-    wait::completed(
-        "the output bytes are persisted",
-        cli::output::bytes(destination.clone(), b"proof".to_vec()),
-    )
-    .await
-    .unwrap();
+    let proof = async |mut file: fs::File| file.write_all(b"proof").map_err(OutputError::Io);
+    cli::output::persist(destination.clone(), proof).await.unwrap();
     assert_eq!(fs::read(&destination).unwrap(), b"proof");
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     let blocked = directory.path().join("blocked");
     fs::create_dir(&blocked).unwrap();
-    assert!(
-        wait::completed(
-            "the output bytes are persisted",
-            cli::output::bytes(blocked.clone(), b"proof".to_vec())
-        )
-        .await
-        .is_err()
-    );
+    assert!(cli::output::persist(blocked.clone(), proof).await.is_err());
     assert!(blocked.is_dir());
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
 }

@@ -1,7 +1,7 @@
 use ethereum::{BlockV3, EnvelopedEncodable as _, Log, TransactionV3};
 use jsonrpsee::Extensions;
 use parity_scale_codec::Decode;
-use serde_json::Value;
+use serde_json::value::RawValue;
 use shukuzo_store::ethereum::{Scope, Target};
 use sp_core::{H160, H256, U256};
 
@@ -11,7 +11,7 @@ use crate::rpc::{RpcError, RuntimeCalls};
 
 mod encoded;
 
-pub(crate) use encoded::pending;
+pub(crate) use encoded::{Row, pending};
 
 #[derive(Decode)]
 pub(crate) struct Status {
@@ -26,17 +26,24 @@ pub(crate) struct Status {
     pub bloom: [u8; crate::rpc::eth::BLOOM_BYTES],
 }
 
+/// An included block with the statuses of its transactions, whose failure is the answer's only once
+/// a status is used.
+pub(crate) struct Transacted {
+    pub block: BlockV3,
+    pub statuses: Result<Vec<Status>, RpcError>,
+}
+
 pub(crate) async fn by_number(
     calls: &RuntimeCalls,
     extensions: &Extensions,
     selector: &BlockNumberOrHash,
     index: Index,
-) -> Result<Option<Value>, RpcError> {
+) -> Result<Option<Box<RawValue>>, RpcError> {
     let target = *selector;
     let (block_hash, complete) = calls
         .read(extensions, move |calls| {
             let at = block::hash(&calls, &target)?;
-            Ok((at, block::included(&calls, &at)?))
+            Ok((at, block::transacted(&calls, &at)?))
         })
         .await?;
     at(calls, extensions, &block_hash, complete, index.get(), None).await
@@ -47,12 +54,12 @@ pub(crate) async fn by_hash(
     calls: &RuntimeCalls,
     extensions: &Extensions,
     hash: &H256,
-) -> Result<Option<Value>, RpcError> {
+) -> Result<Option<Box<RawValue>>, RpcError> {
     let tx_hash = *hash;
     let found = calls
         .read(extensions, move |calls| {
             let Some((native, index)) = occurrence(&calls, &tx_hash)? else { return Ok(None) };
-            let included = block::included(&calls, &native)?;
+            let included = block::transacted(&calls, &native)?;
             Ok(Some((native, index, included)))
         })
         .await?;
@@ -67,19 +74,21 @@ pub(crate) async fn at(
     calls: &RuntimeCalls,
     extensions: &Extensions,
     block_hash: &H256,
-    block: Option<BlockV3>,
+    included: Option<Transacted>,
     index: usize,
     expected: Option<&H256>,
-) -> Result<Option<Value>, RpcError> {
-    let target = *block_hash;
-    let Some(block) = block else { return Ok(None) };
+) -> Result<Option<Box<RawValue>>, RpcError> {
+    let Some(Transacted { block, statuses }) = included else { return Ok(None) };
     let transaction = block.transactions.get(index);
     let Some(transaction) = transaction else { return Ok(None) };
     let price = match crate::rpc::eth::fee::fixed(transaction) {
         Some(price) => price,
-        None => crate::rpc::eth::fee::at(calls, extensions, block_hash).await?.charged(transaction),
+        None => {
+            let (_, prices) = crate::rpc::eth::fee::at(calls, extensions, block_hash).await?;
+            prices.charged(transaction)
+        }
     };
-    let statuses = calls.read(extensions, move |calls| stored::statuses(&calls, &target)).await?;
+    let statuses = statuses?;
     let status = statuses
         .get(index)
         .ok_or(EthError::Internal("Ethereum transaction status is unavailable"))?;
@@ -88,26 +97,25 @@ pub(crate) async fn at(
             "Ethereum occurrence does not match the included transaction",
         )));
     }
-    Ok(Some(status.transaction(transaction, &block.header.hash(), &block.header.number, &price)))
+    let row = status.transaction(transaction, &block.header.hash(), &block.header.number, &price);
+    serde_json::value::to_raw_value(&row).map(Some).map_err(RpcError::Encode)
 }
 
 impl Status {
-    pub(crate) fn transaction(
+    pub(crate) fn transaction<'envelope>(
         &self,
-        transaction: &TransactionV3,
+        transaction: &'envelope TransactionV3,
         block: &H256,
         number: &U256,
         price: &U256,
-    ) -> Value {
+    ) -> Row<'envelope> {
         let included = encoded::Inclusion {
             block: *block,
             number: *number,
             position: self.position,
             created: self.created,
         };
-        let mut fields = encoded::fields(transaction, &self.hash, Some(included), price);
-        drop(fields.insert(String::from("from"), serde_json::json!(self.from)));
-        Value::Object(fields)
+        encoded::row(transaction, &self.hash, Some(included), price, &self.from)
     }
 }
 

@@ -67,6 +67,8 @@ Vector entries store 1-based lists in `value`. `SubtensorModule.Incentive` holds
 | Call or event in storage | Struct of `pallet`, `name`, `encoded` | `events.Pallet.Event` or `calls.Pallet.method` |
 | Recursive type | Raw SCALE bytes (`Binary`) | `encode(value, 'hex')` |
 
+[`to_json(value)`](/docs/functions#to_json) turns any of them into JSON text.
+
 Subtracting unsigned integers yields a signed result without a cast.
 
 ## Absent keys and unchanged blocks

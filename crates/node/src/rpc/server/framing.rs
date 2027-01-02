@@ -2,7 +2,7 @@
 //! by `Content-Length` or `chunked`, each refused where its framing is ambiguous. The body is
 //! handed on only when complete, so how its bytes arrive never changes the answer.
 
-use shukuzo_core::memory::Charge;
+use crate::rpc::server::input::Receipt;
 
 /// hyper's bound on a request's header lines (`proto/h1/role.rs:31`).
 const HEADERS: usize = 100;
@@ -118,7 +118,7 @@ pub(crate) struct Pending {
     pub length: Length,
     /// `100 Continue` is owed: the client waits for it before it sends the body.
     pub continue_owed: bool,
-    pub input: Option<std::sync::Arc<Charge>>,
+    pub input: Option<std::sync::Arc<Receipt>>,
 }
 
 /// A complete body in the receive allocation, including in-place decoded chunks.
@@ -130,6 +130,26 @@ impl Body {
         buffer.get(..self.0).expect("a complete body lies within its buffer")
     }
     pub(crate) fn buffered(&self) -> usize {
+        self.0
+    }
+
+    /// Removes the body, which has been read, from `buffer`.
+    pub(crate) fn leave(&self, buffer: &mut Vec<u8>) {
+        assert!(self.0 <= buffer.len());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the assertion above bounds the range by the buffer's length"
+        )]
+        let _ = buffer.drain(..self.0);
+    }
+}
+
+/// The end of a request's input: nothing of its body is left in the buffer. It holds whether the
+/// connection serves a request after it.
+pub(crate) struct Ended(bool);
+
+impl Ended {
+    pub(crate) const fn keep_alive(&self) -> bool {
         self.0
     }
 }
@@ -347,6 +367,23 @@ impl Pending {
             Length::Fixed(length) => usize::try_from(length).expect("an admitted body length"),
             Length::Chunked(_) => maximum,
         }
+    }
+
+    /// Ends a request answered without its `body`: what has arrived of it leaves `buffer`, whole or
+    /// given up as hyper gives up what does not arrive at once.
+    pub(crate) fn end(
+        &self,
+        buffer: &mut Vec<u8>,
+        body: &Result<Option<Body>, BodyRefusal>,
+    ) -> Ended {
+        let whole = if let Ok(Some(body)) = body {
+            body.leave(buffer);
+            true
+        } else {
+            buffer.clear();
+            false
+        };
+        Ended(whole && self.head.keep_alive && !self.continue_owed)
     }
 
     /// Advances the body over `buffer`, draining what chunked decoding consumed, and returns the

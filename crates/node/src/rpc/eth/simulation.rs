@@ -14,7 +14,7 @@ use sp_blockchain::HeaderBackend as _;
 use sp_core::{Bytes, U256};
 use sp_state_machine::{Backend as _, OverlayedChanges};
 
-use crate::rpc::concurrency::Connection;
+use crate::rpc::concurrency::{Connection, Pool};
 use crate::rpc::eth::pending;
 use crate::rpc::eth::runtime::{self, Execution};
 use crate::rpc::eth::wire::{BlockNumberOrHash, TransactionRequest};
@@ -75,7 +75,7 @@ fn with_data(message: String, data: Vec<u8>) -> RpcError {
 pub(crate) struct Simulation {
     pub calls: RuntimeCalls,
     pub pool: Arc<RemotePool>,
-    pub serving: Arc<tokio::sync::Semaphore>,
+    pub serving: Arc<Pool>,
     pub input: Arc<Budget>,
     pub shield: stp_shield::ShieldKeystorePtr,
     pub timestamp: fn() -> u64,
@@ -148,13 +148,16 @@ impl Simulation {
         let hash = if is_pending {
             self.calls.client.info().best_hash
         } else {
-            self.resolve_block_hash(ext, selector).await?
+            crate::rpc::eth::block::state(&self.calls, ext, selector, runtime::error).await?
         };
         let connection = Connection::of(ext);
-        let slot = connection.slot().await;
+        let mut slot = connection.slot().await;
         let (ready, key) = if is_pending {
-            let Some(ready) =
-                self.pool.ready_for_block(&hash, None).await.map_err(runtime::error)?
+            let Some(ready) = self
+                .pool
+                .ready_for_block(&hash, None)
+                .await
+                .map_err(crate::rpc::pool_boundary_error)?
             else {
                 return Err(runtime::error(format!(
                     "pending transaction view unavailable at {hash:#x}"
@@ -170,46 +173,32 @@ impl Simulation {
             (None, None)
         };
         // Bound: re-elect only after a full-output pause.
-        let (prefix, runtime, weight) = loop {
+        let (prefix, place) = loop {
             let prefix = match &key {
                 Some(key) => self.calls.memo.pending_prefix(key).await,
                 None => None,
             };
-            let Some(runtime) = connection.take_unpaused(self.calls.memo.runtime_slots()).await
-            else {
-                drop(prefix);
-                connection.ready().await;
-                continue;
-            };
-            if let Some(weight) = connection.take_unpaused(&self.serving).await {
-                break (prefix, runtime, weight);
+            let place = self.serving.place(self.calls.memo.runtime_slots());
+            if let Some(place) = connection.unpaused(place).await {
+                break (prefix, place.with(slot));
             }
-            drop((runtime, prefix));
+            drop((prefix, slot));
             connection.ready().await;
+            slot = connection.slot().await;
         };
         let calls = self.calls.clone();
-        crate::blocking::run(move || {
-            let _permits_guard = (slot, runtime, weight);
-            let mut state = Execution::try_new(&calls, &hash)?;
-            if let Some((ready, timestamp, shield)) = ready {
-                prepare_pending(&mut state, &calls, prefix, &ready, timestamp, shield)?;
-            }
-            action(&mut state)
-        })
-        .await
-        .map_err(RpcError::Task)?
-    }
-
-    async fn resolve_block_hash(
-        &self,
-        ext: &Extensions,
-        selector: Option<&BlockNumberOrHash>,
-    ) -> Result<sp_core::H256, RpcError> {
-        let selector = selector.copied();
-        self.calls
-            .read(ext, move |calls| {
-                Ok(crate::rpc::eth::block::resolve(&calls, selector.as_ref(), runtime::error)?
-                    .ok_or(crate::rpc::eth::EthError::MissingHeader)?)
+        let response = ext.get::<crate::rpc::answer::Response>().cloned();
+        place
+            .answer(move || {
+                if response.as_ref().is_some_and(|response| !response.is_awaited()) {
+                    return Err(RpcError::Busy);
+                }
+                let mut state = Execution::try_new(&calls, &hash, response)?;
+                if let Some((ready, timestamp, shield)) = ready {
+                    prepare_pending(&mut state, &calls, prefix, &ready, timestamp, shield)?;
+                }
+                state.check_awaited()?;
+                action(&mut state)
             })
             .await
     }
@@ -241,7 +230,7 @@ fn prepare_pending(
         (None, _) | (_, None) => None,
     };
     calls.memo.count_pending();
-    pending::apply(state, &parent_header, &timing, &ready.transactions, shield)?;
+    pending::apply(state, &parent_header, &timing, &ready.ready, shield)?;
     if let Some((slot, mut target)) = publish {
         *target = Some((slot, state.changes().clone()));
     }

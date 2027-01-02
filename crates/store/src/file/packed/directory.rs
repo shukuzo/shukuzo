@@ -11,7 +11,7 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_kernel::limits::Depth;
 
 use crate::file::packed::RegionRole;
-use crate::file::raw::paged::Descriptor;
+use crate::file::raw::paged::{Descriptor, Section};
 use crate::file::raw::{Reads, Workspace, checksum, read};
 use crate::file::{Chain, Domain, Kind, Range, Storage};
 use crate::{StoreError, cast};
@@ -90,6 +90,14 @@ pub(crate) struct Footer {
 }
 
 impl Footer {
+    /// The footer that ends the `bytes` bytes of `file`, and its CRC32C.
+    pub(crate) fn of(file: &File, bytes: u64) -> Result<(Self, u32), StoreError> {
+        let Some(at) = bytes.checked_sub(cast::widen_usize_to_u64(PACKED_FOOTER)) else {
+            return Err(StoreError::InvalidExtent);
+        };
+        Self::decode(&read(file, at, PACKED_FOOTER)?, at)
+    }
+
     pub(crate) fn encode(&self) -> (Vec<u8>, u32) {
         let mut bytes = Vec::with_capacity(PACKED_FOOTER);
         crate::format::FILE.encode_to(&mut bytes);
@@ -141,6 +149,7 @@ impl Footer {
             return Err(StoreError::MalformedPage);
         }
         if footer.domain.first > footer.domain.last
+            || footer.binding.0 > cast::widen_usize_to_u64(crate::file::packed::Binding::BYTES)
             || crate::file::raw::add(
                 crate::file::raw::add(footer.binding.0, footer.payload)?,
                 footer.directory,
@@ -375,9 +384,6 @@ impl Region {
     pub(crate) fn base(&self) -> u64 {
         self.base
     }
-    pub(crate) fn format(&self) -> &Format {
-        &self.format
-    }
 
     pub(crate) fn domain(&self) -> Domain {
         match &self.format {
@@ -394,12 +400,28 @@ impl Region {
         }
     }
 
+    /// The Keys dictionary this region is, where it is the file's.
+    pub(crate) fn dictionary(&self) -> Option<Section> {
+        match self.format {
+            Format::Dictionary { domain: _, sections: [(length, crc)] } => {
+                Some(Section { at: self.base, length, crc })
+            }
+            Format::Paged { descriptor: _ } => None,
+        }
+    }
+
     /// The workspace one reader of this region holds.
     pub(crate) fn read_bytes(&self) -> Result<usize, StoreError> {
         crate::file::raw::host_len(self.descriptor()?.workspace()?)
     }
 
-    /// What one reader of this region holds between reads, without the decoding lent to it.
+    /// What reading this region's `PageIndex` alone takes.
+    pub(crate) fn index_bytes(&self) -> Result<usize, StoreError> {
+        crate::file::raw::host_len(self.descriptor()?.index_workspace()?)
+    }
+
+    /// What one reader of this region holds from its open on, without the pages it keeps and the
+    /// decoding lent to it.
     pub(crate) fn held_bytes(&self) -> Result<usize, StoreError> {
         crate::file::raw::host_len(self.descriptor()?.held_workspace()?)
     }
@@ -519,32 +541,29 @@ pub(crate) struct Directory {
 }
 
 impl Directory {
+    /// The footer, the encoded binding and the binding of `file`, which is `bytes` long.
     pub(crate) fn admit(
         file: &File,
-        identity: &crate::File,
+        bytes: u64,
         footer_crc: u32,
         chain: &sp_core::H256,
         blocks_per_file: u32,
-    ) -> Result<crate::file::packed::Binding, StoreError> {
-        let (_, bytes) =
-            Self::read_declaration(file, identity.bytes(), footer_crc, crate::file::READ_BYTES)?;
-        crate::file::packed::Binding::read(&bytes, chain, blocks_per_file)
+    ) -> Result<(Footer, Arc<[u8]>, crate::file::packed::Binding), StoreError> {
+        let (directory, encoded) =
+            Self::read_declaration(file, bytes, footer_crc, crate::file::READ_BYTES)?;
+        let binding = crate::file::packed::Binding::read(&encoded, chain, blocks_per_file)?;
+        Ok((directory.footer, Arc::from(encoded), binding))
     }
 
+    /// The directory of `file`, which is `bytes` long, and the encoded binding it declares.
     pub(crate) fn read_declaration(
         file: &File,
         bytes: u64,
         footer_crc: u32,
         budget: usize,
     ) -> Result<(Self, Vec<u8>), StoreError> {
-        if bytes < cast::widen_usize_to_u64(PACKED_FOOTER)
-            || file.metadata().map_err(StoreError::Read)?.len() != bytes
-        {
-            return Err(StoreError::InvalidExtent);
-        }
         Workspace::bounded(budget).hold(PACKED_FOOTER)?;
-        let at = bytes - cast::widen_usize_to_u64(PACKED_FOOTER);
-        let (footer, crc) = Footer::decode(&read(file, at, PACKED_FOOTER)?, at)?;
+        let (footer, crc) = Footer::of(file, bytes)?;
         if crc != footer_crc {
             return Err(StoreError::MalformedPage);
         }
@@ -846,6 +865,6 @@ fn directory_region(
         return Err(StoreError::MalformedPage);
     }
     let mut directory = Directory { footer, budget, reads: Reads::default() };
-    let region = directory.get(input, key, &bound)?;
+    let region = directory.get(&input, key, &bound)?;
     Ok((region, directory.reads))
 }

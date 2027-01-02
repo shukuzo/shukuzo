@@ -226,7 +226,7 @@ export const firstFlight = {
       for (const file of files.filter((name) => /\.m?js$/.test(name))) words(await read(file), scripted);
       const scripts = (page) => {
         const set = new Set(scripted);
-        for (const [, body] of page.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)) words(body, set);
+        for (const [, body] of page.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\b[^>]*>/gi)) words(body, set);
         return set;
       };
       const known = (page) => classes(page, scripts(page));

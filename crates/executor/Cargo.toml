@@ -16,13 +16,13 @@ testing = []
 [dependencies]
 shukuzo-allocator.workspace = true
 hex = { workspace = true, features = ["std"] }
-wasm-encoder.workspace = true
+wasm-encoder = { workspace = true, features = ["wasmparser"] }
 wasmparser.workspace = true
 rayon.workspace = true
 rustix = { workspace = true, features = ["event"] }
 sp-maybe-compressed-blob.workspace = true
 rustc-demangle.workspace = true
-wasmtime = { workspace = true, features = ["cranelift", "parallel-compilation", "pooling-allocator", "profiling", "runtime"] }
+wasmtime = { workspace = true, features = ["cranelift", "parallel-compilation", "pooling-allocator", "runtime"] }
 shukuzo-wasm-form.workspace = true
 shukuzo-wasm-memory.workspace = true
 sc-allocator.workspace = true
@@ -57,6 +57,8 @@ sp-trie.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 zstd.workspace = true
 wat.workspace = true
+shukuzo-allocator = { workspace = true, features = ["testing"] }
+shukuzo-platform = { workspace = true, features = ["testing"] }
 shukuzo-workers.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 

@@ -1,0 +1,26 @@
+[package]
+name = "shukuzo-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+bench = false
+
+[features]
+testing = ["dep:nix"]
+
+[dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "param", "process", "std", "thread"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+lock_api.workspace = true
+nix = { workspace = true, features = ["process"], optional = true }
+rustix = { workspace = true, features = ["shm"] }
+
+[lints]
+workspace = true

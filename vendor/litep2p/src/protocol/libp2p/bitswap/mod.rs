@@ -204,7 +204,11 @@ impl Bitswap {
         }
 
         let message = response.encode_to_vec().into();
-        let _ = tokio::time::timeout(WRITE_TIMEOUT, substream.send_framed(message)).await;
+        let _ = tokio::time::timeout(WRITE_TIMEOUT, async move {
+            let _ = substream.send_framed(message).await;
+            substream.close().await
+        })
+        .await;
     }
 
     /// Handle bitswap response.

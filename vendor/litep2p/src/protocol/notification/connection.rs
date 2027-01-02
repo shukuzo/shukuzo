@@ -19,19 +19,22 @@
 // DEALINGS IN THE SOFTWARE.
 
 use crate::{
-    protocol::notification::handle::NotificationEventHandle, substream::Substream, PeerId,
+    protocol::notification::{handle::NotificationEventHandle, types::ReceivedNotification},
+    substream::Substream,
+    PeerId,
 };
 
 use bytes::BytesMut;
 use futures::{FutureExt, SinkExt, Stream, StreamExt};
 use tokio::sync::{
     mpsc::{Receiver, Sender},
-    oneshot,
+    oneshot, OwnedSemaphorePermit, Semaphore,
 };
 use tokio_util::sync::PollSender;
 
 use std::{
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -57,7 +60,10 @@ pub(crate) struct Connection {
     conn_closed_tx: Sender<PeerId>,
 
     /// TX channel for sending notifications.
-    notif_tx: PollSender<(PeerId, BytesMut)>,
+    notif_tx: PollSender<ReceivedNotification>,
+
+    /// Room in that channel, which the connections of the protocol share.
+    notif_room: Arc<Semaphore>,
 
     /// Receiver for asynchronously sent notifications.
     async_rx: Receiver<Vec<u8>>,
@@ -91,7 +97,8 @@ impl Connection {
         outbound: Substream,
         event_handle: NotificationEventHandle,
         conn_closed_tx: Sender<PeerId>,
-        notif_tx: Sender<(PeerId, BytesMut)>,
+        notif_tx: Sender<ReceivedNotification>,
+        notif_room: Arc<Semaphore>,
         async_rx: Receiver<Vec<u8>>,
         sync_rx: Receiver<Vec<u8>>,
     ) -> (Self, oneshot::Sender<()>) {
@@ -109,6 +116,7 @@ impl Connection {
                 conn_closed_tx,
                 next_notification: None,
                 notif_tx: PollSender::new(notif_tx),
+                notif_room,
             },
             tx,
         )
@@ -125,6 +133,9 @@ impl Connection {
             ?notify_protocol,
             "close notification protocol",
         );
+
+        // Closing waits for the peer, and others need the room in the channel meanwhile.
+        drop((self.notif_tx, self.notif_room));
 
         let _ = self.inbound.close().await;
         let _ = self.outbound.close().await;
@@ -152,8 +163,8 @@ impl Connection {
                 Some(ConnectionEvent::CloseConnection {
                     notify: NotifyProtocol::No,
                 }) => return self.close_connection(NotifyProtocol::No).await,
-                Some(ConnectionEvent::NotificationReceived { notification }) => {
-                    if let Err(_) = self.notif_tx.send_item((self.peer, notification)) {
+                Some(ConnectionEvent::NotificationReceived { notification, room }) => {
+                    if let Err(_) = self.notif_tx.send_item((self.peer, notification, room)) {
                         return self.close_connection(NotifyProtocol::Yes).await;
                     }
                 }
@@ -185,6 +196,9 @@ pub enum ConnectionEvent {
     NotificationReceived {
         /// Notification.
         notification: BytesMut,
+
+        /// Its room in the channel.
+        room: OwnedSemaphorePermit,
     },
 }
 
@@ -260,12 +274,107 @@ impl Stream for Connection {
             }));
         }
 
-        match futures::ready!(this.inbound.poll_next_unpin(cx)) {
+        match futures::ready!(this.inbound.poll_notification(&this.notif_room, cx)) {
             None | Some(Err(_)) => Poll::Ready(Some(ConnectionEvent::CloseConnection {
                 notify: NotifyProtocol::Yes,
             })),
-            Some(Ok(notification)) =>
-                Poll::Ready(Some(ConnectionEvent::NotificationReceived { notification })),
+            Some(Ok((notification, room))) =>
+                Poll::Ready(Some(ConnectionEvent::NotificationReceived { notification, room })),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{mock::substream::MockSubstream, types::SubstreamId};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use tokio::sync::mpsc::channel;
+
+    /// Start a connection on these substreams. It lives as long as what is returned.
+    fn start(
+        inbound: MockSubstream,
+        outbound: MockSubstream,
+        notif_tx: &Sender<ReceivedNotification>,
+        notif_room: &Arc<Semaphore>,
+    ) -> (oneshot::Sender<()>, impl Sized) {
+        let peer = PeerId::random();
+        let substream =
+            |mock| Substream::new_mock(peer, SubstreamId::from(0usize), Box::new(mock));
+        let (event_tx, event_rx) = channel(1);
+        let (conn_closed_tx, conn_closed_rx) = channel(1);
+        let (async_tx, async_rx) = channel(1);
+        let (sync_tx, sync_rx) = channel(1);
+        let (connection, shutdown) = Connection::new(
+            peer,
+            substream(inbound),
+            substream(outbound),
+            NotificationEventHandle::new(event_tx),
+            conn_closed_tx,
+            notif_tx.clone(),
+            Arc::clone(notif_room),
+            async_rx,
+            sync_rx,
+        );
+        tokio::spawn(connection.start());
+
+        (shutdown, (event_rx, conn_closed_rx, async_tx, sync_tx))
+    }
+
+    fn flushed() -> MockSubstream {
+        let mut outbound = MockSubstream::new();
+        outbound.expect_poll_flush().returning(|_| Poll::Ready(Ok(())));
+        outbound
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_ahead_of_its_reader_is_not_read() {
+        let read = Arc::new(AtomicUsize::new(0));
+        let mut inbound = MockSubstream::new();
+        inbound.expect_poll_next().returning({
+            let read = Arc::clone(&read);
+            move |_| {
+                read.fetch_add(1, Ordering::Relaxed);
+                Poll::Ready(Some(Ok(BytesMut::zeroed(400))))
+            }
+        });
+
+        let (notif_tx, mut notif_rx) = channel(64);
+        let _connection = start(inbound, flushed(), &notif_tx, &Arc::new(Semaphore::new(1000)));
+
+        // Two fit, and the third is held until one of them is taken.
+        for taken in 0..4 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(read.load(Ordering::Relaxed), taken + 3);
+            assert_eq!(notif_rx.recv().await.unwrap().1.len(), 400);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_closes_leaves_its_place_to_others() {
+        let (notif_tx, mut notif_rx) = channel(64);
+        let notif_room = Arc::new(Semaphore::new(1000));
+
+        // Two fit and the third waits, and the peer takes its time to close.
+        let mut inbound = MockSubstream::new();
+        inbound
+            .expect_poll_next()
+            .returning(|_| Poll::Ready(Some(Ok(BytesMut::zeroed(400)))));
+        inbound.expect_poll_close().returning(|_| Poll::Pending);
+        let (shutdown, _closing) = start(inbound, flushed(), &notif_tx, &notif_room);
+        let _held = [notif_rx.recv().await.unwrap(), notif_rx.recv().await.unwrap()];
+
+        let mut inbound = MockSubstream::new();
+        inbound
+            .expect_poll_next()
+            .returning(|_| Poll::Ready(Some(Ok(BytesMut::zeroed(100)))));
+        let _other = start(inbound, flushed(), &notif_tx, &notif_room);
+        shutdown.send(()).unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(1), notif_rx.recv()).await;
+        assert_eq!(received.expect("there is room").unwrap().1.len(), 100);
     }
 }

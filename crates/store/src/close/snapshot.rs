@@ -1,7 +1,6 @@
 use core::ops::Bound;
 use std::collections::BTreeMap;
 
-use parity_scale_codec::Encode as _;
 use shukuzo_core::merkle::{Entry, Key};
 use sp_storage::ChildInfo;
 
@@ -97,21 +96,6 @@ fn kept_rows(
     Ok(rows)
 }
 
-/// The live keys `entry` holds at the closing's end.
-fn live_count(view: &crate::store::view::View, entry: &Entry) -> Result<u64, StoreError> {
-    let encoded = entry.encode();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "counts::add removes zero counts, so an entry without one holds no live key."
-    )]
-    let count = view
-        .read
-        .open_table(crate::store::counts::LIVE)?
-        .get(encoded.as_slice())?
-        .map_or(0, |count| count.value());
-    Ok(count)
-}
-
 /// The logical writes of `entry` after `since` through `boundary`, in the catalogue's files and
 /// in this closing's `current` ones, and whether so many files hold them that a snapshot is due
 /// whatever their number.
@@ -190,7 +174,7 @@ pub(crate) fn select_storage<'entries, I: IntoIterator<Item = &'entries Entry>>(
         let since = snapshot.key.1;
         let (written, many_files) =
             changed(chain, &published.catalogue, current, entry, since, boundary)?;
-        let live = live_count(view, entry)?;
+        let live = crate::store::counts::live(view, entry)?;
         if many_files || written > u128::from(crate::close::SNAPSHOT_MULTIPLE) * u128::from(live) {
             selected.push(entry);
         }

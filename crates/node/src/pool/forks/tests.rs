@@ -103,7 +103,7 @@ async fn an_eligible_side_fork_admits_when_best_proves_invalidity() {
         assert_eq!(submitted.result.as_ref().unwrap(), &expected);
         assert_eq!(expected, sdk::hash(&development::extrinsic(37)));
         let entry = forks.entries.entry_mut(&expected).unwrap();
-        assert_eq!(entry.validations.len(), 2);
+        assert_eq!(entry.judgements.len(), 2);
         if matches!(refusal, TransactionValidityError::Invalid(_)) {
             let (sdk_best, best_block) =
                 sdk::new_at(&[(37, Err(refusal))], options.clone(), best.block());
@@ -116,10 +116,7 @@ async fn an_eligible_side_fork_admits_when_best_proves_invalidity() {
             assert_eq!(submitted.changes.len(), 1);
         } else {
             assert!(entry.uncertain());
-            assert!(matches!(
-                entry.validations[0].result(),
-                Err(TransactionValidityError::Unknown(UnknownTransaction::Custom(7)))
-            ));
+            assert!(entry.judgements[0].unknown && !entry.judgements[1].unknown);
             assert!(submitted.changes.iter().all(|(_, changes)| {
                 changes
                     .statuses
@@ -155,7 +152,7 @@ async fn successful_reply_settles_every_captured_fork_before_the_next_submission
     let mut forks = new_forks(Arc::clone(&best), &[side], &options, node.queue());
     let first = submit(&mut forks, 37).await;
     let hash = *first.result.as_ref().unwrap();
-    assert_eq!(forks.entries.entry_mut(&hash).unwrap().validations.len(), 2);
+    assert_eq!(forks.entries.entry_mut(&hash).unwrap().judgements.len(), 2);
     assert_eq!(first.changes.len(), 2);
     assert_eq!(forks.queue.calls(), 2);
     assert_eq!(sdk::submit(&sdk_best, &best_block, 37).await.unwrap(), hash);
@@ -172,12 +169,9 @@ async fn successful_reply_settles_every_captured_fork_before_the_next_submission
         forks.ready().transactions().map(|entry| *entry.hash()).collect::<Vec<_>>(),
         sdk::inventory(&sdk_best)
     );
-    let first_valid =
-        forks.entries.entry_mut(&hash).unwrap().validations[0].result().as_ref().unwrap();
-    let first_valid = Arc::clone(first_valid);
-    assert!(Arc::ptr_eq(&first_valid, forks.ready().transactions().next().unwrap()));
-    assert_eq!(first_valid.at().hash, best.block().hash);
-    drop((first_valid, first, forks, best));
+    assert_eq!(forks.entries.entry_mut(&hash).unwrap().judgements[0].at, best.block().hash);
+    assert_eq!(forks.ready().transactions().next().unwrap().at().hash, best.block().hash);
+    drop((first, forks, best));
     node.shutdown().await;
 }
 
@@ -289,7 +283,7 @@ async fn retiring_side_forks_releases_their_pins_and_preserves_best_ready() {
     drop(submit(&mut forks, 37).await);
     let ready = forks.ready();
     let hash = sdk::hash(&development::extrinsic(37));
-    assert_eq!(forks.entries.entry_mut(&hash).unwrap().validations.len(), 2);
+    assert_eq!(forks.entries.entry_mut(&hash).unwrap().judgements.len(), 2);
     assert!(retired.upgrade().is_some());
     forks.retire(&[]);
     shukuzo_test_utils::wait::eventually(
@@ -301,7 +295,7 @@ async fn retiring_side_forks_releases_their_pins_and_preserves_best_ready() {
     )
     .await;
     assert!(held.upgrade().is_some());
-    assert_eq!(forks.entries.entry_mut(&hash).unwrap().validations.len(), 1);
+    assert_eq!(forks.entries.entry_mut(&hash).unwrap().judgements.len(), 1);
     assert!(Arc::ptr_eq(&ready, &forks.ready()));
     assert_eq!(forks.queue.calls(), 2);
     assert_eq!(
@@ -517,6 +511,151 @@ async fn full_pool_refusal_keeps_every_fork_and_the_ready_publication() {
         );
     }
     drop((before, forks, pool));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transaction_makes_room_only_once_a_fork_admits_it() {
+    let node = Node::new();
+    let mut unshared = sdk::validity(10, &[], &[4]).unwrap();
+    unshared.propagate = false;
+    let rows = [
+        (1, sdk::validity(1, &[], &[1])),
+        (2, sdk::validity(5, &[], &[2])),
+        (3, sdk::validity(10, &[], &[2])),
+        (4, Ok(unshared)),
+        (5, sdk::validity(10, &[], &[1])),
+    ];
+    let options = Options {
+        ready: PoolLimit { count: 2, total_bytes: 1024 },
+        future: PoolLimit { count: 0, total_bytes: 0 },
+        ..Options::default()
+    };
+    let mut forks = new_forks(node.at(node.runtime_table(&rows)), &[], &options, node.queue());
+    let hash = |id| sdk::hash(&development::extrinsic(id));
+    for id in [1, 2] {
+        assert_eq!(submit(&mut forks, id).await.result.unwrap(), hash(id));
+    }
+    for id in [3, 4] {
+        let before = forks.ready();
+        let refused = submit(&mut forks, id).await;
+        let error = refused.result.unwrap_err().into_pool_error().unwrap();
+        assert!(matches!((id, error), (3, Error::TemporarilyBanned) | (4, Error::Unactionable)));
+        assert!(refused.changes.is_empty() && refused.removed.is_empty());
+        assert!(Arc::ptr_eq(&before, &forks.ready()));
+        assert_eq!(ready(&forks), [hash(2), hash(1)]);
+        assert_eq!(forks.entries.len(), 2);
+        assert!((1..=4).all(|id| !forks.best.bans.contains(&hash(id))));
+    }
+    let admitted = submit(&mut forks, 5).await;
+    assert_eq!(admitted.result.unwrap(), hash(5));
+    assert_eq!(admitted.removed, [(hash(1), TransactionStatus::Dropped)]);
+    assert_eq!(ready(&forks), [hash(5), hash(2)]);
+    assert!(forks.best.bans.contains(&hash(1)));
+    drop(forks);
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_pool_keeps_its_entries_and_bans_when_budget_refuses_displacement() {
+    let node = Node::new();
+    let mut heavy = sdk::validity(10, &[], &[3]).unwrap();
+    heavy.requires = vec![vec![2]; 2000];
+    let rows = [(1, sdk::validity(1, &[], &[1])), (2, sdk::validity(5, &[], &[2])), (3, Ok(heavy))];
+    let options = Options {
+        ready: PoolLimit { count: 2, total_bytes: 1024 },
+        future: PoolLimit { count: 0, total_bytes: 0 },
+        ..Options::default()
+    };
+    let best = node.at(node.runtime_table(&rows));
+    let mut others = Vec::new();
+    for _ in 0..5 {
+        others.push(node.at(node.runtime_table(&rows)));
+    }
+    let mut forks = new_forks(best, &others, &options, node.queue());
+    let hash = |id| sdk::hash(&development::extrinsic(id));
+    for id in [1, 2] {
+        assert_eq!(submit(&mut forks, id).await.result.unwrap(), hash(id));
+    }
+    let before = forks.ready();
+    let remaining = forks.queue.budget().remaining();
+    let hold = forks.queue.budget().charge(remaining - 90_000).unwrap();
+    let outcome = tokio::time::timeout(
+        shukuzo_test_utils::wait::ANSWER,
+        forks.submit(
+            transaction(development::extrinsic(3)),
+            Submission::Checked(TransactionSource::External),
+        ),
+    )
+    .await
+    .unwrap();
+    drop(hold);
+    let refused = outcome.unwrap();
+    assert!(matches!(
+        refused.result.unwrap_err().into_pool_error().unwrap(),
+        Error::ImmediatelyDropped
+    ));
+    assert!(refused.changes.is_empty() && refused.removed.is_empty());
+    assert!(Arc::ptr_eq(&before, &forks.ready()));
+    assert_eq!(ready(&forks), [hash(2), hash(1)]);
+    assert_eq!(forks.entries.len(), 2);
+    assert!(!forks.best.bans.contains(&hash(1)) && !forks.best.bans.contains(&hash(2)));
+    assert!(forks.others.iter().all(|fork| {
+        fork.graph.contains(&hash(1))
+            && fork.graph.contains(&hash(2))
+            && !fork.bans.contains(&hash(1))
+    }));
+    drop((before, forks, others));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_displacement_trial_leaves_earlier_fork_bans_untouched() {
+    let node = Node::new();
+    let mut heavy_existing = sdk::validity(5, &[], &[2]).unwrap();
+    heavy_existing.requires = vec![vec![1]; 4000];
+    let best_rows = [
+        (1, sdk::validity(1, &[], &[1])),
+        (2, sdk::validity(5, &[], &[2])),
+        (3, sdk::validity(10, &[99], &[3])),
+    ];
+    let other_rows = [
+        (1, sdk::validity(1, &[], &[1])),
+        (2, Ok(heavy_existing)),
+        (3, sdk::validity(10, &[], &[3])),
+    ];
+    let options = Options {
+        ready: PoolLimit { count: 2, total_bytes: 1024 },
+        future: PoolLimit { count: 0, total_bytes: 0 },
+        ..Options::default()
+    };
+    let best = node.at(node.runtime_table(&best_rows));
+    let other = node.at(node.runtime_table(&other_rows));
+    let mut forks = new_forks(best, &[other], &options, node.queue());
+    let hash = |id| sdk::hash(&development::extrinsic(id));
+    for id in [1, 2] {
+        assert_eq!(submit(&mut forks, id).await.result.unwrap(), hash(id));
+    }
+    let before = forks.ready();
+    let remaining = forks.queue.budget().remaining();
+    let hold = forks.queue.budget().charge(remaining - 48_000).unwrap();
+    let outcome = tokio::time::timeout(
+        shukuzo_test_utils::wait::ANSWER,
+        forks.submit(
+            transaction(development::extrinsic(3)),
+            Submission::Checked(TransactionSource::External),
+        ),
+    )
+    .await
+    .unwrap();
+    drop(hold);
+    assert!(matches!(outcome, Err(Error::ImmediatelyDropped)));
+    assert!(Arc::ptr_eq(&before, &forks.ready()));
+    assert!(!forks.best.bans.contains(&hash(3)));
+    assert!(!forks.others[0].bans.contains(&hash(3)));
+    assert_eq!(ready(&forks), [hash(2), hash(1)]);
+    assert_eq!(forks.entries.len(), 2);
+    drop((before, forks));
     node.shutdown().await;
 }
 
@@ -887,6 +1026,97 @@ async fn maintenance_workspace_reservation_serves_maintenance_under_exhausted_sh
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn views_waiting_for_finality_make_room_for_every_operation() {
+    let node = Node::new();
+    let mut tip = node
+        .runtime_table(&[(37, sdk::validity(10, &[], &[10])), (38, sdk::validity(5, &[], &[20]))]);
+    let mut forks = new_forks(node.at(tip), &[], &Options::default(), node.queue());
+    let first = submit(&mut forks, 37).await.result.unwrap();
+    let budget = Arc::clone(forks.queue.budget());
+    let mut held = None;
+    let mut next = |forks: &mut Forks| {
+        tip = node.child(tip);
+        let enactment = Enactment { parent: forks.best().hash, reorg: false, restored: &[] };
+        let _ = forks.advance(&node.at(tip), &[], &[], &[], &enactment).unwrap();
+    };
+    for _ in 0..10 {
+        let before = budget.remaining();
+        next(&mut forks);
+        if held.is_none() {
+            let view = before - budget.remaining();
+            held = Some(budget.charge(budget.remaining() - budget.limit() / 2 - 3 * view).unwrap());
+        }
+    }
+    let published = forks.former_ready();
+    assert!((2..10).contains(&published.views.len()));
+    // Submissions took the free half before the next block, submission and removal.
+    let filled = budget.charge(budget.remaining()).unwrap();
+    next(&mut forks);
+    drop(filled);
+    next(&mut forks);
+    let filled = budget.charge(budget.remaining()).unwrap();
+    let second = submit(&mut forks, 38).await.result.unwrap();
+    drop(filled);
+    next(&mut forks);
+    let filled = budget.charge(budget.remaining()).unwrap();
+    forks.remove(&[first]).unwrap();
+    assert_eq!(ready(&forks), [second]);
+    assert!(published.views.iter().all(|view| view.upgrade().is_none()));
+    drop((filled, held, forks));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admission_reserves_every_ban_of_a_queue_a_block_left_above_its_limit() {
+    let node = Node::new();
+    let future: Vec<_> = (2..=62).map(|id| u8::try_from(id).unwrap()).collect();
+    let mut rows = vec![(1, sdk::validity(1, &[], &[1])), (63, sdk::validity(9, &[], &[63]))];
+    rows.extend(future.iter().map(|id| (u32::from(*id), sdk::validity(1, &[100 + id], &[*id]))));
+    let options = Options {
+        ready: PoolLimit { count: 1, total_bytes: 1 << 20 },
+        future: PoolLimit { count: 64, total_bytes: 1 << 20 },
+        ..Options::default()
+    };
+    let base = node.runtime_table(&rows);
+    let mut forks = new_forks(node.at(base), &[], &options, node.queue());
+    for id in 1..=62 {
+        let _ = submit(&mut forks, id).await.result.unwrap();
+    }
+    let budget = Arc::clone(forks.queue.budget());
+    let next = node.at(node.child(base));
+    let tags: Vec<_> = future.iter().map(|id| 100 + id).collect();
+    let included = crate::pool::validation::tests::valid(
+        transaction(development::extrinsic(64)),
+        next.block(),
+        sdk::validity(1, &[], &tags).unwrap(),
+        &budget,
+    )
+    .unwrap();
+    let enactment = Enactment { parent: base, reorg: false, restored: &[] };
+    let _ = forks.advance(&next, &[], &[included], &[], &enactment).unwrap();
+    assert_eq!(ready(&forks).len(), 62);
+    let (entered, resume) = forks.validator().hold_validating();
+    let exhaust = async {
+        entered.await.unwrap();
+        let held = budget.charge(budget.remaining() - 1024).unwrap();
+        resume.send(()).unwrap();
+        held
+    };
+    let (refused, held) = tokio::join!(submit(&mut forks, 63), exhaust);
+    let error = refused.result.unwrap_err().into_pool_error().unwrap();
+    assert!(matches!(error, Error::ImmediatelyDropped));
+    assert_eq!(ready(&forks).len(), 62);
+    drop(held);
+    let last = submit(&mut forks, 63).await.result.unwrap();
+    assert_eq!(ready(&forks), [last]);
+    for id in 1..=62 {
+        assert!(forks.best.bans.contains(&sdk::hash(&development::extrinsic(id))));
+    }
+    drop((forks, next));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revalidation_gives_the_sdk_subtree_order_at_the_next_state() {
     for siblings in [false, true] {
         let node = Node::new();
@@ -954,7 +1184,7 @@ async fn revalidation_gives_the_sdk_subtree_order_at_the_next_state() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_fork_calls_release_workspace_before_following_submissions() {
+async fn failed_fork_calls_release_workers_before_following_submissions() {
     let mut node = Node::new();
     let first_side = node.at(node.runtime(None, 1));
     let second_side = node.at(node.runtime(None, 2));
@@ -964,26 +1194,26 @@ async fn failed_fork_calls_release_workspace_before_following_submissions() {
     let mut forks = new_forks(best, &[first_side, second_side], &options, node.queue());
     let first = submit(&mut forks, 37).await.result.unwrap();
     assert_eq!(first, sdk::hash(&development::extrinsic(37)));
-    assert_eq!(forks.entries.entry_mut(&first).unwrap().validations.len(), 1);
+    assert_eq!(forks.entries.entry_mut(&first).unwrap().judgements.len(), 1);
     assert!(forks.others.iter().all(|fork| !fork.bans.contains(&first)));
     shukuzo_test_utils::wait::eventually(
-        "failed calls released their workspace",
+        "failed calls released their workers",
         shukuzo_test_utils::wait::ANSWER,
-        || format!("{} validation workspace bytes remain charged", forks.queue.workspace_used()),
+        || format!("{} workers available", forks.queue.available_work()),
         node.died(),
-        async || forks.queue.workspace_used() == 0,
+        async || forks.queue.available_work() == 2,
     )
     .await;
     let second = submit(&mut forks, 38).await.result.unwrap();
     assert_eq!(second, sdk::hash(&development::extrinsic(38)));
-    assert_eq!(forks.entries.entry_mut(&second).unwrap().validations.len(), 1);
+    assert_eq!(forks.entries.entry_mut(&second).unwrap().judgements.len(), 1);
     assert_eq!(forks.queue.calls(), 2);
     shukuzo_test_utils::wait::eventually(
-        "following calls released their workspace",
+        "following calls released their workers",
         shukuzo_test_utils::wait::ANSWER,
-        || format!("{} validation workspace bytes remain charged", forks.queue.workspace_used()),
+        || format!("{} workers available", forks.queue.available_work()),
         node.died(),
-        async || forks.queue.workspace_used() == 0,
+        async || forks.queue.available_work() == 2,
     )
     .await;
     assert_eq!(
@@ -1167,7 +1397,7 @@ async fn revalidation_keeps_sdk_unlock_order_after_sibling_invalidation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn operational_revalidation_errors_release_workspace_and_stay_unbanned() {
+async fn operational_revalidation_errors_stay_unbanned() {
     let node = Node::new();
     let rows = [
         (1, sdk::validity(30, &[], &[10])),
@@ -1202,7 +1432,6 @@ async fn operational_revalidation_errors_release_workspace_and_stay_unbanned() {
         answers.push((transaction.hash, completed));
     }
     assert_eq!(answers.len(), 3);
-    assert_eq!(forks.queue.workspace_used(), 0);
     let changed = forks.resubmit(&answers).unwrap();
     assert_eq!(changed.removed.len(), 3);
     assert_eq!(ready(&forks), []);

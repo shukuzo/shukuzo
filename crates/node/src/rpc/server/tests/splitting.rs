@@ -36,7 +36,7 @@ async fn changes_no_answer() {
         &tokio::runtime::Handle::current(),
         crate::rpc::RemoteRpc::from_parts(module, Vec::new()),
         None,
-        Arc::new(tokio::sync::Semaphore::new(4)),
+        Arc::new(crate::rpc::concurrency::Pool::new(4, None)),
         crate::sockets::FIRST_REQUEST,
     )
     .unwrap()
@@ -101,9 +101,14 @@ fn chunkings<F: Fn(&Answer) -> bool + Copy>(
     (whole, differing)
 }
 
-/// Whether the WebSocket session has answered both of its messages.
+/// Whether the WebSocket session has answered its four calls and its ping.
 fn upgraded(answer: &Answer) -> bool {
-    answer.frame_count() >= 2
+    answer.frame_count() >= 5
+}
+
+/// Whether the WebSocket session has refused one message and answered the call and ping after it.
+fn refused(answer: &Answer) -> bool {
+    answer.frame_count() >= 3
 }
 
 /// The pause between pieces of a chunking scan.
@@ -130,7 +135,11 @@ fn splitting(address: &SocketAddr) {
         Vec::from(wire::UPGRADE.as_bytes()),
         wire::frame(Fin::Final, 0x1, block.as_bytes()),
         wire::frame(Fin::More, 0x1, fragmented.0),
+        wire::frame(Fin::Final, 0x9, &[b'p'; 125]),
         wire::frame(Fin::Final, 0x0, fragmented.1),
+        wire::frame(Fin::Final, 0x1, format!("{block}{}", " ".repeat(200)).as_bytes()),
+        wire::frame(Fin::Final, 0xA, b""),
+        wire::frame(Fin::Final, 0x1, block.as_bytes()),
     ]
     .concat();
     let streams: [(&str, Vec<u8>, Done); 6] = [
@@ -159,6 +168,20 @@ fn splitting(address: &SocketAddr) {
         }
     }
     assert!(sensitive.is_empty(), "{sensitive:?}");
+    // A message over the request limit, larger than the scan above can split at every offset.
+    let last = [wire::frame(Fin::Final, 0x1, block.as_bytes()), wire::frame(Fin::Final, 0x9, b"p")]
+        .concat();
+    let oversized = wire::frame(Fin::Final, 0x1, &vec![b' '; (1 << 20) + 1]);
+    let stream = wire::hosted(&[wire::UPGRADE.as_bytes(), &oversized, &last].concat(), address);
+    let (begins, ends) = (stream.len() - last.len() - oversized.len(), stream.len() - last.len());
+    let splits: Vec<_> = [begins + 1, begins + 13, begins + 14, begins + 200]
+        .into_iter()
+        .chain(ends - 2..=ends + 8)
+        .map(|offset| vec![offset])
+        .collect();
+    let (whole, differing) = chunkings(address, &stream, &splits, SCAN, refused);
+    assert_eq!(whole.frame_count(), 3, "{whole:?}");
+    assert!(differing.is_empty(), "{differing:?}");
     let stream = wire::hosted(&wire::post(&padded), address);
     let head = stream.array_windows::<4>().position(|window| window == b"\r\n\r\n").unwrap() + 4;
     let split = wire::exchange(

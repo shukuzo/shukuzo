@@ -290,12 +290,12 @@ impl<R> MessageIO<R> {
     ///
     /// # Panics
     ///
-    /// Panics if the read buffer or write buffer is not empty, meaning that an incoming
-    /// protocol negotiation frame has been partially read or an outgoing frame
-    /// has not yet been flushed. The read buffer is guaranteed to be empty whenever
+    /// Panics if the read buffer is not empty, meaning that an incoming
+    /// protocol negotiation frame has been partially read, and fails if an outgoing
+    /// frame has not yet been flushed. The read buffer is guaranteed to be empty whenever
     /// `MessageIO::poll` returned a message. The write buffer is guaranteed to be empty
     /// when the sink has been flushed.
-    pub fn into_inner(self) -> R {
+    pub fn into_inner(self) -> io::Result<R> {
         self.inner.into_inner()
     }
 }
@@ -357,12 +357,12 @@ impl<R> MessageReader<R> {
     ///
     /// # Panics
     ///
-    /// Panics if the read buffer or write buffer is not empty, meaning that either
-    /// an incoming protocol negotiation frame has been partially read, or an
-    /// outgoing frame has not yet been flushed. The read buffer is guaranteed to
-    /// be empty whenever `MessageReader::poll` returned a message. The write
-    /// buffer is guaranteed to be empty whenever the sink has been flushed.
-    pub fn into_inner(self) -> R {
+    /// Panics if the read buffer is not empty, meaning that an incoming protocol
+    /// negotiation frame has been partially read, and fails if an outgoing frame
+    /// has not yet been flushed. The read buffer is guaranteed to be empty whenever
+    /// `MessageReader::poll` returned a message. The write buffer is guaranteed to
+    /// be empty whenever the sink has been flushed.
+    pub fn into_inner(self) -> io::Result<R> {
         self.inner.into_inner()
     }
 }

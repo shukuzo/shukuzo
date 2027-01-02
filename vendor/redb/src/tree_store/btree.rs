@@ -142,7 +142,11 @@ impl UntypedBtree {
                     self.visit_pages_helper(child_path, visitor)?;
                 }
             }
-            _ => unreachable!(),
+            node_type => {
+                return Err(StorageError::Corrupted(format!(
+                    "Unexpected node type {node_type}"
+                )));
+            }
         }
 
         Ok(())
@@ -201,7 +205,9 @@ impl UntypedBtreeMut {
 
     fn finalize_dirty_checksums_helper(&mut self, page_number: PageNumber) -> Result<Checksum> {
         assert!(self.page_allocator.uncommitted(page_number));
-        let mut page = self.page_allocator.get_page_mut(page_number)?;
+        // A leaf is only read here, so one that the write buffer already wrote out is not written
+        // again.
+        let page = self.page_allocator.get_page(page_number, PageHint::None)?;
 
         match page.memory()[0] {
             LEAF => leaf_checksum(&page, self.key_width, self.value_width),
@@ -218,7 +224,9 @@ impl UntypedBtreeMut {
                         new_children.push(None);
                     }
                 }
+                drop(page);
 
+                let mut page = self.page_allocator.get_page_mut(page_number)?;
                 let mut mutator = BranchMutator::new(page.memory_mut());
                 for (child_index, child_page, child_checksum) in new_children.into_iter().flatten()
                 {
@@ -457,9 +465,9 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
     ) -> Result<Option<AccessGuard<'_, V>>> {
         #[cfg(feature = "logging")]
         trace!(
-            "Btree(root={:?}): Inserting {:?} with value of length {}",
+            "Btree(root={:?}): Inserting key of length {} with value of length {}",
             &self.root,
-            key,
+            K::as_bytes(key).as_ref().len(),
             V::as_bytes(value).as_ref().len()
         );
         let mut operation: MutateHelper<'_, '_, K, V> = MutateHelper::new(
@@ -1109,7 +1117,11 @@ impl<K: Key, V: Value> Btree<K, V> {
                     let accessor = BranchAccessor::new(page, K::fixed_width());
                     accessor.child_for_key::<K>(query).1
                 }
-                _ => unreachable!(),
+                node_type => {
+                    return Err(StorageError::Corrupted(format!(
+                        "Unexpected node type {node_type}"
+                    )));
+                }
             };
             descended = Some(self.mem.get_page(child_page, self.hint)?);
         }
@@ -1155,7 +1167,9 @@ impl<K: Key, V: Value> Btree<K, V> {
                 let child_page = accessor.child_page(0).unwrap();
                 self.first_helper(self.mem.get_page(child_page, self.hint)?, depth + 1)
             }
-            _ => unreachable!(),
+            node_type => Err(StorageError::Corrupted(format!(
+                "Unexpected node type {node_type}"
+            ))),
         }
     }
 
@@ -1195,7 +1209,9 @@ impl<K: Key, V: Value> Btree<K, V> {
                 let child_page = accessor.child_page(accessor.count_children() - 1).unwrap();
                 self.last_helper(self.mem.get_page(child_page, self.hint)?, depth + 1)
             }
-            _ => unreachable!(),
+            node_type => Err(StorageError::Corrupted(format!(
+                "Unexpected node type {node_type}"
+            ))),
         }
     }
 
@@ -1358,7 +1374,9 @@ fn stats_helper(
                 fragmented_bytes,
             })
         }
-        _ => unreachable!(),
+        node_type => Err(StorageError::Corrupted(format!(
+            "Unexpected node type {node_type}"
+        ))),
     }
 }
 

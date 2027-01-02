@@ -4,13 +4,12 @@ use redb::{ReadTransaction, TableDefinition, WriteTransaction};
 use sc_client_api::backend::AuxStore;
 use schnellru::{ByLength, LruMap};
 use shukuzo_core::block::{Block, Header};
-use shukuzo_core::merkle::Entry;
+use shukuzo_core::memory::Charge;
 use sp_blockchain::{BlockStatus, CachedHeaderMetadata, HeaderBackend, HeaderMetadata, Info};
 use sp_core::H256;
 use sp_runtime::{Justifications, OpaqueExtrinsic};
 
-use crate::file::Kind;
-use crate::state::kept::FiledBody;
+use crate::state::kept::Bodies;
 use crate::store::Committed;
 use crate::unfinalized::{Finality, Tree};
 use crate::{Store, StoreError, finality};
@@ -51,6 +50,10 @@ pub(crate) struct Decoded {
 }
 
 impl Decoded {
+    pub(crate) fn number(&self) -> u32 {
+        self.header.number
+    }
+
     /// The proofs a read at appended count `appended` holds.
     fn justifications(&self, appended: u64) -> Result<Option<Justifications>, StoreError> {
         crate::block::justifications(self.proofs.as_deref(), appended)
@@ -329,7 +332,8 @@ impl<'read> Read<'read> {
         if !crate::availability::holds_body(self.store, &published.published, number) {
             return Ok(None);
         }
-        self.body_at(&published, number, Some(hash), read)
+        let mut bodies = Bodies::new(self.store.chain(), &published, Charge::default());
+        self.unlocked(|| bodies.read(number, Some(hash), read))
     }
 
     fn unlocked<T, F: FnOnce() -> T>(&self, read: F) -> T {
@@ -368,48 +372,6 @@ impl<'read> Read<'read> {
         Ok(Some(decoded))
     }
 
-    /// `read` over the kept body at block `number`, finalized, whose hash a read by hash names, as
-    /// the network encodes it; `None` where the store holds none, including the bootstrap's
-    /// unavailable body. Genesis has the empty body the SDK's genesis block builder gives it
-    /// (`substrate/client/chain-spec/src/genesis_block.rs:61-78`).
-    fn body_at<T, F: FnOnce(&[u8], crate::block::Refuse) -> Result<T, StoreError>>(
-        &self,
-        published: &Committed,
-        number: u32,
-        hash: Option<&H256>,
-        read: F,
-    ) -> Result<Option<T>, StoreError> {
-        let chain = self.store.chain();
-        let holding = published.holding(number);
-        let Some(body) = holding.body(chain.blocks_per_file(), hash)? else { return Ok(None) };
-        self.unlocked(|| {
-            let value = match body {
-                either::Either::Left(FiledBody::Genesis) => read(&[0], crate::block::damaged)?,
-                either::Either::Left(FiledBody::Changes(file)) => {
-                    let genesis = chain.genesis_hash();
-                    let ((kind, _), kept) = file.row();
-                    let found;
-                    let (region, reads) = match file.region() {
-                        Some(region) => (&**region, crate::file::raw::Reads::default()),
-                        None => {
-                            found = file.find(&genesis)?;
-                            (&*found.0, found.1)
-                        }
-                    };
-                    read_file_body(kept.held(&genesis, kind), region, reads, number, read)?
-                }
-                either::Either::Left(FiledBody::Snapshot(record)) => {
-                    let kind = Kind::Storage(crate::file::Storage::Snapshot(Entry::Extrinsics));
-                    let pin = record.held(&chain.genesis_hash(), &kind);
-                    let (region, reads) = pin.region()?;
-                    read_file_body(pin, &region, reads, number, read)?
-                }
-                either::Either::Right(row) => read(row.value(), crate::block::damaged)?,
-            };
-            Ok(Some(value))
-        })
-    }
-
     /// The hash of block `number`, at or below the finalized head and above genesis: a decoded
     /// block's, which a finalized number names once, else a Block file's header's, hashed once.
     fn finalized_hash(&self, number: u32) -> Result<Option<H256>, StoreError> {
@@ -439,24 +401,6 @@ impl<'read> Read<'read> {
         let committed = published.published.committed.map(|head| head.number());
         Ok(crate::block::at(published.blocks()?, number, committed)?.map(|(hash, _)| hash))
     }
-}
-
-/// Reads block `number`'s body from `region` of `pin` with `read`.
-fn read_file_body<T, F: FnOnce(&[u8], crate::block::Refuse) -> Result<T, StoreError>>(
-    pin: crate::pin::Pin<'_>,
-    region: &crate::pin::CheckedRegion,
-    reads: crate::file::raw::Reads,
-    number: u32,
-    read: F,
-) -> Result<T, StoreError> {
-    let workspace = pin.region_bytes(region)?;
-    let mut pages = pin.into_region(region, reads, workspace)?;
-    crate::block::file_body(
-        &mut pages,
-        &mut crate::file::raw::paged::Decoding::default(),
-        number,
-        read,
-    )
 }
 
 impl Read<'_> {
@@ -721,7 +665,7 @@ impl sp_blockchain::Backend<Block> for Store {
     }
 }
 
-/// Auxiliary writes share the next flush with the blocks they describe. A GRANDPA
+/// Auxiliary writes share the next flush with the blocks they describe. A voting node's GRANDPA
 /// voter state write flushes its batch before the voter can send the signed vote.
 impl AuxStore for Store {
     fn insert_aux<
@@ -749,7 +693,7 @@ impl AuxStore for Store {
 
     // plainstyle-allow(accessor-prefix): `AuxStore` declares the method as `get_aux`.
     fn get_aux(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
-        Ok(self.aux_charged(key, &mut shukuzo_core::memory::Charge::default())?)
+        Ok(self.aux_charged(key, &mut Charge::default())?)
     }
 }
 

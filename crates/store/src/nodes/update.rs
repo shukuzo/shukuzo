@@ -460,9 +460,9 @@ impl TrieUpdate {
             let info = ChildInfo::new_default(&child);
             let (root, old, taken) = continued_child(
                 &mut tries,
+                head.main.mode(),
                 &info,
-                &child_rows,
-                child_old,
+                Previous { rows: &child_rows, old: child_old },
                 rows.as_deref().unwrap_or(&[]),
                 version,
                 source,
@@ -479,8 +479,7 @@ impl TrieUpdate {
         let rewritten = rooted(&mut main, roots);
         let (next, old, taken) = continued(
             &head.main,
-            &previous_main,
-            previous_old,
+            Previous { rows: &previous_main, old: previous_old },
             &main,
             version,
             &source.rows(None),
@@ -611,23 +610,30 @@ fn short_value(version: StateVersion, value: &[u8]) -> StorageBytes<Vec<u8>> {
     }
 }
 
-/// The trie of the child `info` among `tries`, continued from `previous` (whose old values are
-/// `previous_old`) to `rows` over the parent's rows `source` reads (`continued`), kept in `tries`
-/// where it holds a key. Returns its root where it holds one, its old values and the values its
-/// removals took.
+/// A trie's previous delta and the parent values it replaced.
+struct Previous<'rows> {
+    rows: &'rows StorageCollection,
+    old: crate::nodes::delta::Values,
+}
+
+/// The trie of the child `info` among `tries`, continued from `previous` to `rows` over the
+/// parent's rows `source` reads (`continued`), kept in `tries` where it holds a key. Returns its
+/// root where it holds one, its old values and the values its removals took.
 fn continued_child<S: Source>(
     tries: &mut std::collections::BTreeMap<Vec<u8>, crate::nodes::head::Trie>,
+    mode: crate::nodes::head::HeadTrie,
     info: &ChildInfo,
-    previous: &StorageCollection,
-    previous_old: crate::nodes::delta::Values,
+    previous: Previous<'_>,
     rows: &[(Vec<u8>, Option<Vec<u8>>)],
     version: StateVersion,
     source: &S,
 ) -> Result<(Option<Vec<u8>>, crate::nodes::delta::Values, Taken), StoreError> {
     let child = info.storage_key();
-    let trie = tries.remove(child).unwrap_or(crate::nodes::head::Trie::EMPTY);
-    let (next, old, taken) =
-        continued(&trie, previous, previous_old, rows, version, &source.rows(Some(info)))?;
+    let trie = match tries.remove(child) {
+        Some(trie) => trie,
+        None => crate::nodes::head::Trie::empty(mode),
+    };
+    let (next, old, taken) = continued(&trie, previous, rows, version, &source.rows(Some(info)))?;
     let root = *next.root();
     let stored = if root == merkle::EMPTY_TRIE_ROOT {
         None
@@ -638,19 +644,18 @@ fn continued_child<S: Source>(
     Ok((stored, old, taken))
 }
 
-/// The trie `trie`, which the `previous` rows with their old values over the parent left, after
-/// the writes that take it to the trie of `rows`: each row the previous rows did not write alike,
-/// and each key only the previous rows wrote, restored to its old value in its stored form.
-/// `parent` reads the parent's rows. Returns the trie, the old values of `rows` over the parent
-/// and the values its removals took from other keys.
+/// The trie `trie`, which `previous` left, after the writes that take it to the trie of `rows`:
+/// each row the previous rows did not write alike, and each key only the previous rows wrote,
+/// restored to its old value in its stored form. `parent` reads the parent's rows. Returns the
+/// trie, the old values of `rows` over the parent and the values its removals took from other keys.
 fn continued<R: crate::nodes::head::Rows>(
     trie: &crate::nodes::head::Trie,
-    previous: &StorageCollection,
-    previous_old: crate::nodes::delta::Values,
+    previous: Previous<'_>,
     rows: &[(Vec<u8>, Option<Vec<u8>>)],
     version: StateVersion,
     parent: &R,
 ) -> Result<(crate::nodes::head::Trie, crate::nodes::delta::Values, Taken), StoreError> {
+    let (previous, previous_old) = (previous.rows, previous.old);
     let mut writes = Vec::with_capacity(rows.len());
     let mut old = Vec::with_capacity(rows.len());
     // reason: the previous rows' old values hold one entry per row.

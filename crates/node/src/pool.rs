@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 pub(crate) use forks::{Ready, SdkError};
 use futures::channel::mpsc::Sender;
-use parity_scale_codec::Encode as _;
+use parity_scale_codec::{Encode as _, Output};
 use parking_lot::Mutex;
 use sc_service::Role;
 use sc_transaction_pool::PoolLimit;
@@ -32,17 +32,16 @@ use shukuzo_workers::shared_page::SharedPageWriter;
 use sp_core::H256;
 use sp_core::traits::SpawnNamed;
 use sp_runtime::OpaqueExtrinsic;
-use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::transaction_validity::{TransactionSource, TransactionTag};
 use substrate_prometheus_endpoint::{Counter, PrometheusError, Registry, U64};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::boundary::wire::{
     PoolReadyReply, PoolRemoveRequest, PoolSnapshotReply, PoolStatusesReply, PoolSubmitReply,
-    PooledTransaction, ReadyPromotion,
+    PooledTransaction,
 };
 use crate::pool::validation::Valid;
-use crate::pool::worker::{Chain, Maintenance, Metrics, StatusLog, Worker};
+use crate::pool::worker::{Chain, Maintenance, Metrics, ReadyEntry, StatusLog, Worker};
 use crate::service::Client;
 
 /// sc-cli's default `--pool-limit`.
@@ -171,6 +170,20 @@ pub(crate) struct Transaction {
     metadata: Charge,
 }
 
+struct Hasher(blake2b_simd::State);
+
+impl Output for Hasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let _ = self.0.update(bytes);
+    }
+}
+
+fn hash_extrinsic(data: &OpaqueExtrinsic) -> H256 {
+    let mut hasher = Hasher(blake2b_simd::Params::new().hash_length(32).to_state());
+    data.encode_to(&mut hasher);
+    H256::from_slice(hasher.0.finalize().as_bytes())
+}
+
 pub(crate) struct Incoming {
     hash: H256,
     data: OpaqueExtrinsic,
@@ -179,13 +192,22 @@ pub(crate) struct Incoming {
 
 impl Incoming {
     fn try_new(data: OpaqueExtrinsic, bytes: &Arc<Budget>) -> Result<Self, Error> {
-        let size = data.encoded_size();
-        let Ok(charge) = bytes.charge(size) else { return Err(Error::ImmediatelyDropped) };
-        // reason: hash_of uses the codec's loose size hint; encode_to keeps exact capacity.
-        let Ok(_workspace) = bytes.charge(size) else { return Err(Error::ImmediatelyDropped) };
-        let mut encoded = Vec::with_capacity(size);
-        data.encode_to(&mut encoded);
-        let hash = BlakeTwo256::hash(&encoded);
+        let Ok(charge) = bytes.charge(data.encoded_size()) else {
+            return Err(Error::ImmediatelyDropped);
+        };
+        Ok(Self::new(data, charge))
+    }
+
+    fn new(data: OpaqueExtrinsic, bytes: Charge) -> Self {
+        Self { hash: hash_extrinsic(&data), data, bytes }
+    }
+
+    /// Moves this transaction's byte charge onto `bytes`.
+    fn transfer(self, bytes: &Arc<Budget>) -> Result<Self, Error> {
+        let Self { hash, data, bytes: submitted } = self;
+        let Ok(charge) = bytes.charge(submitted.bytes()) else {
+            return Err(Error::ImmediatelyDropped);
+        };
         Ok(Self { hash, data, bytes: charge })
     }
 }
@@ -199,11 +221,12 @@ impl Transaction {
         Self::capture(Incoming::try_new(data, bytes)?, metadata)
     }
 
+    /// Takes a transaction whose bytes are charged to the pool's budget into the pool.
     fn capture(incoming: Incoming, metadata: &Arc<Budget>) -> Result<Arc<Self>, Error> {
+        let Incoming { hash, data, bytes } = incoming;
         let Ok(charge) = metadata.charge(TRANSACTION_BYTES) else {
             return Err(Error::ImmediatelyDropped);
         };
-        let Incoming { hash, data, bytes } = incoming;
         Ok(Arc::new(Self { hash, data: Arc::new(data), bytes, metadata: charge }))
     }
 
@@ -256,6 +279,10 @@ pub(crate) enum Command {
     },
     /// A local transaction, whose submitter's thread waits for the answer.
     Local { at: H256, transaction: Incoming, reply: oneshot::Sender<Result<H256, SdkError>> },
+}
+
+/// What a block's author asks of the pool's task, ahead of every waiting [`Command`].
+pub(crate) enum AuthorCommand {
     /// The ready transactions at a block, once the pool has a fork there.
     Ready { at: H256, reply: oneshot::Sender<Result<Arc<Ready>, ReadyWaitError>> },
     /// The ready transactions at a block from what the pool holds now.
@@ -330,16 +357,12 @@ impl Shared {
             future: 0,
             future_bytes: 0,
         });
-        let mut ready_promotions = Vec::new();
-        if !announced.is_empty()
-            && let Some(ready) = &snapshot.ready
-        {
-            let at = ready.at();
+        let mut promotions = Vec::new();
+        if let Some(ready) = &snapshot.ready {
             for hash in announced {
                 if let Some((transaction, _)) = ready.find(hash) {
-                    let mut extrinsic = Vec::with_capacity(transaction.data().encoded_size());
-                    transaction.data().encode_to(&mut extrinsic);
-                    ready_promotions.push(ReadyPromotion { hash: *hash, at, extrinsic });
+                    let data = Arc::clone(transaction.data());
+                    promotions.push(ReadyEntry { hash: *hash, at: ready.at(), data });
                 }
             }
         }
@@ -370,7 +393,7 @@ impl Shared {
             ready_revision,
             maintained_raw.as_ref(),
             &counts,
-            &ready_promotions,
+            promotions,
         );
         drop((previous, previous_ready));
     }
@@ -473,37 +496,19 @@ fn stopped() -> SdkError {
 
 /// Byte footprint of one wire `PooledTransaction`, including its struct header and owned buffers.
 pub(crate) fn pooled_transaction_bytes(transaction: &Valid) -> usize {
-    let requires_bytes: usize =
-        transaction.requires().iter().map(|tag| size_of::<TransactionTag>() + tag.len()).sum();
-    let provides_bytes: usize =
-        transaction.provides().iter().map(|tag| size_of::<TransactionTag>() + tag.len()).sum();
+    let tag = transaction.provides().first().map(Vec::len).unwrap_or(0);
     size_of::<PooledTransaction>()
         .saturating_add(transaction.data().encoded_size())
-        .saturating_add(requires_bytes)
-        .saturating_add(provides_bytes)
+        .saturating_add(tag)
 }
 
-/// Converts one pool-validated transaction into its wire `PooledTransaction` without charging.
+/// Converts one pool-validated transaction into its wire `PooledTransaction`.
 pub(crate) fn encode_pooled_transaction(transaction: &Valid) -> PooledTransaction {
     PooledTransaction {
         hash: *transaction.hash(),
         extrinsic: transaction.data().encode(),
-        priority: *transaction.priority(),
-        longevity: *transaction.longevity(),
-        requires: Vec::from(transaction.requires()),
-        provides: Vec::from(transaction.provides()),
-        propagate: transaction.is_propagable(),
+        first_provides: transaction.provides().first().cloned(),
     }
-}
-
-/// Converts one pool-validated transaction into its wire `PooledTransaction`, charging its owned
-/// byte buffers against `charge`.
-pub(crate) fn pooled_transaction(
-    transaction: &Valid,
-    charge: &mut Charge,
-) -> Result<PooledTransaction, MemoryError> {
-    charge.grow(pooled_transaction_bytes(transaction))?;
-    Ok(encode_pooled_transaction(transaction))
 }
 
 /// What bounds the pool: the limits of its ready and future queues, and how long a refused
@@ -536,9 +541,14 @@ impl Limits {
 pub struct TransactionPool {
     hasher: SeedableRandomState,
     commands: mpsc::Sender<Command>,
+    authors: mpsc::Sender<AuthorCommand>,
     maintenance: mpsc::Sender<Maintenance>,
     shared: Arc<Shared>,
+    /// What the pool holds and what a block or this node brings to it.
     bytes: Arc<Budget>,
+    /// What other submitters bring, as much as the queues take, until the pool's task takes it
+    /// over.
+    incoming: Arc<Budget>,
     submitted: Option<Counter<U64>>,
 }
 
@@ -558,6 +568,7 @@ impl TransactionPool {
             .transpose()
             .map_err(|error| PoolError::RegisterMetrics(Box::new(error)))?;
         let (commands, received) = mpsc::channel(COMMANDS);
+        let (authors, asked) = mpsc::channel(COMMANDS);
         let (maintenance, events) = mpsc::channel(COMMANDS);
         let snapshot = Arc::new(Snapshot { ready: None, future: Vec::new() });
         let published = Mutex::new(Published {
@@ -572,9 +583,12 @@ impl TransactionPool {
         let validators = validation::threads()?;
         let chain = Chain { client, store, spawn, validators, limits, role };
         let submitted = metrics.as_ref().map(Metrics::submitted);
-        let worker = Worker::try_new(chain, received, events, Arc::clone(&shared), metrics)?;
+        let worker = Worker::try_new(chain, received, asked, events, Arc::clone(&shared), metrics)?;
         let bytes = Arc::clone(worker.bytes());
-        Ok((Self { hasher, commands, maintenance, shared, bytes, submitted }, worker))
+        let incoming = Arc::new(Budget::try_new(bytes.limit() / 2)?);
+        let pool =
+            Self { hasher, commands, authors, maintenance, shared, bytes, incoming, submitted };
+        Ok((pool, worker))
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
@@ -595,7 +609,12 @@ impl TransactionPool {
         xt: OpaqueExtrinsic,
         watch: WatchMode,
     ) -> Result<PoolSubmitReply, Box<SdkError>> {
-        let transaction = self.incoming(xt).map_err(|error| Box::new(SdkError::from(error)))?;
+        let Ok(workspace) = self.incoming.charge_wait(xt.encoded_size()).await else {
+            return Err(Box::new(SdkError::from(Error::ImmediatelyDropped)));
+        };
+        let transaction = self
+            .unknown(Incoming::new(xt, workspace))
+            .map_err(|error| Box::new(SdkError::from(error)))?;
         let (reply, answer) = oneshot::channel();
         let command = Command::Submit { at: *at, source, transaction, watch, reply };
         if self.commands.send(command).await.is_err() {
@@ -626,27 +645,27 @@ impl TransactionPool {
     }
 
     /// Captures the current published pool snapshot immediately without waiting for any block.
-    pub(crate) fn snapshot_reply(
+    /// `reserve` takes the bytes of the whole reply before any of it is encoded.
+    pub(crate) fn snapshot_reply<E, F: FnOnce(usize) -> Result<(), E>>(
         &self,
-        charge: &mut Charge,
-    ) -> Result<PoolSnapshotReply, MemoryError> {
+        reserve: F,
+    ) -> Result<PoolSnapshotReply, E> {
         let (snapshot, ready_revision) = {
             let published = self.shared.published.lock();
             (Arc::clone(&published.snapshot), published.ready_revision)
         };
+        let transactions = snapshot.ready().into_iter().flat_map(Ready::transactions);
+        reserve(
+            transactions.chain(&snapshot.future).map(|valid| pooled_transaction_bytes(valid)).sum(),
+        )?;
         let at = snapshot.ready().map(Ready::at);
-        let mut ready = Vec::new();
-        if let Some(view) = snapshot.ready() {
-            charge.reserve(&mut ready, view.transactions().len())?;
-            for transaction in view.transactions() {
-                ready.push(pooled_transaction(transaction, charge)?);
+        let ready = match snapshot.ready() {
+            Some(view) => {
+                view.transactions().map(|valid| encode_pooled_transaction(valid)).collect()
             }
-        }
-        let mut future = Vec::new();
-        charge.reserve(&mut future, snapshot.future.len())?;
-        for transaction in &snapshot.future {
-            future.push(pooled_transaction(transaction, charge)?);
-        }
+            None => Vec::new(),
+        };
+        let future = snapshot.future.iter().map(|valid| encode_pooled_transaction(valid)).collect();
         Ok(PoolSnapshotReply { ready_revision, at, ready, future })
     }
 
@@ -660,7 +679,7 @@ impl TransactionPool {
         }
         let report = Report::from(request);
         let (reply, answer) = oneshot::channel();
-        if self.commands.send(Command::Report { report, reply }).await.is_err() {
+        if self.authors.send(AuthorCommand::Report { report, reply }).await.is_err() {
             return Err(PoolStopped);
         }
         answer.await.map_err(|_closed| PoolStopped)
@@ -684,18 +703,18 @@ impl TransactionPool {
             return Ok(ready);
         }
         let (reply, ready) = oneshot::channel();
-        let Ok(()) = self.commands.send(Command::Ready { at: *at, reply }).await else {
+        let Ok(()) = self.authors.send(AuthorCommand::Ready { at: *at, reply }).await else {
             return Err(ReadyWaitError::Stopped);
         };
         let Ok(answer) = ready.await else { return Err(ReadyWaitError::Stopped) };
         answer
     }
 
-    fn incoming(&self, data: OpaqueExtrinsic) -> Result<Incoming, Error> {
+    /// Counts a submission and passes on what the pool does not hold yet.
+    fn unknown(&self, incoming: Incoming) -> Result<Incoming, Error> {
         if let Some(submitted) = &self.submitted {
             submitted.inc();
         }
-        let incoming = Incoming::try_new(data, &self.bytes)?;
         if self.commands.is_closed() {
             return Err(Error::ImmediatelyDropped);
         }
@@ -705,13 +724,16 @@ impl TransactionPool {
         Ok(incoming)
     }
 
-    fn synchronous<T, F: FnOnce(oneshot::Sender<T>) -> Command>(&self, command: F) -> Option<T> {
+    fn synchronous<T, C, F: FnOnce(oneshot::Sender<T>) -> C>(
+        commands: &mpsc::Sender<C>,
+        command: F,
+    ) -> Option<T> {
         let (reply, answer) = oneshot::channel();
         let command = command(reply);
         // reason: a node runtime worker hands its other tasks, including the pool, to another
         // worker while the SDK's synchronous call waits.
         tokio::task::block_in_place(|| {
-            self.commands.blocking_send(command).ok()?;
+            commands.blocking_send(command).ok()?;
             answer.blocking_recv().ok()
         })
     }
@@ -719,7 +741,7 @@ impl TransactionPool {
     /// The ready transactions at block `at` from what the pool holds now.
     async fn light(&self, at: &H256) -> Option<Arc<Ready>> {
         let (reply, ready) = oneshot::channel();
-        self.commands.send(Command::Light { at: *at, reply }).await.ok()?;
+        self.authors.send(AuthorCommand::Light { at: *at, reply }).await.ok()?;
         ready.await.ok()
     }
 }
@@ -793,7 +815,8 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
             return Vec::new();
         }
         let report = Report::from(request);
-        self.synchronous(|reply| Command::Report { report, reply }).unwrap_or(Vec::new())
+        Self::synchronous(&self.authors, |reply| AuthorCommand::Report { report, reply })
+            .unwrap_or(Vec::new())
     }
 
     fn futures(&self) -> Vec<Valid> {
@@ -819,7 +842,7 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
     }
 
     fn hash_of(&self, xt: &OpaqueExtrinsic) -> H256 {
-        BlakeTwo256::hash_of(xt)
+        hash_extrinsic(xt)
     }
 
     fn ready_transaction(&self, hash: &H256) -> Option<Arc<Valid>> {
@@ -864,8 +887,8 @@ impl LocalTransactionPool for TransactionPool {
     /// transaction the pool already holds or has no room for, and otherwise the hash, also of
     /// a transaction no fork admits.
     fn submit_local(&self, at: H256, xt: OpaqueExtrinsic) -> Result<H256, SdkError> {
-        let transaction = self.incoming(xt)?;
-        match self.synchronous(|reply| Command::Local { at, transaction, reply }) {
+        let transaction = self.unknown(Incoming::try_new(xt, &self.bytes)?)?;
+        match Self::synchronous(&self.commands, |reply| Command::Local { at, transaction, reply }) {
             Some(result) => result,
             None => Err(stopped()),
         }

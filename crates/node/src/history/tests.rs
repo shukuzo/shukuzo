@@ -75,7 +75,7 @@ fn store(directory: &Path) -> Arc<Store> {
 
 /// An empty store at `directory` over the generated chain at 32 blocks per file with the hard
 /// forks `forks`, keeping `states` states, and the chain's genesis storage.
-fn empty(
+pub(crate) fn empty(
     directory: &Path,
     forks: &[(H256, u32)],
     states: Option<NonZeroU32>,
@@ -92,9 +92,9 @@ fn empty(
     (shukuzo_store::testing::open(directory, chain, pruning, observed), storage)
 }
 
-/// The handler over `store` and the queue its requests arrive on.
-fn handler(store: &Arc<Store>) -> async_channel::Sender<IncomingRequest> {
-    let (queue, requests) = async_channel::bounded(4);
+/// The handler over `store` and the queue of `places` places its requests arrive on.
+fn handler(store: &Arc<Store>, places: usize) -> async_channel::Sender<IncomingRequest> {
+    let (queue, requests) = async_channel::bounded(places);
     drop(tokio::spawn(crate::history::serve(Arc::clone(store), requests)));
     queue
 }
@@ -105,12 +105,18 @@ async fn ask(
     peer: PeerId,
     payload: &[u8],
 ) -> Result<OutgoingResponse, oneshot::Canceled> {
+    send(queue, peer, payload).await
+}
+
+/// Queues `payload` from `peer`, and gives where the handler's response to it comes.
+fn send(
+    queue: &async_channel::Sender<IncomingRequest>,
+    peer: PeerId,
+    payload: &[u8],
+) -> oneshot::Receiver<OutgoingResponse> {
     let (pending_response, response) = oneshot::channel();
-    queue
-        .send(IncomingRequest { peer, payload: payload.to_vec(), pending_response })
-        .await
-        .unwrap();
-    response.await
+    queue.try_send(IncomingRequest { peer, payload: payload.to_vec(), pending_response }).unwrap();
+    response
 }
 
 /// The answer a new peer gets to `(range, offset)`.
@@ -150,7 +156,7 @@ async fn answers_are_exact_and_join_to_the_file() {
     assert_eq!(crate::history::count(5 * mib, 4 * mib), 1024 * 1024);
     let directory = shukuzo_test_utils::directory::scratch();
     let store = store(directory.path());
-    let queue = handler(&store);
+    let queue = handler(&store, 4);
     let file = store.history_file(1).unwrap();
     let bytes = u32::try_from(file.file().bytes()).unwrap();
     assert!(bytes > 2 * 1024 * 1024, "{bytes}");
@@ -172,32 +178,75 @@ async fn answers_are_exact_and_join_to_the_file() {
 async fn a_range_not_held_whole_answers_zero() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = store(directory.path());
-    let queue = handler(&store);
+    let queue = handler(&store, 4);
     for range in [0, 3, u32::MAX] {
         assert_eq!(answered(&queue, range, 0).await, [0_u8; 4], "{range}");
     }
     assert_eq!(store.history_files(), Some(1..=2));
 }
 
-/// A peer's second request is refused while its first answer is in flight, and answered once
-/// the network reports that answer written or dropped; other peers are answered meanwhile.
+/// A peer with an answer in flight is answered again until half the places are taken, and once
+/// the network reports enough answers written or dropped; other peers are answered meanwhile.
 #[tokio::test]
-async fn a_peer_has_one_answer_in_flight() {
+async fn one_peer_takes_half_the_places() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = store(directory.path());
-    let queue = handler(&store);
+    let queue = handler(&store, 4);
     let request = parity_scale_codec::Encode::encode(&(1_u32, 0_u32));
     let peer = PeerId::random();
     let first = ask(&queue, peer, &request).await.unwrap();
     assert!(first.result.is_ok());
-    assert_eq!(ask(&queue, peer, &request).await.unwrap_err(), oneshot::Canceled);
-    assert!(ask(&queue, PeerId::random(), &request).await.unwrap().result.is_ok());
-    first.sent_feedback.unwrap().send(()).unwrap();
     let second = ask(&queue, peer, &request).await.unwrap();
     assert!(second.result.is_ok());
     assert_eq!(ask(&queue, peer, &request).await.unwrap_err(), oneshot::Canceled);
+    let other = ask(&queue, PeerId::random(), &request).await.unwrap();
+    assert!(other.result.is_ok());
+    first.sent_feedback.unwrap().send(()).unwrap();
+    assert_eq!(ask(&queue, peer, &request).await.unwrap_err(), oneshot::Canceled);
     drop(second);
     assert!(ask(&queue, peer, &request).await.unwrap().result.is_ok());
+}
+
+/// However many places are free, a peer has no more answers in flight than a node asks for at once.
+#[tokio::test]
+async fn one_peer_takes_as_many_places_as_a_node_asks_for() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = store(directory.path());
+    let queue = handler(&store, 4 * crate::history::PARTS);
+    let request = parity_scale_codec::Encode::encode(&(1_u32, 0_u32));
+    let peer = PeerId::random();
+    let mut answers = Vec::new();
+    for _ in 0..crate::history::PARTS {
+        answers.push(ask(&queue, peer, &request).await.unwrap());
+    }
+    assert_eq!(ask(&queue, peer, &request).await.unwrap_err(), oneshot::Canceled);
+    drop(answers.pop());
+    assert!(ask(&queue, peer, &request).await.unwrap().result.is_ok());
+}
+
+/// While all places are taken one request a peer waits, as many as there are places, and a free
+/// place goes to the one that waits longest: a peer that asks again waits behind the others.
+#[tokio::test]
+async fn waiting_peers_take_turns() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = store(directory.path());
+    let queue = handler(&store, 2);
+    let request = parity_scale_codec::Encode::encode(&(1_u32, 0_u32));
+    let taken = ask(&queue, PeerId::random(), &request).await.unwrap();
+    let _kept = ask(&queue, PeerId::random(), &request).await.unwrap();
+    let (first, second) = (PeerId::random(), PeerId::random());
+
+    let one = send(&queue, first, &request);
+    assert_eq!(ask(&queue, first, &request).await.unwrap_err(), oneshot::Canceled);
+    let other = send(&queue, second, &request);
+    assert_eq!(ask(&queue, PeerId::random(), &request).await.unwrap_err(), oneshot::Canceled);
+    drop(taken);
+    drop(one.await.unwrap());
+    let mut again = send(&queue, first, &request);
+    let answer = other.await.unwrap();
+    assert!(again.try_recv().unwrap().is_none(), "the second peer waited longer");
+    drop(answer);
+    assert!(again.await.unwrap().result.is_ok());
 }
 
 /// A payload other than two SCALE `u32`s is refused.
@@ -205,7 +254,7 @@ async fn a_peer_has_one_answer_in_flight() {
 async fn a_request_of_another_length_is_refused() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = store(directory.path());
-    let queue = handler(&store);
+    let queue = handler(&store, 4);
     for payload in [[0; 7].as_slice(), [0; 9].as_slice()] {
         assert_eq!(
             ask(&queue, PeerId::random(), payload).await.unwrap_err(),
@@ -222,7 +271,7 @@ async fn a_request_of_another_length_is_refused() {
 async fn an_unreadable_file_is_refused() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = store(directory.path());
-    let queue = handler(&store);
+    let queue = handler(&store, 4);
     let file = store.history_file(2).unwrap().file();
     std::fs::OpenOptions::new()
         .write(true)

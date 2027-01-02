@@ -961,7 +961,6 @@ fn six_websocket_nodes_accept_extra_keystore_keys_and_form_a_mesh() {
                 "--sync=full",
                 "--listen-addr=/ip4/127.0.0.1/tcp/0/ws",
                 "--discover-local",
-                "--allow-private-ipv4",
                 &key,
             ];
             args.extend(bootnodes.iter().map(String::as_str));
@@ -1195,6 +1194,8 @@ async fn finney_store_opens_at_its_genesis() {
     let client = service::new_partial(&config, Arc::clone(&store), genesis).unwrap().parts.client;
     assert_eq!(client.info().genesis_hash, hash);
     assert_eq!(client.header(hash).unwrap().as_ref(), Some(store.chain().genesis()));
+    let block_time = store.block_time().unwrap();
+    assert_eq!(block_time, Some(Duration::from_secs(12)));
 }
 
 /// The node's GRANDPA voter, a non-authority at Subtensor's justification period of 512 blocks,

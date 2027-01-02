@@ -12,14 +12,16 @@ bench = false
 
 [dependencies]
 libc.workspace = true
-rustix = { workspace = true, features = ["event", "fs", "mm", "net", "param", "process", "std", "stdio", "thread"] }
+rustix = { workspace = true, features = ["event", "fs", "mm", "net", "param", "process", "std", "stdio"] }
 shukuzo-allocator.workspace = true
+shukuzo-platform.workspace = true
 shukuzo-wasm-form.workspace = true
 signal-hook.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 
 [dev-dependencies]
 shukuzo-allocator = { workspace = true, features = ["testing"] }
+shukuzo-platform = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 

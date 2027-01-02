@@ -12,7 +12,8 @@ use shukuzo_core::merkle::Entry;
 use sp_state_machine::{ChildStorageCollection, StorageCollection};
 
 use crate::chain::Chain;
-use crate::file::packed::{self, Format, Region, RegionKey, RegionRole};
+use crate::file::packed::directory::Format;
+use crate::file::packed::{self, Region, RegionKey, RegionRole};
 use crate::file::raw::paged::{Counts, Descriptor, Maxima};
 use crate::file::{Domain, Range, raw};
 use crate::finality::Finalized;
@@ -40,7 +41,7 @@ pub fn open(
     pruning: Option<Pruning>,
     effects: crate::sync::Effects,
 ) -> Arc<Store> {
-    let budgets = crate::Budgets { cache_bytes: 64 << 20 };
+    let budgets = crate::Budgets::DEFAULT;
     let resources =
         crate::Resources { hasher: crate::SeedableRandomState::fixed(), effects, budgets };
     Store::open(path, chain, pruning, resources, None, &RANDOMNESS).expect("the test store opens")
@@ -117,6 +118,21 @@ pub fn oversized(chain: &Chain, blocks: RangeInclusive<u32>) -> Vec<u8> {
         packed::Binding { chain: chain.genesis_hash(), kind: packed::Kind::Changes, range };
     let header = u64::try_from(crate::replay::REPLAY_BYTES).expect("the budget fits in u64") + 1;
     region_file(&binding, chain.blocks_per_file(), declared(&blocks, Some(header)))
+}
+
+/// A file of `bytes` bytes that reads as `chain`'s Changes file of `blocks` up to its one region's
+/// pages, which hold no frame.
+pub fn changes_file(chain: &Chain, blocks: RangeInclusive<u32>, bytes: usize) -> Vec<u8> {
+    let range = Range::Changes(blocks.clone());
+    let binding =
+        packed::Binding { chain: chain.genesis_hash(), kind: packed::Kind::Changes, range };
+    let sized = |pages: usize| {
+        let mut descriptor = declared(&blocks, Some(4));
+        descriptor.sections[raw::paged::PAGES].0 =
+            u64::try_from(pages).expect("a length fits in u64");
+        region_file(&binding, chain.blocks_per_file(), descriptor)
+    };
+    sized(bytes + 1 - sized(1).len())
 }
 
 /// A region over `blocks`: empty, or of one row with a row header of at most `header` bytes,

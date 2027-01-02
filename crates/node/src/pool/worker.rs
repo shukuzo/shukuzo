@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use sc_client_api::backend::Backend as _;
 use sc_client_api::{BlockBackend as _, HeaderBackend as _};
@@ -17,6 +18,7 @@ use shukuzo_workers::shared_page::{self, PoolUpdate, SharedPageWriter};
 use sp_blockchain::{Backend as _, HashAndNumber, TreeRoute};
 use sp_core::H256;
 use sp_core::traits::SpawnNamed;
+use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::transaction_validity::{
     InvalidTransaction, TransactionSource, TransactionValidityError,
@@ -37,8 +39,8 @@ use crate::pool::forks::{
 };
 use crate::pool::validation::{At, Completed, Queue, Valid, Validation};
 use crate::pool::{
-    self, Command, Incoming, Limits, PoolError, ReadyWaitError, Report, Shared, Snapshot,
-    Transaction, WatchMode,
+    self, AuthorCommand, Command, Incoming, Limits, PoolError, ReadyWaitError, Report, Shared,
+    Snapshot, Transaction, WatchMode,
 };
 use crate::service::Client;
 
@@ -186,7 +188,7 @@ fn is_obsolete_block(error: &PoolError) -> bool {
 fn read_block_body(
     client: &Client,
     hash: &H256,
-) -> Result<Option<Vec<sp_runtime::OpaqueExtrinsic>>, WorkerError> {
+) -> Result<Option<Vec<OpaqueExtrinsic>>, WorkerError> {
     match client.block_body(*hash) {
         Ok(body) => Ok(body),
         Err(error) if is_unknown_block(&error) => Ok(None),
@@ -666,9 +668,16 @@ impl WatchedTx {
     }
 }
 
+/// A transaction that became ready, held until the serving process confirms its promotion.
+pub(crate) struct ReadyEntry {
+    pub hash: H256,
+    pub at: H256,
+    pub data: Arc<OpaqueExtrinsic>,
+}
+
 const _: () = assert!(
-    size_of::<ReadyPromotion>() <= 128,
-    "ReadyPromotion stays compact inside bounded ready promotion queues"
+    size_of::<ReadyEntry>() == 2 * size_of::<H256>() + size_of::<Arc<OpaqueExtrinsic>>(),
+    "a promotion holds two hashes and shares its extrinsic"
 );
 
 struct StatusRecords {
@@ -680,7 +689,7 @@ struct StatusRecords {
     counts: PoolStatus,
     ready_limit_count: usize,
     ready_limit_bytes: usize,
-    ready_entries: VecDeque<ReadyPromotion>,
+    ready_entries: VecDeque<ReadyEntry>,
     ready_log_bytes: usize,
     records: HashMap<H256, WatchedTx, SeedableRandomState>,
     shared_page: Option<Arc<SharedPageWriter>>,
@@ -720,21 +729,25 @@ impl StatusRecords {
         }
     }
 
-    fn push_ready(&mut self, promotion: ReadyPromotion) {
+    fn push_ready(&mut self, entry: ReadyEntry) {
         self.pool_seq = self.pool_seq.saturating_add(1);
-        let added = promotion.extrinsic.len();
+        let added = entry.data.encoded_size();
         let count_cap = self.ready_limit_count.max(1);
         // Bound: evicts oldest entries until count and retained bytes fit within configured limits.
         while self.ready_entries.len() >= count_cap
             || (!self.ready_entries.is_empty()
                 && self.ready_log_bytes.saturating_add(added) > self.ready_limit_bytes)
         {
-            if let Some(evicted) = self.ready_entries.pop_front() {
-                self.ready_log_bytes = self.ready_log_bytes.saturating_sub(evicted.extrinsic.len());
-            }
+            self.pop_ready();
         }
         self.ready_log_bytes = self.ready_log_bytes.saturating_add(added);
-        self.ready_entries.push_back(promotion);
+        self.ready_entries.push_back(entry);
+    }
+
+    fn pop_ready(&mut self) {
+        if let Some(entry) = self.ready_entries.pop_front() {
+            self.ready_log_bytes = self.ready_log_bytes.saturating_sub(entry.data.encoded_size());
+        }
     }
 
     fn append_status(&mut self, hash: &H256, status: TxStatus) {
@@ -858,11 +871,11 @@ impl StatusLog {
         ready_revision: u64,
         maintained: Option<&(u32, [u8; shared_page::HASH_BYTES])>,
         counts: &PoolStatus,
-        promotions: &[ReadyPromotion],
+        promotions: Vec<ReadyEntry>,
     ) {
         let mut state = self.state.lock();
         for promotion in promotions {
-            state.push_ready(promotion.clone());
+            state.push_ready(promotion);
         }
         state.ready_revision = ready_revision;
         state.maintained = maintained.copied();
@@ -954,43 +967,37 @@ impl StatusLog {
         Ok(PoolStatusesReply { records, has_more })
     }
 
+    /// Drops the promotions up to `since_seq`, which the asker holds, and answers those after it.
     pub(crate) fn poll_ready(
         &self,
         since_seq: u64,
         charge: &mut Charge,
     ) -> Result<PoolReadyReply, MemoryError> {
-        let state = self.state.lock();
-        let latest_seq = state.pool_seq;
-        let earliest_seq = state.earliest_ready_seq();
-        let start_seq = since_seq.saturating_add(1).max(earliest_seq);
-        if state.ready_entries.is_empty() || start_seq > latest_seq {
-            return Ok(PoolReadyReply {
-                seq: latest_seq,
-                earliest_seq,
-                entries: Vec::new(),
-                has_more: false,
-            });
+        let mut state = self.state.lock();
+        // Bound: each step drops one retained promotion.
+        while !state.ready_entries.is_empty() && state.earliest_ready_seq() <= since_seq {
+            state.pop_ready();
         }
-        let start_idx =
-            usize::try_from(start_seq - earliest_seq).expect("ready log offset fits usize");
+        let earliest_seq = state.earliest_ready_seq();
+        let mut seq = earliest_seq - 1;
         let mut entries = Vec::new();
         let mut page_bytes: usize = 0;
-        let mut last_seq = latest_seq;
-        let mut has_more = false;
-        for (offset, promotion) in state.ready_entries.iter().skip(start_idx).enumerate() {
-            let entry_bytes = size_of::<ReadyPromotion>() + promotion.extrinsic.len();
+        for entry in &state.ready_entries {
+            let extrinsic_bytes = entry.data.encoded_size();
+            let entry_bytes = size_of::<ReadyPromotion>() + extrinsic_bytes;
             if !entries.is_empty()
                 && page_bytes.saturating_add(entry_bytes) > crate::boundary::FRAME_BYTES
             {
-                has_more = true;
                 break;
             }
             charge.grow(entry_bytes)?;
-            entries.push(promotion.clone());
+            let mut extrinsic = Vec::with_capacity(extrinsic_bytes);
+            entry.data.encode_to(&mut extrinsic);
+            entries.push(ReadyPromotion { hash: entry.hash, at: entry.at, extrinsic });
             page_bytes = page_bytes.saturating_add(entry_bytes);
-            last_seq = start_seq.saturating_add(u64::try_from(offset).unwrap_or(u64::MAX));
+            seq += 1;
         }
-        let seq = if has_more { last_seq } else { latest_seq };
+        let has_more = seq < state.pool_seq;
         Ok(PoolReadyReply { seq, earliest_seq, entries, has_more })
     }
 }
@@ -1325,6 +1332,7 @@ type ReadyReply = oneshot::Sender<Result<Arc<forks::Ready>, ReadyWaitError>>;
 pub(crate) struct Worker {
     chain: Chain,
     commands: tokio::sync::mpsc::Receiver<Command>,
+    authors: tokio::sync::mpsc::Receiver<AuthorCommand>,
     maintenance: tokio::sync::mpsc::Receiver<Maintenance>,
     bytes: Arc<Budget>,
     forks: Option<Forks>,
@@ -1341,6 +1349,7 @@ impl Worker {
     pub(crate) fn try_new(
         chain: Chain,
         commands: tokio::sync::mpsc::Receiver<Command>,
+        authors: tokio::sync::mpsc::Receiver<AuthorCommand>,
         maintenance: tokio::sync::mpsc::Receiver<Maintenance>,
         shared: Arc<Shared>,
         metrics: Option<Metrics>,
@@ -1355,6 +1364,7 @@ impl Worker {
         Ok(Self {
             chain,
             commands,
+            authors,
             maintenance,
             bytes,
             forks: None,
@@ -1373,9 +1383,10 @@ impl Worker {
     }
 
     /// Serves chain maintenance and handle commands until every handle of the pool is gone,
-    /// validating the best block's remaining transactions between them. Chain maintenance and
-    /// finalized-mempool checks take priority over queued commands; a command behind a
-    /// submission waits through that submission's permit wait and validation.
+    /// validating the best block's remaining transactions between them. Chain maintenance,
+    /// finalized-mempool checks and then authors take priority over queued commands; an author
+    /// waits at most for the submission in progress, and a queued command through the permit wait
+    /// and validation of every submission before it.
     pub(crate) async fn run(mut self) -> Result<(), WorkerError> {
         // Bound: serve one event or background step until a closed channel drains.
         loop {
@@ -1416,9 +1427,18 @@ impl Worker {
                     let Some(event) = event else { return Ok(()) };
                     self.begin_maintenance(event)?;
                 }
+                Some(command) = self.authors.recv() => match command {
+                    AuthorCommand::Ready { at, reply } => self.ready(&at, reply)?,
+                    AuthorCommand::Light { at, reply } => self.light(&at, reply)?,
+                    AuthorCommand::Report { report, reply } => {
+                        let removed = self.report(report)?;
+                        // reason: a dropped receiver means nobody waits for the answer.
+                        reply.send(removed).unwrap_or(());
+                    }
+                },
                 command = self.commands.recv() => {
                     let Some(command) = command else { return Ok(()) };
-                    self.handle(command).await?;
+                    self.handle(command).await;
                 }
                 completed = validated => {
                     self.revalidated(completed);
@@ -1578,11 +1598,15 @@ impl Worker {
         self.rest(&announced, None);
     }
 
-    async fn handle(&mut self, command: Command) -> Result<(), WorkerError> {
+    async fn handle(&mut self, command: Command) {
         match command {
             Command::Submit { at, source, transaction, watch, reply } => {
-                let answered =
-                    self.submit(&at, Submission::Checked(source), transaction, watch).await;
+                let answered = match transaction.transfer(&self.bytes) {
+                    Ok(transaction) => {
+                        self.submit(&at, Submission::Checked(source), transaction, watch).await
+                    }
+                    Err(error) => refused(forks::SdkError::from(error)),
+                };
                 // reason: a dropped receiver means the caller no longer waits for the answer.
                 reply.send(answered.result).unwrap_or(());
             }
@@ -1600,15 +1624,7 @@ impl Worker {
                 // reason: a dropped receiver means the caller no longer waits for the answer.
                 reply.send(result).unwrap_or(());
             }
-            Command::Ready { at, reply } => self.ready(&at, reply)?,
-            Command::Light { at, reply } => self.light(&at, reply)?,
-            Command::Report { report, reply } => {
-                let removed = self.report(report)?;
-                // reason: a dropped receiver means the caller no longer waits for the answer.
-                reply.send(removed).unwrap_or(());
-            }
         }
-        Ok(())
     }
 
     async fn submit(
@@ -1715,10 +1731,12 @@ impl Worker {
 
     /// Publishes the pool after a change and announces the transactions that became ready. A
     /// pool without transactions, bans and waiting requests gives up its forks: it pins no block
-    /// and follows no chain until the next submission starts it at the leaves of that time.
+    /// and follows no chain until the next submission starts it at the leaves of that time. It
+    /// keeps them while a reorg is checked, whose transactions return to them.
     fn rest(&mut self, announced: &[H256], former: Option<FormerReady>) {
         let Some(forks) = &self.forks else { return };
-        if forks.idle() && self.waiting.iter().all(|(_, reply)| reply.is_closed()) {
+        let unasked = self.waiting.iter().all(|(_, reply)| reply.is_closed());
+        if forks.idle() && unasked && self.pruning.is_none() {
             self.forks = None;
             self.waiting.clear();
             self.background = Background::EMPTY;
@@ -1747,6 +1765,7 @@ impl Worker {
         let Self {
             chain,
             commands: _,
+            authors: _,
             maintenance: _,
             bytes: _,
             forks: Some(forks),
@@ -1837,6 +1856,7 @@ impl Worker {
         let Self {
             chain,
             commands: _,
+            authors: _,
             maintenance: _,
             bytes: _,
             forks: Some(forks),

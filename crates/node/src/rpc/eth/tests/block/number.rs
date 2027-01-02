@@ -108,6 +108,7 @@ async fn count_uses_complete_digests_below_the_state_window_without_runtime_call
         let head = append(&node, Vec::new());
         node.client.finalize_block(head.hash(), None, true).unwrap();
         node.store.record_first_kept_test(head.number).unwrap();
+        node.remote.sync_chain();
         let _ = node.client.state_at(selected.hash()).unwrap_err();
         assert_eq!(tests::result(&node.module, METHOD, json!([selected.number])).await, count);
         assert_eq!(node.memo.executions(), 0);
@@ -124,6 +125,7 @@ async fn count_requires_kept_state_for_a_hash_only_digest() {
     let head = append(&node, Vec::new());
     node.client.finalize_block(head.hash(), None, true).unwrap();
     node.store.record_first_kept_test(head.number).unwrap();
+    node.remote.sync_chain();
     let answer = tests::response(&node.module, METHOD, json!([selected.number])).await;
     assert_eq!(answer["error"]["code"], -32603, "{answer}");
     assert!(answer.get("result").is_none());

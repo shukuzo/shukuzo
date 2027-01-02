@@ -246,6 +246,12 @@ impl Cursor {
         self.more
     }
 
+    /// The blocks scanned whose items the row can hold.
+    pub(crate) fn group(&self) -> core::ops::RangeInclusive<u32> {
+        let (first, last) = (self.row.block, batch::last(self.row.block));
+        first.max(*self.blocks.start())..=last.min(*self.blocks.end())
+    }
+
     /// The event or extrinsic at the item reached.
     pub(crate) fn posting(&self) -> Result<Posting, StoreError> {
         let Item::Position { name, delta: _ } = self.reached()? else {

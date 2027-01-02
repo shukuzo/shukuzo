@@ -103,7 +103,7 @@ fn open(
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            budgets: crate::Budgets::DEFAULT,
         },
         registry,
         &crate::testing::RANDOMNESS,
@@ -369,7 +369,7 @@ fn a_path_another_creator_made_empty_syncs_its_parent() {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
             },
             None,
             &crate::testing::RANDOMNESS,

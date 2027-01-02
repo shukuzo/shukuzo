@@ -37,18 +37,6 @@ pub(crate) fn delivered(
     batch.transpose()
 }
 
-pub(crate) fn push<T>(
-    items: &mut Vec<T>,
-    item: T,
-    charge: &mut shukuzo_core::memory::Charge,
-) -> Result<(), shukuzo_core::memory::MemoryError> {
-    if items.len() == items.capacity() {
-        charge.reserve(items, items.capacity().max(1))?;
-    }
-    items.push(item);
-    Ok(())
-}
-
 enum Source<F, I> {
     New(F),
     Rows(I),

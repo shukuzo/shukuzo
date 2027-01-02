@@ -238,10 +238,10 @@ async fn block_waits_for_a_runtime_slot_without_holding_a_serving_permit() {
     let mut call = Box::pin(tests::result(&rpc, "eth_getBlockByNumber", json!(["pending", false])));
     let _ =
         tokio::time::timeout(core::time::Duration::from_millis(50), &mut call).await.unwrap_err();
-    assert_eq!(node.pool.available_permits(), 1);
+    assert_eq!(node.pool.calls().available_permits(), 1);
     drop(held);
     let answer = call.await;
     assert_eq!(answer["hash"], Value::Null);
-    assert_eq!(node.pool.available_permits(), 1);
+    assert_eq!(node.pool.calls().available_permits(), 1);
     assert_eq!(node.memo.runtime_slots().available_permits(), slots);
 }

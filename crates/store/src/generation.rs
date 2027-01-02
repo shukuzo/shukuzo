@@ -111,13 +111,13 @@ pub(crate) fn lineage_next<
 >(
     indexed: &[Arc<Changes>],
     entry: Option<&merkle::Entry>,
-    prefix: Option<&[u8]>,
+    prefixes: Option<&[Vec<u8>]>,
     blocks: RangeInclusive<u32>,
     after: Option<&Resume<'_>>,
     direction: Direction,
     receive: F,
 ) -> Result<Option<T>, StoreError> {
-    let Some((changes, index)) = lineage_start(indexed, entry, prefix, blocks, after, direction)
+    let Some((changes, index)) = lineage_start(indexed, entry, prefixes, blocks, after, direction)
     else {
         return Ok(None);
     };
@@ -130,7 +130,7 @@ pub(crate) fn lineage_next<
 fn lineage_start<'held>(
     indexed: &'held [Arc<Changes>],
     entry: Option<&merkle::Entry>,
-    prefix: Option<&[u8]>,
+    prefixes: Option<&[Vec<u8>]>,
     blocks: RangeInclusive<u32>,
     after: Option<&Resume<'_>>,
     direction: Direction,
@@ -154,7 +154,7 @@ fn lineage_start<'held>(
         .expect("the selected blocks are a nonempty range, so the partition points are ordered")
         .iter();
     for changes in crate::import::cursor::ordered(range, direction) {
-        if let Some(index) = find_row(changes, entry, prefix, after, direction) {
+        if let Some(index) = find_row(changes, entry, prefixes, after, direction) {
             return Some((changes, index));
         }
     }
@@ -165,7 +165,7 @@ fn lineage_start<'held>(
 pub(crate) fn lineage_storage<'held>(
     indexed: &'held [Arc<Changes>],
     entry: &merkle::Entry,
-    prefix: &[u8],
+    prefixes: Option<&[Vec<u8>]>,
     blocks: RangeInclusive<u32>,
     after: Option<&Resume<'_>>,
     direction: Direction,
@@ -175,14 +175,14 @@ pub(crate) fn lineage_storage<'held>(
     impl ExactSizeIterator<Item = crate::file::Version<'held>> + use<'held>,
 )> {
     let (limit, bytes) = limits;
-    let (changes, item) =
-        lineage_start(indexed, Some(entry), Some(prefix), blocks, after, direction)?;
+    let (changes, item) = lineage_start(indexed, Some(entry), prefixes, blocks, after, direction)?;
     let rows = match entry {
         merkle::Entry::Main(_) => changes.main(),
         merkle::Entry::Child(child) => namespace(changes, Some(child))?,
         merkle::Entry::Extrinsics | merkle::Entry::Index(_) => return None,
     };
     let at = usize::try_from(item - rows.item(0)).expect("an item position fits usize");
+    let prefix = nearest(entry, prefixes, rows.key_at(at)?, direction)?;
     let extent = if matches!(entry, merkle::Entry::Main(merkle::Key::Short(_))) {
         at..at + 1
     } else if direction == Direction::Reverse {
@@ -230,79 +230,39 @@ fn storage_version<'held>(
     }
 }
 
-pub(crate) struct Rows {
-    changes: Arc<Changes>,
-    item: u32,
-    end: u32,
-}
-
-const _: () = assert!(size_of::<Rows>() == 16, "the DiffCursor heap entry stays at 16 bytes");
-
-impl Rows {
-    pub(crate) fn try_new(
-        changes: Arc<Changes>,
-        child: Option<&[u8]>,
-        prefix: &[u8],
-        after: Option<&[u8]>,
-    ) -> Option<Self> {
-        let rows = namespace(&changes, child)?;
-        let from = match after {
-            Some(after) => Bound::Excluded(after),
-            None => Bound::Included(prefix),
-        };
-        let item = rows_from(&rows, &from)?;
-        let end = rows.item(rows.partition_point(|key| within_prefix(key, prefix)));
-        if item >= end {
-            return None;
+/// The keys `changes` writes in one trie under `prefix`, in order and after `after` where given.
+pub(crate) fn keys<'changes>(
+    changes: &'changes Changes,
+    child: Option<&[u8]>,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+) -> impl Iterator<Item = &'changes [u8]> + use<'changes> {
+    let items = match namespace(changes, child) {
+        Some(rows) => {
+            let first = match after {
+                Some(after) => rows.partition_point(|key| key <= after),
+                None => rows.partition_point(|key| key < prefix),
+            };
+            let end = rows.partition_point(|key| within_prefix(key, prefix));
+            rows.item(first)..rows.item(end)
         }
-        Some(Self { changes, item, end })
-    }
-
-    pub(crate) fn key(&self) -> &[u8] {
-        self.changes.storage_key(self.item)
-    }
-
-    pub(crate) fn advance(mut self) -> Option<Self> {
-        self.item += 1;
-        if self.item == self.end {
-            return None;
-        }
-        Some(self)
-    }
+        None => 0..0,
+    };
+    items.map(|item| changes.storage_key(item))
 }
 
-impl Ord for Rows {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other.key().cmp(self.key()).then(self.changes.number().cmp(&other.changes.number()))
-    }
-}
-
-impl PartialOrd for Rows {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for Rows {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for Rows {}
-
-/// The row of `changes` that a cursor in `after`'s block continues with, in the entry and prefix
-/// of `selected`, or in the merkle rows where there is no entry.
+/// The row of `changes` that a cursor in `after`'s block continues with, in the entry and under
+/// its `prefixes`, or in the merkle rows where there is no entry.
 fn find_row(
     changes: &Changes,
     entry: Option<&merkle::Entry>,
-    prefix: Option<&[u8]>,
+    prefixes: Option<&[Vec<u8>]>,
     after: Option<&Resume<'_>>,
     direction: Direction,
 ) -> Option<u32> {
     let after = after.filter(|after| after.block == changes.number()).map(|after| after.key);
     match entry {
-        Some(entry) => storage_index(changes, entry, prefix, after, direction),
+        Some(entry) => storage_index(changes, entry, prefixes, after, direction),
         None => {
             let index = if direction == Direction::Reverse {
                 merkle_point(changes, |key| after.is_none_or(|after| key < after)).checked_sub(1)
@@ -406,49 +366,64 @@ fn within_prefix(key: &[u8], prefix: &[u8]) -> bool {
     key < prefix || key.starts_with(prefix)
 }
 
+/// The prefix that holds `key`, or the next one to read after it. `prefixes` are in key order and
+/// none holds another; an absent selection is the complete entry.
+fn nearest<'held>(
+    entry: &'held merkle::Entry,
+    prefixes: Option<&'held [Vec<u8>]>,
+    key: &[u8],
+    direction: Direction,
+) -> Option<&'held [u8]> {
+    let Some(prefixes) = prefixes else {
+        let whole = entry.prefix();
+        let ahead = (key < whole) == (direction == Direction::Forward);
+        return if ahead || key.starts_with(whole) { Some(whole) } else { None };
+    };
+    let next = prefixes.partition_point(|prefix| prefix.as_slice() <= key);
+    let before = next.checked_sub(1).and_then(|at| prefixes.get(at));
+    match (before, direction) {
+        (Some(prefix), Direction::Forward) if key.starts_with(prefix) => Some(prefix),
+        (_, Direction::Forward) => prefixes.get(next).map(Vec::as_slice),
+        (_, Direction::Reverse) => before.map(Vec::as_slice),
+    }
+}
+
 fn storage_index(
     changes: &Changes,
     entry: &merkle::Entry,
-    selected: Option<&[u8]>,
+    prefixes: Option<&[Vec<u8>]>,
     after: Option<&[u8]>,
     direction: Direction,
 ) -> Option<u32> {
-    let (rows, prefix, exact_only) = match entry {
-        merkle::Entry::Main(key) => {
-            // reason: an absent query prefix selects the complete main entry.
-            let prefix = match selected {
-                Some(prefix) => prefix,
-                None => key.bytes(),
-            };
-            let exact_only =
-                if matches!(key, merkle::Key::Short(_)) { Some(key.bytes()) } else { None };
-            (changes.main(), prefix, exact_only)
+    let (rows, only) = match entry {
+        merkle::Entry::Main(merkle::Key::Short(key)) => (changes.main(), Some(key.as_ref())),
+        merkle::Entry::Main(merkle::Key::Prefix(_) | merkle::Key::ChildRoots) => {
+            (changes.main(), None)
         }
-        merkle::Entry::Child(child) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "an absent query prefix selects every key of the child entry"
-            )]
-            let prefix = selected.unwrap_or_default();
-            (namespace(changes, Some(child))?, prefix, None)
-        }
+        merkle::Entry::Child(child) => (namespace(changes, Some(child))?, None),
         merkle::Entry::Extrinsics | merkle::Entry::Index(_) => return None,
     };
-    let index = if direction == Direction::Reverse {
+    let mut index = if direction == Direction::Reverse {
         rows.partition_point(|key| {
-            (key < prefix
-                || if exact_only.is_some() { key == prefix } else { key.starts_with(prefix) })
-                && after.is_none_or(|after| key < after)
+            only.is_none_or(|only| key <= only) && after.is_none_or(|after| key < after)
         })
         .checked_sub(1)
     } else {
-        Some(rows.partition_point(|key| key < prefix || after.is_some_and(|after| key <= after)))
+        Some(rows.partition_point(|key| after.is_some_and(|after| key <= after)))
     }?;
-    let key = rows.key_at(index)?;
-    if key.starts_with(prefix) && exact_only.is_none_or(|exact| key == exact) {
-        Some(rows.item(index))
-    } else {
-        None
+    // Bound: each pass ends at a selected row or moves on to the next of the finite prefixes.
+    loop {
+        let key = rows.key_at(index)?;
+        let prefix = nearest(entry, prefixes, key, direction)?;
+        if key.starts_with(prefix) {
+            let selected = only.is_none_or(|only| key == only);
+            return if selected { Some(rows.item(index)) } else { None };
+        }
+        index = if direction == Direction::Reverse {
+            rows.partition_point(|row| within_prefix(row, prefix)).checked_sub(1)?
+        } else {
+            rows.partition_point(|row| row < prefix)
+        };
     }
 }
 
@@ -503,10 +478,11 @@ pub(crate) mod tests {
             receive: impl FnOnce(&[u8], u32, Option<StorageBytes<&[u8]>>) -> Result<T, StoreError>,
         ) -> Result<Lookup<T>, StoreError> {
             let Some(root) = self.map.load_full() else { return Ok(Lookup::Cleared) };
+            let prefixes = prefix.map(|prefix| [prefix.to_vec()]);
             Ok(Lookup::held(lineage_next(
                 root.source.changes(),
                 entry,
-                prefix,
+                prefixes.as_ref().map(<[_; 1]>::as_slice),
                 blocks,
                 after,
                 direction,
@@ -531,7 +507,7 @@ pub(crate) mod tests {
                     crate::state::BlockOverlay::new(
                         Arc::clone(&rows),
                         Arc::clone(changes),
-                        Some(crate::nodes::head::Head::default()),
+                        Some(crate::nodes::head::tests::empty()),
                     )
                 })
                 .collect();
@@ -889,7 +865,7 @@ pub(crate) mod tests {
         let next = generation.prepare(&[crate::state::BlockOverlay::new(
             held,
             later,
-            Some(crate::nodes::head::Head::default()),
+            Some(crate::nodes::head::tests::empty()),
         )]);
         let rows = |generation: &Generation| {
             generation
@@ -916,7 +892,7 @@ pub(crate) mod tests {
             lineage_next(
                 old.source.changes(),
                 Some(&entry),
-                Some(b"a"),
+                Some(&[b"a".to_vec()]),
                 9..=9,
                 None,
                 Direction::Forward,

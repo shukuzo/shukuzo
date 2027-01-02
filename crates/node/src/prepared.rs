@@ -17,8 +17,8 @@ use sp_consensus::BlockStatus;
 use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_runtime::traits::BlakeTwo256;
-use sp_runtime::{DigestItem, OpaqueExtrinsic, StateVersion};
-use sp_state_machine::OverlayedChanges;
+use sp_runtime::{DigestItem, OpaqueExtrinsic};
+use sp_state_machine::{OverlayedChanges, StorageChanges};
 use tokio::sync::watch;
 
 use crate::service::{Client, GrandpaBlockImport};
@@ -68,10 +68,7 @@ impl RuntimeCalls {
             let _ = built.digest.pop();
         }
         let _preparing_guard = self.backend.lock();
-        let (_, prepared) =
-            execute(self, &built, body, self.backend.scope(), |changes, parent, version| {
-                Ok(changes.storage_root(parent, version))
-            })?;
+        let (_, prepared) = execute(self, &built, body, self.backend.scope())?;
         let hash = header.hash();
         Materialized::prepared(state, header, &hash, prepared)
             .map_err(|source| Box::new(sp_api::ApiError::from(sp_blockchain::Error::from(source))))
@@ -197,31 +194,18 @@ impl Import {
         &self,
         header: &Header,
         body: &[OpaqueExtrinsic],
-    ) -> Result<
-        (sp_state_machine::StorageChanges<BlakeTwo256>, prepare::Prepared),
-        sp_consensus::Error,
-    > {
+    ) -> Result<(StorageChanges<BlakeTwo256>, prepare::Prepared), sp_consensus::Error> {
         let _ = self
             .executing
             .send_replace(Some((header.number, crate::informant::Moment::now().instant)));
-        let executed = execute(
-            &self.context,
-            header,
-            body,
-            self.context.backend.scope(),
-            |changes, state, version| {
-                changes.drain_storage_changes(state, version).map_err(|message| {
-                    Box::new(sp_api::ApiError::from(sp_blockchain::Error::Storage(message)))
-                })
-            },
-        );
+        let executed = execute(&self.context, header, body, self.context.backend.scope());
         let _ = self.executing.send_replace(None);
         executed.map_err(|failure| sp_consensus::Error::ClientImport(format!("{failure}")))
     }
 
     fn proposed(
         &self,
-        block: &BlockImportParams<Block>,
+        block: &mut BlockImportParams<Block>,
     ) -> Result<Option<prepare::Prepared>, sp_consensus::Error> {
         let Source::Author(handoff) = &self.source else { return Ok(None) };
         let proposal = handoff
@@ -234,10 +218,12 @@ impl Import {
             && block.origin == sp_consensus::BlockOrigin::Own
             && block.body.is_some()
             && let StateAction::ApplyChanges(sc_consensus::StorageChanges::Changes(changes)) =
-                &block.state_action
+                &mut block.state_action
             && hash == block.header.hash()
             && changes.transaction_storage_root == block.header.state_root
         {
+            changes.main_storage_changes = Vec::new();
+            changes.child_storage_changes = Vec::new();
             return Ok(Some(prepared));
         }
         Err(sp_consensus::Error::ClientImport(format!(
@@ -246,23 +232,16 @@ impl Import {
         )))
     }
 }
-/// `Core_execute_block` at the parent as sp-api calls it, less its version lookup; `collect` reads
-/// the changes over the parent state while `scope` is live, so `scope` keeps the root it requests.
+/// `Core_execute_block` at the parent as sp-api calls it, less its version lookup. The changed rows
+/// are the prepared block's alone; the SDK's changes carry the root and the index operations, which
+/// the Store refuses. The root is taken while `scope` is live, so `scope` keeps it.
 #[expect(clippy::disallowed_types, reason = "the SDK's `CallApiAtParams` takes `RefCell`s")]
-pub(crate) fn execute<
-    T,
-    F: FnOnce(
-        &mut OverlayedChanges<BlakeTwo256>,
-        &BlockTrie,
-        StateVersion,
-    ) -> Result<T, Box<sp_api::ApiError>>,
->(
+fn execute(
     call: &RuntimeCalls,
     header: &Header,
     body: &[OpaqueExtrinsic],
     scope: prepare::Scope<'_>,
-    collect: F,
-) -> Result<(T, prepare::Prepared), Box<sp_api::ApiError>> {
+) -> Result<(StorageChanges<BlakeTwo256>, prepare::Prepared), Box<sp_api::ApiError>> {
     let parent = header.parent_hash;
     let mut extensions = sp_externalities::Extensions::new();
     call.initialize_extensions(parent, &mut extensions).map_err(Box::new)?;
@@ -280,9 +259,15 @@ pub(crate) fn execute<
         .map_err(Box::new)?;
     let state = call.state_at(parent).map_err(Box::new)?;
     let version = call.runtime_version_at(parent).map_err(Box::new)?.state_version();
-    let collected = collect(changes.get_mut(), &state, version)?;
+    let changes = changes.get_mut();
+    let (transaction_storage_root, _) = changes.storage_root(&state, version);
+    let changes = StorageChanges {
+        transaction_storage_root,
+        transaction_index_changes: Vec::from(changes.transaction_index_ops()),
+        ..Default::default()
+    };
     Ok((
-        collected,
+        changes,
         scope.finish().map_err(|source| {
             Box::new(sp_api::ApiError::from(sp_blockchain::Error::from(source)))
         })?,
@@ -330,7 +315,7 @@ impl BlockImport<Block> for Import {
             let _handed_guard = permit.hand_target(&hash, target.clone());
             return self.inner.import_block(block).await;
         }
-        let proposal = self.proposed(&block)?;
+        let proposal = self.proposed(&mut block)?;
         if proposal.is_none()
             && !matches!(block.state_action, StateAction::Execute | StateAction::ExecuteIfPossible)
         {

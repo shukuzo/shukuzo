@@ -14,8 +14,7 @@ use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_test_utils::vectors;
 
-use crate::code::declared::reader::Point;
-use crate::code::declared::{Definition, StorageName};
+use crate::code::declared::{Definition, StorageName, reader};
 use crate::file::{Kind, Storage};
 use crate::generation::KeyRef;
 use crate::pruning::Pruning;
@@ -82,7 +81,6 @@ fn typed_rows_follow_arrow_shape() {
             .collect(),
     )
     .unwrap();
-    let mut point = Point::fresh(&metadata).unwrap();
     let registry = shukuzo_core::schema::registry(&metadata.original().1).unwrap();
     let outer_event_id = metadata.resolution().as_ref().unwrap().outer.events[0];
     for (entry, (pallet, member, key, value)) in values {
@@ -102,9 +100,9 @@ fn typed_rows_follow_arrow_shape() {
         let Entry::Main(shukuzo_core::merkle::Key::Prefix(prefix)) = &entry else {
             panic!("main prefix entry")
         };
-        let resolved = point
-            .storage(&StorageName { pallet, name: member, prefix: *prefix }, &mut charge)
-            .unwrap();
+        let name = StorageName { pallet, name: member, prefix: *prefix };
+        let resolved =
+            reader::tests::declared(&metadata, |point| point.storage(&name, &mut charge)).unwrap();
         let Definition::Storage { entry: storage_wire, prefix: _ } = resolved.definition().as_ref()
         else {
             panic!("storage declaration")

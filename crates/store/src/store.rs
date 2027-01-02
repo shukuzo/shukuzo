@@ -6,7 +6,7 @@ pub(crate) mod unsupported;
 pub use admission::Admission;
 pub use block_times::Clock;
 pub(crate) use catalogue::Catalogue;
-pub use read_view::{HeadRuntime, ReadView, StateBlock};
+pub use read_view::{Extrinsics, HeadRuntime, ReadView, StateBlock};
 pub use unsupported::Unsupported;
 pub(crate) mod counts;
 pub(crate) mod drain;
@@ -48,7 +48,8 @@ use crate::finality::{self, AuthoritySet, Finalized};
 #[cfg(any(test, feature = "testing"))]
 use crate::import::Changes;
 use crate::metrics::Metrics;
-use crate::nodes::SharedCache;
+use crate::nodes::head::{Payload, Trie};
+use crate::nodes::stored::StoredRow;
 use crate::pruning::{self, Pruning};
 use crate::state::BlockTrie;
 use crate::state::held::{Branch, HeldBlocks};
@@ -1066,12 +1067,6 @@ pub(crate) struct Lease {
     leases: Arc<Leases>,
 }
 
-impl Lease {
-    pub(crate) fn number(&self) -> u32 {
-        self.number
-    }
-}
-
 /// What keeps a multi-call reader's blocks between its calls. Its lease names the first block
 /// the reader serves; what a call reads below it are that block's prerequisites, which the
 /// publication the call holds keeps by rule.
@@ -1241,6 +1236,7 @@ impl Db {
 pub(crate) struct Core {
     pub slots: block_times::Slots,
     pub hasher: crate::SeedableRandomState,
+    pub head_trie: crate::HeadTrie,
     pub chain: Arc<Chain>,
     /// After files when nested. Serializes the first computation of an availability slot's
     /// timeline, which a reader waiting for it can cancel.
@@ -1258,9 +1254,9 @@ pub(crate) struct Core {
     pub publications: Arc<AtomicU64>,
     /// The counts of the store's writes, which `db`'s backend shares.
     pub writes: crate::metrics::Writes,
-    /// Leaf storage-value shards, by block hash, child trie and key; their guards never span I/O
-    /// or a callback.
-    pub values: crate::cache::Values,
+    /// Leaf shards of storage values, by block hash, child trie and key, and of rebuilt trie nodes;
+    /// their guards never span I/O or a callback.
+    pub values: Arc<crate::cache::Values>,
     /// The finalized block's merkle values a State last reconstructed, with the block and root
     /// they were checked against, so the next State of that block, such as each page of a
     /// paged read, takes them instead of rebuilding them. A leaf guard held only to compare and
@@ -1315,7 +1311,6 @@ pub(crate) struct Core {
 /// Core handles constructed together by [`Store::open_core`].
 struct CoreHandles {
     core: Arc<Core>,
-    nodes: Arc<SharedCache>,
     progress: Arc<progress::Progress>,
 }
 
@@ -1672,8 +1667,6 @@ pub struct Store {
     /// Each commit and the store's end. Its guard follows tree and takes no other.
     progress: Arc<progress::Progress>,
     chain: Arc<Chain>,
-    /// Leaf node-cache shards; their guards never span I/O or callbacks.
-    nodes: Arc<SharedCache>,
     /// Leaf runtime-cache maps, keyed by content. Their guards end before preparation or I/O.
     runtimes: Arc<crate::runtime::Cache>,
     /// Leaf. The authority set folded through the warp proofs the
@@ -1684,6 +1677,12 @@ pub struct Store {
     sets: arc_swap::ArcSwapOption<gap::Sets>,
     /// Leaf: synchronous head and state-floor observer attached by the node service.
     on_state: RwLock<Option<StateObserver>>,
+    /// Whether the node casts GRANDPA votes, whose voter state is flushed before a vote is sent.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the node service clears the flag once, and the voter's own task reads it"
+    )]
+    votes: AtomicBool,
     /// The store's hold on import.
     holding: Holding,
     #[expect(
@@ -2161,16 +2160,16 @@ fn drop_concluded_rounds(
     writes: &crate::metrics::Writes,
 ) -> Result<(), StoreError> {
     let concluded = finality::record::GRANDPA_CONCLUDED_ROUNDS;
+    let end = crate::state::prefix_end(concluded, Vec::from);
+    let rounds = (
+        Bound::Included(concluded),
+        end.as_deref().map(Bound::Excluded).unwrap_or(Bound::Unbounded),
+    );
     let write = db.begin_write()?;
     let mut aux = write.open_table(blockchain::AUX)?;
-    let first = aux
-        .range(concluded..)?
-        .next()
-        .transpose()?
-        .map(|(key, _)| Vec::from(key.value()))
-        .filter(|key| key.starts_with(concluded));
-    let Some(first) = first else { return Ok(()) };
-    aux.retain(|key, _| key == first.as_slice() || !key.starts_with(concluded))?;
+    let first = aux.range::<&[u8]>(rounds)?.next().transpose()?;
+    let Some(first) = first.map(|(key, _)| Vec::from(key.value())) else { return Ok(()) };
+    aux.retain_in::<&[u8], _>(rounds, |key, _| key == first.as_slice())?;
     drop(aux);
     crate::sync::commit(write, writes)?;
     let _ = db.compact().map_err(redb::Error::from)?;
@@ -2792,57 +2791,125 @@ fn imported<T, Read: FnOnce(&[u8]) -> Result<T, StoreError>>(
     read(value.get().bytes).map(Some)
 }
 
-/// Writes `rows` into the state tables of a state import, each value as of block `imported`: the
-/// main rows, the child rows and the counts of the live entries.
-fn import_rows<Rows: Iterator<Item = Result<Row, StoreError>>>(
-    rows: Rows,
-    imported: u32,
-    flat: &mut crate::state::flat::Tables<'_>,
-    live: &mut Table<'_, &'static [u8], u64>,
-) -> Result<(), StoreError> {
-    let mut pending = None;
-    // reason: the imported state supplies each value at its own block; no kept file
-    // holds an earlier version.
-    for row in rows {
-        let Row { child, key, value } = row?;
+/// The state tables a state import writes its rows into, each value as of block `block`, with the
+/// count of the last entry's rows not yet among the live entries.
+struct Importing<'import, 'write> {
+    flat: &'import mut crate::state::flat::Tables<'write>,
+    live: &'import mut Table<'write, &'static [u8], u64>,
+    block: u32,
+    counted: Option<(Entry, i64)>,
+}
+
+impl Importing<'_, '_> {
+    /// Writes one row of the trie of `child`, else of the main trie. Returns it as the trie holds
+    /// it.
+    fn write(
+        &mut self,
+        child: Option<&ChildInfo>,
+        row: StoredRow,
+    ) -> Result<(Vec<u8>, Payload), StoreError> {
+        let StoredRow { key, value } = row;
         // reason: the LayoutV1 trie inlines a value below the threshold whatever its claimed form,
         // so the root cannot refuse a short value claimed hashed.
         if value.hashed && !crate::state::hashed(StateVersion::V1, value.bytes.len()) {
             return Err(StoreError::NonCanonicalValue);
         }
-        let (entry, before) = match child {
+        // reason: the imported state supplies each value at its own block; no kept file
+        // holds an earlier version.
+        let history = crate::state::flat::History::at(self.block);
+        let (entry, (before, hash)) = match child {
             Some(child) => {
                 let child_key = child.prefixed_storage_key();
-                let before = crate::state::flat::import(
-                    &mut flat.children,
-                    &(child_key.as_slice(), key.as_slice()),
+                let at = (child_key.as_slice(), key.as_slice());
+                let put = crate::state::flat::put(
+                    &mut self.flat.children,
+                    &at,
                     &value.as_slice(),
-                    imported,
+                    &history,
                 )?;
-                (Entry::Child(Box::from(child.storage_key())), before)
+                (Entry::Child(Box::from(child.storage_key())), put)
             }
             None => {
-                let before = crate::state::flat::import(
-                    &mut flat.main,
-                    &key.as_slice(),
-                    &value.as_slice(),
-                    imported,
-                )?;
-                (Entry::Main(Entry::of(&key).into_owned()), before)
+                let at = key.as_slice();
+                let put =
+                    crate::state::flat::put(&mut self.flat.main, &at, &value.as_slice(), &history)?;
+                (Entry::Main(Entry::of(&key).into_owned()), put)
             }
         };
         let delta = i64::from(!before);
-        if let Some((held, count)) = &mut pending
+        if let Some((held, count)) = &mut self.counted
             && *held == entry
         {
             *count += delta;
-        } else if let Some((held, count)) = pending.replace((entry, delta)) {
-            counts::add(live, &held, count)?;
+        } else if let Some((held, count)) = self.counted.replace((entry, delta)) {
+            counts::add(self.live, &held, count)?;
         }
+        let payload = match hash {
+            Some(hash) if value.hashed => Payload::Hashed(hash),
+            _ => Payload::Inline(value.bytes.into_boxed_slice()),
+        };
+        Ok((key, payload))
     }
-    match pending {
-        Some((entry, count)) => counts::add(live, &entry, count),
-        None => Ok(()),
+
+    /// Writes `rows` in any order.
+    fn rows<Rows: Iterator<Item = Result<Row, StoreError>>>(
+        &mut self,
+        rows: Rows,
+    ) -> Result<(), StoreError> {
+        for row in rows {
+            let Row { child, key, value } = row?;
+            let _ = self.write(child.as_ref(), StoredRow { key, value })?;
+        }
+        Ok(())
+    }
+
+    /// Writes the rows of `completed` and builds their tries in the same pass, as each trie's rows
+    /// come in key order.
+    fn received(
+        &mut self,
+        completed: &crate::execution::Completed,
+        head_trie: crate::HeadTrie,
+    ) -> Result<crate::nodes::head::Head, StoreError> {
+        let mut children = BTreeMap::new();
+        let rows = completed.trie(None, &Bound::Unbounded)?;
+        let main = Trie::build(
+            rows.map(|row| row.and_then(|row| self.main(completed, &mut children, head_trie, row))),
+            head_trie,
+        )?;
+        Ok(crate::nodes::head::Head { main, children: Arc::new(children) })
+    }
+
+    /// Writes one main row of `completed`, and before it the rows of the child trie whose root it
+    /// names, whose trie joins `children`. Returns the row as the trie holds it.
+    fn main(
+        &mut self,
+        completed: &crate::execution::Completed,
+        children: &mut BTreeMap<Vec<u8>, Trie>,
+        head_trie: crate::HeadTrie,
+        row: StoredRow,
+    ) -> Result<(Vec<u8>, Payload), StoreError> {
+        if let Some(name) =
+            row.key.strip_prefix(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+        {
+            let child = ChildInfo::new_default(name);
+            let mut rows = completed.trie(Some(&child), &Bound::Unbounded)?.peekable();
+            if rows.peek().is_some() {
+                let trie = Trie::build(
+                    rows.map(|held| held.and_then(|held| self.write(Some(&child), held))),
+                    head_trie,
+                )?;
+                let _ = children.insert(Vec::from(name), trie);
+            }
+        }
+        self.write(None, row)
+    }
+
+    /// Counts the last entry's rows.
+    fn finish(self) -> Result<(), StoreError> {
+        match self.counted {
+            Some((entry, count)) => counts::add(self.live, &entry, count),
+            None => Ok(()),
+        }
     }
 }
 
@@ -2885,29 +2952,42 @@ struct Reopened {
     change_rows: ReadOnlyTable<crate::block::Key, Option<&'static [u8]>>,
 }
 
-/// Only a prepared state owns the tries for the rows it supplies.
+/// The rows a state import writes.
 pub(crate) enum StateRows<'rows> {
+    /// A prepared state, which owns the tries of the rows it supplies.
     Pairs(Box<crate::genesis::Rooted>),
+    /// A received state, whose tries are built as its rows are written.
+    Received(&'rows crate::execution::Completed),
+    /// Rows in any order, whose tries are read back once all are written.
     Stream(&'rows mut dyn Iterator<Item = Result<Row, StoreError>>),
 }
 
 impl StateRows<'_> {
-    fn write(
+    fn write<'write>(
         self,
-        number: u32,
-        flat: &mut crate::state::flat::Tables<'_>,
-        live: &mut Table<'_, &'static [u8], u64>,
+        block: u32,
+        flat: &mut crate::state::flat::Tables<'write>,
+        live: &mut Table<'write, &'static [u8], u64>,
+        head_trie: crate::HeadTrie,
     ) -> Result<crate::nodes::head::Head, StoreError> {
-        match self {
+        let mut importing = Importing { flat, live, block, counted: None };
+        let head = match self {
             Self::Pairs(state) => {
                 let (rows, head) = state.into_rows();
-                import_rows(rows.map(Ok), number, flat, live)?;
-                Ok(head)
+                let head = if head.main.mode() == head_trie { Some(head) } else { None };
+                importing.rows(rows.map(Ok))?;
+                head
             }
+            Self::Received(completed) => Some(importing.received(completed, head_trie)?),
             Self::Stream(rows) => {
-                import_rows(rows, number, flat, live)?;
-                crate::state::tries::imported(flat)
+                importing.rows(rows)?;
+                None
             }
+        };
+        importing.finish()?;
+        match head {
+            Some(head) => Ok(head),
+            None => crate::state::tries::imported(flat, head_trie),
         }
     }
 }
@@ -2954,8 +3034,15 @@ pub struct Resources {
 /// The memory a store may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budgets {
-    /// Bytes shared by redb, decoded nodes and native files.
+    /// Bytes shared by redb, native files, values and rebuilt nodes.
     pub cache_bytes: u64,
+    /// How the store keeps its head trie in memory.
+    pub head_trie: crate::HeadTrie,
+}
+
+impl Budgets {
+    /// Default store budgets with a 64 MiB cache and the full head trie in memory.
+    pub const DEFAULT: Self = Self { cache_bytes: 64 << 20, head_trie: crate::HeadTrie::Full };
 }
 
 /// What the catalogue rows naming one file agree on: the tag of their kind, and the file's hash,
@@ -2977,7 +3064,7 @@ struct FileRows {
     writes: Vec<(Entry, u64)>,
 }
 
-/// The descriptors the node holds beside one for each kept file: the databases, spilled
+/// The descriptors the node holds beside the history files open for reading: the databases, spilled
 /// segments, scratch merges, sockets and the SDK's own.
 pub(crate) const DESCRIPTORS_BESIDE_FILES: u32 = 4096;
 
@@ -2986,17 +3073,13 @@ pub(crate) const DESCRIPTORS_BESIDE_FILES: u32 = 4096;
 pub(crate) const SCRATCH_FAN_IN: usize =
     crate::cast::widen_u32_to_usize(DESCRIPTORS_BESIDE_FILES / 2 - 2);
 
-/// Refuses a store with more kept `files` than the process's hard open-file limit holds beside the
-/// node's other descriptors, rather than failing reads once the files are open. The node raises its
-/// soft limit to the hard one at start, as the SDK's command line does.
-pub(crate) fn descriptor_limit(files: usize) -> Result<(), StoreError> {
-    let files = u64::try_from(files).expect("a file count fits 64 bits");
-    match rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum {
-        Some(limit) if limit < files.saturating_add(u64::from(DESCRIPTORS_BESIDE_FILES)) => {
-            Err(StoreError::DescriptorLimit { files, limit })
-        }
-        Some(_) | None => Ok(()),
-    }
+/// How many history files a process that may open `limit` files at once keeps open for reading.
+/// Refuses one that may open fewer than the node needs beside them, rather than failing once the
+/// node needs them.
+pub(crate) fn most_open_files(limit: usize) -> Result<usize, StoreError> {
+    limit
+        .checked_sub(crate::cast::widen_u32_to_usize(DESCRIPTORS_BESIDE_FILES))
+        .ok_or(StoreError::DescriptorLimit { limit })
 }
 
 /// A piece of the long work the open of an existing store does before the store serves, which
@@ -3101,7 +3184,7 @@ impl<'open> Accepted<'open> {
             requested,
             registry,
             randomness,
-            resources: Resources { hasher, effects: _, budgets: Budgets { cache_bytes } },
+            resources: Resources { hasher, effects: _, budgets: Budgets { cache_bytes, head_trie } },
             writes,
         } = self;
         let (directory, source) = admission.into_parts();
@@ -3113,14 +3196,14 @@ impl<'open> Accepted<'open> {
         // reason: building the head's tries admits each head row.
         let resumed = resume(&db.begin_read()?)?;
         let dense = match resumed.committed {
-            Some(_) => Some(crate::state::tries::dense(&state.begin_read()?)?),
+            Some(_) => Some(crate::state::tries::dense(&state.begin_read()?, head_trie)?),
             None => None,
         };
         if importing {
             remove_leftovers(&directory)?;
         }
         let store = Store::load(
-            CoreParts { hasher, directory, lock, db, state, writes, pruning, cache },
+            CoreParts { hasher, head_trie, directory, lock, db, state, writes, pruning, cache },
             dense,
             files,
             chain,
@@ -3155,6 +3238,8 @@ impl fmt::Debug for Accepted<'_> {
 /// What `Store::open_core` builds the store's core from.
 struct CoreParts {
     hasher: crate::SeedableRandomState,
+    /// How the store keeps its head trie in memory.
+    head_trie: crate::HeadTrie,
     /// The canonical store directory.
     directory: PathBuf,
     /// The exclusive lock on `directory`.
@@ -3167,7 +3252,7 @@ struct CoreParts {
     writes: crate::metrics::Writes,
     /// The pruning the open settled on.
     pruning: Pruning,
-    /// The cache budget shared by redb, nodes, files and values.
+    /// The cache budget shared by redb, native files, values and rebuilt nodes.
     cache: crate::cache::Shares,
 }
 
@@ -3225,7 +3310,7 @@ impl Store {
             if name == view::FILE {
                 let read = db.begin_read()?;
                 crate::state::flat::check_graves(&read)?;
-                drop(crate::state::tries::dense(&read)?);
+                drop(crate::state::tries::dense(&read, crate::HeadTrie::Compact)?);
             }
         }
         Ok(Checked { intact })
@@ -3324,7 +3409,7 @@ impl Store {
         completed: &crate::execution::Completed,
         body: &[u8],
     ) -> Result<Proven, StoreError> {
-        self.bootstrap(completed.rows()?, completed.header(), Some(body))
+        self.bootstrap_state(StateRows::Received(completed), completed.header(), Some(body))
     }
 
     /// Commits the history cursor's top `block` with its encoded `body` through the SDK client's
@@ -3364,43 +3449,7 @@ impl Store {
         header: &Header,
         body: Option<&[u8]>,
     ) -> Result<Proven, StoreError> {
-        let finalized = Finalized::retained(header, &header.hash(), None);
-        let warp = self.warp.lock();
-        let fragments = match &*warp {
-            Some(warped) => warped.history.blocks.as_slice(),
-            None => &[],
-        };
-        let mut authorities = match fragments.first() {
-            Some(first) => self.opening(&(first.hash(), first.header().number))?,
-            None => self.authority_set(),
-        };
-        let kept: Vec<_> = (fragments.iter())
-            .take_while(|block| block.header().number <= header.number)
-            .cloned()
-            .collect();
-        drop(warp);
-        let mut enacted = Vec::new();
-        for block in &kept {
-            let (_, change) = finality::enacted(&mut authorities, block.header().number, |set| {
-                set.append(block)
-            })?;
-            enacted.extend(change);
-        }
-        let (_, change) =
-            finality::enacted(&mut authorities, header.number, |set| set.append(&finalized))?;
-        enacted.extend(change);
-        self.import_state(
-            StateRows::Stream(&mut rows),
-            StateImport {
-                finalized: &finalized,
-                authorities,
-                recorder: Recorder::Store,
-                kept: &kept,
-                enacted,
-                aux: &[],
-                body,
-            },
-        )
+        self.bootstrap_state(StateRows::Stream(&mut rows), header, body)
     }
 
     /// `bootstrap` with the auxiliary writes of the SDK client operation importing the state,
@@ -3669,6 +3718,11 @@ impl Store {
         self.core.published.load().published.committed.map(|head| (head.number(), head.hash()))
     }
 
+    /// The commit whose publication readers take now.
+    pub fn latest_commit(&self) -> u64 {
+        self.core.published.load().commit
+    }
+
     /// The lowest finalized canonical block number guaranteed unpruned, when finalized state is
     /// held.
     pub fn first_kept_state(&self) -> Option<u32> {
@@ -3686,6 +3740,13 @@ impl Store {
         let _writing_guard = self.core.writing.lock();
         *self.on_state.write() = Some(observer);
         self.notify_current_state(None);
+    }
+
+    /// Declares that this node casts no GRANDPA vote, so the voter state it follows rounds with
+    /// guards none and shares the next flush.
+    pub fn follow_finality(&self) {
+        // reason: the voter is spawned after this store, which orders it before the voter's writes.
+        self.votes.store(false, Ordering::Relaxed);
     }
 
     /// Notifies any attached observer of a raised state floor strictly before pruning installs it.
@@ -3730,7 +3791,6 @@ impl Store {
         BlockTrie::try_new(
             view,
             Arc::clone(&self.chain),
-            Arc::clone(&self.nodes),
             Arc::clone(&self.runtimes),
             self.reads(reads),
             charge,
@@ -3817,10 +3877,10 @@ impl Store {
         &self.core.pruning
     }
 
-    /// Number of kept store range files currently pinned open.
+    /// How many descriptors the kept store range files take once each was read.
     #[must_use]
     pub fn open_file_count(&self) -> usize {
-        self.core.shared.pins.lock().len()
+        self.core.shared.pins.lock().len().min(self.core.shared.open_files.most())
     }
 
     /// The chain inputs the store was opened with.
@@ -3848,11 +3908,6 @@ impl Store {
         &self.tree
     }
 
-    /// The node cache.
-    pub(crate) const fn nodes(&self) -> &Arc<SharedCache> {
-        &self.nodes
-    }
-
     /// The lowest block a pin holds.
     pub(crate) fn lowest_pin(&self) -> u64 {
         // reason: the pin floor is stored with Release when the SDK pin moves, so this load sees
@@ -3873,29 +3928,49 @@ impl Store {
         ReadView::new(self)
     }
 
-    /// Streams one bounded page of top-level and child storage mutations applied by `hash` to
-    /// `receive(child, key, value)`, charging allocations against `charge` and releasing every
-    /// store view and lease before returning.
-    ///
-    /// `(child, after)` maps bijectively onto the scan cursor:
-    /// - `(None, None)`: start from the first top-level mutation.
-    /// - `(None, Some(key))`: resume top-level mutations strictly after `key`.
-    /// - `(Some(child), None)`: start child `child` from its first mutation.
-    /// - `(Some(child), Some(key))`: resume child `child` strictly after `key`.
+    /// The number of the finalized block `hash`, or none for a block above the finalized head or
+    /// one the store does not know.
+    pub fn finalized_number(&self, hash: &H256) -> Result<Option<u32>, StoreError> {
+        if *hash == self.chain().genesis_hash() {
+            return Ok(self.core.published.load().published.committed.map(|_| 0));
+        }
+        if self.tree.read().unfinalized(hash).is_some() {
+            return Ok(None);
+        }
+        if let Some(block) = self.headers.lock().get(hash) {
+            return Ok(Some(block.number()));
+        }
+        self.core.published.load().finalized_number(hash)
+    }
+
+    /// The identity of the code that runs at the unfinalized block `hash`, if the node has its state
+    /// and has loaded the code it holds.
+    pub fn unfinalized_code(&self, hash: &H256) -> Option<H256> {
+        let (number, held) = {
+            let tree = self.tree.read();
+            let block = tree.get(hash)?;
+            (block.header.number, block.state.as_ref()?.0.code?)
+        };
+        let code = self.runtimes.cached(&held.0)?;
+        let selection = code::Selection::new(self.chain(), &self.runtimes, number, code);
+        Some(H256(selection.code().hash()))
+    }
+
+    /// Streams one bounded page of the top-level storage mutations applied by `hash`, in key order
+    /// from the first one after `after`, to `receive(key, value)`, charging allocations against
+    /// `charge` and releasing every store view and lease before returning.
     ///
     /// Returns `Ok(Some(has_more))` where `has_more` is `true` when additional mutations remain
     /// after this page, or `Ok(None)` when `hash` is unknown, has no held state, or lies outside
     /// retained transition history.
-    pub fn block_changes<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
+    pub fn block_changes<F: FnMut(&[u8], Option<&[u8]>)>(
         &self,
         hash: &H256,
-        child: Option<&[u8]>,
         after: Option<&[u8]>,
         max_bytes: usize,
         charge: &mut shukuzo_core::memory::Charge,
         receive: &mut F,
     ) -> Result<Option<bool>, StoreError> {
-        let cursor = ChangesCursor { child, after };
         let unfinalized = {
             let tree = self.tree.read();
             tree.get(hash)
@@ -3903,8 +3978,7 @@ impl Store {
         };
         if let Some(state) = unfinalized {
             let Some(changes) = state else { return Ok(None) };
-            let page = collect_changes_page(&changes, &cursor, max_bytes, charge, receive)?;
-            return Ok(Some(page.has_more));
+            return collect_changes_page(&changes, after, max_bytes, charge, receive).map(Some);
         }
         let Some(number) = self.core.published.load().finalized_number(hash)? else {
             return Ok(None);
@@ -3924,20 +3998,19 @@ impl Store {
                 && let Some(changes) =
                     lineage.changes().iter().find(|changes| changes.number() == number)
             {
-                let page = collect_changes_page(changes, &cursor, max_bytes, charge, receive)?;
-                return Ok(Some(page.has_more));
+                return collect_changes_page(changes, after, max_bytes, charge, receive).map(Some);
             }
         }
-        let page = collect_packed_changes_page(
+        collect_packed_changes_page(
             &self.chain.genesis_hash(),
             &published,
             number,
-            &cursor,
+            after,
             max_bytes,
             charge,
             receive,
-        )?;
-        Ok(Some(page.has_more))
+        )
+        .map(Some)
     }
 
     /// The store's import head (`IMPORT_HEAD`): the finalized head its own import set last, the
@@ -4126,6 +4199,52 @@ impl Store {
         Ok(())
     }
 
+    /// `bootstrap` from `rows` in the form they come.
+    fn bootstrap_state(
+        &self,
+        rows: StateRows<'_>,
+        header: &Header,
+        body: Option<&[u8]>,
+    ) -> Result<Proven, StoreError> {
+        let finalized = Finalized::retained(header, &header.hash(), None);
+        let warp = self.warp.lock();
+        let fragments = match &*warp {
+            Some(warped) => warped.history.blocks.as_slice(),
+            None => &[],
+        };
+        let mut authorities = match fragments.first() {
+            Some(first) => self.opening(&(first.hash(), first.header().number))?,
+            None => self.authority_set(),
+        };
+        let kept: Vec<_> = (fragments.iter())
+            .take_while(|block| block.header().number <= header.number)
+            .cloned()
+            .collect();
+        drop(warp);
+        let mut enacted = Vec::new();
+        for block in &kept {
+            let (_, change) = finality::enacted(&mut authorities, block.header().number, |set| {
+                set.append(block)
+            })?;
+            enacted.extend(change);
+        }
+        let (_, change) =
+            finality::enacted(&mut authorities, header.number, |set| set.append(&finalized))?;
+        enacted.extend(change);
+        self.import_state(
+            rows,
+            StateImport {
+                finalized: &finalized,
+                authorities,
+                recorder: Recorder::Store,
+                kept: &kept,
+                enacted,
+                aux: &[],
+                body,
+            },
+        )
+    }
+
     fn accepted<'open>(
         admission: Admission,
         request: crate::chain::Request,
@@ -4154,10 +4273,10 @@ impl Store {
             .map(|metrics| crate::metrics::PhaseTimer::start(metrics.load.clone()));
         // reason: one snapshot validates, recovers and loads the store.
         let read = parts.db.begin_read()?;
-        let CoreHandles { core, nodes, progress } = Self::open_core(&read, &chain, parts)?;
-        let store = Self::assemble(core, nodes, progress, chain, histograms);
-        let published = store.catalogued(&read, files)?;
-        descriptor_limit(store.core.shared.pins.lock().len())?;
+        let admission::Files { kept, replays, checked } = files;
+        let CoreHandles { core, progress } = Self::open_core(&read, &chain, parts, checked)?;
+        let store = Self::assemble(core, progress, chain, histograms);
+        let published = store.catalogued(&read, kept, replays)?;
         store.recover(published, read, dense)?;
         drop(load);
         Ok(store)
@@ -4171,10 +4290,11 @@ impl Store {
         read: &ReadTransaction,
         chain: &Arc<Chain>,
         parts: CoreParts,
+        checked: pin::Checked,
     ) -> Result<CoreHandles, StoreError> {
-        let CoreParts { hasher, directory, lock, db, state, writes, pruning, cache } = parts;
+        let CoreParts { hasher, head_trie, directory, lock, db, state, writes, pruning, cache } =
+            parts;
         let progress = progress::Progress::start();
-        let nodes = Arc::new(SharedCache::new(cache.nodes, hasher));
         let held = Arc::new(crate::state::NonCanonicalOverlay::default());
         let db = Arc::new(db);
         let state = Arc::new(state);
@@ -4192,8 +4312,13 @@ impl Store {
         let shared = Arc::new(pin::Shared {
             blocks_per_file: chain.blocks_per_file(),
             cache: Arc::new(crate::cache::Cache::new(cache.native)),
-            checked: Arc::new(Mutex::new(pin::Checked::default())),
-            open_files: crate::metrics::open_files()?,
+            checked: Arc::new(Mutex::new(checked)),
+            open_files: pin::OpenFiles::new(
+                most_open_files(
+                    shukuzo_platform::limits::most_descriptors().map_err(StoreError::Read)?,
+                )?,
+                crate::metrics::open_files()?,
+            ),
             directory,
             pins: Mutex::new(BTreeMap::new()),
             retired: Arc::new(Mutex::new(pin::Retired::default())),
@@ -4202,13 +4327,14 @@ impl Store {
         let core = Arc::new(Core {
             slots,
             hasher,
+            head_trie,
             chain: Arc::clone(chain),
             db: Arc::clone(&db),
             state,
             state_writes: writes.database("state"),
             publications,
             writes,
-            values: crate::cache::Values::new(cache.values, hasher),
+            values: Arc::new(crate::cache::Values::new(cache.values, hasher)),
             reconstructed: Mutex::new(None),
             import_waits: crate::metrics::import_waits()?,
             files: RwLock::new(()),
@@ -4225,7 +4351,7 @@ impl Store {
             shared,
             closed: Closing::new(&progress),
         });
-        Ok(CoreHandles { core, nodes, progress })
+        Ok(CoreHandles { core, progress })
     }
 
     #[expect(
@@ -4234,7 +4360,6 @@ impl Store {
     )]
     fn assemble(
         core: Arc<Core>,
-        nodes: Arc<SharedCache>,
         progress: Arc<progress::Progress>,
         chain: Arc<Chain>,
         histograms: Option<Metrics>,
@@ -4256,11 +4381,11 @@ impl Store {
                 tree: RwLock::new(tree),
                 progress,
                 chain,
-                nodes,
                 runtimes,
                 warp: Mutex::new(None),
                 sets: arc_swap::ArcSwapOption::empty(),
                 on_state: RwLock::new(None),
+                votes: AtomicBool::new(true),
                 holding: Holding::default(),
                 lowest_pin,
                 metrics: histograms,
@@ -4268,13 +4393,13 @@ impl Store {
         })
     }
 
-    /// The publication of the catalogue admission read in `files`, with the facts `read` holds.
+    /// The publication of the catalogue admission read, with the facts `read` holds.
     fn catalogued(
         self: &Arc<Self>,
         read: &ReadTransaction,
-        files: admission::Files,
+        filed: Vec<admission::Filed>,
+        mut replays: BTreeMap<(Kind, u32), [u8; size_of::<H256>()]>,
     ) -> Result<Published, StoreError> {
-        let admission::Files { kept: filed, mut replays } = files;
         if metadata(&read.open_table(METADATA)?, FIRST_KEPT)? == 0 {
             replays.clear();
         }
@@ -4509,7 +4634,7 @@ impl Store {
                 metrics.export(registry)?;
             }
             self.core.writes.export(registry)?;
-            crate::metrics::descriptors(registry, &self.core.shared.open_files)?;
+            crate::metrics::descriptors(registry, self.core.shared.open_files.count())?;
             let _ =
                 substrate_prometheus_endpoint::register(self.core.import_waits.clone(), registry)?;
             crate::metrics::occupancy(registry, self)?;
@@ -5269,7 +5394,7 @@ impl Store {
             let mut flat = crate::state::flat::Tables::open(&stated)?;
             let mut live = stated.open_table(counts::LIVE)?;
             let header = finalized.header();
-            let head = rows.write(header.number, &mut flat, &mut live)?;
+            let head = rows.write(header.number, &mut flat, &mut live, self.core.head_trie)?;
             let merkle = crate::state::tries::merkle(&flat, &head)?;
             let _ = stated
                 .open_table(view::APPLIED)?
@@ -5587,7 +5712,6 @@ impl Store {
 }
 
 struct ChangesPage {
-    last_child: Option<Vec<u8>>,
     bytes: usize,
     max_bytes: usize,
     emitted: bool,
@@ -5596,26 +5720,17 @@ struct ChangesPage {
 
 impl ChangesPage {
     const fn new(max_bytes: usize) -> Self {
-        Self { last_child: None, bytes: 0, max_bytes, emitted: false, has_more: false }
+        Self { bytes: 0, max_bytes, emitted: false, has_more: false }
     }
 
-    fn emit<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
+    fn emit<F: FnMut(&[u8], Option<&[u8]>)>(
         &mut self,
-        child: Option<&[u8]>,
         key: &[u8],
         value: Option<&[u8]>,
         charge: &mut shukuzo_core::memory::Charge,
         receive: &mut F,
     ) -> Result<bool, StoreError> {
-        let new_child = child.filter(|child_key| self.last_child.as_deref() != Some(*child_key));
-        let child_overhead = match new_child {
-            Some(child_key) => {
-                child_key.len() + size_of::<(Vec<u8>, sp_state_machine::StorageCollection)>()
-            }
-            None => 0,
-        };
-        let entry_bytes = child_overhead
-            + key.len()
+        let entry_bytes = key.len()
             + value.map(<[u8]>::len).unwrap_or(0)
             + size_of::<(Vec<u8>, Option<Vec<u8>>)>();
         if self.emitted && self.bytes.saturating_add(entry_bytes) > self.max_bytes {
@@ -5623,10 +5738,7 @@ impl ChangesPage {
             return Ok(false);
         }
         charge.grow(entry_bytes)?;
-        if let Some(child_key) = new_child {
-            self.last_child = Some(Vec::from(child_key));
-        }
-        receive(child, key, value);
+        receive(key, value);
         self.emitted = true;
         self.bytes = self.bytes.saturating_add(entry_bytes);
         Ok(true)
@@ -5647,6 +5759,33 @@ fn index_blocks<'blocks, Blocks: IntoIterator<Item = &'blocks Finalized>>(
     Ok(())
 }
 
+/// The main entries of `catalogue` with a changes file that overlaps `blocks` and can hold a key
+/// under `prefix`, after `after` where given, in the order of their keys.
+pub(crate) fn changed_regions<'kinds>(
+    catalogue: &'kinds Catalogue,
+    blocks: &RangeInclusive<u32>,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+) -> Vec<(&'kinds Kind, &'kinds shukuzo_core::merkle::Key<Box<[u8]>>)> {
+    let mut regions = Vec::new();
+    for kind in catalogue.kinds() {
+        if let Kind::Storage(file::Storage::Changes(Entry::Main(region))) = kind
+            && !after.is_some_and(|after| region_at_or_before(region, after))
+            && (region.bytes().starts_with(prefix)
+                || match region {
+                    shukuzo_core::merkle::Key::Short(_) => false,
+                    shukuzo_core::merkle::Key::Prefix(_)
+                    | shukuzo_core::merkle::Key::ChildRoots => prefix.starts_with(region.bytes()),
+                })
+            && catalogue.overlapping(kind, blocks).next().is_some()
+        {
+            regions.push((kind, region));
+        }
+    }
+    regions.sort_unstable_by_key(|(_, region)| region.bytes());
+    regions
+}
+
 fn region_at_or_before(region: &shukuzo_core::merkle::Key<Box<[u8]>>, after: &[u8]) -> bool {
     let bytes = region.bytes();
     match region {
@@ -5657,168 +5796,78 @@ fn region_at_or_before(region: &shukuzo_core::merkle::Key<Box<[u8]>>, after: &[u
     }
 }
 
-fn scan_packed_block<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
+fn scan_packed_block<F: FnMut(&[u8], Option<&[u8]>)>(
     rows: &mut file::raw::paged::rows::BlockRows<'_>,
     number: u32,
-    child: Option<&[u8]>,
     page: &mut ChangesPage,
     charge: &mut shukuzo_core::memory::Charge,
     receive: &mut F,
 ) -> Result<(), StoreError> {
     rows.visit_block_until(number, &mut |key, payload| {
         let value = file::storage(payload)?.map(|stored| stored.bytes);
-        let more = page.emit(child, key, value, charge, receive)?;
+        let more = page.emit(key, value, charge, receive)?;
         Ok(if more { ControlFlow::Continue(()) } else { ControlFlow::Break(()) })
     })
 }
 
-struct ChangesCursor<'cursor> {
-    child: Option<&'cursor [u8]>,
-    after: Option<&'cursor [u8]>,
-}
-
-struct PackedTarget<'target> {
-    chain: &'target H256,
-    catalogue: &'target FileCatalogue<'target>,
-    kind: &'target Kind,
-    number: u32,
-}
-
-fn scan_packed_kind<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
-    target: &PackedTarget<'_>,
-    cursor: &ChangesCursor<'_>,
-    page: &mut ChangesPage,
-    charge: &mut shukuzo_core::memory::Charge,
-    receive: &mut F,
-) -> Result<(), StoreError> {
-    let blocks = target.number..=target.number;
-    for (key, kept) in target.catalogue.candidates().overlapping(target.kind, &blocks) {
-        if !target.catalogue.permits(key, kept) {
-            continue;
-        }
-        let pin = kept.held(target.chain, target.kind).owned();
-        let mut rows = file::raw::paged::rows::BlockRows::new(
-            pin.into_sized()?,
-            blocks.clone(),
-            None,
-            crate::generation::Direction::Forward,
-        );
-        let mut workspace_charge = charge.split(0);
-        workspace_charge.grow(rows.block_scan_bytes()?)?;
-        if let Some(after_key) = cursor.after {
-            rows.seek_after(target.number, after_key);
-        }
-        scan_packed_block(&mut rows, target.number, cursor.child, page, charge, receive)?;
-        drop((rows, workspace_charge));
-        if page.has_more {
-            return Ok(());
-        }
-    }
-    Ok(())
-}
-
-fn collect_packed_changes_page<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
+fn collect_packed_changes_page<F: FnMut(&[u8], Option<&[u8]>)>(
     chain: &H256,
     published: &Committed,
     number: u32,
-    cursor: &ChangesCursor<'_>,
+    after: Option<&[u8]>,
     max_bytes: usize,
     charge: &mut shukuzo_core::memory::Charge,
     receive: &mut F,
-) -> Result<ChangesPage, StoreError> {
+) -> Result<bool, StoreError> {
     let catalogue = published.public_catalogue();
-    let mut main_kinds = Vec::new();
-    let mut child_kinds = Vec::new();
-    for kind in catalogue.candidates().kinds() {
-        match kind {
-            Kind::Storage(file::Storage::Changes(Entry::Main(region)))
-                if cursor.child.is_none() =>
-            {
-                main_kinds.push((kind, region));
-            }
-            Kind::Storage(file::Storage::Changes(Entry::Child(child_key))) => {
-                child_kinds.push((kind, child_key.as_ref()));
-            }
-            Kind::Chain(_) | Kind::Storage(_) => {}
-        }
-    }
-    main_kinds.sort_unstable_by_key(|(_, region)| region.bytes());
-    child_kinds.sort_unstable_by_key(|(_, child_key)| *child_key);
-
+    let blocks = number..=number;
     let mut page = ChangesPage::new(max_bytes);
-    for (kind, region) in main_kinds {
-        if let Some(after) = cursor.after
-            && region_at_or_before(region, after)
-        {
-            continue;
-        }
-        let target = PackedTarget { chain, catalogue: &catalogue, kind, number };
-        let main_cursor = ChangesCursor { child: None, after: cursor.after };
-        scan_packed_kind(&target, &main_cursor, &mut page, charge, receive)?;
-        if page.has_more {
-            return Ok(page);
-        }
-    }
-    for (kind, child_key) in child_kinds {
-        if let Some(start_child) = cursor.child
-            && child_key < start_child
-        {
-            continue;
-        }
-        let after = if cursor.child == Some(child_key) { cursor.after } else { None };
-        let target = PackedTarget { chain, catalogue: &catalogue, kind, number };
-        let child_cursor = ChangesCursor { child: Some(child_key), after };
-        scan_packed_kind(&target, &child_cursor, &mut page, charge, receive)?;
-        if page.has_more {
-            return Ok(page);
+    for (kind, _) in changed_regions(catalogue.candidates(), &blocks, &[], after) {
+        for (key, kept) in catalogue.candidates().overlapping(kind, &blocks) {
+            if !catalogue.permits(key, kept) {
+                continue;
+            }
+            let (pages, mut held) = kept.held(chain, kind).charged(charge.budget())?;
+            let mut rows = file::raw::paged::rows::BlockRows::new(
+                pages,
+                blocks.clone(),
+                None,
+                crate::generation::Direction::Forward,
+            );
+            held.grow(rows.pass_bytes()?)?;
+            if let Some(after) = after {
+                rows.seek_after(number, after);
+            }
+            scan_packed_block(&mut rows, number, &mut page, charge, receive)?;
+            drop((rows, held));
+            if page.has_more {
+                return Ok(true);
+            }
         }
     }
-    Ok(page)
+    Ok(false)
 }
 
-fn collect_changes_page<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
+fn collect_changes_page<F: FnMut(&[u8], Option<&[u8]>)>(
     changes: &crate::changes::Changes,
-    cursor: &ChangesCursor<'_>,
+    after: Option<&[u8]>,
     max_bytes: usize,
     charge: &mut shukuzo_core::memory::Charge,
     receive: &mut F,
-) -> Result<ChangesPage, StoreError> {
+) -> Result<bool, StoreError> {
     let mut page = ChangesPage::new(max_bytes);
-    if cursor.child.is_none() {
-        let main = changes.main();
-        let start = match cursor.after {
-            Some(after) => main.partition_point(|key| key <= after),
-            None => 0,
-        };
-        for index in start..main.len() {
-            let (key, value) = main.row(index);
-            if !page.emit(None, key, value, charge, receive)? {
-                return Ok(page);
-            }
+    let main = changes.main();
+    let start = match after {
+        Some(after) => main.partition_point(|key| key <= after),
+        None => 0,
+    };
+    for index in start..main.len() {
+        let (key, value) = main.row(index);
+        if !page.emit(key, value, charge, receive)? {
+            break;
         }
     }
-    for (child_key, rows) in changes.children() {
-        if let Some(start_child) = cursor.child
-            && child_key < start_child
-        {
-            continue;
-        }
-        let start = if cursor.child == Some(child_key) {
-            match cursor.after {
-                Some(after) => rows.partition_point(|key| key <= after),
-                None => 0,
-            }
-        } else {
-            0
-        };
-        for index in start..rows.len() {
-            let (key, value) = rows.row(index);
-            if !page.emit(Some(child_key), key, value, charge, receive)? {
-                return Ok(page);
-            }
-        }
-    }
-    Ok(page)
+    Ok(page.has_more)
 }
 
 pub(crate) mod backend;

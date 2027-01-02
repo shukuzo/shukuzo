@@ -24,22 +24,21 @@ use shukuzo_store::StoreError;
 use shukuzo_workers::budget::{self, Serving};
 use substrate_prometheus_endpoint::Registry;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 
 use crate::cast;
 use crate::listener::{self, Presence};
+use crate::rpc::concurrency::Pool;
+use crate::rpc::remote::client::RemoteClient;
+use crate::rpc::subscriptions::Feed;
 
 pub(crate) mod call;
-pub(crate) use call::{AdmitOutcome, NotificationGate, NotificationPermit};
-
-/// Per-connection queued notification byte cap for multi-message bursts; a single notification
-/// up to `max_response` is still admitted when the connection's queue is empty.
-pub(crate) const PER_CONN_NOTIFICATION_BYTES: usize = 256 << 10;
 mod connection;
 mod envelope;
 mod framing;
-mod input;
-mod metrics;
+pub(crate) mod input;
+pub(crate) mod metrics;
+pub(crate) mod outlet;
 pub mod prometheus;
 mod websocket;
 
@@ -55,12 +54,9 @@ const RESPONSE_CEILING_BYTES: usize = 1 << 30;
 /// Threshold for small requests and answers that may draw from `SMALL_RESERVE_BYTES` (covers
 /// fresh HTTP header credit, small completions, `system_health`, and `/health`).
 pub const SMALL_CREDIT_BYTES: usize = 64 << 10;
-/// Cap on simultaneously active subscriptions across all connections.
-const MAX_GLOBAL_SUBSCRIPTIONS: usize = 16_384;
-/// Floor for the global subscription cap on tiny synthetic test budgets.
-const MIN_GLOBAL_SUBSCRIPTIONS: usize = 64;
-/// Root budget bytes budgeted per global subscription slot.
-const SUBSCRIPTION_BUDGET_UNIT: usize = 64 << 10;
+/// What an owner whose bytes last as long as a connection counts as holding already, so that none
+/// of them come from `SMALL_RESERVE_BYTES`.
+pub(crate) const LASTING: usize = SMALL_CREDIT_BYTES;
 
 /// Small-request reserve parameters applied to the serving process's root `Budget`.
 #[must_use]
@@ -78,6 +74,21 @@ pub fn root_budget(limit: usize) -> Result<Arc<Budget>, StoreError> {
         budget
     };
     Ok(Arc::new(budget))
+}
+
+/// The part of a root that requests may hold: `limit` bytes, or the largest request that `config`
+/// allows beside the small ones' reserve.
+pub fn input_budget(config: &RpcConfiguration, limit: usize) -> Result<Arc<Budget>, StoreError> {
+    let largest = largest_input(config);
+    root_budget(limit.max(largest.saturating_add(budget::SMALL_RESERVE_BYTES)))
+}
+
+/// The root and the part of it requests may hold, so that a client that sends one slowly leaves
+/// the others room for an answer.
+#[derive(Debug)]
+pub(crate) struct Budgets {
+    pub root: Arc<Budget>,
+    pub inputs: Arc<Budget>,
 }
 
 /// Builds a bounded Ethereum filter budget backed by `root` through non-blocking growth so
@@ -98,11 +109,6 @@ pub(crate) fn filter_budget(root: &Arc<Budget>) -> Result<Arc<Budget>, StoreErro
     Ok(Arc::new(budget))
 }
 
-pub(crate) fn global_subscriptions(budget_bytes: usize) -> usize {
-    (budget_bytes / SUBSCRIPTION_BUDGET_UNIT)
-        .clamp(MIN_GLOBAL_SUBSCRIPTIONS, MAX_GLOBAL_SUBSCRIPTIONS)
-}
-
 /// What the connections of one listener answer from, fixed at start.
 pub(crate) struct Endpoint {
     /// The bound port, which the host filter admits.
@@ -121,10 +127,71 @@ pub(crate) struct Endpoint {
     whitelist: Vec<IpNetwork>,
 }
 
-/// tower-http's CORS policy: the listed origins, or every origin (`--rpc-cors all`).
-pub(crate) enum Cors {
-    Listed(Vec<http::HeaderValue>),
+/// Browser origins permitted by `--rpc-cors` on JSON-RPC and Flight SQL listeners.
+#[derive(Debug, Clone)]
+pub enum Cors {
+    /// Only origins matching one of these entries (a trailing `:*` matches any port).
+    Listed(Arc<[http::HeaderValue]>),
+    /// Every origin (`--rpc-cors all`, `--dev`, or external default).
     Any,
+}
+
+impl Cors {
+    /// Parses an `--rpc-cors` origin list (`None` permits every origin).
+    pub fn try_new(origins: Option<&[String]>) -> Result<Self, http::header::InvalidHeaderValue> {
+        match origins {
+            Some(origins) => origins
+                .iter()
+                .map(|origin| http::HeaderValue::try_from(origin.as_str()))
+                .collect::<Result<Vec<_>, _>>()
+                .map(|listed| Self::Listed(Arc::from(listed))),
+            None => Ok(Self::Any),
+        }
+    }
+
+    /// Whether `origin` is permitted by this policy.
+    pub fn permits(&self, origin: &http::HeaderValue) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Listed(allowed) => {
+                allowed.iter().any(|pattern| matches_origin(pattern.as_bytes(), origin.as_bytes()))
+            }
+        }
+    }
+
+    /// The `access-control-allow-origin` value for `origin`, if present and permitted.
+    pub fn allow(&self, origin: Option<&http::HeaderValue>) -> Option<http::HeaderValue> {
+        let origin = origin?;
+        match self {
+            Self::Any => Some(http::HeaderValue::from_static("*")),
+            Self::Listed(_) => {
+                if self.permits(origin) {
+                    Some(origin.clone())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+fn matches_origin(pattern: &[u8], origin: &[u8]) -> bool {
+    if pattern == origin {
+        return true;
+    }
+    let Some(prefix) = pattern.strip_suffix(b":*") else { return false };
+    if origin == prefix {
+        return true;
+    }
+    let Some(port) = origin.strip_prefix(prefix).and_then(|rest| rest.strip_prefix(b":")) else {
+        return false;
+    };
+    !port.is_empty()
+        && port.iter().all(u8::is_ascii_digit)
+        && core::str::from_utf8(port)
+            .ok()
+            .and_then(|digits| digits.parse::<core::num::NonZeroU16>().ok())
+            .is_some()
 }
 
 /// Which CORS headers an answer carries.
@@ -145,16 +212,15 @@ enum ProxyHeader {
 
 /// What every listener's connections share.
 pub(crate) struct Shared {
-    pool: Arc<Semaphore>,
+    /// The permits of `pool`, held or free.
+    width: usize,
+    pool: Arc<Pool>,
     /// Single root budget shared by request input, responses, and notification queues.
-    budget: Arc<Budget>,
+    budget: Budgets,
     /// Dedicated bounded budget for Ethereum filters and `eth_subscribe("logs")`, backed by `budget`.
     eth_filters: Arc<Budget>,
     /// Shared socket permit pool and idle-eviction table across JSON-RPC IPv4/IPv6 and Flight SQL.
     sockets: Arc<crate::sockets::Sockets>,
-    /// Global active subscription semaphore shared across all WebSocket connections.
-    subscriptions: Arc<Semaphore>,
-    max_global_subscriptions: u32,
     pool_exempt: Arc<crate::rpc::answer::PoolExempt>,
     ids: Arc<dyn IdProvider>,
     node: tokio::runtime::Handle,
@@ -186,6 +252,10 @@ pub(crate) enum Entry {
     CachedPoint(CachedPoint),
     /// A key enumeration, written on the blocking pool through the answer budget.
     Native(Arc<crate::rpc::answer::Producer>),
+    /// Subscribes the connection to a feed.
+    Follow { client: Arc<RemoteClient>, feed: Feed },
+    /// Ends one of the connection's subscriptions to a feed.
+    Unfollow(Feed),
 }
 
 /// The node's entries by method name, an alias under its own name, consulted before the method
@@ -194,15 +264,7 @@ pub(crate) type Entries = Vec<(&'static str, Entry)>;
 
 impl Endpoint {
     fn try_new(config: &RpcConfiguration, address: &SocketAddr) -> Result<Arc<Self>, BoxError> {
-        let cors = match &config.cors {
-            Some(origins) => Cors::Listed(
-                origins
-                    .iter()
-                    .map(|origin| http::HeaderValue::try_from(origin.as_str()))
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-            None => Cors::Any,
-        };
+        let cors = Cors::try_new(config.cors.as_deref())?;
         Ok(Arc::new(Self {
             port: address.port(),
             hosts: matches!(cors, Cors::Listed(_)),
@@ -230,12 +292,7 @@ impl Endpoint {
     /// an HTTP answer, never a WebSocket, so the SDK's server, whose CORS layer only adds headers,
     /// lets any page a browser shows open a session; a native client states no origin.
     fn upgrades(&self, head: &framing::Head) -> bool {
-        match &self.cors {
-            Cors::Any => true,
-            Cors::Listed(origins) => {
-                head.origin.as_ref().is_none_or(|origin| origins.contains(origin))
-            }
-        }
+        head.origin.as_ref().is_none_or(|origin| self.cors.permits(origin))
     }
 
     /// The headers tower-http's CORS layer adds (0.5.2 `cors/mod.rs`): a preflight's own answer,
@@ -243,10 +300,10 @@ impl Endpoint {
     fn cors(&self, head: &framing::Head, buffer: &mut Vec<u8>, headers: CorsHeaders) {
         let origin = match &self.cors {
             Cors::Any => Some(&b"*"[..]),
-            Cors::Listed(origins) => head
+            Cors::Listed(_) => head
                 .origin
                 .as_ref()
-                .filter(|origin| origins.contains(origin))
+                .filter(|origin| self.cors.permits(origin))
                 .map(http::HeaderValue::as_bytes),
         };
         let any = matches!(self.cors, Cors::Any);
@@ -278,19 +335,15 @@ impl Endpoint {
         self.max_body + framing::HEAD_BYTES
     }
 
-    /// The SDK's rate limiter of a request or session from `peer`, unless its address, or the
+    /// Whether a request or session from `peer` is rate limited: not where its address, or the
     /// trusted proxy headers' address, is whitelisted (`sc-rpc-server` `lib.rs:205-242`).
-    fn limiter(&self, head: &framing::Head, peer: &SocketAddr) -> Option<metrics::Limiter> {
-        let limit = self.rate_limit?;
+    fn limits(&self, head: &framing::Head, peer: &SocketAddr) -> bool {
         let proxy = if self.trust_proxy_headers { proxy_address(head) } else { None };
         let address = match proxy {
             Some(address) => address,
             None => peer.ip(),
         };
-        if self.whitelist.iter().any(|network| network.contains(address)) {
-            return None;
-        }
-        Some(metrics::Limiter::per_minute(limit))
+        !self.whitelist.iter().any(|network| network.contains(address))
     }
 }
 
@@ -360,7 +413,7 @@ impl Drop for Server {
 
 /// A connection the acceptor hands to a serving thread.
 struct Accepted {
-    stream: TcpStream,
+    stream: std::net::TcpStream,
     peer: SocketAddr,
     socket: crate::sockets::Socket,
     endpoint: Arc<Endpoint>,
@@ -385,6 +438,8 @@ pub struct Bound {
     listeners: Vec<std::net::TcpListener>,
     config: RpcConfiguration,
     budget: Arc<Budget>,
+    /// The part of `budget` requests may hold.
+    inputs: Arc<Budget>,
     sockets: Option<Arc<crate::sockets::Sockets>>,
 }
 
@@ -401,10 +456,12 @@ impl Bound {
         &self.budget
     }
 
-    /// Injects the serving process's pool-backed root `Budget` shared across JSON-RPC and Flight SQL.
+    /// Injects the serving process's pool-backed root `Budget` shared across JSON-RPC and Flight
+    /// SQL, and the part of it that the requests of both may hold.
     #[must_use]
-    pub fn with_budget(mut self, budget: Arc<Budget>) -> Self {
+    pub fn with_budget(mut self, budget: Arc<Budget>, inputs: Arc<Budget>) -> Self {
         self.budget = budget;
+        self.inputs = inputs;
         self
     }
 
@@ -448,11 +505,15 @@ pub struct ServingConfiguration {
     pub pruning: shukuzo_store::pruning::Pruning,
     /// Whether `grandpa_genRecoveryWarpSyncCheckpoint` is mounted.
     pub warp_sync_checkpoint_rpc: bool,
+    /// Whether a caller refused unsafe methods may ask `state_queryStorage`.
+    pub query_storage_rpc: bool,
     /// Method names answered directly by N's service table and forwarded by S.
     pub service_methods: Vec<String>,
     /// Maximum concurrent off-chain runtime calls allowed in the serving child, bounded by the
     /// serving stack budget.
     pub offchain_runtime_slots: NonZeroU32,
+    /// The time that the chain gives a block, if it gives one.
+    pub block_time: Option<Duration>,
     /// Resolved memory limit shared with the SQL workers.
     pub query_memory: usize,
     /// Per-process seed obfuscating Ethereum filter identifiers.
@@ -495,8 +556,10 @@ impl ServingConfiguration {
             chain_properties,
             pruning,
             warp_sync_checkpoint_rpc: run.warp_sync_checkpoint_rpc.is_some(),
+            query_storage_rpc: run.query_storage_rpc.is_some(),
             service_methods: Vec::new(),
             offchain_runtime_slots,
+            block_time: store.block_time()?,
             query_memory,
             filter_seed,
             hasher_seed,
@@ -508,18 +571,6 @@ impl ServingConfiguration {
     /// Decodes the node's bootstrap serving configuration inside the serving child.
     pub fn decode(bytes: &[u8]) -> Result<Self, BoxError> {
         Ok(serde_json::from_slice(bytes)?)
-    }
-
-    /// Retained runtime call results cap derived from `Serving::of`.
-    #[must_use]
-    pub fn call_memo_bytes(&self) -> usize {
-        Serving::of(NonZero::<usize>::MIN, self.query_memory).call_memo
-    }
-
-    /// Serving-side read cache cap derived from `Serving::of`.
-    #[must_use]
-    pub fn read_cache_bytes(&self) -> usize {
-        Serving::of(NonZero::<usize>::MIN, self.query_memory).read_cache
     }
 
     /// Serializes the serving child's bootstrap payload.
@@ -615,13 +666,15 @@ pub fn try_from_listeners(
     let width = crate::rpc::serving_width(cpus);
     let addresses: Result<Vec<_>, _> =
         listeners.iter().map(std::net::TcpListener::local_addr).collect();
-    let budget = root_budget(Serving::of(cpus, DEFAULT_QUERY_MEMORY).budget_bytes())?;
+    let serving = Serving::of(cpus, DEFAULT_QUERY_MEMORY);
+    let budget = root_budget(serving.budget_bytes())?;
     Ok(Bound {
         width,
         addresses: addresses?,
         listeners,
         config: policy(config),
         budget,
+        inputs: input_budget(config, serving.input_bytes())?,
         sockets: None,
     })
 }
@@ -678,14 +731,20 @@ fn max_body_bytes(megabytes: u32) -> usize {
     cast::widen_u32_to_usize(megabytes.saturating_mul(MEGABYTE))
 }
 
-fn check_websocket_completion(config: &RpcConfiguration, budget: &Budget) -> Result<(), BoxError> {
+/// The credit of the largest request.
+fn largest_input(config: &RpcConfiguration) -> usize {
     let maximum = max_body_bytes(config.max_request_size).saturating_add(framing::HEAD_BYTES);
+    input::websocket_completion(maximum)
+}
+
+/// Checks that `budget` can hold the largest request.
+fn check_input(config: &RpcConfiguration, budget: &Budget) -> Result<(), BoxError> {
     let large_limit = if budget.limit() > budget::SMALL_RESERVE_BYTES {
         budget.limit() - budget::SMALL_RESERVE_BYTES
     } else {
         budget.limit()
     };
-    if input::websocket_completion(maximum) > large_limit {
+    if largest_input(config) > large_limit {
         return Err(BoxError::from(InputBudgetError { large_limit }));
     }
     Ok(())
@@ -699,12 +758,12 @@ pub fn prepare_serving(
     runtime: &tokio::runtime::Handle,
     rpc: crate::rpc::RemoteRpc,
     id_provider: Option<Box<dyn SubscriptionIdProvider>>,
-    serving: Arc<Semaphore>,
+    serving: Arc<Pool>,
     first_request: Duration,
 ) -> Result<PreparedServer, BoxError> {
-    let Bound { width, addresses, listeners, config, budget, sockets } = bound;
+    let Bound { width, addresses, listeners, config, budget, inputs, sockets } = bound;
     let (mut module, entries, hasher) = rpc.into_parts();
-    check_websocket_completion(&config, &budget)?;
+    check_input(&config, &budget)?;
     let pool_exempt = crate::rpc::take_pool_exempt(&mut module);
     for (name, _) in &entries {
         let _ = module.remove_method(name);
@@ -727,17 +786,14 @@ pub fn prepare_serving(
         None => crate::sockets::Sockets::shared_seeded(maximum_connections, first_request, hasher),
     };
     let eth_filters = filter_budget(&budget)?;
-    let global_subs = global_subscriptions(budget.limit());
     #[expect(clippy::disallowed_types, reason = "the counter that `Shared::connections` declares")]
     let connections = AtomicUsize::new(0);
     let shared = Arc::new(Shared {
+        width: serving.calls().available_permits(),
         pool: serving,
-        budget,
+        budget: Budgets { root: budget, inputs },
         eth_filters,
         sockets,
-        subscriptions: Arc::new(Semaphore::new(global_subs)),
-        max_global_subscriptions: u32::try_from(global_subs)
-            .expect("global subscription cap fits u32"),
         pool_exempt: Arc::new(pool_exempt),
         ids,
         node: runtime.clone(),
@@ -786,12 +842,13 @@ fn spawn_threads(
     stopping: &watch::Receiver<bool>,
 ) -> Result<Arc<[Thread]>, BoxError> {
     let mut threads = Vec::with_capacity(width.get());
+    let nice = shukuzo_platform::process::thread_nice()?;
     for index in 0..width.get() {
         let (sender, receiver) = mpsc::channel(ACCEPT_BACKLOG);
         #[expect(clippy::disallowed_types, reason = "the count that `Thread::open` declares")]
         let open = Arc::new(AtomicUsize::new(0));
         threads.push(Thread { sender, open: Arc::clone(&open) });
-        let worker = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        let worker = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let shared = Arc::clone(shared);
         let stopping = stopping.clone();
         #[expect(
@@ -801,7 +858,10 @@ fn spawn_threads(
         let _ = std::thread::Builder::new()
             .name(format!("shukuzo-rpc-{index}"))
             .stack_size(budget::THREAD_STACK_BYTES)
-            .spawn(move || serve(&worker, receiver, &shared, &stopping))?;
+            .spawn(move || {
+                shukuzo_platform::process::keep_nice(nice);
+                serve(&worker, receiver, &shared, &stopping);
+            })?;
     }
     Ok(Arc::<[Thread]>::from(threads))
 }
@@ -918,6 +978,8 @@ async fn accept(
             .iter()
             .min_by_key(|thread| thread.open.load(Ordering::Relaxed))
             .expect("start spawns at least one serving thread");
+        // The thread that serves the socket polls it.
+        let Ok(stream) = stream.into_std() else { continue };
         let accepted = Accepted {
             stream,
             peer,
@@ -933,7 +995,7 @@ async fn accept(
     Ok(())
 }
 
-/// Polls the thread's connections and timers. The sockets stay registered with the node runtime.
+/// Polls the thread's connections, their sockets and timers.
 fn serve(
     runtime: &tokio::runtime::Runtime,
     mut receiver: mpsc::Receiver<Accepted>,
@@ -952,10 +1014,11 @@ fn serve(
                     None => break,
                 },
             };
+            let Ok(stream) = TcpStream::from_std(accepted.stream) else { continue };
             drop(tokio::task::spawn_local(
                 connection::Connection {
                     read: input::Buffer::default(),
-                    output: connection::Output::default(),
+                    output: connection::Output::new(&shared.budget.root),
                     endpoint: accepted.endpoint,
                     shared: Arc::clone(shared),
                     methods: accepted.methods,
@@ -963,7 +1026,7 @@ fn serve(
                     stop: stopping.clone(),
                     parking: crate::sockets::idle::Parking::default(),
                     socket: accepted.socket,
-                    stream: accepted.stream,
+                    stream,
                     open: accepted.open,
                 }
                 .serve(),

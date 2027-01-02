@@ -5,11 +5,14 @@ use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Int32Array, RecordBatch, StringArray, StringBuilder};
+use arrow::array::{
+    Array as _, ArrayRef, AsArray as _, Int32Array, OffsetSizeTrait, RecordBatch, StringArray,
+    StringBuilder, UInt8Array,
+};
 use arrow::compute::kernels::comparison;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::ipc::writer::IpcWriteOptions;
-use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
+use arrow_flight::encode::{self, DictionaryHandling, FlightDataEncoder, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
 use arrow_flight::sql::metadata::{
     GetTablesBuilder, SqlInfoDataBuilder, XdbcTypeInfo, XdbcTypeInfoDataBuilder,
@@ -23,20 +26,23 @@ use bytes::Bytes;
 use datafusion::catalog::information_schema::InformationSchemaProvider;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
 use datafusion::common::metadata::{FieldMetadata, ScalarAndMetadata};
-use datafusion::common::{Constraint, DataFusionError, ScalarValue};
+use datafusion::common::{Constraint, DataFusionError, ScalarValue, hash_utils};
 use datafusion::execution::SessionState;
+use datafusion::physical_expr::expressions;
+use datafusion::physical_expr::simplifier::PhysicalExprSimplifier;
 use flatbuffers::VerifierOptions;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use prost::Message as _;
 use shukuzo_executor::Worker;
 use tonic::{Code, Status};
 
-use crate::boundary::{Client, DeclarationInit, Failure, QueryPayload, Task, Terminal};
+use crate::boundary::{Client, DeclarationInit, Failure, QueryPayload, Results, Task, Terminal};
 use crate::error::Refusal;
 use crate::session::control::{Cost, StatementControl};
 use crate::session::planner::{ParameterFields, VersionPlanner};
 use crate::session::{self, Declared, Session};
-use crate::{flight, status};
+use crate::tables::Reading;
+use crate::{call, flight, status};
 
 /// Failure returned when loading a zygote or serving a worker call.
 #[derive(Debug)]
@@ -104,7 +110,8 @@ impl fmt::Debug for Loaded {
     }
 }
 
-/// Loads the SQL session state, Wasmtime runtime, and optional head declarations on the zygote.
+/// Loads the SQL session state, Wasmtime runtime, and optional head declarations and their called
+/// runtime on the zygote.
 ///
 /// Drops the temporary declaration client before returning so the frozen zygote holds no open
 /// connections and no head facts.
@@ -114,7 +121,7 @@ pub fn load(socket: UnixStream) -> Result<Loaded, WorkerError> {
     Ok(loaded)
 }
 
-fn load_with(socket: UnixStream, executor: Worker) -> Result<Loaded, WorkerError> {
+fn load_with(socket: UnixStream, mut executor: Worker) -> Result<Loaded, WorkerError> {
     session::control::install_tracer();
     let DeclarationInit { ss58_format, client } = Client::connect_declaration(socket)?;
     let control = Arc::new(StatementControl::default());
@@ -122,8 +129,10 @@ fn load_with(socket: UnixStream, executor: Worker) -> Result<Loaded, WorkerError
     let mut state = session::template(ss58_format, &control, &versions)?;
     let declared = match client {
         Some(client) => {
-            let declared = Arc::new(Declared::load(&client, &versions)?);
-            drop(client);
+            let client = Arc::new(client);
+            let declared = Arc::new(Declared::load(&client, &versions, Reading::Ahead)?);
+            // A head whose runtime does not answer still serves tables, and its calls say why.
+            let (Ok(()) | Err(_)) = call::call_head(&client, &mut executor);
             state.register_catalog_list(Arc::clone(&declared.catalogs));
             Some(declared)
         }
@@ -138,23 +147,28 @@ fn load_with(socket: UnixStream, executor: Worker) -> Result<Loaded, WorkerError
     })
 }
 
+/// Makes what `DataFusion` keeps once it is made: the statics of a hash join, the thread's buffer for
+/// the hashes of a batch and the row on which constants are evaluated. A worker that holds more
+/// than its image after a statement serves no other.
 fn warmup(state: &SessionState) -> Result<(), WorkerError> {
     let rt = runtime().map_err(|error| DataFusionError::External(Box::new(error)))?;
     rt.block_on(async {
-        let logical = state.create_logical_plan("SELECT 1 AS n").await?;
+        let sql = "SELECT a.n FROM (VALUES (1)) a(n) JOIN (VALUES (1)) b(n) ON a.n = b.n";
+        let logical = state.create_logical_plan(sql).await?;
         let physical = state.create_physical_plan(&logical).await?;
         let stream = datafusion::physical_plan::execute_stream(physical, state.task_ctx())?;
         let schema = stream.schema();
-        let mut encoded = FlightDataEncoderBuilder::new()
-            .with_schema(schema)
-            .with_dictionary_handling(DictionaryHandling::Resend)
-            .build(stream.map_err(|error| FlightError::from(sql_error(&error))));
+        let mut encoded =
+            encoded(schema, stream.map_err(|error| FlightError::from(sql_error(&error))));
         // Bound: drains the finite single-row warmup stream.
         while let Some(item) = encoded.next().await {
             let _ = item.map_err(|error| DataFusionError::External(Box::new(error)))?;
         }
         Ok::<(), DataFusionError>(())
     })?;
+    let batch: ArrayRef = Arc::new(UInt8Array::from(vec![0; state.config().batch_size()]));
+    hash_utils::with_hashes([&batch], &hash_utils::RandomState::default(), |_| Ok(()))?;
+    let _ = PhysicalExprSimplifier::new(&Schema::empty()).simplify(expressions::lit(true))?;
     Ok(())
 }
 
@@ -162,30 +176,26 @@ fn warmup(state: &SessionState) -> Result<(), WorkerError> {
 const MAX_REUSES: usize = 256;
 
 /// Serves one or more statement calls inside a forked worker process.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "matches shukuzo_workers::zygote::run's fn(T, UnixStream) worker entry point"
-)]
-pub fn serve(loaded: Loaded, mut socket: UnixStream) -> Result<(), WorkerError> {
+pub fn serve(loaded: &Loaded, mut socket: UnixStream) -> Result<(), WorkerError> {
     let mut reuses: usize = 0;
     // Bound: each pass serves one statement and exits once any reuse predicate fails
     // or `reuses` reaches `MAX_REUSES`.
     loop {
-        let reusable = serve_one(&loaded, socket)?;
-        if !reusable || reuses >= MAX_REUSES {
+        let Some(calls) = serve_one(loaded, socket)? else { break };
+        if reuses >= MAX_REUSES || !shukuzo_workers::zygote::try_reuse(&calls) {
             break;
         }
-        let Some(next) = shukuzo_workers::zygote::try_reuse() else { break };
-        socket = next;
+        socket = calls;
         reuses += 1;
     }
     Ok(())
 }
 
-fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<bool, WorkerError> {
-    let (client, task) = match Client::connect_work(socket) {
+/// Serves the statement that `socket` brings, and gives `socket` back if it left nothing behind.
+fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<Option<UnixStream>, WorkerError> {
+    let (client, task, mut results) = match Client::connect_work(socket) {
         Ok(work) => work,
-        Err(Failure::Closed) => return Ok(false),
+        Err(Failure::Closed) => return Ok(None),
         Err(error) => return Err(WorkerError::from(error)),
     };
     let client = Arc::new(client);
@@ -193,10 +203,10 @@ fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<bool, WorkerError> {
         .declared
         .as_ref()
         .is_some_and(|declared| declared.key == client.open().declaration_key);
-    let outcome = session::control::contained(|| run_task(loaded, &client, task));
+    let linked = loaded.executor.lock().head().map(|(hash, _)| *hash);
+    let outcome = session::control::contained(|| run_task(loaded, &client, &mut results, task));
     loaded.versions.clear();
     loaded.control.reset();
-    let wasm_attempted = loaded.declared.as_deref().is_some_and(Declared::finish_statement);
     let clean_completion = matches!(outcome, Ok(Ok(_)));
     let terminal = match outcome {
         Ok(Ok(terminal)) => terminal,
@@ -209,18 +219,17 @@ fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<bool, WorkerError> {
             message: format!("query worker panicked: {}", crate::error::wording(&error)),
         },
     };
-    let sent_ok = match client.send_terminal(terminal) {
+    let sent_ok = match results.send_terminal(terminal) {
         Ok(()) => true,
         Err(Failure::Closed) => false,
         Err(error) => return Err(WorkerError::from(error)),
     };
-    let exclusive_client = Arc::strong_count(&client) == 1;
-    drop(client);
-    let wasm_touched = wasm_attempted || loaded.executor.lock().head().is_some();
+    let calls = Arc::into_inner(client).map(Client::into_socket);
+    let head_kept = loaded.executor.lock().head().map(|(hash, _)| *hash) == linked;
     let pool_empty = loaded.state.runtime_env().memory_pool.reserved() == 0;
     let statement_ok = clean_completion && sent_ok && declaration_matches;
-    let state_clean = exclusive_client && !wasm_touched && pool_empty;
-    Ok(statement_ok && state_clean)
+    let state_clean = head_kept && pool_empty;
+    Ok(calls.filter(|_| statement_ok && state_clean))
 }
 
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -233,7 +242,9 @@ fn select_declared(loaded: &Loaded, client: &Arc<Client>) -> Result<Arc<Declared
     {
         return Ok(Arc::clone(existing));
     }
-    Declared::load(client, &loaded.versions).map(Arc::new).map_err(|error| sql_error(&error))
+    Declared::load(client, &loaded.versions, Reading::Named)
+        .map(Arc::new)
+        .map_err(|error| sql_error(&error))
 }
 
 fn open_session(loaded: &Loaded, declared: Arc<Declared>, client: &Arc<Client>) -> Session {
@@ -293,31 +304,124 @@ fn run_describe(
     Ok(Terminal::Schema(schema))
 }
 
-fn send_flight_data(client: &Client, data: &FlightData) -> Result<(), Status> {
+fn send_flight_data(results: &mut Results, data: &FlightData) -> Result<(), Status> {
     if data.encoded_len() > flight::MAX_RESULT_BYTES {
         return Err(Status::resource_exhausted(format!(
             "Flight result message exceeds {} bytes.",
             flight::MAX_RESULT_BYTES
         )));
     }
-    client.send_flight_data(data).map_err(|error| sql_error(&error.into_error()))
+    results.send_flight_data(data).map_err(|error| sql_error(&error.into_error()))
+}
+
+/// The values that lists with these `offsets` name, out of those their batch shares.
+fn listed<Offset: OffsetSizeTrait>(offsets: &[Offset], values: &ArrayRef) -> ArrayRef {
+    let [start, end] = [offsets.first(), offsets.last()]
+        .map(|offset| offset.expect("lists have one offset more than rows").as_usize());
+    values.slice(start, end - start)
+}
+
+/// The bytes the rows of `batch`, a slice of one of `whole` rows, take in a message.
+#[expect(clippy::wildcard_enum_match_arm, reason = "this match names the nested Arrow layouts")]
+fn row_bytes(batch: &RecordBatch, whole: usize) -> Result<usize, FlightError> {
+    let mut bytes = 0;
+    let mut arrays = Vec::from(batch.columns());
+    // Bound: each pass measures one array of the finite nesting of the columns.
+    while let Some(array) = arrays.pop() {
+        let rows = array.len();
+        match array.data_type() {
+            DataType::List(_) => {
+                let list = array.as_list::<i32>();
+                bytes += rows * size_of::<i32>();
+                arrays.push(listed(list.offsets(), list.values()));
+            }
+            DataType::LargeList(_) => {
+                let list = array.as_list::<i64>();
+                bytes += rows * size_of::<i64>();
+                arrays.push(listed(list.offsets(), list.values()));
+            }
+            DataType::Map(_, _) => {
+                let map = array.as_map();
+                bytes += rows * size_of::<i32>();
+                arrays.extend([map.keys(), map.values()].map(|side| listed(map.offsets(), side)));
+            }
+            DataType::FixedSizeList(_, _) => {
+                arrays.push(Arc::clone(array.as_fixed_size_list().values()));
+            }
+            DataType::Struct(_) => arrays.extend_from_slice(array.as_struct().columns()),
+            // The dictionary itself is a message of its own.
+            DataType::Dictionary(_, _) => bytes += rows * size_of::<i64>(),
+            // Every message carries all the items, so a cut saves nothing of them.
+            DataType::ListView(_) | DataType::LargeListView(_) => bytes += rows * size_of::<u128>(),
+            // A slice reports the values of its whole batch.
+            DataType::RunEndEncoded(_, _) | DataType::Union(_, _) => {
+                let shared = array.to_data().get_slice_memory_size()?;
+                bytes += shared / whole * batch.num_rows();
+            }
+            _ => bytes += array.to_data().get_slice_memory_size()?,
+        }
+    }
+    Ok(bytes)
+}
+
+/// Halves `batch` until each part fits a message or is one row.
+fn parts(batch: RecordBatch) -> Result<Vec<RecordBatch>, FlightError> {
+    let whole = batch.num_rows();
+    let mut fitting = Vec::new();
+    let mut left = vec![batch];
+    // Bound: each pass keeps a part or cuts it into two of fewer rows.
+    while let Some(part) = left.pop() {
+        let rows = part.num_rows();
+        if rows > 1 && row_bytes(&part, whole)? > encode::GRPC_TARGET_MAX_FLIGHT_SIZE_BYTES {
+            left.push(part.slice(rows / 2, rows - rows / 2));
+            left.push(part.slice(0, rows / 2));
+        } else {
+            fitting.push(part);
+        }
+    }
+    Ok(fitting)
+}
+
+/// Encodes `batches` in messages cut by the size of their rows. The encoder's own cut gives every
+/// message as many rows as the next, however large they are.
+fn encoded<Batches: futures::Stream<Item = Result<RecordBatch, FlightError>> + Send + 'static>(
+    schema: arrow::datatypes::SchemaRef,
+    batches: Batches,
+) -> FlightDataEncoder {
+    let cut = batches
+        .map(|batch| batch.and_then(parts))
+        .map_ok(|fitting| stream::iter(fitting.into_iter().map(Ok)));
+    FlightDataEncoderBuilder::new()
+        .with_schema(schema)
+        .with_dictionary_handling(DictionaryHandling::Resend)
+        .with_max_flight_data_size(usize::MAX)
+        .build(cut.try_flatten())
 }
 
 fn send_batches<
-    Batches: futures::Stream<Item = Result<RecordBatch, FlightError>> + Send + 'static,
+    Batches: futures::Stream<Item = Result<RecordBatch, FlightError>> + Send + Unpin + 'static,
 >(
-    client: &Client,
+    results: &mut Results,
     rt: &tokio::runtime::Runtime,
     schema: arrow::datatypes::SchemaRef,
-    batches: Batches,
+    mut batches: Batches,
 ) -> Result<(), Status> {
-    let mut encoded = FlightDataEncoderBuilder::new()
-        .with_schema(schema)
-        .with_dictionary_handling(DictionaryHandling::Resend)
-        .build(batches);
+    // Poll until the first non-empty batch (or end of stream) before emitting the schema frame so
+    // errors and serving preemptions before any row is produced happen before the client sees any
+    // frame.
+    // Bound: each pass consumes one batch from the finite statement stream.
+    let first = loop {
+        match rt.block_on(batches.next()) {
+            Some(Ok(batch)) if batch.num_rows() == 0 => {}
+            Some(Ok(batch)) => break Some(batch),
+            Some(Err(error)) => return Err(Status::from(error)),
+            None => break None,
+        }
+    };
+    let mut encoded = encoded(schema, stream::iter(first.map(Ok)).chain(batches));
     // Bound: one IPC message per pass until the finite statement stream ends.
     while let Some(item) = rt.block_on(encoded.next()) {
-        send_flight_data(client, &item.map_err(Status::from)?)?;
+        send_flight_data(results, &item.map_err(Status::from)?)?;
     }
     Ok(())
 }
@@ -326,6 +430,7 @@ fn run_execute(
     loaded: &Loaded,
     declared: Arc<Declared>,
     client: &Arc<Client>,
+    results: &mut Results,
     rt: &tokio::runtime::Runtime,
     query: QueryPayload,
 ) -> Result<Terminal, Status> {
@@ -338,7 +443,7 @@ fn run_execute(
                 rt.block_on(session.stream(&sql, bound)).map_err(|error| sql_error(&error))?;
             let schema = batches.schema();
             send_batches(
-                client,
+                results,
                 rt,
                 schema,
                 batches.map_err(|error| FlightError::from(sql_error(&error))),
@@ -353,19 +458,24 @@ fn run_execute(
             let batch = batch
                 .with_schema(Arc::clone(&schema))
                 .map_err(|error| Status::internal(format!("{error}")))?;
-            send_batches(client, rt, schema, stream::iter([Ok(batch)]))?;
+            send_batches(results, rt, schema, stream::iter([Ok(batch)]))?;
             Ok(Terminal::Done)
         }
     }
 }
 
-fn run_task(loaded: &Loaded, client: &Arc<Client>, task: Task) -> Result<Terminal, Status> {
+fn run_task(
+    loaded: &Loaded,
+    client: &Arc<Client>,
+    results: &mut Results,
+    task: Task,
+) -> Result<Terminal, Status> {
     let declared = select_declared(loaded, client)?;
     let rt = runtime().map_err(|error| Status::internal(format!("{error}")))?;
     match task {
         Task::Prepare { sql } => run_prepare(loaded, declared, client, &rt, &sql),
         Task::Describe { query } => run_describe(loaded, declared, client, &rt, query),
-        Task::Execute { query } => run_execute(loaded, declared, client, &rt, query),
+        Task::Execute { query } => run_execute(loaded, declared, client, results, &rt, query),
     }
 }
 
@@ -528,6 +638,8 @@ async fn discovery(
                     i32::from(SqlSupportedTransaction::None),
                 );
                 builder.append(SqlInfo::FlightSqlServerBulkIngestion, false);
+                builder.append(SqlInfo::SqlIdentifierQuoteChar, "\"");
+                builder.append(SqlInfo::SqlSearchStringEscape, "\\");
                 let data = builder.build().map_err(|error| Status::internal(format!("{error}")))?;
                 command.into_builder(&data).build()
             }
@@ -807,11 +919,16 @@ fn matching(names: Vec<String>, pattern: Option<&str>) -> Result<Vec<String>, St
 pub(crate) mod tests {
     use std::os::unix::net::UnixStream;
 
+    use datafusion::catalog::CatalogProviderList;
     use shukuzo_executor::Worker;
 
     use crate::worker::{Loaded, WorkerError, load_with};
 
     pub(crate) fn load_in_process(socket: UnixStream) -> Result<Loaded, WorkerError> {
         load_with(socket, Worker::in_process()?)
+    }
+
+    pub(crate) fn catalogs(loaded: &Loaded) -> &dyn CatalogProviderList {
+        loaded.declared.as_ref().unwrap().catalogs.as_ref()
     }
 }

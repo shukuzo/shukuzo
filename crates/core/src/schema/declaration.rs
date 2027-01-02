@@ -203,6 +203,16 @@ pub fn account_path() -> Path<PortableForm> {
     sp_core::crypto::AccountId32::type_info().path.into_portable(&mut scale_info::Registry::new())
 }
 
+/// The SDK path used for both type recognition and 20-byte EVM address index keys.
+pub fn h160_path() -> Path<PortableForm> {
+    sp_core::H160::type_info().path.into_portable(&mut scale_info::Registry::new())
+}
+
+/// The SDK path used for both type recognition and 32-byte hash index keys.
+pub fn h256_path() -> Path<PortableForm> {
+    sp_core::H256::type_info().path.into_portable(&mut scale_info::Registry::new())
+}
+
 fn bytes(registry: &PortableRegistry, id: u32, length: u32) -> bool {
     let Some(ty) = registry.resolve(id) else { return false };
     let TypeDef::Array(array) = &ty.type_def else { return false };

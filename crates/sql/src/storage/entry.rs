@@ -11,10 +11,11 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::{StoreError, code, file};
 
+use crate::error::{self, Place as _};
+use crate::errors;
 use crate::session::control::StatementControl;
 use crate::storage::declared::selection;
 use crate::storage::{Aligned, Declaration, Declared, KeyPart, KeyUse};
-use crate::{error, errors};
 
 /// One entry, typed at the session block, with the history that encodes its keys and values.
 pub(crate) struct Reader<'query> {
@@ -22,6 +23,8 @@ pub(crate) struct Reader<'query> {
     pub control: &'query StatementControl,
     pub history: &'query Declared,
     pub columns: &'query Aligned,
+    /// Whether the head lacks the name, so that a block without it is refused, not `NULL`.
+    pub removed: bool,
 }
 
 struct Request {
@@ -97,10 +100,10 @@ impl Reader<'_> {
                 active = value.run;
             }
             let resolver = errors.as_mut().map(|errors| (value.block, errors.as_resolver()));
-            let (next, rest) =
-                decoder.append_with(bytes, resolver).map_err(invalid).map_err(|error| {
-                    error.context(format!("{} at block {}", self.name, value.block))
-                })?;
+            let (next, rest) = decoder
+                .append_with(bytes, resolver)
+                .map_err(invalid)
+                .map_err(|error| error.at(format!("{} at block {}", self.name, value.block)))?;
             if !rest.is_empty() {
                 return Err(DataFusionError::Execution(format!(
                     "{} at block {} leaves {} undecoded bytes",
@@ -128,7 +131,11 @@ impl Reader<'_> {
                     },
                 )));
             }
-            let Some(declared) = self.history.at(self.name, block)? else { continue };
+            let declared = match self.history.at(self.name, block)? {
+                Some(declared) => declared,
+                None if self.removed => return Err(self.history.absent(self.name, block)?),
+                None => continue,
+            };
             self.columns.require(self.history.client(), block, None)?;
             requests.push(Request { index, block, declared });
         }

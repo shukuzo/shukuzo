@@ -107,7 +107,8 @@ impl Position {
 pub struct Rows {
     chain: sp_core::H256,
     storage: Storage,
-    prefix: Option<Vec<u8>>,
+    /// The key prefixes read, in key order and none under another; the whole entry where absent.
+    prefixes: Option<Arc<[Vec<u8>]>>,
     reads: Vec<FileReads>,
     file: Option<Box<FileCursor<'static>>>,
     blocks: RangeInclusive<u32>,
@@ -238,7 +239,7 @@ impl Rows {
         Ok(Self {
             chain: *chain,
             storage,
-            prefix: None,
+            prefixes: None,
             reads: Vec::new(),
             file: None,
             blocks,
@@ -289,15 +290,17 @@ impl Rows {
         Ok(())
     }
 
-    /// Restricts rows to keys under `prefix` within the entry, before the first read.
-    pub fn restrict_prefix(&mut self, prefix: Vec<u8>) -> Result<(), StoreError> {
+    /// Restricts rows to keys under `prefixes`, which are in key order and none under another,
+    /// within the entry, before the first read.
+    pub fn restrict_prefixes(&mut self, prefixes: Arc<[Vec<u8>]>) -> Result<(), StoreError> {
         if self.after.is_some() || self.first != self.initial() || self.done {
             return Err(StoreError::InvalidCursor);
         }
-        if !prefix.starts_with(self.entry_prefix()) {
+        let whole = self.entry().prefix();
+        if !prefixes.iter().all(|prefix| prefix.starts_with(whole)) {
             return Err(StoreError::InvalidPrefix);
         }
-        self.prefix = Some(prefix);
+        self.prefixes = Some(prefixes);
         Ok(())
     }
 
@@ -580,7 +583,7 @@ impl Rows {
             let Some(((block, key), presented)) = crate::generation::lineage_storage(
                 changes,
                 entry,
-                self.entry_prefix(),
+                self.prefixes.as_deref(),
                 blocks.clone(),
                 last.as_ref(),
                 self.direction,
@@ -652,7 +655,7 @@ impl Rows {
         let pin = record.held(&self.chain, kind);
         let (region, opening) = pin.region()?;
         if let Consumer::Count(count) = &mut call.visit.consumer
-            && self.prefix.is_none()
+            && self.prefixes.is_none()
             && self.exact_key().is_none()
             && self.after.is_none()
         {
@@ -667,16 +670,14 @@ impl Rows {
                 return Ok(self.pass(call, &blocks));
             }
         }
-        let region_bytes = pin.region_bytes(&region)?;
-        let prefix_bytes = self.prefix.as_ref().map(Vec::len).unwrap_or(0);
-        let workspace = region_bytes.checked_add(prefix_bytes).ok_or(StoreError::SizeOverflow)?;
+        let workspace = pin.region_bytes(&region)?;
         let charge = file_workspace(call, workspace)?;
         call.reserve(
             self.retained() + size_of::<FileCursor<'_>>() + call.rollback_bytes + call.cursor_bytes,
         )?;
         let scanned = FilePosition { file, first: self.first, blocks };
         let cursor = FileOpen { scanned, workspace, charge };
-        let pages = pin.owned().into_region(&region, opening, region_bytes)?;
+        let pages = pin.owned().into_region(&region, opening, workspace)?;
         let cursor = self.open_cursor(pages, cursor)?;
         self.read_open(call, Box::new(cursor))
     }
@@ -690,7 +691,7 @@ impl Rows {
         let mut rows = crate::file::raw::paged::rows::BlockRows::new(
             pages,
             scanned.blocks.clone(),
-            self.prefix.clone(),
+            self.prefixes.clone(),
             self.row_direction(),
         );
         let pass_bytes = rows.pass_bytes()?;
@@ -847,15 +848,6 @@ impl Rows {
         let (Storage::Changes(entry) | Storage::Snapshot(entry)) = &self.storage;
         entry
     }
-    fn entry_prefix(&self) -> &[u8] {
-        if let Some(prefix) = &self.prefix {
-            return prefix;
-        }
-        match self.entry() {
-            Entry::Main(key) => key.bytes(),
-            Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
-        }
-    }
     fn advance(&mut self, through: u32) {
         self.file = None;
         let next = match self.direction {
@@ -872,10 +864,7 @@ impl Rows {
     }
     fn scanned(&mut self, block: u32, key: Vec<u8>) {
         let direction = self.row_direction();
-        if !key.starts_with(self.entry_prefix())
-            && follows(&key[..], self.entry_prefix(), direction)
-            || matches!(self.entry(), Entry::Main(Key::Short(short)) if follows(&key[..], short.as_ref(), direction))
-        {
+        if self.exact_key().is_some_and(|only| follows(&key[..], only, direction)) {
             self.advance(block);
         } else {
             self.after = Some((block, key));
@@ -1034,16 +1023,6 @@ impl Walk<'_> {
             (candidate.start, !candidate.is_closed()) < (held.start, !held.is_closed())
         }
     }
-}
-
-/// Selects the next body chunk from the identities the block capture owns.
-pub(crate) fn body_source<'capture>(
-    blocks: &RangeInclusive<u32>,
-    next: u32,
-    direction: Direction,
-    catalogue: &'capture crate::store::Catalogue,
-) -> Option<(Source<'capture>, RangeInclusive<u32>)> {
-    select_source(&Storage::Changes(Entry::Extrinsics), blocks, next, direction, catalogue, &[])
 }
 
 fn select_source<'published>(
@@ -2000,12 +1979,19 @@ mod tests {
             let (history, written) = versioned(&mut random);
             let store = &history.store;
             let entries = [
-                (Entry::Main(Entry::of(&[83; 32]).into_owned()), [&[83; 32][..], b"a"].concat()),
-                (Entry::Main(Entry::of(b"short").into_owned()), b"short".to_vec()),
-                (Entry::Child(Box::from(&b"child"[..])), b"xy".to_vec()),
+                (
+                    Entry::Main(Entry::of(&[83; 32]).into_owned()),
+                    [&b"aa"[..], b"ab", b"az", b"b"].map(|end| [&[83; 32], end].concat()).to_vec(),
+                ),
+                (
+                    Entry::Main(Entry::of(&[83; 32]).into_owned()),
+                    vec![[&[83; 32][..], b"a"].concat()],
+                ),
+                (Entry::Main(Entry::of(b"short").into_owned()), vec![b"short".to_vec()]),
+                (Entry::Child(Box::from(&b"child"[..])), vec![b"w".to_vec(), b"xy".to_vec()]),
             ];
             for _ in 0..60 {
-                let (entry, prefix) = random.pick(&entries);
+                let (entry, prefixes) = random.pick(&entries);
                 let edge = |random: &mut SplitMix64| {
                     if random.chance(30) {
                         *random.pick(&[64, 127, 128, 191, 192, 213])
@@ -2016,7 +2002,7 @@ mod tests {
                 let (one, other) = (edge(&mut random), edge(&mut random));
                 let blocks = one.min(other)..=one.max(other);
                 let direction = *random.pick(&[Direction::Forward, Direction::Reverse]);
-                let restricted = random.chance(25);
+                let restricted = random.chance(50);
                 let limit = core::num::NonZeroUsize::new(1 + random.below(90)).unwrap();
                 let opened = || {
                     let mut rows = Rows::try_new(
@@ -2029,7 +2015,7 @@ mod tests {
                     .unwrap();
                     rows.select_reverse(direction).unwrap();
                     if restricted {
-                        rows.restrict_prefix(prefix.clone()).unwrap();
+                        rows.restrict_prefixes(Arc::from(prefixes.clone())).unwrap();
                     }
                     rows
                 };
@@ -2043,18 +2029,19 @@ mod tests {
                 if direction == Direction::Reverse {
                     delivered.reverse();
                 }
-                let base = match entry {
-                    Entry::Main(key) if !restricted => key.bytes(),
-                    _ if restricted => prefix,
-                    _ => &[],
-                };
+                let whole = [entry.prefix().to_vec()];
+                let bases = if restricted { prefixes.as_slice() } else { &whole };
                 let child = matches!(entry, Entry::Child(_));
                 let expected: Vec<_> = written
                     .iter()
                     .filter(|(block, key, under)| {
                         *under == child
                             && blocks.contains(block)
-                            && if base == b"short" { key == base } else { key.starts_with(base) }
+                            && if whole == [b"short"] {
+                                *key == whole[0]
+                            } else {
+                                bases.iter().any(|base| key.starts_with(base))
+                            }
                     })
                     .map(|(block, key, _)| (*block, key.clone()))
                     .collect();

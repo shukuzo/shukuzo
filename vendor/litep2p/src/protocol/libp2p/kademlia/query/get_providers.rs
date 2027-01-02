@@ -290,7 +290,7 @@ impl GetProvidersContext {
         if self.is_done() {
             // If we cannot make progress, return the final result.
             // A query failed when we are not able to find any providers.
-            if self.found_providers.is_empty() {
+            if self.found_providers.is_empty() && self.config.known_providers.is_empty() {
                 Some(QueryAction::QueryFailed {
                     query: self.config.query,
                 })
@@ -353,6 +353,21 @@ mod tests {
             }
             _ => panic!("Unexpected event"),
         }
+    }
+
+    #[test]
+    fn known_provider_is_a_result() {
+        let config = GetProvidersConfig {
+            known_providers: vec![peer_to_kad(PeerId::random())],
+            ..default_config()
+        };
+
+        let mut context = GetProvidersContext::new(config, VecDeque::new());
+        assert!(matches!(
+            context.next_action(),
+            Some(QueryAction::QuerySucceeded { .. })
+        ));
+        assert_eq!(context.found_providers().len(), 1);
     }
 
     #[test]

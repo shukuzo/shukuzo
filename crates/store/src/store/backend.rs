@@ -244,7 +244,7 @@ impl Drop for PreparedReimport<'_, '_> {
                 }
             }
             drop((files, read));
-            crate::prune::unlink(self.store, unrecorded)?;
+            let _ = crate::prune::unlink(self.store, unrecorded)?;
             crate::store::sync_directory(
                 &self.store.core.writes,
                 &self.store.core.shared.directory,
@@ -822,12 +822,15 @@ impl Store {
             &mut write.open_table(crate::block::BODIES)?,
             &mut write.open_table(crate::changes::CHANGES)?,
         )?;
+        // reason: the flag is cleared before the voter is spawned, whose task makes its writes.
+        let votes = self.votes.load(core::sync::atomic::Ordering::Relaxed);
         let (mut next, mut durability) = match next {
             Some(next) => (next, crate::store::Durability::Flushed),
             // GRANDPA can broadcast a vote as soon as its voter state write returns.
-            None if aux
-                .iter()
-                .any(|(key, _)| key == crate::finality::record::GRANDPA_VOTER_ROUNDS) =>
+            None if votes
+                && aux
+                    .iter()
+                    .any(|(key, _)| key == crate::finality::record::GRANDPA_VOTER_ROUNDS) =>
             {
                 (self.core.facts(), crate::store::Durability::Flushed)
             }
@@ -1212,7 +1215,8 @@ impl Store {
             published,
             Some(crate::store::Hold::Read(lease)),
             number,
-        )?;
+        )?
+        .charged(charge.budget());
         let layers = crate::state::kept::Layers { block: number, branch: &branch };
         let child_key = child.map(sp_storage::ChildInfo::storage_key);
         for &index in &collected.missed {
@@ -1558,8 +1562,7 @@ impl Store {
     }
 
     /// Imports a block whose state replaces the store's: the received state of a sync or the
-    /// pairs of a hard fork, finalized at the block, then closes its snapshot; or commits the
-    /// history cursor's top.
+    /// pairs of a hard fork, finalized at the block; or commits the history cursor's top.
     fn import_received_state(
         &self,
         header: &Header,
@@ -1592,13 +1595,11 @@ impl Store {
             return Err(StoreError::AuthoritySetMismatch { block: header.number });
         }
         let completed;
-        let mut received_rows;
         let rows = match reset {
             Reset::Pairs(state) => StateRows::Pairs(state),
             Reset::Target(crate::prepare::Target::Received(received)) => {
                 completed = received;
-                received_rows = completed.rows()?;
-                StateRows::Stream(&mut received_rows)
+                StateRows::Received(&completed)
             }
             // reason: the cursor committed every block below its top, which this import commits
             // finalized by the verified target, with GRANDPA's and BABE's records, under the set
@@ -1621,7 +1622,7 @@ impl Store {
                 body,
             },
         )?;
-        self.close_snapshots()
+        Ok(())
     }
 
     /// The blocks a state import keeps below its target with the set changes its verification
@@ -1833,12 +1834,12 @@ impl Store {
         Ok(FinalizedReimport { header, body, proofs })
     }
 
-    /// Closes the snapshot of the state an operation imported, before the operation returns, so no
-    /// closing of it runs beside the block import that follows a state import. The first history
-    /// point's snapshot, which the finality of the block after an imported state makes due, is the
-    /// node's closing thread's, as every file range is: it is written from one database snapshot
-    /// beside import and recorded in one transaction, so no finality operation holds the import
-    /// lock while a whole state is written.
+    /// Closes the snapshot of the genesis state before its import returns, so no closing of it runs
+    /// beside the block import that follows. The first history point's snapshot, which a received
+    /// state or the finality of the block after an imported one makes due, is the node's closing
+    /// thread's, as every file range is: it is written from one database snapshot beside import and
+    /// recorded in one transaction, so no operation holds the import lock while a whole state is
+    /// written.
     fn close_snapshots(&self) -> Result<(), StoreError> {
         let _closing_guard = self.closing.lock();
         // Bound: Each close advances the snapshot point or clears it. Stop when no snapshot is due.
@@ -2403,6 +2404,9 @@ pub(crate) mod tests {
         }
         store.headers.lock().clear();
         assert_eq!(answers(&store), expected);
+        for header in &headers {
+            assert_eq!(store.finalized_number(&header.hash()).unwrap(), Some(header.number));
+        }
     }
 
     /// Header metadata the client inserts for a block the store does not hold makes it no member:
@@ -2521,16 +2525,16 @@ pub(crate) mod tests {
         let (_directory, chain, store, headers) = finalized_chain(None, 3);
         let head = headers.last().unwrap();
         let (lease, number) = store.lease_of(&H256::repeat_byte(0xEE)).unwrap();
-        assert_eq!((lease.number(), number), (head.number, None));
+        assert_eq!((lease.number, number), (head.number, None));
         drop(lease);
         let (child, writes) = chain.child(&store, head, (b"k", vec![9; 40]), &[]);
         import(&store, &child, writes, Vec::new(), NewBlockState::Best).unwrap();
         assert_eq!(HeaderBackend::header(&*store, child.hash()).unwrap().as_ref(), Some(&child));
         let (lease, number) = store.lease_of(&child.hash()).unwrap();
-        assert_eq!((lease.number(), number), (head.number, None));
+        assert_eq!((lease.number, number), (head.number, None));
         drop(lease);
         let (lease, number) = store.lease_of(&headers[1].hash()).unwrap();
-        assert_eq!((lease.number(), number), (headers[1].number, Some(headers[1].number)));
+        assert_eq!((lease.number, number), (headers[1].number, Some(headers[1].number)));
     }
 
     /// `state_at` racing the revert of its unfinalized block answers that block's state or the
@@ -3118,13 +3122,7 @@ pub(crate) mod tests {
 
         /// Opens a store keeping the last `blocks` blocks and bootstraps it at the first block.
         pub(crate) fn open(&self, path: &Path, blocks: Option<u32>) -> Arc<Store> {
-            self.open_pruned(
-                path,
-                Pruning {
-                    states: blocks.map(|blocks| NonZeroU32::new(blocks).unwrap()),
-                    blocks: blocks.map(|blocks| NonZeroU32::new(blocks).unwrap()),
-                },
-            )
+            self.open_with_head_trie(path, blocks, crate::HeadTrie::Full)
         }
 
         /// Opens a store under `pruning` and bootstraps it at the first block.
@@ -3234,17 +3232,66 @@ pub(crate) mod tests {
             }
         }
 
+        /// Opens a store keeping the last `blocks` blocks with `head_trie` and bootstraps it at
+        /// the first block.
+        pub(crate) fn open_with_head_trie(
+            &self,
+            path: &Path,
+            blocks: Option<u32>,
+            head_trie: crate::HeadTrie,
+        ) -> Arc<Store> {
+            let kept = blocks.map(|count| NonZeroU32::new(count).unwrap());
+            let pruning = Some(Pruning { states: kept, blocks: kept });
+            let store = self.reopen_with_budgets(
+                path,
+                pruning,
+                crate::Budgets { head_trie, ..crate::Budgets::DEFAULT },
+            );
+            self.bootstrap(&store);
+            store
+        }
+
+        /// Opens the store at `path` again with `head_trie` and its recorded pruning.
+        pub(crate) fn reopen_with_head_trie(
+            &self,
+            path: &Path,
+            head_trie: crate::HeadTrie,
+        ) -> Arc<Store> {
+            self.reopen_with_budgets(
+                path,
+                None,
+                crate::Budgets { head_trie, ..crate::Budgets::DEFAULT },
+            )
+        }
+
         fn reopen_within(
             &self,
             path: &Path,
             pruning: Option<Pruning>,
             cache_bytes: u64,
         ) -> Arc<Store> {
+            self.reopen_with_budgets(
+                path,
+                pruning,
+                crate::Budgets { cache_bytes, ..crate::Budgets::DEFAULT },
+            )
+        }
+
+        fn reopen_with_budgets(
+            &self,
+            path: &Path,
+            pruning: Option<Pruning>,
+            budgets: crate::Budgets,
+        ) -> Arc<Store> {
             Store::open(
                 path,
                 self.chain(),
                 pruning,
-                Self::resources(cache_bytes, crate::SeedableRandomState::fixed()),
+                crate::Resources {
+                    hasher: crate::SeedableRandomState::fixed(),
+                    effects: crate::sync::testing::observed,
+                    budgets,
+                },
                 None,
                 &crate::testing::RANDOMNESS,
             )
@@ -3255,7 +3302,7 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher,
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes },
+                budgets: crate::Budgets { cache_bytes, ..crate::Budgets::DEFAULT },
             }
         }
     }
@@ -3685,6 +3732,8 @@ pub(crate) mod tests {
         let pending =
             Backend::state_at(&*store, second.hash(), TrieCacheContext::Untrusted).unwrap();
         check(&pending, &second, Some(from), substituted);
+        assert_eq!(store.unfinalized_code(&first.hash()), Some(H256(original)));
+        assert_eq!(store.unfinalized_code(&second.hash()), Some(H256(substituted)));
         finalize(&store, &[&first], signed.justify(&first), Vec::new()).unwrap();
         let held = Backend::state_at(&*store, first.hash(), TrieCacheContext::Untrusted).unwrap();
         check(&held, &first, None, original);
@@ -3700,35 +3749,6 @@ pub(crate) mod tests {
         let kept = Backend::state_at(&*store, first.hash(), TrieCacheContext::Untrusted).unwrap();
         assert!(store.core.published.load().published.drained() >= first.number);
         check(&kept, &first, None, original);
-    }
-
-    /// Open-state code history leaves unrelated inventory out of the caller's budget.
-    #[test]
-    fn code_history_budget_does_not_include_other_entries() {
-        for count in [0_u32, 512] {
-            let rows = (0..count)
-                .map(|index| {
-                    let mut key = index.to_be_bytes().repeat(8);
-                    key.push(1);
-                    (key, Some(vec![1]))
-                })
-                .collect();
-            let signed = Signed::bootstrapped(vec![(None, rows)]);
-            let directory = shukuzo_test_utils::directory::scratch();
-            let store = signed.open(directory.path(), None);
-            let head = store.authority_set().head().unwrap().clone();
-            let number = head.header().number;
-            let bytes = 16 << 10;
-            let budget = Arc::new(shukuzo_core::memory::Budget::try_new(bytes).unwrap());
-            let captured = store
-                .read_view()
-                .code_history(&head, number..=number, Some(&budget))
-                .expect("code history copies only its requested entry");
-            assert_eq!(
-                crate::code::tests::hashes(&captured),
-                [(number..=number, Some(H256(store.chain().code().hash())))],
-            );
-        }
     }
 
     type Journal = (
@@ -4034,7 +4054,7 @@ pub(crate) mod tests {
             .map(|(header, state)| (header, state))
             .chain(core::iter::once((&fork, &pinned)))
         {
-            crate::nodes::tests::clear(&store.nodes);
+            store.core.values.clear();
             let root = state
                 .flat()
                 .node(None, &header.state_root, &hash_db::EMPTY_PREFIX)
@@ -4045,7 +4065,7 @@ pub(crate) mod tests {
                 state.storage(&1_u32.to_be_bytes()).unwrap(),
                 Some(1_u32.to_le_bytes().repeat(16))
             );
-            crate::nodes::tests::clear(&store.nodes);
+            store.core.values.clear();
             let keys =
                 [0_u32.to_be_bytes().to_vec(), 1_u32.to_be_bytes().to_vec(), b"fork".to_vec()];
             let proof =
@@ -4072,7 +4092,7 @@ pub(crate) mod tests {
         assert_eq!(pinned.storage(b"fork").unwrap(), Some(vec![9; 40]));
         let displaced =
             Backend::state_at(&*store, fork.hash(), TrieCacheContext::Untrusted).unwrap();
-        crate::nodes::tests::clear(&store.nodes);
+        store.core.values.clear();
         let root =
             displaced.flat().node(None, &fork.state_root, &hash_db::EMPTY_PREFIX).unwrap().unwrap();
         assert_eq!(BlakeTwo256::hash(&root), fork.state_root);
@@ -4082,7 +4102,7 @@ pub(crate) mod tests {
         let store = chain.reopen(directory.path());
         let last = headers.last().unwrap();
         let state = Backend::state_at(&*store, last.hash(), TrieCacheContext::Untrusted).unwrap();
-        crate::nodes::tests::clear(&store.nodes);
+        store.core.values.clear();
         let root =
             state.flat().node(None, &last.state_root, &hash_db::EMPTY_PREFIX).unwrap().unwrap();
         assert_eq!(BlakeTwo256::hash(&root), last.state_root);
@@ -4231,7 +4251,7 @@ pub(crate) mod tests {
             store.commit_operation(operation).unwrap();
             let check = |store: &Store| {
                 let state = store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
-                crate::nodes::tests::clear(&store.nodes);
+                store.core.values.clear();
                 assert_eq!(
                     state.as_trie_backend().child_storage(&child, &[0x10]).unwrap(),
                     Some(vec![1; 40])
@@ -4256,7 +4276,7 @@ pub(crate) mod tests {
             drop(check(&store));
             crate::store::tests::drain(&store);
             drop(check(&store));
-            crate::nodes::tests::clear(&store.nodes);
+            store.core.values.clear();
             assert_eq!(
                 pinned.as_trie_backend().child_storage(&child, &[0x10]).unwrap(),
                 Some(vec![1; 40])
@@ -4312,7 +4332,7 @@ pub(crate) mod tests {
             chain.chain(),
             crate::Resources {
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
                 hasher: crate::SeedableRandomState::fixed(),
             },
         ) else {
@@ -4389,7 +4409,7 @@ pub(crate) mod tests {
                     chain.chain(),
                     crate::Resources {
                         effects: crate::sync::testing::observed,
-                        budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                        budgets: crate::Budgets::DEFAULT,
                         hasher: crate::SeedableRandomState::fixed(),
                     },
                 ) else {
@@ -4521,7 +4541,7 @@ pub(crate) mod tests {
             chain.chain(),
             crate::Resources {
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
                 hasher: crate::SeedableRandomState::fixed(),
             },
         ) else {
@@ -4652,7 +4672,7 @@ pub(crate) mod tests {
             chain.chain(),
             crate::Resources {
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
                 hasher: crate::SeedableRandomState::fixed(),
             },
         )
@@ -5857,15 +5877,8 @@ pub(crate) mod tests {
             crate::file::storage(value.payload()).unwrap(),
             Some(StorageBytes::hashed(vec![8; 40].as_slice()))
         );
-        let blocks = store.blocks(&head, pruned.number..=kept.number, None).unwrap();
-        assert_eq!(
-            blocks
-                .bodies(blocks.blocks(), &mut shukuzo_core::memory::Charge::default())
-                .unwrap()
-                .into_keys()
-                .collect::<Vec<_>>(),
-            [kept.number - 1, kept.number]
-        );
+        let bodies = store.read_view().bodies(pruned.number..=kept.number).unwrap();
+        assert_eq!(bodies.into_keys().collect::<Vec<_>>(), [kept.number - 1, kept.number]);
     }
 
     /// The store never prunes a header, so one it lacks was never held: a block below the first
@@ -5925,21 +5938,21 @@ pub(crate) mod tests {
         // reason: every block rewrites and deletes keys of both tries, and the blocks cross the
         // first file range's end, whose closing moves the flat tables past the bootstrap block.
         for index in 0..6_u8 {
-            let salt = [index];
+            let tag = [index];
             let main: StorageCollection = top
                 .iter()
-                .filter(|key| crate::state::backend::tests::choice(key, &salt, 3) == 0)
-                .map(|key| match crate::state::backend::tests::choice(key, &salt, 4) {
+                .filter(|key| crate::state::backend::tests::choice(key, &tag, 3) == 0)
+                .map(|key| match crate::state::backend::tests::choice(key, &tag, 4) {
                     0 => (key.clone(), None),
-                    _ => (key.clone(), Some(value(key, &salt))),
+                    _ => (key.clone(), Some(value(key, &tag))),
                 })
                 .collect();
             let children: StorageCollection = child_keys
                 .iter()
-                .filter(|key| crate::state::backend::tests::choice(key, &salt, 2) == 0)
-                .map(|key| match crate::state::backend::tests::choice(key, &salt, 3) {
+                .filter(|key| crate::state::backend::tests::choice(key, &tag, 2) == 0)
+                .map(|key| match crate::state::backend::tests::choice(key, &tag, 3) {
                     0 => (key.clone(), None),
-                    _ => (key.clone(), Some(value(key, &salt))),
+                    _ => (key.clone(), Some(value(key, &tag))),
                 })
                 .collect();
             sdk.insert(

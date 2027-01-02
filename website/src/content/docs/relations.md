@@ -24,7 +24,7 @@ Every [relation](/docs/glossary#relation) available in `FROM`. For storage looku
 
 `VERSION AS OF` and `TIMESTAMP AS OF` apply to `blocks`, `extrinsics`, `calls`, `events`, storage tables and the `changes`, `events` and `calls` catalogs. See [Selecting a block or time](/docs/sql#selecting-a-block-or-time).
 
-Columns use Arrow types. Accounts are SS58 text, hashes are 32 bytes written as `X'…'` and shown with `encode(hash, 'hex')`, and timestamps are UTC milliseconds.
+Columns use Arrow types. Accounts are SS58 text, hashes are 32 bytes, compared with `X'…'` or `'0x…'` and shown with `encode(hash, 'hex')`, and timestamps are UTC milliseconds.
 
 ## `blocks`
 

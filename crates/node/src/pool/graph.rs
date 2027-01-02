@@ -408,8 +408,9 @@ impl Graph {
         Ok(Self::changes_in(2 * self.entries.len(), budget)?.updates)
     }
 
-    /// The exact bound on the status changes an admission can make without future promotions or
-    /// existing ready dependencies; `None` where only the general bound, two per entry, holds.
+    /// The exact bound on the status changes an admission can make in a queue within its limit,
+    /// without future promotions or existing ready dependencies; `None` where only the general
+    /// bound, two per entry, holds.
     pub(crate) fn admission_statuses(&self, bytes: usize) -> Option<usize> {
         let room = self.ready_limit.total_bytes.saturating_sub(self.status.ready_bytes);
         if self.status.future != 0 || bytes > room {
@@ -420,7 +421,11 @@ impl Graph {
             return Some(2);
         }
         // reason: count pressure removes at most one old root and the candidate that needs it.
-        if self.edge_count > 0 { None } else { Some(3) }
+        if self.status.ready == self.ready_limit.count && self.edge_count == 0 {
+            Some(3)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn entries_and_candidate(&self) -> usize {
@@ -898,7 +903,6 @@ impl Graph {
         self.stack.push(root);
         // Bound: drain the root and each slot leaving Future once, or refuse the root.
         while let Some(current) = self.stack.pop() {
-            self.unlock(current);
             self.insertion += 1;
             let conflict =
                 self.entry(current).fact.provides().iter().any(|tag| self.provider(tag).is_some());
@@ -912,12 +916,12 @@ impl Graph {
                     current,
                 );
                 if current == root {
-                    self.discard_pending();
                     return Err(Error::TemporarilyBanned);
                 }
                 updates.statuses.push((*entry.fact.hash(), TransactionStatus::Invalid));
             } else {
                 self.make_ready(current, updates);
+                self.unlock(current);
             }
         }
         let mut failed = start + 1;
@@ -1002,20 +1006,6 @@ impl Graph {
         let entries = &self.entries;
         // reason: group contains only occupied, newly pending slots.
         self.group.sort_unstable_by_key(|index| occupied(entries, *index).rank());
-    }
-
-    fn discard_pending(&mut self) {
-        #[expect(clippy::disallowed_methods, reason = "the full range cannot be out of bounds")]
-        let pending = self.stack.drain(..);
-        for index in pending {
-            drop(take(
-                &mut self.entries,
-                &mut self.status,
-                &mut self.indices,
-                &mut self.edge_count,
-                index,
-            ));
-        }
     }
 
     fn reset_selection(&mut self) {

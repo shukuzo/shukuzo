@@ -13,7 +13,7 @@ lede: Where the node writes data, and how to back up, restore and check a store.
 | Linux | `~/.local/share/shukuzo`, or `$XDG_DATA_HOME/shukuzo` where that is set |
 | macOS | `~/Library/Application Support/shukuzo` |
 
-Each chain lives under `chains/ID/` (the chain spec's id). Finney's store is `chains/bittensor/store`.
+Each chain lives under `chains/ID/` (the chain spec's id). Finney's store is `chains/bittensor/store`, the testnet's `chains/bittensor-testnet/store`.
 
 `prove`, `check-store` and `purge-chain` need an exclusive lock (stop the node first) and the same `--base-path` (plus `--chain` if not Finney). `purge-chain` removes `store/` and `history/`.
 
@@ -71,13 +71,13 @@ shukuzo --base-path WORKING_BASE \
 2. Put the copied `chains/bittensor/` contents back under any base path with the service account's ownership and private-key permissions.
 3. Start the node with that base path (and `--chain` if not Finney).
 
-The store records no path, so any base path works. A chain spec that changes the store's genesis or a past hard fork is refused ([Chain spec and store](/docs/troubleshooting#chain-spec-and-store)).
+The store records no path, so any base path works. To stand up an additional node from a copy of a stopped node rather than restoring the same node, copy `store/` only (omit `network/` and `keystore/`) so the new node generates its own peer ID. A chain spec that changes the store's genesis or a past hard fork is refused ([Chain spec and store](/docs/troubleshooting#chain-spec-and-store)).
 
 ## Disk use
 
 [Pruning](/docs/keeping) sets how much a store keeps, and [Comparison](/docs/numbers#disk) gives Finney's sizes.
 
-Where the filesystem supports it, Shukuzo punches holes where pages in `state.redb` and `store.redb` were freed, so file lengths can exceed the space they take. Measure space with `du` and `df`:
+`state.redb` and `store.redb` keep the room of rows they no longer hold and fill it with new ones, so the two files rarely get smaller. Pruned history is whole files, which are deleted. Measure space with `du` and `df`:
 
 ```sh
 df -h /var/lib/shukuzo

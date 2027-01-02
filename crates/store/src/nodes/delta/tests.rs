@@ -9,8 +9,8 @@ use sp_trie::{LayoutV1, MemoryDB, TrieConfiguration as _};
 use trie_db::TrieMut as _;
 
 use crate::nodes::delta::Delta;
+use crate::nodes::tests;
 use crate::nodes::update::TrieUpdate;
-use crate::nodes::{SharedCache, tests};
 
 #[test]
 fn empty_key_update_matches_sdk() {
@@ -63,9 +63,11 @@ fn delta_never_writes_shared_cache() {
     )
     .unwrap();
     let mut independent = nodes.clone();
-    let cache = SharedCache::new(u64::MAX, crate::SeedableRandomState::fixed());
-    cache.consolidate(nodes, &shukuzo_core::memory::Charge::default()).unwrap();
-    let cached = tests::snapshot(&cache);
+    let cache = crate::cache::Values::new(u64::MAX, crate::SeedableRandomState::fixed());
+    for (hash, (node, _)) in nodes.drain() {
+        cache.insert_node(&hash, &node);
+    }
+    let cached = cache.nodes();
     let delta =
         vec![(b"key".to_vec(), Some(b"new".to_vec())), (b"second".to_vec(), Some(vec![7; 64]))];
     let expected = sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(
@@ -82,14 +84,14 @@ fn delta_never_writes_shared_cache() {
         delta,
         Vec::new(),
         sp_storage::StateVersion::V1,
-        &|hash, _| Ok(cache.get(hash)),
+        &|hash, _| Ok(cache.node(hash)),
     )
     .unwrap();
     assert_eq!(updated.root, expected);
     assert_ne!(updated.root, root);
-    assert!(cached == tests::snapshot(&cache));
+    assert_eq!(cache.nodes(), cached);
     drop(updated);
-    assert!(cached == tests::snapshot(&cache));
+    assert_eq!(cache.nodes(), cached);
 }
 
 #[test]

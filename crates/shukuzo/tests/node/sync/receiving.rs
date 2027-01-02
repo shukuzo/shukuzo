@@ -244,22 +244,17 @@ pub(crate) async fn providers(
     .await
 }
 
-/// The received file of `range` from `archive` under the history directory `history`.
-fn received(history: &Path, range: u32, archive: &Archive) -> PathBuf {
-    history.join("received").join(format!("{range}-{}", archive.peer))
+/// The received file of range 1 under the history directory `history`, there once it is whole.
+fn received(history: &Path) -> PathBuf {
+    history.join("received").join("1")
 }
 
-/// Waits until `node` has received the archive's file of range 1 whole into `file`, with its
-/// commits held, a file other than the one at inode `replaced` where one is given.
-async fn range_one(archive: &mut Archive, node: &mut Running, file: &Path, replaced: Option<u64>) {
-    let length = archive.node.store.history_file(1).unwrap().file().bytes();
+/// Waits until `node`, with its commits held, has written `file` under its history directory.
+async fn written_file(archive: &mut Archive, node: &mut Running, file: &Path) {
     node::holds(
-        "the receiving node holds range 1's file whole",
+        &format!("the receiving node holds {} whole", file.display()),
         &mut [("archive", archive.node.running.watch()), ("receiving", node.watch())],
-        async || {
-            std::fs::metadata(file)
-                .is_ok_and(|metadata| metadata.len() == length && Some(metadata.ino()) != replaced)
-        },
+        async || file.exists(),
     )
     .await;
 }
@@ -315,8 +310,8 @@ fn an_empty_archive_receives_history_from_genesis() {
         let store = Arc::clone(&service.parts.backend);
         let held = store.import_lock().read();
         let mut node = Node::start(config, service);
-        let file = received(&history, 1, &archive);
-        range_one(&mut archive, &mut node.running, &file, None).await;
+        let file = received(&history);
+        written_file(&mut archive, &mut node.running, &file).await;
         let block = headers[50].hash();
         let call = json!({
             "jsonrpc": "2.0", "id": 1, "method": "archive_v1_call",
@@ -401,7 +396,7 @@ fn an_empty_window_bootstraps_at_its_first_block() {
             &input,
             &["--sync=warp", &window, &archive.boot],
         );
-        let file = received(&config.data_path.join("history"), 1, &archive);
+        let file = received(&config.data_path.join("history"));
         let store = Arc::clone(&service.parts.backend);
         let mut held = store.import_lock().read();
         let mut node = Node::start(config, service);
@@ -431,7 +426,7 @@ fn an_empty_window_bootstraps_at_its_first_block() {
         )
         .await;
         assert_eq!(stated.0.lock()[0], [u64::from(start), 0]);
-        range_one(&mut archive, &mut node.running, &file, None).await;
+        written_file(&mut archive, &mut node.running, &file).await;
         // reason: a status line is stated every five seconds, and the rest of the climb can take
         // less; commits pass one at a time until the committed head is past the window's first
         // block, and the next are held until a line states it.
@@ -467,10 +462,9 @@ fn an_empty_window_bootstraps_at_its_first_block() {
     });
 }
 
-/// An archive stopped while receiving starts again from its hash file: the files it received are
-/// deleted at the start, the hash file stays as written, and the warp to the top the archive
-/// holds since records only the blocks above it in a second. It then ends as an archive that
-/// received in one run does.
+/// An archive stopped while receiving starts again from its hash file: the files it received
+/// whole and the hash file stay as written, and the warp to the top the archive holds since records
+/// only the blocks above it in a second. It then ends as an archive that received in one run does.
 #[test]
 #[expect(
     clippy::await_holding_lock,
@@ -484,11 +478,11 @@ fn a_restarted_archive_resumes_from_its_hash_file() {
         let args = ["--sync=warp", "--state-pruning=archive-canonical", &archive.boot];
         let (config, service) = crate::setup::service(receiving.path(), &input, &args);
         let history = config.data_path.join("history");
-        let file = received(&history, 1, &archive);
+        let file = received(&history);
         let store = Arc::clone(&service.parts.backend);
         let held = store.import_lock().read();
         let mut node = Node::start(config, service);
-        range_one(&mut archive, &mut node.running, &file, None).await;
+        written_file(&mut archive, &mut node.running, &file).await;
         let written_hashes = std::fs::read(history.join(format!("hashes-{TOP}"))).unwrap();
         let kept = receiving.path().join("kept");
         std::fs::hard_link(&file, &kept).unwrap();
@@ -508,15 +502,16 @@ fn a_restarted_archive_resumes_from_its_hash_file() {
 
         let args = ["--sync=warp", "--state-pruning=archive-canonical", &archive.boot];
         let (config, service) = crate::setup::service(receiving.path(), &input, &args);
-        let file = received(&history, 1, &archive);
+        let file = received(&history);
         let store = Arc::clone(&service.parts.backend);
         let held = store.import_lock().read();
         let mut node = Node::start(config, service);
-        let replaced = std::fs::metadata(&kept).unwrap().ino();
-        range_one(&mut archive, &mut node.running, &file, Some(replaced)).await;
-        assert_eq!(std::fs::metadata(&kept).unwrap().nlink(), 1);
+        let topped = history.join(format!("hashes-{}", top.number));
+        written_file(&mut archive, &mut node.running, &topped).await;
+        assert!(file.exists());
+        assert_eq!(std::fs::metadata(&kept).unwrap().nlink(), 2);
         assert_eq!(std::fs::read(history.join(format!("hashes-{TOP}"))).unwrap(), written_hashes);
-        let topped = std::fs::read(history.join(format!("hashes-{}", top.number))).unwrap();
+        let topped = std::fs::read(topped).unwrap();
         assert_eq!(topped.len(), 5 * 32 + 8);
         drop(held);
         let _ = archive.lead(&mut node, &top).await;
@@ -670,9 +665,10 @@ fn restart_never_sends_a_third_identical_state_request() {
             ),
         )
         .await;
-        let connected =
-            parking_lot::Mutex::new(BTreeMap::from([(server.network().local_peer_id(), None)]));
-        let mut served = BTreeSet::new();
+        let known = parking_lot::Mutex::new(BTreeMap::from([(
+            server.network().local_peer_id(),
+            Default::default(),
+        )]));
         for attempt in 0..3 {
             let (_stop, mut stopped) = tokio::sync::watch::channel(false);
             let pool = Pool::try_new(&store, store.chain().genesis().clone(), 1 << 20).unwrap();
@@ -680,19 +676,18 @@ fn restart_never_sends_a_third_identical_state_request() {
             let requests = Arc::new(
                 Requests::open(Arc::clone(&store), service::STATE_REQUEST_CACHE_BYTES).unwrap(),
             );
-            let mut peers = Peers {
+            let peers = Peers {
                 network: receiver.network(),
                 protocol: (protocol.clone(), timeout),
-                connected: &connected,
-                served: &mut served,
+                known: &known,
                 parallel: 1,
             };
             let result = wait::value(
                 "the SDK peer answers or the cursor exhausts its request budget",
                 shukuzo_test_utils::process::PROGRESS,
-                || format!("attempt {attempt}; {} connected state peers", connected.lock().len()),
+                || format!("attempt {attempt}; {} known state peers", known.lock().len()),
                 failed.clone(),
-                reception.run(&requests, &mut peers, &mut stopped),
+                reception.run(&requests, &peers, &mut stopped),
             )
             .await
             .unwrap();

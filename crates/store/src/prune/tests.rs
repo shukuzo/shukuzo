@@ -786,9 +786,8 @@ fn pruning_forgets_ranges_before_unlinking() {
             .collect();
         let children = [b"first".as_slice(), b"second", b"third"].map(|name| {
             let child = [well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, name].concat();
-            let found = crate::state::flat::find::<crate::state::flat::Found, _>(
+            let found = crate::state::flat::find(
                 view.child_head().unwrap(),
-                view.child_values().unwrap(),
                 view.child_graves().unwrap(),
                 &(child.as_slice(), b"a".as_slice()),
             )
@@ -1471,7 +1470,6 @@ fn state(store: &Store, block: u32) -> Result<crate::BlockTrie, StoreError> {
             code: None,
         },
         Arc::clone(store.chain()),
-        Arc::clone(store.nodes()),
         Arc::clone(store.runtimes()),
         None,
         &mut shukuzo_core::memory::Charge::default(),
@@ -1775,7 +1773,7 @@ fn a_store_without_a_recorded_first_kept_block_is_refused() {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -2020,29 +2018,23 @@ fn retire_pair(store: &Store, directory: &Path, kind: &Kind) -> [std::path::Path
     [selected, other]
 }
 
-/// A cursor keeps the native body file it selected even after its record is removed.
+/// A view keeps the native body file it names until it drops, even after the record is removed.
 #[test]
-fn captured_body_releases_only_its_selected_identity() {
+fn a_captured_body_keeps_its_file_until_it_drops() {
     let directory = tempfile::tempdir().unwrap();
     let store = keeping(directory.path(), Pruning::default());
-    let head = store.finalized(None).unwrap().unwrap();
-    let captured = store.blocks(&head, 4000..=4000, None).unwrap();
-    let [selected, other] = retire_pair(&store, directory.path(), &bodies());
-    assert!(!other.exists());
-    assert!(selected.exists());
-    assert_eq!(
-        captured.bodies(4000..=4000, &mut shukuzo_core::memory::Charge::default()).unwrap(),
-        BTreeMap::from([(4000, Vec::new())]),
-    );
+    let captured = store.read_view();
+    let retired = retire_pair(&store, directory.path(), &bodies());
+    assert_eq!(captured.bodies(4000..=4000).unwrap(), BTreeMap::from([(4000, Vec::new())]));
     drop(captured);
     crate::prune::retired(&store, &store.core().files.write()).unwrap();
-    assert!(!selected.exists());
+    assert!(!retired.iter().any(|file| file.exists()));
 }
 
-/// Two history captures survive retirement of their selected state file. The unrelated file
-/// leaves on the same pass, and the selected file leaves only after the last capture drops.
+/// Two history captures survive retirement of their selected state file, and the retired files
+/// leave only after the last capture drops.
 #[test]
-fn a_history_keeps_only_its_selected_native_files() {
+fn a_history_keeps_its_native_files_until_it_drops() {
     let directory = tempfile::tempdir().unwrap();
     let store = keeping(directory.path(), Pruning::default());
     let kind = changes_of_a();
@@ -2065,17 +2057,86 @@ fn a_history_keeps_only_its_selected_native_files() {
     };
     let expected = read(&first);
     assert_eq!(expected.len(), 1);
-    let [selected, other] = retire_pair(&store, directory.path(), &kind);
-    assert!(!other.exists());
-    assert!(selected.exists());
+    let retired = retire_pair(&store, directory.path(), &kind);
     assert_eq!(read(&first), expected);
     drop(first);
     crate::prune::retired(&store, &store.core().files.write()).unwrap();
-    assert!(selected.exists());
+    assert!(retired.iter().all(|file| file.exists()));
     assert_eq!(read(&last), expected);
     drop(last);
+    let syncs_before = store.core().writes.directory_syncs.get();
     crate::prune::retired(&store, &store.core().files.write()).unwrap();
-    assert!(!selected.exists());
+    assert!(!retired.iter().any(|file| file.exists()));
+    assert_eq!(store.core().writes.directory_syncs.get(), syncs_before);
+}
+
+/// Retiring one row of a packed file keeps the file while another catalogue row still names it,
+/// even if the weak pin table was cleared, and unlinks it once the last row leaves.
+#[test]
+fn retired_packed_file_stays_while_second_catalogue_row_names_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = open(directory.path(), None);
+    let first_kind = changes_of_a();
+    let second_kind =
+        Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(b"b").into_owned())));
+    let shared = file(&store, &first_kind, 4000..=4095);
+    let first_key = (first_kind, 4000);
+    let second_key = (second_kind, 4000);
+    let path = directory.path().join(shared.name());
+    let record =
+        store.core().published.load().published.catalogue.get(&first_key).unwrap().record().clone();
+    // Share the same physical file across two catalogue rows.
+    {
+        let _files = store.core().files.write();
+        let write = store.core().db.begin_write().unwrap();
+        let mut published = store.core().facts();
+        published.insert(store.core(), &second_key, &record).unwrap();
+        let _ = crate::store::tests::advance(&write, crate::store::FILES)
+            .unwrap()
+            .insert(second_key.clone(), record.clone())
+            .unwrap();
+        store.commit_flushed(write, published).unwrap();
+    }
+    // Remove and retire the owner row; clear weak pins so `unlink` must consult `catalogue`.
+    let files = store.core().files.write();
+    let write = store.core().db.begin_write().unwrap();
+    let mut published = store.core().facts();
+    published.remove(&first_key);
+    let _ = crate::store::tests::advance(&write, crate::store::FILES)
+        .unwrap()
+        .remove(first_key.clone())
+        .unwrap();
+    store.commit_flushed(write, published).unwrap();
+    store.core().shared.pins.lock().clear();
+    store
+        .core()
+        .shared
+        .retired
+        .lock()
+        .extend([crate::pin::RetiredRow { hash: shared.hash(), owner: first_key }]);
+    crate::prune::retired(&store, &files).unwrap();
+    assert!(path.exists(), "second catalogue row must keep the shared packed file");
+
+    // Once the second row also leaves, `retired` unlinks the file without a directory sync.
+    let write = store.core().db.begin_write().unwrap();
+    let mut published = store.core().facts();
+    published.remove(&second_key);
+    let _ = crate::store::tests::advance(&write, crate::store::FILES)
+        .unwrap()
+        .remove(second_key.clone())
+        .unwrap();
+    store.commit_flushed(write, published).unwrap();
+    store.core().shared.pins.lock().clear();
+    store
+        .core()
+        .shared
+        .retired
+        .lock()
+        .extend([crate::pin::RetiredRow { hash: shared.hash(), owner: second_key }]);
+    let syncs_before = store.core().writes.directory_syncs.get();
+    crate::prune::retired(&store, &files).unwrap();
+    assert!(!path.exists());
+    assert_eq!(store.core().writes.directory_syncs.get(), syncs_before);
 }
 
 /// A leased body stays below the body count until its reader releases it.

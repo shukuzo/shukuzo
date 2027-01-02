@@ -26,13 +26,14 @@ use shukuzo_store::import::Direction;
 use crate::block::set::BlockSet;
 use crate::pruning::Pruning;
 use crate::relation::Fixed;
-use crate::{index, order, runtime};
+use crate::session::execution;
+use crate::{block, index, order, runtime};
 
 #[derive(Debug, Clone)]
 pub(crate) enum Source {
     Metadata(Arc<dyn PartitionStream>),
     Keys { input: index::Relation, direction: Direction },
-    Runtimes(runtime::Scan),
+    Runtimes(Arc<runtime::Scan>),
 }
 
 #[derive(Debug, Clone)]
@@ -67,10 +68,13 @@ impl Reader {
     }
 
     pub(crate) fn describe(&self) -> Result<Option<String>> {
-        let schema = ExecutionPlan::schema(self);
-        let Some(blocks) = self.pruning.describe(self.blocks.clone(), &schema)? else {
-            return Ok(None);
+        let blocks = match &self.source {
+            Source::Keys { input, direction: _ } => {
+                self.pruning.describe(input.client(), self.blocks.clone(), input.schema())?
+            }
+            Source::Metadata(_) | Source::Runtimes(_) => Some(execution::blocks(&self.blocks)),
         };
+        let Some(blocks) = blocks else { return Ok(None) };
         let mut description = format!("{} {blocks}", self.name());
         if let Source::Keys { input, direction } = &self.source {
             description.push_str(", index key given");
@@ -112,14 +116,17 @@ impl TableProvider for Reader {
         let Source::Keys { input, direction: _ } = &self.source else {
             unreachable!("only keys is bound through the reader as a provider")
         };
-        let blocks = crate::relation::narrowed(self.blocks.clone(), filters, "block");
+        let blocks = block::narrow(input.client(), self.blocks.clone(), filters)?;
         let input = input.project(state, projection, filters)?;
         if blocks.is_empty() {
             return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(Arc::clone(
                 input.schema(),
             ))));
         }
-        let mut reader = Self::keys(input, blocks);
+        let span = blocks.hull();
+        let mut reader = Self::keys(input.clone(), blocks);
+        let order = reader.properties.as_ref().clone();
+        reader.properties = Arc::new(block::time::order(order, input.client(), &span)?);
         reader.fetch = order::fetch(self.fetch, limit);
         Ok(Arc::new(reader))
     }
@@ -179,7 +186,7 @@ impl ExecutionPlan for Reader {
         Ok(Pruning::pushdown(
             self.clone(),
             &child_pushdown_result,
-            |name| name == "block",
+            |name| matches!(name, "block" | "timestamp"),
             |scan| &mut scan.pruning,
         ))
     }

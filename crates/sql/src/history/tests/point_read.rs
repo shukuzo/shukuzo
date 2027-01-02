@@ -88,23 +88,20 @@ async fn changes_seek_orders_the_selected_key() {
 }
 
 #[tokio::test]
-async fn a_window_checks_the_write_range_before_looking_up_a_key() {
+async fn a_window_times_the_writes_of_the_imported_state() {
     let (_directory, store) = stored(2);
     let mut session = tests::session(&store).await;
-    for sql in [
-        "SELECT * FROM Measure.Map",
-        "SELECT * FROM Measure.Map WHERE key_0 = 0",
-        "SELECT timestamp FROM Measure.Map WHERE key_0 = 1 LIMIT 1",
-        "SELECT timestamp FROM Measure.Map WHERE key_0 = 2",
-        "SELECT timestamp FROM Measure.Map VERSION AS OF 4095 WHERE key_0 = 1",
+    for (sql, times) in [
+        ("SELECT timestamp FROM Measure.Map ORDER BY key_0", &[4_092_000, 4_096_000][..]),
+        ("SELECT timestamp FROM Measure.Map WHERE key_0 = 0", &[4_092_000]),
+        ("SELECT timestamp FROM Measure.Map WHERE key_0 = 2", &[]),
+        ("SELECT timestamp FROM Measure.Map VERSION AS OF 4095 WHERE key_0 = 1", &[4_095_000]),
     ] {
-        let error = session.prepare(sql, Vec::new()).await.err().unwrap();
-        let text = crate::error::wording(&error).to_string();
-        assert!(
-            text.contains("runtime from block 4093")
-                && text.contains("4092..=4092")
-                && text.contains("headers whose time it cannot state"),
-            "{sql}: {text}"
+        let rows = tests::rows(&mut session, sql).await;
+        assert_eq!(
+            rows.column(0).as_primitive::<arrow::datatypes::TimestampMillisecondType>().values(),
+            times,
+            "{sql}"
         );
     }
     let rows =
@@ -406,7 +403,7 @@ async fn version_key_reads_within_its_file() {
                 shukuzo_store::Resources {
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
                     effects: shukuzo_store::sync::testing::observed,
-                    budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
+                    budgets: shukuzo_store::Budgets::DEFAULT,
                 },
             )
             .unwrap();
@@ -1149,7 +1146,7 @@ async fn fixed_binary_accepts_exact_0x_hex_and_refuses_malformed_text() {
         let error = session.prepare(&sql, Vec::new()).await.err().unwrap();
         assert_eq!(
             crate::error::wording(&error).to_string(),
-            format!("{name}.key_0 requires the Blake2_128 digest")
+            "Measure.Digest.key_0 requires the Blake2_128 digest"
         );
     }
     let digest_hex = format!("0x{}", hex::encode(digest));

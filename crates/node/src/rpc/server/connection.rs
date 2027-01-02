@@ -7,17 +7,18 @@
 use crate::rpc::concurrency;
 use crate::rpc::server::call::{self, Calls};
 use crate::rpc::server::framing::{
-    self, Body, BodyRefusal, HeadRefusal, HostFilter, Method, Path, Pending, Version,
+    self, Body, BodyRefusal, Ended, HeadRefusal, HostFilter, Method, Path, Pending, Version,
 };
 use crate::rpc::server::input::{self, Buffer};
 use crate::rpc::server::metrics::Limiter;
-use crate::rpc::server::{CorsHeaders, Endpoint, Shared};
+use crate::rpc::server::{Budgets, CorsHeaders, Endpoint, Shared};
 use crate::sockets::idle::Parking;
 #[expect(
     clippy::disallowed_types,
     reason = "`Calls` keeps its extensions in a `RefCell`, which is built here"
 )]
 use core::cell::RefCell;
+use core::convert::Infallible;
 use core::net::SocketAddr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::VecDeque;
@@ -93,9 +94,16 @@ pub(crate) fn pin_recv(stream: &TcpStream, slot: &mut Option<Charge>) {
 
 /// Owned bytes paired with a direct root `Budget` charge; field order frees bytes before charge.
 pub(crate) struct ChargedChunk {
-    bytes: Vec<u8>,
+    pub bytes: Vec<u8>,
     #[expect(dead_code, reason = "dropping the charge returns queued bytes to the root budget")]
-    charge: Charge,
+    pub charge: Charge,
+}
+
+// plainstyle-allow(banned-trait-impl): `bytes::Bytes::from_owner` takes the chunk as its owner and requires `AsRef<[u8]>`.
+impl AsRef<[u8]> for ChargedChunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 /// One piece of queued output: a WebSocket frame header kept inline, or owned bytes moved in
@@ -104,7 +112,6 @@ pub(crate) enum Chunk {
     Header { bytes: [u8; MAX_HEADER_BYTES], length: u8 },
     Bytes(Vec<u8>),
     Owned(bytes::Bytes),
-    Charged(Box<ChargedChunk>),
 }
 
 impl Chunk {
@@ -113,7 +120,7 @@ impl Chunk {
     }
 
     pub(crate) fn charged(bytes: Vec<u8>, charge: Charge) -> Self {
-        Self::Charged(Box::new(ChargedChunk { bytes, charge }))
+        Self::Owned(bytes::Bytes::from_owner(ChargedChunk { bytes, charge }))
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
@@ -123,7 +130,6 @@ impl Chunk {
                 .expect("a frame header's length is at most its ten bytes"),
             Self::Bytes(bytes) => bytes,
             Self::Owned(bytes) => bytes,
-            Self::Charged(chunk) => &chunk.bytes,
         }
     }
 }
@@ -156,9 +162,15 @@ pub(crate) struct Output {
     /// The first chunk continues a frame whose header is written.
     continues: bool,
     queued: usize,
+    sent: crate::listener::Sent,
 }
 
 impl Output {
+    /// Nothing queued on a connection whose answers `budget` holds.
+    pub(crate) fn new(budget: &Arc<Budget>) -> Self {
+        Self { sent: crate::listener::Sent::new(budget), ..Self::default() }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.chunks.is_empty() && self.open.is_empty()
     }
@@ -223,6 +235,7 @@ impl Output {
                 Err(error) => return Err(error),
             };
             self.queued -= wrote;
+            self.sent.wrote(stream, wrote);
             // Bound: each pass removes a written chunk or ends at a partial write.
             while wrote > 0 {
                 // reason: the kernel wrote no more than the slices held.
@@ -247,6 +260,20 @@ impl Output {
         Ok(0)
     }
 
+    /// Follows what the kernel keeps of the answers while nothing is written.
+    pub(crate) async fn settled(&mut self, stream: &TcpStream) -> Infallible {
+        core::future::poll_fn(|context| self.sent.poll_settled(stream, context)).await
+    }
+
+    /// Writes everything queued, then follows what the kernel keeps of the answers.
+    pub(crate) async fn flush_then_settle(
+        &mut self,
+        stream: &TcpStream,
+    ) -> std::io::Result<Infallible> {
+        self.flush(stream).await?;
+        match self.settled(stream).await {}
+    }
+
     /// Drops what is queued but the chunk whose writing has begun: one frame, or the whole
     /// frames answered in place together.
     pub(crate) fn abandon(&mut self) {
@@ -254,7 +281,7 @@ impl Output {
         let begun = if self.written > 0 || self.continues {
             match self.chunks.front() {
                 Some(Chunk::Header { bytes: _, length: _ }) => 2,
-                Some(Chunk::Bytes(_) | Chunk::Owned(_) | Chunk::Charged(_)) => 1,
+                Some(Chunk::Bytes(_) | Chunk::Owned(_)) => 1,
                 None => 0,
             }
         } else {
@@ -360,8 +387,14 @@ enum Next {
     Close,
     /// Stalled, aborted, or peer-dropped request: close immediately without `clean_close` (`RST`).
     Abort,
-    /// The handshake succeeded: the connection is a WebSocket, holding its rate limiter.
-    Upgrade(Option<Box<Limiter>>),
+    /// The handshake succeeded: what follows the request's end is a WebSocket's.
+    Upgrade(#[expect(dead_code, reason = "it proves that the request left the buffer")] Ended),
+}
+
+impl Next {
+    fn after(ended: &Ended) -> Self {
+        if ended.keep_alive() { Self::Request } else { Self::Close }
+    }
 }
 
 /// A JSON-RPC answer: a response, or an invalid body.
@@ -423,7 +456,8 @@ impl Connection {
             entries: Arc::clone(&self.shared.entries),
             extensions: RefCell::new(extensions),
             connection,
-            answers: Arc::clone(&self.shared.budget),
+            width: self.shared.width,
+            answers: Arc::clone(&self.shared.budget.root),
             pool_exempt: Arc::clone(&self.shared.pool_exempt),
             id,
             max_response: self.endpoint.max_response,
@@ -453,6 +487,8 @@ impl Connection {
         // reason: the id only tells connections apart; no other memory is published through it.
         let id = ConnectionId(self.shared.connections.fetch_add(1, Ordering::Relaxed));
         let calls = self.calls(id, None, None);
+        // Every request of the connection and its WebSocket draw on one limiter.
+        let limiter = self.endpoint.rate_limit.map(|limit| Box::new(Limiter::per_minute(limit)));
         let mut clean = false;
         // Bound: read or serve one request at a time until close, stop or upgrade.
         loop {
@@ -485,7 +521,9 @@ impl Connection {
             if !self.admitted(input::completion_for(pending.header_bytes, capacity)).await {
                 break;
             }
-            let next = self.request(pending, &calls).await;
+            let limited = limiter.is_some() && self.endpoint.limits(&pending.head, &self.peer);
+            let applied = limiter.as_deref().filter(|_| limited);
+            let next = self.request(pending, &calls, applied).await;
             if self.read.bytes().is_empty() && !matches!(&next, Next::Upgrade(_)) {
                 self.read = Buffer::default();
             }
@@ -505,22 +543,24 @@ impl Connection {
                     self.read = Buffer::default();
                     return;
                 }
-                Next::Upgrade(limiter) => {
+                Next::Upgrade(_) => {
                     drop(calls);
-                    if !self.admitted(self.read.upgrade_credit()).await {
-                        break;
-                    }
-                    // reason: the session is a task of its own, so an idle WebSocket holds no
-                    // HTTP connection's task beside its own.
-                    drop(tokio::task::spawn_local(crate::rpc::server::websocket::serve(
-                        self, id, limiter,
-                    )));
-                    return;
+                    return self.serve_websocket(id, limiter.filter(|_| limited)).await;
                 }
             }
         }
         if clean {
             self.finish_clean().await;
+        }
+    }
+
+    /// Serves the WebSocket of an answered handshake.
+    async fn serve_websocket(mut self, id: ConnectionId, limiter: Option<Box<Limiter>>) {
+        if self.admitted(self.read.upgrade_credit()).await {
+            // reason: the session is a task of its own, so an idle WebSocket holds no HTTP
+            // connection's task beside its own.
+            let session = crate::rpc::server::websocket::serve(self, id, limiter);
+            drop(tokio::task::spawn_local(session));
         }
     }
 
@@ -531,8 +571,9 @@ impl Connection {
         tokio::select! {
             biased;
             _ = self.stop.wait_for(|stopped| *stopped) => {}
+            never = self.output.settled(&self.stream) => match never {},
             () = crate::listener::clean_close(
-                &mut self.stream,
+                &self.stream,
                 crate::sockets::KEEPALIVE_TIMEOUT,
             ) => {}
         }
@@ -557,15 +598,20 @@ impl Connection {
         let paused = core::cell::Cell::new(false);
         let received = self.read.receive(
             &self.stream,
-            maximum,
+            input::Room { maximum, credit: allowance },
+            &mut [],
             &self.shared.budget,
-            allowance,
             &paused,
             |cx| {
                 if waiting {
-                    input::poll_peek(&self.stream, cx)
+                    input::ready(&self.stream, cx)
                 } else {
-                    self.parking.poll_peek(self.shared.sockets.idle(), &self.peer, &self.stream, cx)
+                    self.parking.poll_ready(
+                        self.shared.sockets.idle(),
+                        &self.peer,
+                        &self.stream,
+                        cx,
+                    )
                 }
             },
         );
@@ -573,6 +619,7 @@ impl Connection {
             biased;
             _ = self.stop.wait_for(|stopped| *stopped) => Filled::Aborted,
             () = self.socket.expired() => Filled::Aborted,
+            never = self.output.settled(&self.stream) => match never {},
             read = received => match read {
                 Ok(1..) => Filled::More,
                 Ok(0) if self.read.bytes().is_empty() && !self.parking.evicted() => Filled::Closed,
@@ -608,6 +655,7 @@ impl Connection {
             biased;
             _ = self.stop.wait_for(|stopped| *stopped) => false,
             () = self.socket.expired() => false,
+            never = self.output.settled(&self.stream) => match never {},
             admitted = self.read.admit(&self.shared.budget,
                 allowance, &paused) => admitted.is_ok(),
         }
@@ -626,19 +674,23 @@ impl Connection {
     }
 
     /// Answers one request whose head is read, in the SDK's layer order.
-    async fn request(&mut self, mut pending: Pending, calls: &Calls) -> Next {
+    async fn request(
+        &mut self,
+        mut pending: Pending,
+        calls: &Calls,
+        limiter: Option<&Limiter>,
+    ) -> Next {
         let endpoint = Arc::clone(&self.endpoint);
         if endpoint.hosts
             && let Some(next) = self.host_refusal(&mut pending)
         {
             return next;
         }
-        let limiter = endpoint.limiter(&pending.head, &self.peer);
         if pending.head.path != Path::Rpc {
-            return self.health(pending, calls, limiter.as_ref()).await;
+            return self.health(pending, calls, limiter).await;
         }
         if pending.head.method == Some(Method::Options) {
-            let next = self.skip(&mut pending);
+            let next = Next::after(&self.skip(&mut pending));
             let output = self.output.bytes();
             framing::status(output, http::StatusCode::OK, pending.head.version);
             endpoint.cors(&pending.head, output, CorsHeaders::Preflight);
@@ -649,7 +701,7 @@ impl Connection {
             if !endpoint.upgrades(&pending.head) {
                 return self.origin_refusal(&mut pending);
             }
-            return self.upgrade(&mut pending, &upgrade, limiter);
+            return self.upgrade(&mut pending, &upgrade);
         }
         if let Some(next) = self.unsupported(&mut pending) {
             return next;
@@ -660,7 +712,7 @@ impl Connection {
         };
         self.socket.requested();
         let next = if pending.head.keep_alive { Next::Request } else { Next::Close };
-        let answer = match self.answered(&mut pending, &body, calls, limiter.as_ref()).await {
+        let answer = match self.answered(&mut pending, &body, calls, limiter).await {
             InFlight::Answered(answer) => answer,
             InFlight::PeerClosed => return Next::Close,
             InFlight::Aborted => return Next::Abort,
@@ -696,7 +748,7 @@ impl Connection {
         // reason: hyper names no connection state answering an upgrade request it does
         // not switch (rig, `WebSocket upgrade from a refused Host`).
         let upgrade = pending.upgrade.is_some();
-        let next = self.skip(pending);
+        let next = Next::after(&self.skip(pending));
         let connection = if upgrade { None } else { connection(&pending.head, &next) };
         let output = self.output.bytes();
         framing::status(output, status, pending.head.version);
@@ -708,7 +760,7 @@ impl Connection {
 
     /// The answer to an upgrade request whose Origin the endpoint refuses.
     fn origin_refusal(&mut self, pending: &mut Pending) -> Next {
-        let next = self.skip(pending);
+        let next = Next::after(&self.skip(pending));
         let body = b"Provided Origin is not allowed.\n";
         let output = self.output.bytes();
         framing::status(output, http::StatusCode::FORBIDDEN, pending.head.version);
@@ -731,7 +783,7 @@ impl Connection {
                 b"Used HTTP Method is not allowed. POST is required\n",
             ),
         };
-        let next = self.skip(pending);
+        let next = Next::after(&self.skip(pending));
         Some(self.plain(pending, status, body, next))
     }
 
@@ -788,7 +840,7 @@ impl Connection {
         };
         match inline {
             None => {
-                consume(&mut self.read, body.buffered());
+                body.leave(self.read.bytes_mut());
                 InFlight::Answered(Answer::Invalid)
             }
             Some((offset, call::Inline::Deferred(shape))) => {
@@ -826,7 +878,7 @@ impl Connection {
                 InFlight::Answered(Answer::Response(answer))
             }
             Some((_, call::Inline::Answered(answer))) => {
-                consume(&mut self.read, body.buffered());
+                body.leave(self.read.bytes_mut());
                 InFlight::Answered(Answer::Response(answer))
             }
         }
@@ -839,7 +891,7 @@ impl Connection {
         calls: &Calls,
         limiter: Option<&Limiter>,
     ) -> Next {
-        let next = self.skip(&mut pending);
+        let next = Next::after(&self.skip(&mut pending));
         pending.input = Some(self.read.workspace(2 * pending.header_bytes + input::OWNED_BYTES));
         let tail = self.read.bytes().len();
         self.read.seal(tail);
@@ -901,13 +953,8 @@ impl Connection {
 
     /// The WebSocket handshake by soketto, answered through CORS: 101 and the switch, or
     /// jsonrpsee's 200 refusal text on a connection that stays HTTP (`server.rs:1128-1131`).
-    fn upgrade(
-        &mut self,
-        pending: &mut Pending,
-        request: &http::Request<()>,
-        limiter: Option<Limiter>,
-    ) -> Next {
-        let next = self.skip(pending);
+    fn upgrade(&mut self, pending: &mut Pending, request: &http::Request<()>) -> Next {
+        let ended = self.skip(pending);
         let mut handshake = soketto::handshake::http::Server::new();
         match handshake.receive_request(request) {
             Ok(response) => {
@@ -918,9 +965,10 @@ impl Connection {
                 }
                 self.endpoint.cors(&pending.head, output, CorsHeaders::Appended);
                 framing::end(output, None, None);
-                Next::Upgrade(limiter.map(Box::new))
+                Next::Upgrade(ended)
             }
             Err(error) => {
+                let next = Next::after(&ended);
                 let body = format!("Could not upgrade connection: {error}").into_bytes();
                 let output = self.output.bytes();
                 framing::status(output, http::StatusCode::OK, pending.head.version);
@@ -995,13 +1043,12 @@ impl Connection {
         unlocked: &mut Option<Charge>,
     ) -> Result<Option<Body>, BodyRefusal> {
         let started = tokio::time::Instant::now();
-        let mut received = self.read.bytes().len();
+        let mut received = 0;
         // Bound: each read adds input until the body ends, refusal, stop or EOF.
         loop {
             if let Some(body) = pending.body(self.read.bytes_mut(), self.endpoint.max_body)? {
                 return Ok(Some(body));
             }
-            self.socket.waiting();
             let limit = pending.read_limit(self.endpoint.input_limit());
             let (capacity, large) = match pending.length {
                 framing::Length::Fixed(length) => (
@@ -1014,23 +1061,22 @@ impl Connection {
                     self.read.bytes().len() > crate::listener::SOCKET_BUFFER_BYTES,
                 ),
             };
+            // Decoding left the body's own bytes alone, so only those extend the deadline.
+            let arrived = self.read.bytes().len();
+            if large && arrived > received && keeps_pace(started, arrived) {
+                self.socket.requested();
+            }
+            received = arrived;
+            self.socket.waiting();
             let allowance = input::completion_for(pending.header_bytes, capacity);
             if large {
                 if !self.admitted(allowance).await {
                     return Ok(None);
                 }
-                unlock_recv(&self.stream, &self.shared.budget, unlocked);
+                unlock_recv(&self.stream, &self.shared.budget.root, unlocked);
             }
-            let before = self.read.bytes().len();
             match self.fill(limit, allowance).await {
-                Filled::More => {
-                    let added = self.read.bytes().len().saturating_sub(before);
-                    received = received.saturating_add(added);
-                    if large && added > 0 && keeps_pace(started, received) {
-                        self.socket.requested();
-                        self.socket.waiting();
-                    }
-                }
+                Filled::More => {}
                 Filled::Closed | Filled::Aborted => return Ok(None),
             }
         }
@@ -1038,44 +1084,21 @@ impl Connection {
 
     /// Reads past the body of a request answered without it, as hyper drains one its service
     /// dropped (`Conn::poll_drain_or_close_read`): from what has arrived and one read that does
-    /// not wait, else `Close`. A client withholding the body until a `100 Continue` that is not
-    /// sent is closed unread.
-    fn skip(&mut self, pending: &mut Pending) -> Next {
-        if pending.continue_owed {
-            return Next::Close;
+    /// not wait. A client withholding the body until a `100 Continue` that is not sent is not read.
+    fn skip(&mut self, pending: &mut Pending) -> Ended {
+        let mut body = pending.body(self.read.bytes_mut(), self.endpoint.max_body);
+        if matches!(body, Ok(None))
+            && !pending.continue_owed
+            && matches!(
+                self.read.try_receive(&self.stream, self.endpoint.input_limit(), &mut []),
+                Ok(1..)
+            )
+        {
+            body = pending.body(self.read.bytes_mut(), self.endpoint.max_body);
         }
-        let mut read = false;
-        // Bound: check buffered input, then check again after at most one read.
-        loop {
-            match pending.body(self.read.bytes_mut(), self.endpoint.max_body) {
-                Ok(Some(body)) => {
-                    consume(&mut self.read, body.buffered());
-                    self.socket.requested();
-                    return if pending.head.keep_alive { Next::Request } else { Next::Close };
-                }
-                Ok(None) if !read => {
-                    read = true;
-                    if !matches!(
-                        self.read.try_receive(&self.stream, self.endpoint.input_limit()),
-                        Ok(1..)
-                    ) {
-                        return Next::Close;
-                    }
-                }
-                Ok(None) | Err(_) => return Next::Close,
-            }
-        }
+        self.socket.requested();
+        pending.end(self.read.bytes_mut(), &body)
     }
-}
-
-/// Removes the first `length` bytes of `read`, a body that has been read from it.
-fn consume(read: &mut Buffer, length: usize) {
-    assert!(length <= read.bytes().len());
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the assertion above bounds the range by the buffer's length"
-    )]
-    let _ = read.bytes_mut().drain(..length);
 }
 
 /// The request's authority as jsonrpsee's host filter reads it
@@ -1108,7 +1131,7 @@ async fn in_flight<F: Future>(
     stream: &TcpStream,
     stop: &mut watch::Receiver<bool>,
     maximum: usize,
-    root: &Arc<Budget>,
+    budgets: &Budgets,
     call: F,
     queued: &mut Buffer,
     output: &mut Output,
@@ -1116,8 +1139,7 @@ async fn in_flight<F: Future>(
     if queued.bytes().is_empty() {
         *queued = Buffer::default();
     }
-    let mut writing = !output.is_empty();
-    let written = output.flush(stream);
+    let written = output.flush_then_settle(stream);
     tokio::pin!(call, written);
     let mut disconnected = std::pin::pin!(input::closed(stream));
     let paused = core::cell::Cell::new(false);
@@ -1130,17 +1152,18 @@ async fn in_flight<F: Future>(
             Some(end) => end.min(maximum),
             None => maximum,
         };
+        let room = input::Room { maximum: limit, credit: queued.http_credit(limit) };
         tokio::select! {
             biased;
             answer = &mut call => return InFlight::Answered(answer),
             _ = stop.wait_for(|stopped| *stopped) => return InFlight::Aborted,
-            result = &mut written, if writing => {
-                if result.is_err() { return InFlight::Aborted; }
-                writing = false;
-            }
+            result = &mut written => match result {
+                Ok(never) => match never {},
+                Err(_) => return InFlight::Aborted,
+            },
             _ = &mut disconnected => return InFlight::PeerClosed,
-            received = queued.receive(stream, limit, root, queued.http_credit(limit), &paused,
-                |cx| input::poll_peek(stream, cx)), if !complete =>
+            received = queued.receive(stream, room, &mut [], budgets, &paused,
+                |cx| input::ready(stream, cx)), if !complete =>
                 match received {
                     Ok(0) => return InFlight::PeerClosed,
                     Err(_) => return InFlight::Aborted,

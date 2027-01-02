@@ -324,7 +324,8 @@ fn published_guides_have_parsed_commands_and_sql() {
 fn shell_commands_preserve_names_and_sdk_block_ids() {
     for (text, expected) in [
         ("\\help", shell::Command::Help),
-        ("\\tables", shell::Command::Tables),
+        ("\\tables", shell::Command::Tables(None)),
+        ("\\tables  Subnet% ", shell::Command::Tables(Some("Subnet%"))),
         ("\\head", shell::Command::Head),
         ("\\quit", shell::Command::Quit),
         (" \\at\t4294967295  ", shell::Command::At(BlockId::Number(u32::MAX))),
@@ -346,7 +347,6 @@ fn shell_commands_preserve_names_and_sdk_block_ids() {
         " ",
         "\\schema",
         "\\at",
-        "\\tables extra",
         "\\head 1",
         "\\availability extra",
         "\\quit extra",

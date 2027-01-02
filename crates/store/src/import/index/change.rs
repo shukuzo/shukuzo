@@ -13,7 +13,7 @@ use crate::code::declared::{self, reader};
 use crate::file::raw::KeyRow;
 use crate::import::index::boundary::Boundary;
 use crate::import::index::membership::{KeyDeclaration, KeyPresence, Transition};
-use crate::import::index::{self, extract, identity, items};
+use crate::import::index::{self, IndexRun, extract, identity, items};
 use crate::state::kept::{Entries, HistoryRows, Publication};
 use crate::{Store, StoreError, code};
 
@@ -41,11 +41,9 @@ fn project(
     let number = changes.number();
     let parent = number - 1;
     let runs = declarations(capture, entry, parent, number)?;
-    let previous = runs.first().and_then(|(_, run)| run.as_ref());
-    let run = runs
-        .last()
-        .and_then(|(_, run)| run.as_ref())
-        .ok_or(StoreError::UnknownIndex { block: number })?;
+    let previous = runs.first().and_then(Option::as_ref);
+    let run =
+        runs.last().and_then(Option::as_ref).ok_or(StoreError::UnknownIndex { block: number })?;
     let boundary = match previous {
         Some(old) if !old.domain.same_encoding(&run.domain) => {
             Some(Boundary::try_new(&old.domain, &run.domain).map_err(extract::alignment_error)?)
@@ -107,17 +105,19 @@ fn project(
     Ok((items::pack(output, &before, &current)?, items::pack(snapshot, &current, &current)?))
 }
 
+/// What each runtime typing `parent` or `number` declares of the index, in block order.
 fn declarations(
     capture: &Publication,
     entry: &Entry,
     parent: u32,
     number: u32,
-) -> Result<crate::close::changes::Ranges, StoreError> {
+) -> Result<Vec<Option<IndexRun>>, StoreError> {
     let read = &capture.committed().read;
     let table = read.open_table(declared::DECLARATIONS)?;
     let prepared = read.open_table(crate::runtime::PREPARED)?;
     let selected = BTreeSet::from([entry.clone()]);
 
+    let mut covered = false;
     let mut runs = Vec::new();
     reader::visit(read, &(parent..=number), number, |range, runtime| {
         let schema = if let declared::Runtime::Read(hash) = runtime {
@@ -128,12 +128,11 @@ fn declarations(
         } else {
             None
         };
-        runs.push((range, schema));
+        covered |= range.contains(&parent);
+        runs.push(schema);
         Ok(true)
     })?;
-    if runs.first().is_none_or(|(range, _)| !range.contains(&parent))
-        || runs.last().is_none_or(|(range, _)| !range.contains(&number))
-    {
+    if !covered {
         return Err(StoreError::RecordMismatch);
     }
     Ok(runs)

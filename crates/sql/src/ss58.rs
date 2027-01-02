@@ -5,7 +5,7 @@ use arrow::compute;
 use arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
+use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue, TableReference};
 use datafusion::logical_expr::expr::{BinaryExpr, InList, ScalarFunction};
 use datafusion::logical_expr::expr_fn::SimpleScalarUDF;
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
@@ -75,6 +75,9 @@ pub(crate) fn encode(format: Option<Format>) -> ScalarUDF {
                 DataType::LargeBinary,
                 DataType::FixedSizeBinary(account_len()),
                 DataType::Null,
+                DataType::Utf8,
+                DataType::Utf8View,
+                DataType::LargeUtf8,
             ]
             .into_iter()
             .map(|kind| TypeSignature::Exact(vec![kind]))
@@ -84,7 +87,13 @@ pub(crate) fn encode(format: Option<Format>) -> ScalarUDF {
         DataType::Utf8,
         Arc::new(move |arguments| {
             let format = required(format)?;
-            let (input, shape) = argument(arguments, &DataType::BinaryView)?;
+            let operand = match arguments {
+                [text] if text.data_type().is_string() => {
+                    &[fixed_hex_operand(arguments, account_len(), ss58::ACCOUNT_BYTES)?]
+                }
+                given => given,
+            };
+            let (input, shape) = argument(operand, &DataType::BinaryView)?;
             let input = input.as_binary_view();
             let mut output =
                 StringBuilder::with_capacity(input.len(), input.len() * ss58::MAX_TEXT);
@@ -152,9 +161,29 @@ fn account(text: &str, row: usize, format: Format) -> Result<[u8; ss58::ACCOUNT_
     Err(DataFusionError::Plan(format!("from_ss58 at batch row {row}: '{text}': {reason}")))
 }
 
-/// Parses exact `0x`-prefixed hexadecimal of `width` bytes.
+/// Byte width of a 20-byte EVM `primitive_types::H160` address.
+pub(crate) const H160_BYTES: usize = 20;
+
+/// The length of an EVM `H160` address, in bytes.
+pub(crate) fn h160_len() -> i32 {
+    i32::try_from(H160_BYTES).expect("an H160 width fits in i32")
+}
+
+/// Byte width of a 32-byte `primitive_types::H256` hash.
+pub(crate) const H256_BYTES: usize = 32;
+
+/// The length of an `H256` hash, in bytes.
+pub(crate) fn h256_len() -> i32 {
+    i32::try_from(H256_BYTES).expect("an H256 width fits in i32")
+}
+
+/// Parses exact `0x`- or `0X`-prefixed hexadecimal of `width` bytes.
 pub(crate) fn fixed_hex(text: &str, width: usize) -> Result<Vec<u8>> {
-    let Some(digits) = text.strip_prefix("0x").filter(|digits| digits.len() == width * 2) else {
+    let digits = match text.strip_prefix("0x") {
+        Some(digits) => Some(digits),
+        None => text.strip_prefix("0X"),
+    };
+    let Some(digits) = digits.filter(|digits| digits.len() == width * 2) else {
         return Err(DataFusionError::Plan(format!(
             "fixed binary of {width} bytes requires 0x followed by {} hex digits, got '{text}'",
             width * 2
@@ -167,6 +196,41 @@ pub(crate) fn fixed_hex(text: &str, width: usize) -> Result<Vec<u8>> {
     })
 }
 
+fn fixed_bytes<const N: usize>(value: &ScalarValue) -> Result<Option<[u8; N]>> {
+    if let Some(Some(text)) = value.try_as_str() {
+        if text.starts_with("0x") || text.starts_with("0X") {
+            let bytes = fixed_hex(text, N)?;
+            let array =
+                <[u8; N]>::try_from(bytes.as_slice()).expect("fixed_hex returns the requested len");
+            return Ok(Some(array));
+        }
+        return Ok(None);
+    }
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only binary scalar variants carry raw fixed-width bytes"
+    )]
+    match value {
+        ScalarValue::FixedSizeBinary(_, Some(bytes))
+        | ScalarValue::Binary(Some(bytes))
+        | ScalarValue::LargeBinary(Some(bytes))
+        | ScalarValue::BinaryView(Some(bytes)) => Ok(<[u8; N]>::try_from(bytes.as_slice()).ok()),
+        _ => Ok(None),
+    }
+}
+
+/// Extracts a 20-byte `H160` from a `0x`/`0X`-prefixed string or a 20-byte binary scalar;
+/// returns `Ok(None)` for non-`H160` literals and `Err` for malformed `0x`/`0X` hex text.
+pub(crate) fn h160_bytes(value: &ScalarValue) -> Result<Option<[u8; H160_BYTES]>> {
+    fixed_bytes(value)
+}
+
+/// Extracts a 32-byte `H256` from a `0x`/`0X`-prefixed string or a 32-byte binary scalar;
+/// returns `Ok(None)` for non-`H256` literals and `Err` for malformed `0x`/`0X` hex text.
+pub(crate) fn h256_bytes(value: &ScalarValue) -> Result<Option<[u8; H256_BYTES]>> {
+    fixed_bytes(value)
+}
+
 /// Checks binary literals and converts hex text and parameters compared with `FixedSizeBinary(n)`.
 #[derive(Debug)]
 pub(crate) struct Comparisons;
@@ -177,7 +241,7 @@ const NOT_DISTINCT: &str = "IS NOT DISTINCT FROM";
 pub(crate) fn expressions(
     statement: &mut ast::Statement,
     bindings: &mut crate::call::Bindings<'_>,
-) -> Result<Option<(String, String)>> {
+) -> Result<()> {
     let visited = ast::visit_expressions_mut(statement, |expr| {
         plannable(expr);
         let call = if let ast::Expr::CompoundFieldAccess { root, access_chain } = expr
@@ -208,37 +272,31 @@ pub(crate) fn expressions(
             [owner, member]
                 if let (Some(owner), Some(member)) = (owner.as_ident(), member.as_ident()) =>
             {
-                let name = format!("{}.{}", owner.value, member.value);
-                (name, Some((owner.value.clone(), member.value.clone())))
+                let entry = TableReference::partial(owner.value.as_str(), member.value.as_str());
+                (format!("{entry}"), Some(entry))
             }
             _ => return core::ops::ControlFlow::Continue(()),
         };
         if !name.contains('.') {
             return core::ops::ControlFlow::Continue(());
         }
-        let udf = match bindings.get(&name) {
-            Ok(udf) => udf,
-            Err(error) => return core::ops::ControlFlow::Break(Err(error)),
-        };
-        let Some(udf) = udf else {
-            return if owned.is_some() {
-                core::ops::ControlFlow::Break(Ok(owned))
-            } else {
-                core::ops::ControlFlow::Continue(())
-            };
+        let udf = match bindings.get(&name, owned.as_ref()) {
+            Ok(Some(udf)) => udf,
+            Ok(None) => return core::ops::ControlFlow::Continue(()),
+            Err(error) => return core::ops::ControlFlow::Break(error),
         };
         if let ast::FunctionArguments::List(list) = &mut function.args
             && let Err(error) = coordinate(&udf, &mut list.args)
             // reason: a quoted name is the function's own, and the engine checks its arguments.
             && owned.is_some()
         {
-            return core::ops::ControlFlow::Break(Err(error));
+            return core::ops::ControlFlow::Break(error);
         }
         core::ops::ControlFlow::Continue(())
     });
     match visited {
-        core::ops::ControlFlow::Continue(()) => Ok(None),
-        core::ops::ControlFlow::Break(result) => result,
+        core::ops::ControlFlow::Continue(()) => Ok(()),
+        core::ops::ControlFlow::Break(error) => Err(error),
     }
 }
 
@@ -281,6 +339,23 @@ fn coordinate(udf: &ScalarUDF, args: &mut Vec<ast::FunctionArg>) -> Result<()> {
 }
 
 fn plannable(expr: &mut ast::Expr) {
+    // DataFusion's expr/mod.rs:1473 plans a field after a dot only as text. The names that follow
+    // the root before anything else are the column's.
+    if let ast::Expr::CompoundFieldAccess { root, access_chain } = expr {
+        let column = matches!(root.as_ref(), ast::Expr::Identifier(_));
+        let fields = access_chain.iter_mut().skip_while(|access| {
+            column && matches!(access, ast::AccessExpr::Dot(ast::Expr::Identifier(_)))
+        });
+        for access in fields {
+            if let ast::AccessExpr::Dot(field) = access
+                && let ast::Expr::Identifier(name) = field
+            {
+                let name = core::mem::take(&mut name.value);
+                *field = ast::Expr::Value(ast::Value::SingleQuotedString(name).with_empty_span());
+            }
+        }
+        return;
+    }
     // DataFusion's expr/value.rs:176 drops the parameter context inside array literals.
     if let ast::Expr::Array(array) = expr {
         let args = core::mem::take(&mut array.elem)
@@ -373,6 +448,9 @@ impl FunctionRewrite for Comparisons {
         )]
         match expr {
             Expr::InList(list) => list_rewrite(list, schema),
+            Expr::ScalarFunction(function) if function.name() == "array_has" => {
+                array_has_rewrite(function, schema)
+            }
             other => Ok(Transformed::no(other)),
         }
     }
@@ -381,7 +459,31 @@ impl FunctionRewrite for Comparisons {
 impl Comparisons {
     pub(crate) fn needed(expression: &Expr) -> bool {
         matches!(expression, Expr::InList(_))
+            || matches!(
+                expression,
+                Expr::ScalarFunction(function) if function.name() == "array_has"
+            )
     }
+}
+
+fn array_has_rewrite(mut function: ScalarFunction, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    if let [list, element] = function.args.as_mut_slice()
+        && convertible(element, schema)?
+        && let DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) =
+            arithmetic::operand_type(list, schema)?
+        && let DataType::FixedSizeBinary(width) = *item.data_type()
+        && let Ok(length) = usize::try_from(width)
+    {
+        *element = if let Some(bytes) = binary_literal(element) {
+            fixed_width(bytes, length)?;
+            Expr::Literal(ScalarValue::FixedSizeBinary(width, Some(Vec::from(bytes))), None)
+        } else {
+            let value = core::mem::replace(element, Expr::Literal(ScalarValue::Null, None));
+            convert(value, (width, length))?
+        };
+        return Ok(Transformed::yes(Expr::ScalarFunction(function)));
+    }
+    Ok(Transformed::no(Expr::ScalarFunction(function)))
 }
 
 fn list_rewrite(mut input: InList, schema: &DFSchema) -> Result<Transformed<Expr>> {

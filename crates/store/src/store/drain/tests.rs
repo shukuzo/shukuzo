@@ -388,6 +388,17 @@ impl History {
         blocks: Option<u32>,
         checkpoint: Option<serde_json::Value>,
     ) -> Self {
+        Self::with_head_trie(blocks_per_file, writes, blocks, checkpoint, crate::HeadTrie::Full)
+    }
+
+    /// [`Self::declaring`] with an explicit head-trie layout.
+    pub(crate) fn with_head_trie(
+        blocks_per_file: u32,
+        writes: Vec<(Option<ChildInfo>, sp_state_machine::StorageCollection)>,
+        blocks: Option<u32>,
+        checkpoint: Option<serde_json::Value>,
+        head_trie: crate::HeadTrie,
+    ) -> Self {
         let mut chain = crate::store::tests::Signed::bootstrapped(writes.clone());
         chain.blocks_per_file = blocks_per_file;
         chain.headers[0].number = blocks_per_file - 1;
@@ -409,7 +420,7 @@ impl History {
         );
         assert_eq!(*sdk.root(), chain.headers[0].state_root);
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = chain.open(directory.path(), blocks);
+        let store = chain.open_with_head_trie(directory.path(), blocks, head_trie);
         store.close_all().unwrap();
         let authorities = store.authority_set();
         let states = vec![(chain.headers[0].clone(), sdk.clone())];
@@ -929,7 +940,7 @@ fn selected(store: &crate::Store, key: &[u8], block: u32) -> Option<(Option<u32>
     .unwrap()
     .map(|selected| match selected {
         Selected::Held { opened, written, chosen: _ } => (Some(opened.row().0.1), written),
-        Selected::Flat { row: _, written, snapshot: _ } => (None, written),
+        Selected::Flat(row) => (None, row.history().block),
     })
 }
 

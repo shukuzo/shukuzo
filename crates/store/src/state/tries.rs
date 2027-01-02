@@ -14,7 +14,7 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::{ChildInfo, StateVersion, well_known_keys};
 
 use crate::StoreError;
-use crate::nodes::head::{Head, Payload, Rows, Trie, Write, Written};
+use crate::nodes::head::{Head, HeadTrie, Payload, Rows, Trie, Write, Written};
 use crate::state::flat::{self, Held, Row};
 use crate::store::view::View;
 use crate::store::{Published, Stored};
@@ -124,6 +124,18 @@ impl<H: ReadableTable<&'static [u8], Row<'static>>, V: ReadableTable<&'static [u
         let row = self.head.get(key)?.ok_or(StoreError::MissingRecord)?;
         Ok(Vec::from(flat::value(self.values, key, &row.value())?.get().bytes))
     }
+
+    fn collect(&self, path: &[u8], nibbles: usize) -> Result<Vec<(Vec<u8>, Payload)>, StoreError> {
+        let (start, end) = crate::nodes::head::bounds(path, nibbles, None);
+        let bounds = (start.as_ref().map(Vec::as_slice), end.as_ref().map(Vec::as_slice));
+        let mut rows = Vec::new();
+        for found in self.head.range::<&[u8]>(bounds)? {
+            let (key, row) = found?;
+            let key = key.value();
+            rows.push((Vec::from(key), stored(self.values, key, &row.value())?));
+        }
+        Ok(rows)
+    }
 }
 
 /// The dense head's rows of one child trie at the applied block, under its prefixed storage key.
@@ -169,18 +181,40 @@ impl Rows for ChildRows<'_> {
         let value = flat::value(self.view.child_values()?, stored, &row.value())?;
         Ok(Vec::from(value.get().bytes))
     }
+
+    fn collect(&self, path: &[u8], nibbles: usize) -> Result<Vec<(Vec<u8>, Payload)>, StoreError> {
+        let child = self.child;
+        let (start, end) = crate::nodes::head::bounds(path, nibbles, None);
+        let start = match &start {
+            Bound::Included(key) => Bound::Included((child, key.as_slice())),
+            Bound::Excluded(key) => Bound::Excluded((child, key.as_slice())),
+            Bound::Unbounded => Bound::Included((child, &[][..])),
+        };
+        let end = match &end {
+            Bound::Included(key) => Bound::Included((child, key.as_slice())),
+            Bound::Excluded(key) => Bound::Excluded((child, key.as_slice())),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        let mut rows = Vec::new();
+        for found in self.view.child_head()?.range::<(&[u8], &[u8])>((start, end))? {
+            let (key, row) = found?;
+            let key = key.value();
+            if key.0 != child {
+                break;
+            }
+            rows.push((Vec::from(key.1), stored(self.view.child_values()?, key, &row.value())?));
+        }
+        Ok(rows)
+    }
 }
 
-/// The tries of head rows `main` and `child_rows`, the rows of each child in one run: the child
-/// table orders its keys by child first.
-fn build<
-    M: Iterator<Item = Result<(Vec<u8>, Payload), StoreError>>,
-    C: Iterator<Item = Result<ChildRow, StoreError>>,
->(
-    main: M,
+/// The head of the trie `main` and the tries of `child_rows`, the rows of each child in one run:
+/// the child table orders its keys by child first.
+fn build<C: Iterator<Item = Result<ChildRow, StoreError>>>(
+    main: Trie,
     child_rows: C,
 ) -> Result<Head, StoreError> {
-    let main = Trie::build(main)?;
+    let mode = main.mode();
     let mut rows = child_rows.peekable();
     let mut children = BTreeMap::new();
     // Bound: each pass consumes one child's first row and its contiguous run until `rows` is exhausted.
@@ -193,7 +227,7 @@ fn build<
             })
             .map(|next| next.map(|later| later.row))
         }));
-        let trie = Trie::build(run)?;
+        let trie = Trie::build(run, mode)?;
         let child = child
             .strip_prefix(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
             .ok_or(StoreError::RecordMismatch)?;
@@ -204,7 +238,7 @@ fn build<
 
 /// The tries of the dense head the state database read by `read` holds at the applied block,
 /// each row admitted as it is read.
-pub(crate) fn dense(read: &redb::ReadTransaction) -> Result<Head, StoreError> {
+pub(crate) fn dense(read: &redb::ReadTransaction, mode: HeadTrie) -> Result<Head, StoreError> {
     let values = read.open_table(flat::MAIN.values)?;
     let head = read.open_table(TableDefinition::<&'static [u8], Stored<Row<'static>>>::new(
         flat::MAIN.head.name(),
@@ -214,17 +248,22 @@ pub(crate) fn dense(read: &redb::ReadTransaction) -> Result<Head, StoreError> {
         (&'static [u8], &'static [u8]),
         Stored<Row<'static>>,
     >::new(flat::CHILDREN.head.name()))?;
-    build(
-        head.iter()?.map(|found| main_row(&values, found)),
-        child_head.iter()?.map(|found| child_row(&child_values, found)),
-    )
+    let main = Trie::divided(
+        |start, end| {
+            let bounds = (start.as_ref().map(Vec::as_slice), end.as_ref().map(Vec::as_slice));
+            Ok(head.range::<&[u8]>(bounds)?)
+        },
+        |found| main_row(&values, found),
+        mode,
+    )?;
+    build(main, child_head.iter()?.map(|found| child_row(&child_values, found)))
 }
 
 /// The tries of rows streamed into the state database by an import.
-pub(crate) fn imported(flat: &flat::Tables<'_>) -> Result<Head, StoreError> {
+pub(crate) fn imported(flat: &flat::Tables<'_>, mode: HeadTrie) -> Result<Head, StoreError> {
     let (main, children) = (&flat.main, &flat.children);
     build(
-        main.head.iter()?.map(|found| main_row(&main.values, found)),
+        Trie::build(main.head.iter()?.map(|found| main_row(&main.values, found)), mode)?,
         children.head.iter()?.map(|found| child_row(&children.values, found)),
     )
 }
@@ -249,7 +288,7 @@ fn check_child_roots(head: &Head, main: &flat::Trie<'_, &'static [u8]>) -> Resul
         };
         let trie = head.children.get(child);
         named += usize::from(trie.is_some());
-        let root = *trie.unwrap_or(&Trie::EMPTY).root();
+        let root = trie.map(Trie::root).copied().unwrap_or(shukuzo_core::merkle::EMPTY_TRIE_ROOT);
         if flat::value(&main.values, key, &row.value())?.get().bytes != root.as_bytes() {
             return Err(StoreError::ChildRootMismatch);
         }
@@ -295,7 +334,10 @@ pub(crate) fn drained(
             None => (main, writes) = applied(&main, versions, &main_rows)?,
             Some(child) => {
                 let info = ChildInfo::new_default(&child);
-                let trie = children.remove(&child).unwrap_or(Trie::EMPTY);
+                let trie = match children.remove(&child) {
+                    Some(trie) => trie,
+                    None => Trie::empty(main.mode()),
+                };
                 let prefixed = info.prefixed_storage_key().into_inner();
                 let rows = ChildRows { view, child: &prefixed };
                 let (trie, _) = applied(&trie, versions, &rows)?;
@@ -416,7 +458,8 @@ mod tests {
             let database = redb::Database::create(directory.path().join("state.redb")).unwrap();
             let transaction = database.begin_write().unwrap();
             let mut flat = flat::Tables::open(&transaction).unwrap();
-            let head = crate::state::tries::imported(&flat).unwrap();
+            let head =
+                crate::state::tries::imported(&flat, crate::nodes::head::HeadTrie::Full).unwrap();
             let empty = crate::state::tries::merkle(&flat, &head).unwrap();
             assert_eq!(empty.elements(), []);
             assert_eq!(empty.root(), merkle::EMPTY_TRIE_ROOT);
@@ -496,8 +539,17 @@ mod tests {
             rows.sort_unstable_by(|left, right| left.key.cmp(&right.key));
             assert_eq!(state.head.len().unwrap(), rows.len() as u64);
             let (memory, nodes) = crate::state::tests::merkle(state).unwrap();
-            let head = crate::state::tries::imported(&flat).unwrap();
+            let head =
+                crate::state::tries::imported(&flat, crate::nodes::head::HeadTrie::Full).unwrap();
             let actual = crate::state::tries::merkle(&flat, &head).unwrap();
+            let compact =
+                crate::state::tries::imported(&flat, crate::nodes::head::HeadTrie::Compact)
+                    .unwrap();
+            assert_eq!(
+                actual.encode(),
+                crate::state::tries::merkle(&flat, &compact).unwrap().encode(),
+                "layout {layout}"
+            );
             assert_eq!(memory.encode(), actual.encode());
             let mut reference = MemoryDB::<BlakeTwo256>::default();
             let root = merkle::testing::rebuild(&mut reference, &rows).unwrap();
@@ -582,7 +634,11 @@ mod tests {
             )
             .unwrap();
         write.commit().unwrap();
-        let refused = crate::state::tries::dense(&database.begin_read().unwrap()).map(drop);
+        let refused = crate::state::tries::dense(
+            &database.begin_read().unwrap(),
+            crate::nodes::head::HeadTrie::Compact,
+        )
+        .map(drop);
         assert!(matches!(refused, Err(StoreError::MalformedRecord)), "{refused:?}");
     }
 }

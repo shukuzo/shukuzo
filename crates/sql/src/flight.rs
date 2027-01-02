@@ -1,16 +1,17 @@
 //! The Arrow Flight SQL service over a store and worker pool.
 
+use core::net::IpAddr;
 use core::pin::Pin;
 use std::io;
-use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_descriptor::DescriptorType;
 use arrow_flight::flight_service_server::FlightService;
 use arrow_flight::sql::{
-    ActionCreatePreparedStatementResult, Any, Command, CommandStatementQuery,
-    DoPutPreparedStatementResult, ProstMessageExt as _, TicketStatementQuery,
+    ActionCancelQueryResult, ActionCreatePreparedStatementResult, Any, Command,
+    CommandStatementQuery, DoPutPreparedStatementResult, ProstMessageExt as _,
+    TicketStatementQuery,
 };
 use arrow_flight::{
     Action, ActionType, CancelFlightInfoResult, CancelStatus, Criteria, Empty, FlightData,
@@ -24,13 +25,15 @@ use parking_lot::Mutex;
 use prost::Message as _;
 use shukuzo_core::block::Block;
 pub use shukuzo_core::memory::{Budget, Charge, MemoryError};
-use shukuzo_store::frame::{self, Wire};
+use shukuzo_store::frame::{self, FrameError};
 use shukuzo_store::{Store, StoreError};
 pub use shukuzo_workers::pool::Refusal;
 pub use sp_core::H256;
 use sp_runtime::generic::BlockId;
 pub use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::{Counter, Histogram, Opts, PrometheusError, Registry, U64};
+use tokio::io::{AsyncReadExt as _, BufReader};
+use tokio::net::UnixStream;
 use tonic::metadata::{KeyRef, MetadataValue};
 use tonic::{Request, Response, Status, Streaming};
 
@@ -49,6 +52,8 @@ pub const STACK_BYTES: usize = 32 << 20;
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
 /// Largest single Flight result message forwarded from a worker.
 pub const MAX_RESULT_BYTES: usize = 8 << 20;
+/// The read buffer of a statement's worker, in which its small frames arrive together.
+const ANSWER_BYTES: usize = 4 << 10;
 
 /// Key identifying the store's latest finalized declaration set for zygote reuse.
 pub type DeclarationKey = Option<(u64, [Option<u32>; 2])>;
@@ -75,10 +80,12 @@ impl DeclarationLoader {
     }
 
     /// Opens a fresh declaration socket pair for a zygote and serves the node end.
-    pub fn load(&self, _key: &DeclarationKey) -> io::Result<UnixStream> {
-        let (node, zygote) = UnixStream::pair()?;
+    ///
+    /// The zygote of no `key` starts without the declarations, and waits for no compile.
+    pub fn load(&self, key: &DeclarationKey) -> io::Result<std::os::unix::net::UnixStream> {
+        let (node, zygote) = std::os::unix::net::UnixStream::pair()?;
         let store = Arc::clone(&self.store);
-        let reads = self.reads.clone();
+        let reads = key.map(|_| self.reads.clone());
         let blocking = self.blocking.clone();
         drop(tokio::spawn(async move {
             let (Ok(()) | Err(_)) =
@@ -100,10 +107,12 @@ pub struct Metrics {
     do_action: Histogram,
     list_actions: Histogram,
     stack_refusals: Counter<U64>,
+    preemptions: Counter<U64>,
 }
 
 impl Metrics {
-    /// Registers the statement, Flight call, and worker stack refusal metrics in `registry`.
+    /// Registers the statement, Flight call, worker stack refusal, and preemption metrics in
+    /// `registry`.
     pub fn register(registry: &Registry) -> Result<Self, PrometheusError> {
         let calls = shukuzo_store::metrics::histograms(
             registry,
@@ -116,6 +125,11 @@ impl Metrics {
             "Statements refused after hitting the worker stack guard page",
         ))?;
         registry.register(Box::new(stack_refusals.clone()))?;
+        let preemptions = Counter::with_opts(Opts::new(
+            "shukuzo_sql_preemptions_total",
+            "Statement preemptions for serving memory, including internal retries",
+        ))?;
+        registry.register(Box::new(preemptions.clone()))?;
         Ok(Self {
             statement: shukuzo_store::metrics::histogram(
                 registry,
@@ -129,7 +143,13 @@ impl Metrics {
             do_action: calls.with_label_values(&["do_action"]),
             list_actions: calls.with_label_values(&["list_actions"]),
             stack_refusals,
+            preemptions,
         })
+    }
+
+    /// Records one statement preemption for serving memory, including internal retries.
+    pub fn record_preemption(&self) {
+        self.preemptions.inc();
     }
 }
 
@@ -160,47 +180,27 @@ impl Memory {
     /// Charges `bytes` to `budget`, awaiting the background grower if installed instead of
     /// blocking the current thread on an external preempting grant.
     pub async fn new_async(budget: &Arc<Budget>, bytes: usize) -> Result<Self, Status> {
-        Self::charge_async(budget, bytes).await.map(|charge| Self(Mutex::new(charge)))
-    }
-
-    /// Charges `bytes` directly from `budget`, awaiting the background grower if installed.
-    pub async fn charge_async(budget: &Arc<Budget>, bytes: usize) -> Result<Charge, Status> {
-        budget.charge_async(bytes).await.map_err(|error| used(&error))
-    }
-
-    /// The budget backing this memory charge, if any.
-    pub fn budget(&self) -> Option<Arc<Budget>> {
-        self.0.lock().budget().cloned()
-    }
-
-    /// Transfers an already-admitted charge on the same budget into this memory handle.
-    pub fn absorb(&self, charge: Charge) {
-        self.0.lock().absorb(charge);
-    }
-
-    /// Changes what is charged to `bytes` (blocking external grant allowed).
-    pub fn resize(&self, bytes: usize) -> Result<(), Status> {
-        self.0.lock().resize(bytes).map_err(|error| used(&error))
+        Self::charge_async(budget, 0, bytes).await.map(|charge| Self(Mutex::new(charge)))
     }
 
     /// Changes what is charged to `bytes`, awaiting the background grower if installed instead of
     /// blocking the current thread on an external preempting grant.
     pub async fn resize_async(&self, bytes: usize) -> Result<(), Status> {
-        let (budget, extra) = {
+        let (budget, own, extra) = {
             let mut charge = self.0.lock();
-            let held = charge.bytes();
-            if bytes <= held {
-                charge.shrink(held - bytes);
+            let own = charge.bytes();
+            if bytes <= own {
+                charge.shrink(own - bytes);
                 return Ok(());
             }
-            let extra = bytes - held;
+            let extra = bytes - own;
             let Some(budget) = charge.budget().cloned() else {
                 charge.try_grow(extra).map_err(|error| used(&error))?;
                 return Ok(());
             };
-            (budget, extra)
+            (budget, own, extra)
         };
-        let added = Self::charge_async(&budget, extra).await?;
+        let added = Self::charge_async(&budget, own, extra).await?;
         let mut charge = self.0.lock();
         charge.absorb(added);
         let held = charge.bytes();
@@ -209,118 +209,126 @@ impl Memory {
         }
         Ok(())
     }
+
+    /// Charges `bytes` more from `budget` for an owner of `own` bytes, awaiting the background
+    /// grower if installed.
+    async fn charge_async(
+        budget: &Arc<Budget>,
+        own: usize,
+        bytes: usize,
+    ) -> Result<Charge, Status> {
+        budget.charge_async_for(own, bytes).await.map_err(|error| used(&error))
+    }
 }
 
 fn used(error: &MemoryError) -> Status {
     Status::resource_exhausted(format!("Flight memory is in use: {error}."))
 }
 
-/// The reply memory a connection attached to its call.
-fn reply(extensions: &tonic::Extensions) -> Arc<Memory> {
-    match extensions.get::<Arc<Memory>>() {
-        Some(memory) => Arc::clone(memory),
+/// What a connection attaches to one of its calls.
+#[derive(Debug, Default)]
+pub struct Call {
+    /// The bytes of the request, and what the call holds beside its messages, in the account of
+    /// all requests and in the process's.
+    pub request: [Memory; 2],
+    /// The bytes of the reply.
+    pub reply: Memory,
+    /// The address whose calls share the workers with those of other addresses.
+    pub client: Option<IpAddr>,
+}
+
+impl Call {
+    /// Charges `bytes` more of the request for an owner of `own` bytes.
+    pub async fn receive(&self, own: usize, bytes: usize) -> Result<(), Status> {
+        for account in &self.request {
+            let Some(budget) = account.0.lock().budget().cloned() else { continue };
+            let added = Memory::charge_async(&budget, own, bytes).await?;
+            account.0.lock().absorb(added);
+        }
+        Ok(())
+    }
+}
+
+fn call(extensions: &tonic::Extensions) -> Arc<Call> {
+    match extensions.get::<Arc<Call>>() {
+        Some(call) => Arc::clone(call),
         None => Arc::default(),
     }
 }
 
-/// The answers of one statement's worker, each charged to the call's reply as frames arrive.
+/// The answers of one statement's worker, each charged to the call's reply before it is read.
 #[derive(Debug)]
-pub struct Answers<'call> {
-    wire: Wire,
-    reply: &'call Memory,
+pub struct Answers {
+    worker: BufReader<UnixStream>,
+    call: Arc<Call>,
     /// The largest encoded message. The encoder keeps a buffer of up to twice its size.
     largest: usize,
 }
 
-impl<'call> Answers<'call> {
-    /// Sends `task` to the worker on `socket`.
-    pub fn send(
-        socket: &'call UnixStream,
-        task: &Task,
-        reply: &'call Memory,
-    ) -> Result<Self, Failure> {
-        let wire = Wire::new(socket.try_clone()?);
-        let mut answers = Self { wire, reply, largest: 0 };
+impl Answers {
+    /// Reads what `worker` answers into the reply of `call`.
+    pub fn new(worker: UnixStream, call: Arc<Call>) -> Self {
+        Self { worker: BufReader::with_capacity(ANSWER_BYTES, worker), call, largest: 0 }
+    }
+
+    /// Sends the worker its task.
+    pub async fn send(&mut self, task: &Task) -> Result<(), Failure> {
         let encoded = task.encode();
-        answers.charge(encoded.len())?;
-        if frame::check_request_len(encoded.len(), boundary::MAX_TASK_FRAME_BYTES).is_err() {
-            // reason: the peer socket may already be closed; returning Oversized ends the call.
-            answers.wire.socket().shutdown(std::net::Shutdown::Both).unwrap_or(());
-            return Err(Failure::Oversized);
-        }
-        answers.wire.send_raw(&encoded, boundary::MAX_TASK_FRAME_BYTES)?;
-        Ok(answers)
+        self.charge(encoded.len()).await?;
+        let worker = self.worker.get_mut();
+        Ok(frame::write_request_async(worker, &encoded, boundary::MAX_TASK_FRAME_BYTES).await?)
     }
 
-    /// Lets the worker send its next message.
-    pub fn acknowledge(&self) -> Result<(), Failure> {
-        io::Write::write_all(&mut self.wire.socket(), &[1_u8]).map_err(Failure::from)
-    }
-
-    /// Reads the next answer, or `None` once the worker has closed. The last message must have
-    /// been encoded and its bytes taken.
-    pub fn read(&mut self) -> Result<Option<AnswerFrame>, Failure> {
+    /// Reads the next answer, `Failure::Closed` once the worker has closed. The last message must
+    /// have been encoded and its bytes taken.
+    pub async fn read(&mut self) -> Result<AnswerFrame, Failure> {
         let kept = 2 * self.largest;
         // The wait for a worker holds no more than the encoder does.
-        self.charge(kept)?;
-        let reply = self.reply;
-        let raw = match self
-            .wire
-            .read_raw_with(|buffer| charge_reply(reply, kept.saturating_add(buffer)))
-        {
-            Ok(raw) => raw,
-            Err(Failure::Closed) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        match raw {
-            Ok(bytes) => {
-                self.charge(kept.saturating_add(bytes.capacity()).saturating_add(bytes.len()))?;
-                let answer = frame::decode_reply(&bytes)?;
-                drop(bytes);
-                Ok(Some(answer))
-            }
-            Err(error_bytes) => Err(frame::decode_error::<Failure>(&error_bytes)?),
-        }
+        self.charge(kept).await?;
+        let len = frame::read_request_len_async(&mut self.worker, boundary::MAX_ANSWER_FRAME_BYTES)
+            .await?
+            .ok_or(Failure::Closed)?;
+        // The bytes, and what is decoded from them.
+        self.charge(kept + 2 * len).await?;
+        let mut bytes = vec![0; len];
+        let _ = self.worker.read_exact(&mut bytes).await.map_err(FrameError::from_io)?;
+        Ok(frame::decode_reply(&bytes)?)
     }
 
     /// Charges what encoding `data` takes beside it.
-    pub fn encoding(&mut self, data: &FlightData) -> Result<(), Failure> {
+    pub async fn encoding(&mut self, data: &FlightData) -> Result<(), Failure> {
         let bytes = tonic::codec::HEADER_SIZE + data.encoded_len();
         self.largest = self.largest.max(bytes);
-        self.charge(2 * (self.largest + bytes))
+        self.charge(2 * (self.largest + bytes)).await
     }
 
-    fn charge(&self, bytes: usize) -> Result<(), Failure> {
-        charge_reply(self.reply, bytes)
+    async fn charge(&self, bytes: usize) -> Result<(), Failure> {
+        self.call.reply.resize_async(bytes).await.map_err(|status| Failure::Status {
+            code: i32::from(status.code()),
+            message: String::from(status.message()),
+        })
     }
-}
-
-fn charge_reply(reply: &Memory, bytes: usize) -> Result<(), Failure> {
-    reply.resize(bytes).map_err(|status| Failure::Status {
-        code: i32::from(status.code()),
-        message: String::from(status.message()),
-    })
 }
 
 /// Executes Flight SQL statements either against a local worker pool or across the serving boundary.
 pub trait StatementBackend: Send + Sync {
     /// Runs one single-reply statement (`Prepare` or `Describe`) and returns its terminal answer
-    /// and head hash. `reply` still holds the answer's bytes.
+    /// and head hash. `call` still holds the answer's bytes.
     fn run_single_with_head(
         &self,
         at: Option<&BlockId<Block>>,
         task: Task,
-        reply: Arc<Memory>,
+        call: Arc<Call>,
         metrics: Option<Arc<Metrics>>,
     ) -> SingleFuture;
 
-    /// Starts one streaming statement (`Execute`) and returns its `FlightData` stream. `reply`
+    /// Starts one streaming statement (`Execute`) and returns its `FlightData` stream. `call`
     /// holds each message until the next is polled.
     fn execute(
         &self,
         at: Option<&BlockId<Block>>,
         query: QueryPayload,
-        reply: Arc<Memory>,
+        call: Arc<Call>,
         metrics: Option<Arc<Metrics>>,
         timers: (Option<HistogramTimer>, Option<HistogramTimer>),
     ) -> DataStream;
@@ -349,18 +357,18 @@ impl Server {
         self.metrics.as_deref().map(|metrics| operation(metrics).start_timer())
     }
 
-    async fn create_statement(&self, request: &Request<Action>) -> Result<Vec<u8>, Status> {
+    async fn create_statement(&self, request: Request<Action>) -> Result<Vec<u8>, Status> {
         let at = at(request.metadata())?;
-        let action = &request.get_ref().body;
-        let sql = created(action)?;
-        let reply = reply(request.extensions());
-        let terminal = self.run_single(at.as_ref(), Task::Prepare { sql }, &reply).await?;
+        let call = call(request.extensions());
+        let action = request.into_inner().body;
+        let sql = created(&action)?;
+        let terminal = self.run_single(at.as_ref(), Task::Prepare { sql }, &call).await?;
         let Terminal::Prepared { dataset, parameters } = terminal else {
             return Err(Status::internal("unexpected worker answer for CreatePreparedStatement"));
         };
         // The answer, its message and that message's encoding, each with the statement.
-        reply.resize_async(3 * (dataset.len() + parameters.len() + action.len())).await?;
-        let handle = statement_handle(created(action)?, &[]);
+        call.reply.resize_async(3 * (dataset.len() + parameters.len() + action.len())).await?;
+        let handle = statement_handle(created(&action)?, &[]);
         let body = ActionCreatePreparedStatementResult {
             prepared_statement_handle: handle.clone(),
             dataset_schema: Bytes::from(dataset),
@@ -380,34 +388,45 @@ impl Server {
         &self,
         at: Option<&BlockId<Block>>,
         task: Task,
-        reply: &Arc<Memory>,
+        call: &Arc<Call>,
     ) -> Result<Terminal, Status> {
         let (terminal, _) = self
             .backend
-            .run_single_with_head(at, task, Arc::clone(reply), self.metrics.clone())
+            .run_single_with_head(at, task, Arc::clone(call), self.metrics.clone())
             .await?;
         Ok(terminal)
     }
 }
 
-fn memory_status(reason: &str, requester: &str, refusal: Option<&Refusal>) -> Status {
-    match refusal {
-        Some(Refusal { held, needed, free, budget }) => Status::resource_exhausted(format!(
+fn memory_status(
+    code: tonic::Code,
+    reason: &str,
+    requester: &str,
+    refusal: Option<&Refusal>,
+) -> Status {
+    let message = match refusal {
+        Some(Refusal { held, needed, free, budget }) => format!(
             "{reason}: the statement holds {held} bytes and {requester} {needed} more; \
              {free} of the {budget}-byte budget are free"
-        )),
-        None => Status::resource_exhausted(reason),
-    }
+        ),
+        None => String::from(reason),
+    };
+    Status::new(code, message)
 }
 
 /// Formats a worker memory preemption refusal with its four-figure ledger.
 pub fn preempted_status(refusal: Option<&Refusal>) -> Status {
-    memory_status("query preempted for serving memory", "serving needs", refusal)
+    memory_status(
+        tonic::Code::Unavailable,
+        "query preempted for serving memory",
+        "serving needs",
+        refusal,
+    )
 }
 
 /// Formats a refusal of query memory with its four-figure ledger.
 pub fn exhausted_status(refusal: Option<&Refusal>) -> Status {
-    memory_status("query memory exhausted", "needs", refusal)
+    memory_status(tonic::Code::ResourceExhausted, "query memory exhausted", "needs", refusal)
 }
 
 /// Maps a worker POSIX exit code and optional refusal ledger to its Flight gRPC status.
@@ -635,7 +654,7 @@ impl FlightService for Server {
         let _timer_guard = self.timer(|metrics| &metrics.get_flight_info);
         let at = at(request.metadata())?;
         descriptor(request.get_ref())?;
-        let reply = reply(request.extensions());
+        let call = call(request.extensions());
         let descriptor = request.into_inner();
         let query = query(&descriptor.cmd)?;
         let (terminal, head) = self
@@ -643,7 +662,7 @@ impl FlightService for Server {
             .run_single_with_head(
                 at.as_ref(),
                 Task::Describe { query },
-                Arc::clone(&reply),
+                Arc::clone(&call),
                 self.metrics.clone(),
             )
             .await?;
@@ -652,7 +671,7 @@ impl FlightService for Server {
         };
         let answered = schema.len();
         // The ticket is built from two more copies of the command.
-        reply.resize_async(2 * (answered + descriptor.cmd.len())).await?;
+        call.reply.resize_async(2 * (answered + descriptor.cmd.len())).await?;
         let ticket = ticket(&head, &descriptor.cmd)?;
         let mut info = FlightInfo::new();
         info.schema = Bytes::from(schema);
@@ -667,7 +686,7 @@ impl FlightService for Server {
                 "Flight reply too large: {encoded} bytes, past the limit of {MAX_RESULT_BYTES} bytes."
             )));
         }
-        reply.resize_async(answered + tonic::codec::HEADER_SIZE + encoded).await?;
+        call.reply.resize_async(answered + tonic::codec::HEADER_SIZE + encoded).await?;
         Ok(Response::new(info))
     }
 
@@ -679,14 +698,14 @@ impl FlightService for Server {
         let _timer_guard = self.timer(|metrics| &metrics.get_schema);
         let at = at(request.metadata())?;
         descriptor(request.get_ref())?;
-        let query = query(&request.get_ref().cmd)?;
-        let reply = reply(request.extensions());
-        let terminal = self.run_single(at.as_ref(), Task::Describe { query }, &reply).await?;
+        let call = call(request.extensions());
+        let query = query(&request.into_inner().cmd)?;
+        let terminal = self.run_single(at.as_ref(), Task::Describe { query }, &call).await?;
         let Terminal::Schema(schema) = terminal else {
             return Err(Status::internal("unexpected worker answer for GetSchema"));
         };
         // The schema and its encoding.
-        reply.resize_async(2 * schema.len()).await?;
+        call.reply.resize_async(2 * schema.len()).await?;
         Ok(Response::new(SchemaResult { schema: Bytes::from(schema) }))
     }
 
@@ -704,7 +723,7 @@ impl FlightService for Server {
         let stream = self.backend.execute(
             at.as_ref(),
             query,
-            reply(request.extensions()),
+            call(request.extensions()),
             self.metrics.clone(),
             (call_timer, statement_timer),
         );
@@ -716,7 +735,7 @@ impl FlightService for Server {
         request: Request<Streaming<FlightData>>,
     ) -> Result<Response<Self::DoPutStream>, Status> {
         let _timer_guard = self.timer(|metrics| &metrics.do_put);
-        let reply = reply(request.extensions());
+        let call = call(request.extensions());
         let mut input = request.into_inner();
         let Some(mut first) = input.message().await? else {
             return Err(Status::invalid_argument("parameter stream is empty"));
@@ -743,7 +762,7 @@ impl FlightService for Server {
             ));
         }
         // The handle's message and its encoding.
-        reply.resize_async(2 * bound).await?;
+        call.reply.resize_async(2 * bound).await?;
         let handle = statement_handle(sql, &binding(first, row));
         let result = PutResult {
             app_metadata: Bytes::from(
@@ -767,7 +786,7 @@ impl FlightService for Server {
         let action = request.get_ref();
         // plainstyle-allow(raw-identifier): `type` is the field name of the generated `Action`.
         let body = match action.r#type.as_str() {
-            "CreatePreparedStatement" => Some(self.create_statement(&request).await?),
+            "CreatePreparedStatement" => Some(self.create_statement(request).await?),
             "ClosePreparedStatement" => {
                 let Command::ActionClosePreparedStatementRequest(_) = command(&action.body)? else {
                     return Err(Status::invalid_argument(
@@ -778,6 +797,11 @@ impl FlightService for Server {
             }
             "CancelFlightInfo" => {
                 Some(CancelFlightInfoResult::new(CancelStatus::NotCancellable).encode_to_vec())
+            }
+            "CancelQuery" => {
+                // The older action's results have the numbers of these.
+                let result = i32::from(CancelStatus::NotCancellable);
+                Some(ActionCancelQueryResult { result }.as_any().encode_to_vec())
             }
             _ => return Err(Status::unimplemented("unsupported Flight action")),
         };
@@ -796,6 +820,7 @@ impl FlightService for Server {
                 ("CreatePreparedStatement", "Prepare one read-only SQL statement"),
                 ("ClosePreparedStatement", "Drop a prepared statement"),
                 ("CancelFlightInfo", "Tickets keep no result. Cancel DoGet by dropping its stream"),
+                ("CancelQuery", "The older name of CancelFlightInfo"),
             ]
             .into_iter()
             .map(|(name, description)| {

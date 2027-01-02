@@ -1,12 +1,14 @@
 ---
 title: Quick start
 documentTitle: Run a Bittensor node | Shukuzo
-lede: Build Shukuzo, start a node on Finney and run a first query.
+lede: Get Shukuzo, start a node on Finney and run a first query.
 ---
 
-[Docker](/docs/docker) runs a node with one command. Building from source requires rustup, `protoc`, a C compiler and git ([Build](/docs/build)).
+[Docker](/docs/docker) runs a node with one command.
 
-## 1. Build the binary
+## 1. Get the binary
+
+Each [release](https://github.com/shukuzo/shukuzo/releases/latest) has a binary for Linux on x86-64 and ARM and for macOS on Apple silicon. To build it from source instead, install the [prerequisites](/docs/build#prerequisites) and run:
 
 ```sh
 git clone https://github.com/shukuzo/shukuzo
@@ -14,7 +16,7 @@ cd shukuzo
 cargo build --locked --release -p shukuzo
 ```
 
-Put `target/release/shukuzo` on your `PATH`.
+Put `shukuzo` on your `PATH`.
 
 ## 2. Start a node
 
@@ -27,12 +29,20 @@ shukuzo --base-path /srv/shukuzo --state-pruning 100000
 - `--base-path` sets the data directory (store at `/srv/shukuzo/chains/bittensor/store`).
 - `--state-pruning 100000` keeps the last 100,000 [finalized](/docs/glossary#finalized) states (a [pruning window](/docs/glossary#pruning-window)). Without it a new store keeps 256 finalized states and every block's body.
 
+### On a Mac
+
+Leave `--base-path` out to keep the data in `~/Library/Application Support/shukuzo`, or name a directory of yours.
+
+- The node pauses while the Mac sleeps and catches up when it wakes. `caffeinate -i shukuzo` keeps the Mac awake while the node runs.
+- macOS may ask whether the program may find devices on your local network. The node runs with either answer.
+- If macOS refuses to open a binary that a browser downloaded, run `xattr -d com.apple.quarantine shukuzo`.
+
 ## 3. Watch it reach the head
 
 Logs go to standard error ([Logs](/docs/log-events)).
 
 ```text
-2026-12-18 16:01:27.463Z    Starting Shukuzo 0.1.4 on Bittensor as a full node
+2026-12-18 16:01:27.463Z    Starting Shukuzo 0.1.5 on Bittensor as a full node
 2026-12-18 16:01:27.684Z   Compiling runtime 0x47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f, 60,000 heap pages
 2026-12-18 16:01:28.038Z     Genesis 0x2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03
 2026-12-18 16:01:28.101Z   Compiling runtime 0x739c4e2fd73553e1f28e3eb3559111ffc78b19067d371af24a28d036460c8c77, 60,000 heap pages
@@ -52,7 +62,7 @@ shukuzo status
 ```
 
 ```text
-Shukuzo 0.1.4  running 12m00s  observed 0.4 s ago
+Shukuzo 0.1.5  running 12m00s  observed 0.4 s ago
 
 Chain     best #9,744,365  finalized #9,744,363  40 peers
 Store     drained #9,744,351  applied #9,740,287
@@ -88,6 +98,8 @@ As JSON:
 shukuzo query --format json \
   "SELECT block, encode(hash, 'hex') AS hash FROM blocks ORDER BY block DESC LIMIT 5"
 ```
+
+For Flight SQL clients, browser gRPC-Web and query limits, see [SQL](/docs/sql#other-flight-sql-clients).
 
 ## 5. Stop the node
 

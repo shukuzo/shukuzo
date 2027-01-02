@@ -86,8 +86,7 @@ async fn request(keys: &Arc<Keys>, policy: DenyUnsafe, params: Value) -> Value {
     });
     let on_fatal: crate::boundary::OnFatal = Arc::new(|_| {});
     let pool = Arc::new(
-        crate::boundary::BoundaryPool::try_new(vec![fast_c], vec![ctrl_c], Vec::new(), on_fatal)
-            .unwrap(),
+        crate::boundary::BoundaryPool::try_new(vec![fast_c], vec![ctrl_c], on_fatal).unwrap(),
     );
     let boundary = crate::boundary::BoundaryClient::new(pool);
     let mut module = jsonrpsee::RpcModule::new(());

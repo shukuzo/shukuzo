@@ -23,7 +23,7 @@ use crate::{
 };
 
 use bytes::BytesMut;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, OwnedSemaphorePermit};
 
 use std::collections::HashSet;
 
@@ -32,6 +32,9 @@ pub(super) const SYNC_CHANNEL_SIZE: usize = 2048;
 
 /// Default channel size for asynchronous notifications.
 pub(super) const ASYNC_CHANNEL_SIZE: usize = 8;
+
+/// Notification on its way to the user, with the room it takes in the channel until it is taken.
+pub(super) type ReceivedNotification = (PeerId, BytesMut, OwnedSemaphorePermit);
 
 /// Direction of the connection.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]

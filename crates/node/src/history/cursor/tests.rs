@@ -5,14 +5,22 @@
 
 use core::num::NonZeroU32;
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::{fs, io};
 
+use futures::channel::oneshot;
 use parity_scale_codec::{Compact, Encode as _};
-use sc_network::{PeerId, ProtocolName};
-use sc_network_common::sync::message::Direction;
-use shukuzo_core::block::Header;
+use parking_lot::Mutex;
+use sc_network::{IfDisconnected, PeerId, ProtocolName, RequestFailure};
+use sc_network_common::sync::message::{
+    BlockAttributes, BlockData, BlockRequest, Direction, FromBlock,
+};
+use sc_network_sync::block_relay_protocol::{BlockDownloader, BlockResponseError};
+use shukuzo_core::block::{Block, Header};
+use shukuzo_store::execution::Requests;
+use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{Materialized, Store};
 use shukuzo_test_support::network::Peer;
 use shukuzo_test_support::{generated, history};
@@ -20,9 +28,11 @@ use sp_core::{H256, Pair as _};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::{StateVersion, well_known_keys};
 
-use crate::fetch::{Fetch, Latencies};
+use crate::fetch::{Connected, Fetch};
 use crate::history::cursor::{Blocks, Committing, Done, End, Fetched, Job};
 use crate::history::files::Files;
+use crate::history::hashes;
+use crate::request::{Downloader, rep};
 
 /// The genesis the history protocol of the tests' peers names.
 const GENESIS: H256 = H256::zero();
@@ -103,10 +113,15 @@ fn id(peer: &Peer) -> PeerId {
 
 /// An empty store under `directory` and the commits over it, at genesis.
 fn receiving(directory: &Path) -> (Arc<Store>, Committing) {
-    receiving_chain(directory, &generated::document(&[(generated::genesis().hash(), 0)]))
+    let document = generated::document(&[(generated::genesis().hash(), 0)]);
+    receiving_chain(directory, &document, None)
 }
 
-fn receiving_chain(directory: &Path, document: &[u8]) -> (Arc<Store>, Committing) {
+fn receiving_chain(
+    directory: &Path,
+    document: &[u8],
+    pruning: Option<Pruning>,
+) -> (Arc<Store>, Committing) {
     let path = directory.join("chain.json");
     fs::write(&path, document).unwrap();
     let base = directory.to_str().unwrap();
@@ -122,14 +137,25 @@ fn receiving_chain(directory: &Path, document: &[u8]) -> (Arc<Store>, Committing
     let store = shukuzo_store::testing::open(
         &directory.join("store"),
         chain,
-        None,
+        pruning,
         shukuzo_store::sync::testing::observed,
     );
     let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let calls = partial.parts.consensus.calls();
+    let answers = Answers {
+        responses: BTreeMap::new(),
+        asked: Mutex::default(),
+        protocol: "/blocks/1".into(),
+    };
+    let counts = Requests::open(Arc::clone(&store), crate::service::STATE_REQUEST_CACHE_BYTES);
     let committing = Committing {
         store: Arc::clone(&store),
         calls,
+        downloader: Downloader::new(
+            Arc::new(answers),
+            Arc::clone(&store),
+            Arc::new(counts.unwrap()),
+        ),
         head: 0,
         reader: None,
         received: 0,
@@ -138,20 +164,33 @@ fn receiving_chain(directory: &Path, document: &[u8]) -> (Arc<Store>, Committing
     (store, committing)
 }
 
-/// No fetch yet of received files into `directory`, by a peer that has `providers` as boot
-/// nodes, and the peer.
-async fn receiver(directory: &Path, providers: &[&Peer]) -> (Files, Peer) {
+/// No fetch yet of `store`'s received files into `directory`, by a peer connected to `providers`,
+/// its boot nodes, and the peer.
+async fn receiver(store: &Arc<Store>, directory: &Path, providers: &[&Peer]) -> (Files, Peer) {
     let protocol = protocol();
     let config = crate::history::config(protocol.clone(), 1).0;
     let peer = shukuzo_test_support::network::polled_request_peer(&GENESIS, providers, config);
-    let files = Files::open(Arc::clone(peer.network()), &protocol, directory.to_owned());
+    let ask = |provider| {
+        let payload = (0_u32, 0_u32).encode();
+        let connect = IfDisconnected::TryConnect;
+        peer.network().request(id(provider), protocol.clone(), payload, None, connect)
+    };
+    for provider in providers {
+        // reason: a request that meets its connection being made fails.
+        while ask(provider).await.is_err() {
+            tokio::task::yield_now().await;
+        }
+    }
+    let network = Arc::clone(peer.network());
+    let chain = Arc::clone(store.chain());
+    let files = Files::open(network, &protocol, chain, directory.to_owned());
     (files.await.unwrap(), peer)
 }
 
 /// Applies answers until `range`'s file is complete.
 async fn complete(files: &mut Files, range: u32) {
     while files.complete(range).is_none() {
-        files.step().await.unwrap().unwrap();
+        files.step().await.unwrap();
     }
 }
 
@@ -176,7 +215,7 @@ fn window(headers: &[Header], numbers: core::ops::RangeInclusive<u32>) -> Vec<Fe
 /// The job the climb hands `blocks` to over `work`, with the `file` handed over for their range.
 fn job(work: Committing, file: Option<(PeerId, fs::File)>, blocks: Vec<Fetched>) -> Job {
     let mut next = work.head + 1;
-    let mut fetch = Fetch::new(Direction::Ascending, 64, Duration::from_secs(60), Latencies::new());
+    let mut fetch = Fetch::new(Direction::Ascending, 64, Duration::from_secs(60), Connected::new());
     let count = u32::try_from(blocks.len()).unwrap();
     crate::history::cursor::hand(
         &mut fetch,
@@ -255,7 +294,8 @@ async fn a_handed_file_is_read_after_its_provider_is_refused() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, committing) = receiving(directory.path());
     let peer = serving(&archive(&directory.path().join("archive"), agreeing, PER_FILE - 1));
-    let (mut files, _receiver) = receiver(&directory.path().join("received"), &[&peer]).await;
+    let (mut files, _receiver) =
+        receiver(&store, &directory.path().join("received"), &[&peer]).await;
     let provider = id(&peer);
     files.find(&[provider]);
     files.follow(0, 0).unwrap();
@@ -290,11 +330,11 @@ async fn a_handed_file_is_read_after_its_provider_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replacement_is_read_from_the_window_it_is_handed_to() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let (_, committing) = receiving(directory.path());
+    let (store, committing) = receiving(directory.path());
     let first = serving(&archive(&directory.path().join("diverging"), diverging, PER_FILE - 1));
     let second = serving(&archive(&directory.path().join("agreeing"), agreeing, PER_FILE - 1));
     let received = directory.path().join("received");
-    let (mut files, _receiver) = receiver(&received, &[&first, &second]).await;
+    let (mut files, _receiver) = receiver(&store, &received, &[&first, &second]).await;
     let headers = chain(agreeing);
     let (refused, replacement) = (id(&first), id(&second));
     files.find(&[refused]);
@@ -327,11 +367,11 @@ async fn a_replacement_is_read_from_the_window_it_is_handed_to() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replacement_after_an_executed_window_is_read_from_its_window() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let (_, committing) = receiving(directory.path());
-    let store = archive(&directory.path().join("archive"), agreeing, PER_FILE - 1);
-    let (first, second) = (serving(&store), serving(&store));
+    let (store, committing) = receiving(directory.path());
+    let archive = archive(&directory.path().join("archive"), agreeing, PER_FILE - 1);
+    let (first, second) = (serving(&archive), serving(&archive));
     let received = directory.path().join("received");
-    let (mut files, _receiver) = receiver(&received, &[&first, &second]).await;
+    let (mut files, _receiver) = receiver(&store, &received, &[&first, &second]).await;
     let headers = chain(agreeing);
     let (refused, replacement) = (id(&first), id(&second));
     files.find(&[refused]);
@@ -356,6 +396,109 @@ async fn a_replacement_after_an_executed_window_is_read_from_its_window() {
     };
     assert_eq!(counts(&committing), (24, 16, 8));
     assert_eq!(reading(&committing), Some((0, replacement)));
+}
+
+/// A file a start kept that does not read is deleted, and its range is fetched again from a peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_file_that_does_not_read_is_fetched_again() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, committing) = receiving(directory.path());
+    // Block 1 writes nothing and can be executed.
+    let written = |number| (number != 1).then(|| history::noise(number, 64));
+    let archive = archive(&directory.path().join("archive"), written, PER_FILE - 1);
+    let file = archive.history_file(0).unwrap();
+    let mut kept = vec![0; usize::try_from(file.file().bytes()).unwrap()];
+    file.read_at(0, &mut kept).unwrap();
+    // The byte before the footer ends the directory.
+    let last = kept.len() - 1 - shukuzo_store::replay::FOOTER_BYTES as usize;
+    kept[last] ^= 1;
+    let received = directory.path().join("received");
+    fs::create_dir(&received).unwrap();
+    fs::write(received.join("0"), kept).unwrap();
+    let peer = serving(&archive);
+    let (mut files, receiver) = receiver(&store, &received, &[&peer]).await;
+    let headers = chain(written);
+    let (committing, done) = commit(&files, committing, window(&headers, 1..=1)).await;
+    let Done { end: End::Committed, refused: Some((0, provider, reason)) } = done else {
+        panic!("the block commits by execution, the kept file refused")
+    };
+    assert_eq!(provider, id(&receiver));
+
+    files.refuse(0, &provider, &reason).unwrap();
+    assert!(!received.join("0").exists());
+    files.find(&[id(&peer)]);
+    files.follow(0, 0).unwrap();
+    complete(&mut files, 0).await;
+    let (committing, done) = commit(&files, committing, window(&headers, 2..=8)).await;
+    assert!(matches!(done, Done { end: End::Committed, refused: None }));
+    assert_eq!(counts(&committing), (8, 7, 1));
+}
+
+/// The counts of the requests for a file range's blocks go once its last block commits, also of
+/// blocks whose bodies the store no longer keeps, and those for later blocks stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_committed_range_retires_its_request_counts() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let document = generated::document(&[(generated::genesis().hash(), 0)]);
+    let pruning = Pruning { states: None, blocks: NonZeroU32::new(8) };
+    let (_, mut committing) = receiving_chain(directory.path(), &document, Some(pruning));
+    let downloader = Arc::clone(&committing.downloader);
+    let headers = chain(|_| None);
+    let peer = PeerId::random();
+    let admitted = async |first| {
+        let request = crate::fetch::block_request(
+            FromBlock::Number(first),
+            8,
+            crate::history::cursor::FIELDS,
+            Direction::Ascending,
+        );
+        downloader.reserve(&peer, request).await.unwrap().is_some()
+    };
+    for first in [1, PER_FILE] {
+        while admitted(first).await {}
+    }
+    for last in [8, 16, 24, PER_FILE - 1] {
+        assert!(!admitted(1).await, "{last}");
+        let blocks = window(&headers, committing.head + 1..=last);
+        committing = job(committing, None, blocks).await.unwrap().0;
+    }
+    assert!(admitted(1).await);
+    assert!(!admitted(PER_FILE).await);
+}
+
+/// A job commits the first blocks of a held window. The rest stays held for the next job, and the
+/// blocks a short answer left out are wanted again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_commits_a_few_blocks_of_a_window() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (_, mut committing) = receiving(directory.path());
+    let mut fetch = Fetch::new(Direction::Ascending, 64, Duration::from_secs(60), Connected::new());
+    let mut blocks = window(&chain(|_| None), 1..=20);
+    let (mut next, mut left) = (1, 24);
+    let peer = PeerId::random();
+    for (committed, held) in [(8, 12), (16, 4), (20, 0)] {
+        let served = Blocks { peer, blocks };
+        let job = crate::history::cursor::hand(
+            &mut fetch, &mut next, left, served, committing, None, TOP,
+        );
+        committing = job.await.unwrap().0;
+        assert_eq!(
+            (next, counts(&committing)),
+            (committed + 1, (committed, 0, u64::from(committed)))
+        );
+        blocks = match fetch.take_held(next) {
+            Some((window, _, rest)) => {
+                left = window;
+                assert_eq!((window, rest.peer), (24 - committed, peer));
+                rest.blocks
+            }
+            None => Vec::new(),
+        };
+        assert_eq!(blocks.len(), held);
+    }
+    let wanted = &fetch.windows[&21];
+    assert!(wanted.is_wanted());
+    assert_eq!(wanted.blocks, 4);
 }
 
 #[tokio::test]
@@ -407,7 +550,7 @@ async fn sealed_header(missing_method: bool) {
     ))
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, work) = receiving_chain(directory.path(), &document);
+    let (store, work) = receiving_chain(directory.path(), &document, None);
     let signer = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED);
     let mut header = history::child(&genesis, root);
     header.digest.push(sp_runtime::DigestItem::Seal(
@@ -449,4 +592,87 @@ async fn head_preparation_reports_the_unavailable_parent_state() {
     );
     assert_eq!(store.head(), head);
     assert_eq!(counts(&work), (0, 0, 0));
+}
+
+/// Answers each peer's block request with its response and records the request.
+#[derive(Debug)]
+struct Answers {
+    responses: BTreeMap<PeerId, Vec<u8>>,
+    asked: Mutex<Vec<(PeerId, BlockRequest<Block>)>>,
+    protocol: ProtocolName,
+}
+
+#[jsonrpsee::core::async_trait]
+impl BlockDownloader<Block> for Answers {
+    fn protocol_name(&self) -> &ProtocolName {
+        &self.protocol
+    }
+
+    async fn download_blocks(
+        &self,
+        who: PeerId,
+        request: BlockRequest<Block>,
+    ) -> Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, oneshot::Canceled> {
+        self.asked.lock().push((who, request));
+        Ok(Ok((self.responses[&who].clone(), self.protocol.clone())))
+    }
+
+    fn block_response_into_blocks(
+        &self,
+        _: &BlockRequest<Block>,
+        _: Vec<u8>,
+    ) -> Result<Vec<BlockData<Block>>, BlockResponseError> {
+        unreachable!("history decodes its responses itself")
+    }
+}
+
+/// A block is asked for by its hash with its body and justifications. An answer without the body
+/// or with another one is refused, and the next peer's is accepted under either trie layout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetched_block_has_the_body_its_header_commits_to() {
+    let [extrinsic, other] = [3_u8, 7].map(|byte| vec![byte; 64].encode());
+    for (layout, wrong) in [(StateVersion::V0, vec![]), (StateVersion::V1, vec![other])] {
+        let scratch = shukuzo_test_utils::directory::scratch();
+        let root = BlakeTwo256::ordered_trie_root(vec![extrinsic.clone()], layout);
+        let header = Header { extrinsics_root: root, ..chain(agreeing)[40].clone() };
+        let response = |body: Vec<Vec<u8>>| {
+            let block = sc_network_sync::BlockData {
+                hash: header.hash().encode(),
+                header: header.encode(),
+                body,
+                justification: vec![5; 9],
+                ..Default::default()
+            };
+            let response = sc_network_sync::BlockResponse { blocks: vec![block] };
+            prost_sdk::Message::encode_to_vec(&response)
+        };
+        let peers = [PeerId::random(), PeerId::random()];
+        let bodies = [wrong, vec![extrinsic.clone()]];
+        let answers = Arc::new(Answers {
+            responses: peers.into_iter().zip(bodies.map(response)).collect(),
+            asked: Mutex::new(Vec::new()),
+            protocol: "/blocks/1".into(),
+        });
+        let store = scratch.path().join("store");
+        let reports = hashes::tests::asking(&store, answers.clone(), peers, async |peers| {
+            let fetched = crate::history::cursor::fetch_block(peers, header.number, &header.hash())
+                .await
+                .unwrap();
+            assert_eq!(fetched.header, header);
+            assert_eq!(fetched.body.encode(), vec![vec![3_u8; 64]].encode());
+            assert_eq!(fetched.justification, Some(vec![5; 9]));
+        })
+        .await;
+        assert_eq!(reports, [(peers[0], rep::VERIFICATION_FAIL)]);
+        let request = BlockRequest::<Block> {
+            id: 0,
+            fields: BlockAttributes::HEADER
+                | BlockAttributes::BODY
+                | BlockAttributes::JUSTIFICATION,
+            from: FromBlock::Hash(header.hash()),
+            direction: Direction::Ascending,
+            max: Some(1),
+        };
+        assert_eq!(*answers.asked.lock(), peers.map(|peer| (peer, request.clone())));
+    }
 }

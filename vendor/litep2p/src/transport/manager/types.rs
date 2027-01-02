@@ -18,7 +18,15 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
-use crate::transport::manager::{address::AddressStore, peer_state::PeerState};
+use crate::{
+    transport::manager::{
+        address::AddressStore,
+        peer_state::{PeerState, StateDialResult},
+    },
+    PeerId,
+};
+
+use std::collections::HashMap;
 
 /// Supported protocols.
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
@@ -47,6 +55,27 @@ pub struct PeerContext {
 
     /// Known addresses of peer.
     pub addresses: AddressStore,
+}
+
+/// Peers kept at rest.
+pub const MAX_PEERS: usize = 4096;
+
+/// Make room among `peers` for another one, which takes the place of the idle peer that is least
+/// likely to be reached. Returns `false` if there is none.
+pub fn make_room(peers: &mut HashMap<PeerId, PeerContext>) -> bool {
+    if peers.len() < MAX_PEERS {
+        return true;
+    }
+    let worst = peers
+        .iter()
+        .filter(|(_, context)| {
+            context.state.can_dial() == StateDialResult::Ok
+                && !context.addresses.has_operator_address()
+        })
+        .min_by_key(|(_, context)| context.addresses.best_score())
+        .map(|(peer, _)| *peer);
+
+    worst.is_some_and(|peer| peers.remove(&peer).is_some())
 }
 
 impl Default for PeerContext {

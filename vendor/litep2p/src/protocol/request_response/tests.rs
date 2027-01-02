@@ -23,18 +23,19 @@ use crate::{
     mock::substream::{DummySubstream, MockSubstream},
     protocol::{
         request_response::{
-            ConfigBuilder, DialOptions, RequestResponseError, RequestResponseEvent,
+            ConfigBuilder, DialOptions, PeerContext, RequestResponseError, RequestResponseEvent,
             RequestResponseHandle, RequestResponseProtocol,
         },
         InnerTransportEvent, SubstreamError, TransportService,
     },
     substream::Substream,
     transport::{
-        manager::{limits::ConnectionLimitsConfig, TransportManager},
+        manager::{limits::ConnectionLimitsConfig, SupportedTransport, TransportManager},
+        tcp::config::Config as TcpConfig,
         KEEP_ALIVE_TIMEOUT,
     },
     types::{RequestId, SubstreamId},
-    BandwidthSink, Error, PeerId, ProtocolName,
+    BandwidthSink, Error, Litep2p, PeerId, ProtocolName,
 };
 
 use futures::StreamExt;
@@ -51,7 +52,7 @@ fn protocol() -> (
 ) {
     let (manager, handle) = TransportManager::new(
         Keypair::generate(),
-        HashSet::new(),
+        HashSet::from_iter([SupportedTransport::Tcp]),
         BandwidthSink::new(),
         8usize,
         ConnectionLimitsConfig::default(),
@@ -304,4 +305,117 @@ async fn request_failure_reported_once() {
         event => panic!("read an unexpected event from handle: {event:?}"),
     })
     .await;
+}
+
+// every request made while the peer is being dialed is answered, also when the dial fails
+#[tokio::test]
+async fn requests_waiting_for_a_dial_all_fail() {
+    for connected in [false, true] {
+        let (mut protocol, mut handle, manager, _tx) = protocol();
+        let mut manager = Some(manager);
+        let peer = PeerId::random();
+        protocol.service.add_known_address(
+            &peer,
+            std::iter::once("/ip4/127.0.0.1/tcp/8888".parse().unwrap()),
+        );
+
+        for request_id in [1usize, 2] {
+            protocol
+                .on_send_request(
+                    peer,
+                    RequestId::from(request_id),
+                    vec![1, 2, 3, 4],
+                    DialOptions::Dial,
+                    None,
+                )
+                .unwrap();
+            // Only the first request asks the manager for a dial.
+            manager.take();
+        }
+
+        // The service does not know the connection, so opening the substreams fails.
+        if connected {
+            protocol.on_connection_established(peer).await.unwrap();
+        } else {
+            protocol.on_dial_failure(peer).await;
+        }
+
+        for expected in [1usize, 2] {
+            match futures::poll!(handle.next()) {
+                Poll::Ready(Some(RequestResponseEvent::RequestFailed { request_id, .. })) =>
+                    assert_eq!(request_id, RequestId::from(expected)),
+                event => panic!("unexpected event: {event:?}"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unknown_protocol_is_reported_as_unsupported() {
+    let node = |names: &[&'static str]| {
+        let mut config = crate::config::ConfigBuilder::new().with_tcp(TcpConfig {
+            listen_addresses: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            ..Default::default()
+        });
+        let mut handles = Vec::new();
+        for name in names {
+            let (protocol, handle) =
+                ConfigBuilder::new(ProtocolName::from(*name)).with_max_size(1024).build();
+            config = config.with_request_response_protocol(protocol);
+            handles.push(handle);
+        }
+        (Litep2p::new(config.build()).unwrap(), handles)
+    };
+    let (mut server, mut server_handles) = node(&["/known/1"]);
+    let (mut client, mut client_handles) = node(&["/known/1", "/unknown/1"]);
+    let peer = *server.local_peer_id();
+    client.add_known_address(peer, server.listen_addresses().cloned());
+    tokio::spawn(async move { while server.next_event().await.is_some() {} });
+    tokio::spawn(async move { while client.next_event().await.is_some() {} });
+    tokio::spawn(async move {
+        while let Some(event) = server_handles[0].next().await {
+            if let RequestResponseEvent::RequestReceived {
+                request_id,
+                request,
+                ..
+            } = event
+            {
+                server_handles[0].send_response(request_id, request);
+            }
+        }
+    });
+
+    for handle in &mut client_handles {
+        handle.send_request(peer, vec![1, 3, 3, 7], DialOptions::Dial).await.unwrap();
+    }
+    assert!(matches!(
+        client_handles[0].next().await,
+        Some(RequestResponseEvent::ResponseReceived { response, .. }) if response == [1, 3, 3, 7]
+    ));
+    assert!(matches!(
+        client_handles[1].next().await,
+        Some(RequestResponseEvent::RequestFailed {
+            error: RequestResponseError::UnsupportedProtocol,
+            ..
+        })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn inbound_request_has_the_request_timeout() {
+    let (mut protocol, _handle, _manager, _tx) = protocol();
+    let peer = PeerId::random();
+    protocol.peers.insert(peer, PeerContext::new());
+
+    let mut substream = MockSubstream::new();
+    substream.expect_poll_next().returning(|_| Poll::Pending);
+    let substream = Substream::new_mock(peer, SubstreamId::from(0usize), Box::new(substream));
+    protocol.on_inbound_substream(peer, None, substream).await.unwrap();
+
+    let (_, _, request, _) =
+        tokio::time::timeout(protocol.timeout * 2, protocol.pending_inbound_requests.next())
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(request.is_err());
 }

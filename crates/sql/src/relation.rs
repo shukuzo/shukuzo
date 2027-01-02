@@ -6,7 +6,7 @@ use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TreeNode as _};
-use datafusion::common::{DFSchema, DataFusionError, ParamValues, Result, ScalarValue};
+use datafusion::common::{Column, DFSchema, DataFusionError, ParamValues, Result, ScalarValue};
 use datafusion::logical_expr::expr::BinaryExpr;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{Expr, Operator, utils};
@@ -31,6 +31,26 @@ pub(crate) enum Exact {
 }
 
 impl<T: Ord> Span<T> {
+    /// The values that compare with `value` as `op` says.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "other comparison operators stay with DataFusion evaluation"
+    )]
+    pub(crate) fn compared(op: Operator, value: T) -> Option<Self>
+    where
+        T: Clone,
+    {
+        let (low, high) = match op {
+            Operator::Eq => return Some(Self::point(value)),
+            Operator::Lt => (Bound::Unbounded, Bound::Excluded(value)),
+            Operator::LtEq => (Bound::Unbounded, Bound::Included(value)),
+            Operator::Gt => (Bound::Excluded(value), Bound::Unbounded),
+            Operator::GtEq => (Bound::Included(value), Bound::Unbounded),
+            _ => return None,
+        };
+        Some(Self { low, high })
+    }
+
     pub(crate) fn intersect(self, other: Self) -> Self {
         Self {
             low: cmp::max_by(self.low, other.low, |left, right| low_key(left).cmp(&low_key(right))),
@@ -58,20 +78,20 @@ impl<T: Ord> Span<T> {
 }
 
 /// The comparison in column-first order, including the precision rewrite for time.
-pub(crate) fn comparison<'filter>(
-    expr: &'filter BinaryExpr,
-    name: &str,
-) -> Option<(Operator, &'filter Expr)> {
-    if column(&expr.left, name) {
+pub(crate) fn comparison<Column: Fn(&Expr) -> bool>(
+    expr: &BinaryExpr,
+    column: Column,
+) -> Option<(Operator, &Expr)> {
+    if column(&expr.left) {
         Some((expr.op, &expr.right))
-    } else if column(&expr.right, name) {
+    } else if column(&expr.right) {
         Some((expr.op.swap()?, &expr.left))
     } else {
         None
     }
 }
 
-fn column(expr: &Expr, name: &str) -> bool {
+pub(crate) fn column(expr: &Expr, name: &str) -> bool {
     if name == "timestamp"
         && let Expr::ScalarFunction(function) = expr
         && function.name() == "to_timestamp_nanos"
@@ -159,7 +179,7 @@ enum Step<'expr> {
 }
 
 /// The values of a column that a filter admits: what both or either of two filters admit.
-trait Admitted: Sized {
+pub(crate) trait Admitted: Sized {
     fn both(self, other: Self) -> Self;
     fn either(self, other: Self) -> (Self, Exact);
 }
@@ -210,35 +230,31 @@ fn combine_or<V: Admitted>(values: &mut Vec<Option<(V, Exact)>>) {
     values.push(combined);
 }
 
-/// The span of a column that one comparison with a `literal` admits.
+/// The span of what `column` recognises that one comparison with a `literal` admits.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "other expressions and comparison operators stay with DataFusion evaluation"
 )]
-fn compared<'filter, T: Ord + Clone, Literal: Fn(&'filter Expr) -> Option<T>>(
+pub(crate) fn compared<
+    'filter,
+    T: Ord + Clone,
+    Column: Fn(&Expr) -> bool,
+    Literal: Fn(&'filter Expr) -> Option<T>,
+>(
     filter: &'filter Expr,
-    name: &str,
-    literal: &Literal,
+    column: Column,
+    literal: Literal,
 ) -> Option<(Span<T>, Exact)> {
     match filter {
         Expr::BinaryExpr(expr) => {
-            let (op, other) = comparison(expr, name)?;
-            let value = literal(other)?;
-            let (low, high) = match op {
-                Operator::Eq => (Bound::Included(value.clone()), Bound::Included(value)),
-                Operator::Lt => (Bound::Unbounded, Bound::Excluded(value)),
-                Operator::LtEq => (Bound::Unbounded, Bound::Included(value)),
-                Operator::Gt => (Bound::Excluded(value), Bound::Unbounded),
-                Operator::GtEq => (Bound::Included(value), Bound::Unbounded),
-                _ => return None,
-            };
-            Some((Span { low, high }, Exact::Yes))
+            let (op, other) = comparison(expr, column)?;
+            Some((Span::compared(op, literal(other)?)?, Exact::Yes))
         }
-        Expr::Between(expr) if !expr.negated && column(&expr.expr, name) => {
+        Expr::Between(expr) if !expr.negated && column(&expr.expr) => {
             let (low, high) = (literal(&expr.low)?, literal(&expr.high)?);
             Some((Span { low: Bound::Included(low), high: Bound::Included(high) }, Exact::Yes))
         }
-        Expr::InList(expr) if !expr.negated && column(&expr.expr, name) => {
+        Expr::InList(expr) if !expr.negated && column(&expr.expr) => {
             let (first, rest) = expr.list.split_first()?;
             let mut covered = Span::point(literal(first)?);
             for item in rest {
@@ -251,7 +267,7 @@ fn compared<'filter, T: Ord + Clone, Literal: Fn(&'filter Expr) -> Option<T>>(
 }
 
 /// What `filter` admits of a column, each of its comparisons read by `compared`.
-fn admitted<'filter, V: Admitted, F: Fn(&'filter Expr) -> Option<(V, Exact)>>(
+pub(crate) fn admitted<'filter, V: Admitted, F: Fn(&'filter Expr) -> Option<(V, Exact)>>(
     filter: &'filter Expr,
     compared: F,
 ) -> Option<(V, Exact)> {
@@ -329,16 +345,16 @@ fn block_filter(filter: &Expr, name: &str) -> Option<(BlockSet, Exact)> {
         }
         Expr::InList(expr) => {
             let key = integer_column(&expr.expr, name)?;
-            let mut blocks = BlockSet::default();
+            let mut blocks = Vec::with_capacity(expr.list.len());
             let mut exact = Exact::Yes;
             for item in &expr.list {
                 let (value, item_exact) = integer_literal(item, &key)?;
                 exact = exact.max(item_exact);
                 if let Ok(block) = u32::try_from(value) {
-                    blocks.insert_range(block..=block);
+                    blocks.push(block..=block);
                 }
             }
-            (blocks, exact, expr.negated)
+            (blocks.into_iter().collect(), exact, expr.negated)
         }
         _ => return None,
     };
@@ -454,7 +470,7 @@ pub(crate) fn span<'filter, T: Ord + Clone, F: Fn(&'filter Expr) -> Option<T>>(
     name: &str,
     literal: F,
 ) -> Option<(Span<T>, Exact)> {
-    admitted(filter, |filter| compared(filter, name, &literal))
+    admitted(filter, |filter| compared(filter, |expr| column(expr, name), &literal))
 }
 
 fn low_key<T>(bound: &Bound<T>) -> Option<(&T, bool)> {
@@ -514,19 +530,21 @@ pub(crate) fn resolve_placeholders(expression: Expr, parameters: &ParamValues) -
         .data)
 }
 
-/// Evaluates a constant expression under checked arithmetic.
+/// The value of a constant expression under checked arithmetic, with the statement's start as
+/// `now()`.
 pub(crate) fn simplified(
     options: &Arc<datafusion::common::config::ConfigOptions>,
+    started: Option<chrono::DateTime<chrono::Utc>>,
     expression: Expr,
-) -> Result<ScalarValue> {
+) -> Result<Option<ScalarValue>> {
     let simplify = ExprSimplifier::new(
-        SimplifyContext::builder().with_config_options(Arc::clone(options)).build(),
+        SimplifyContext::builder()
+            .with_config_options(Arc::clone(options))
+            .with_query_execution_start_time(started)
+            .build(),
     );
-    if let Expr::Literal(value, _) = fold_constant(&simplify, expression)? {
-        Ok(value)
-    } else {
-        Err(DataFusionError::Plan(String::from("table-function arguments must be bound constants")))
-    }
+    let folded = fold_constant(&simplify, expression)?;
+    Ok(if let Expr::Literal(value, _) = folded { Some(value) } else { None })
 }
 
 pub(crate) fn fold_constant(simplify: &ExprSimplifier, expression: Expr) -> Result<Expr> {
@@ -706,6 +724,18 @@ pub(crate) fn address_equality(filters: &[Expr]) -> Option<(String, ScalarValue)
     None
 }
 
+/// Whether `filter` is solely the exact address text equality `path = text`.
+pub(crate) fn exact_address_equality(filter: &Expr, path: &str, text: &str) -> bool {
+    let Some(expr) = equality(filter) else { return false };
+    matches_address_side(&expr.left, &expr.right, path, text)
+        || matches_address_side(&expr.right, &expr.left, path, text)
+}
+
+fn matches_address_side(target: &Expr, other: &Expr, path: &str, text: &str) -> bool {
+    address_side(target, other)
+        .is_some_and(|(found, value)| found == path && value.try_as_str() == Some(Some(text)))
+}
+
 fn find_address_equality(filter: &Expr) -> Option<(String, ScalarValue)> {
     for expr in equalities(filter) {
         if let Some(found) = address_side(&expr.left, &expr.right) {
@@ -718,12 +748,17 @@ fn find_address_equality(filter: &Expr) -> Option<(String, ScalarValue)> {
     None
 }
 
-fn address_side(mut target: &Expr, other: &Expr) -> Option<(String, ScalarValue)> {
+/// The column and field names that `target` reads, under any casts.
+pub(crate) fn member(mut target: &Expr) -> Option<(&Column, Vec<&str>)> {
     // Bound: each pass peels one outer cast.
     while let Expr::Cast(cast) = target {
         target = &cast.expr;
     }
-    let (column, names) = history::projection::path(target)?;
+    history::projection::path(target)
+}
+
+fn address_side(target: &Expr, other: &Expr) -> Option<(String, ScalarValue)> {
+    let (column, names) = member(target)?;
     if column.name != "address" {
         return None;
     }

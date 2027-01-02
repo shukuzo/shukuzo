@@ -4,8 +4,9 @@ use std::sync::Arc;
 use arrow::array::RecordBatch;
 use datafusion::common::Result;
 use datafusion::execution::TaskContext;
+use parity_scale_codec::Encode as _;
 use shukuzo_core::merkle::Entry;
-use shukuzo_store::file::{Row, Storage};
+use shukuzo_store::file::Storage;
 use shukuzo_store::import::{Direction, Occurrence};
 
 use crate::block::set::BlockSet;
@@ -28,6 +29,10 @@ struct Projection {
     errors: Option<crate::errors::Errors>,
 }
 
+fn is_posted_column(name: &str) -> bool {
+    matches!(name, "block" | "timestamp" | "extrinsic")
+}
+
 /// A single body or indexed extrinsic may fill the fetch on its own.
 fn step(input: &history::Input, scan: &Scan, bound: NonZeroUsize) -> NonZeroUsize {
     if scan.fetch.is_none() {
@@ -42,6 +47,13 @@ fn step(input: &history::Input, scan: &Scan, bound: NonZeroUsize) -> NonZeroUsiz
     } else {
         bound
     }
+}
+
+/// The rows of `input`'s files to ask the node for at once.
+pub(crate) fn window(input: &history::Input, scan: &Scan, bound: NonZeroUsize) -> NonZeroUsize {
+    let limit = shukuzo_store::schema::batch_rows(&scan.source.schema);
+    let limit = NonZeroUsize::new(limit).expect("a file decodes a nonempty window");
+    step(input, scan, bound.min(limit))
 }
 
 impl Projection {
@@ -72,20 +84,15 @@ impl Projection {
         rows: &mut native::PointRows,
         mut decoding: decode::Decoding<'_>,
     ) -> Result<Option<decode::Batches>> {
-        let Some((index, native)) = rows.advance()? else { return Ok(None) };
-        let versions: core::result::Result<Vec<_>, _> = native.iter().map(Row::version).collect();
-        let versions = versions.map_err(crate::error::external("history"))?;
-        let input = decoding
-            .scan
-            .source
-            .inputs
-            .get(index)
-            .expect("native rows are tagged with a source input");
+        let source = &decoding.scan.source;
+        let input = source.inputs.get(rows.index()).expect("the rows index a source input");
         let Read::Point { entry, block, blocks: _, provenance: _ } = &input.read else {
-            unreachable!("only point reads deliver owned rows")
+            unreachable!("only point reads deliver pages")
         };
         decoding.point_block = Some(*block);
-        decode::versions(&versions, entry, input.typed.as_deref(), &mut decoding).map(Some)
+        rows.visit(|versions| {
+            decode::versions(versions, entry, input.typed.as_deref(), &mut decoding).map(Some)
+        })
     }
 
     /// Enter the declaration before checking the coverage the scan is certain to need.
@@ -103,7 +110,7 @@ impl Projection {
                     Some(remaining) => remaining,
                     None => blocks.clone(),
                 };
-                let remaining = pruning.blocks(remaining, &source.schema)?;
+                let remaining = pruning.blocks(&source.client, remaining, &source.schema)?;
                 let first = remaining.first(self.scan.reverse);
                 self.remaining = Some(remaining);
                 first
@@ -142,7 +149,11 @@ impl Projection {
             prepared.skip(passed, Entry::Extrinsics)?;
             return Ok(false);
         }
-        if let Some(typed) = input.typed.as_deref() {
+        let eager = self
+            .postings
+            .as_ref()
+            .is_none_or(|prepared| prepared.occurrence() == Occurrence::Calls);
+        if eager && let Some(typed) = input.typed.as_deref() {
             self.active = Some(self.decoding(bound).recipe(typed, block)?);
         }
         Ok(true)
@@ -169,33 +180,19 @@ impl Projection {
                 }
                 continue;
             }
+            if self.postings.is_some() {
+                let rows = self.next_postings_rows(index, input, bound)?;
+                if rows.is_some() {
+                    return Ok(rows);
+                }
+                continue;
+            }
             let reading = native::Reading {
                 context: &self.context,
                 scan: &self.scan,
                 counters: self.counters.clone(),
                 batch_size: bound,
             };
-            if let Some(prepared) = &mut self.postings {
-                let (blocks, selected) = match self.active.as_deref() {
-                    Some(decode::Recipe::Body { blocks, projection }) => {
-                        (blocks.clone(), projection.call_selection())
-                    }
-                    _ => (input.blocks().expect("a hash reads a body range").hull(), None),
-                };
-                let member = match selected {
-                    Some(Selected::Absent) => {
-                        prepared.skip(blocks, Entry::Extrinsics)?;
-                        continue;
-                    }
-                    Some(Selected::Arm(tags)) => Some(tags.as_slice()),
-                    Some(Selected::All) | None => self
-                        .scan
-                        .hash
-                        .as_ref()
-                        .map(|digest| Occurrence::hash_prefix(&digest.0).as_slice()),
-                };
-                return native::indexed_rows(index, prepared, blocks, member, reading).map(Some);
-            }
             let remaining = self.remaining.get_or_insert_default();
             let rows = native::rows(index, input, remaining, reading)?;
             if remaining.is_empty() {
@@ -208,29 +205,59 @@ impl Projection {
         }
     }
 
+    fn next_postings_rows(
+        &mut self,
+        index: usize,
+        input: &history::Input,
+        bound: NonZeroUsize,
+    ) -> Result<Option<native::Source>> {
+        let reading = native::Reading {
+            context: &self.context,
+            scan: &self.scan,
+            counters: self.counters.clone(),
+            batch_size: bound,
+        };
+        let prepared = self.postings.as_mut().expect("next_postings_rows requires active postings");
+        if prepared.occurrence() == Occurrence::Calls {
+            let (blocks, selected) = match self.active.as_deref() {
+                Some(decode::Recipe::Body { blocks, projection }) => {
+                    (blocks.clone(), projection.call_selection())
+                }
+                _ => (input.blocks().expect("indexed bodies read a block range").hull(), None),
+            };
+            let members: Vec<Vec<u8>> = match selected {
+                Some(Selected::Absent) => {
+                    prepared.skip(blocks, Entry::Extrinsics)?;
+                    return Ok(None);
+                }
+                Some(Selected::Arms(tags)) => {
+                    tags.iter().map(|tag| tag.as_slice().encode()).collect()
+                }
+                Some(Selected::All | Selected::Broad { pallets: _, arms: _ }) | None => {
+                    unreachable!("Occurrence::Calls always selects concrete arms")
+                }
+            };
+            return native::indexed_rows(index, prepared, blocks, &members, reading).map(Some);
+        }
+        let blocks = input.blocks().expect("indexed bodies read a block range").hull();
+        let members: Vec<Vec<u8>> = match &self.scan.hash {
+            Some(digest) => vec![Occurrence::hash_prefix(&digest.0).as_slice().encode()],
+            None => Vec::new(),
+        };
+        native::indexed_rows(index, prepared, blocks, &members, reading).map(Some)
+    }
+
     fn file(
         rows: &mut native::FileRows,
         mut decoding: decode::Decoding<'_>,
     ) -> Result<Option<decode::Batches>> {
         let scan = decoding.scan;
         let source = &scan.source;
-        let bound = decoding.batch_size;
         let Some(input) = source.inputs.get(rows.index()) else {
             unreachable!("the cursor indexes a source input")
         };
-        let entry = match &input.read {
-            Read::Range { kind: Storage::Changes(entry) | Storage::Snapshot(entry), blocks: _ } => {
-                entry
-            }
-            Read::Point { entry: _, block: _, blocks: _, provenance: _ }
-            | Read::Missing { blocks: _ }
-            | Read::Indexed { postings: _, blocks: _ } => {
-                unreachable!("file rows read files")
-            }
-        };
-        let limit = shukuzo_store::schema::batch_rows(&source.schema);
-        let limit = NonZeroUsize::new(limit).expect("a file decodes a nonempty window");
-        rows.visit(step(input, scan, bound.min(limit)), |versions| {
+        let entry = input.entry().expect("file rows read an entry");
+        rows.visit(window(input, scan, decoding.batch_size), |versions| {
             decode::versions(versions, entry, input.typed.as_deref(), &mut decoding).map(Some)
         })
     }
@@ -239,6 +266,7 @@ impl Projection {
     /// decodes no column; none once they have ended.
     fn indexed(
         rows: &mut native::IndexedRows,
+        page_size: NonZeroUsize,
         mut decoding: decode::Decoding<'_>,
     ) -> Result<Option<decode::Batches>> {
         let scan = decoding.scan;
@@ -248,12 +276,29 @@ impl Projection {
             unreachable!("the postings index a source input")
         };
         let typed = input.typed.as_deref();
-        let bodies = typed.is_some_and(|typed| {
-            matches!(typed.declared, history::Declared::Bodies { source: _, calls: None })
-        }) && source.schema.fields().is_empty();
-        if bodies && scan.hash.is_none() && scan.predicate.is_none() {
-            let count = rows.count(bound)?;
-            return Ok(count.map(|count| decode::counted(count, Arc::clone(&source.schema), bound)));
+        let signer_only = matches!(
+            &input.read,
+            Read::Indexed { postings, blocks: _ } if postings.occurrence() == Occurrence::Signers
+        ) && !input.is_calls();
+        let unhashed_signer = signer_only && scan.hash.is_none();
+        let output_posted =
+            source.schema.fields().iter().all(|field| is_posted_column(field.name()));
+        let filter_posted = scan.predicate.as_ref().is_none_or(|predicate| {
+            predicate.schema.fields().iter().all(|field| is_posted_column(field.name()))
+        });
+        if unhashed_signer && output_posted && filter_posted {
+            if source.schema.fields().is_empty() && scan.predicate.is_none() {
+                let count = rows.count()?;
+                return Ok(
+                    count.map(|count| decode::counted(count, Arc::clone(&source.schema), bound))
+                );
+            }
+            let take = if scan.predicate.is_some() { page_size } else { bound };
+            let Some(batch) = rows.postings(take, &source.schema, scan.predicate.as_deref())?
+            else {
+                return Ok(None);
+            };
+            return Ok(Some(Box::new(core::iter::once(Ok(batch)))));
         }
         let Some(batch) = rows.bodies(step(input, scan, bound))? else { return Ok(None) };
         decode::bodies(&batch, typed, &mut decoding).map(Some)
@@ -281,17 +326,19 @@ impl Projection {
                 continue;
             };
             let next = match &mut rows {
-                native::Source::File(rows)
-                    if rows.countable()
-                        && self.scan.source.schema.fields().is_empty()
-                        && self.scan.predicate.is_none() =>
-                {
-                    rows.count_versions(bound)?.map(|count| {
-                        decode::counted(count, Arc::clone(&self.scan.source.schema), bound)
-                    })
+                native::Source::Counted(count) => {
+                    let fields = Arc::clone(&self.scan.source.schema);
+                    self.decoder = Some(decode::counted(*count, fields, bound));
+                    continue;
                 }
+                native::Source::File(rows) if rows.counts() => rows.count(bound)?.map(|count| {
+                    decode::counted(count, Arc::clone(&self.scan.source.schema), bound)
+                }),
                 native::Source::File(rows) => Self::file(rows, self.decoding(bound))?,
-                native::Source::Indexed(rows) => Self::indexed(rows, self.decoding(bound))?,
+                native::Source::Indexed(rows) => {
+                    let page_size = self.batch_size;
+                    Self::indexed(rows, page_size, self.decoding(bound))?
+                }
                 native::Source::Owned(rows) => Self::point(rows, self.decoding(bound))?,
             };
             if let Some(batches) = next {

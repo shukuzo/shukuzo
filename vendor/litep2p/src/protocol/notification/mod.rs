@@ -29,6 +29,7 @@ use crate::{
             connection::Connection,
             handle::NotificationEventHandle,
             negotiation::{HandshakeEvent, HandshakeService},
+            types::ReceivedNotification,
         },
         TransportEvent, TransportService,
     },
@@ -37,12 +38,11 @@ use crate::{
     PeerId, DEFAULT_CHANNEL_SIZE,
 };
 
-use bytes::BytesMut;
 use futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use multiaddr::Multiaddr;
 use tokio::sync::{
     mpsc::{channel, Receiver, Sender},
-    oneshot,
+    oneshot, Semaphore,
 };
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -254,7 +254,10 @@ pub(crate) struct NotificationProtocol {
     command_rx: Receiver<NotificationCommand>,
 
     /// TX channel given to connection handlers for sending notifications.
-    notif_tx: Sender<(PeerId, BytesMut)>,
+    notif_tx: Sender<ReceivedNotification>,
+
+    /// Bytes for which that channel has room: one notification of the maximum size.
+    notif_room: Arc<Semaphore>,
 
     /// Connected peers.
     peers: HashMap<PeerId, PeerContext>,
@@ -305,6 +308,7 @@ impl NotificationProtocol {
             timers: FuturesUnordered::new(),
             event_handle: NotificationEventHandle::new(config.event_tx),
             notif_tx: config.notif_tx,
+            notif_room: Arc::new(Semaphore::new(config.max_notification_size)),
             command_rx: config.command_rx,
             pending_outbound: HashMap::new(),
             negotiation: HandshakeService::new(config.handshake),
@@ -1532,6 +1536,7 @@ impl NotificationProtocol {
                     self.event_handle.clone(),
                     shutdown_tx.clone(),
                     self.notif_tx.clone(),
+                    Arc::clone(&self.notif_room),
                     async_rx,
                     sync_rx,
                 );

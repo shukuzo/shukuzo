@@ -247,14 +247,12 @@ fn a_signed_account_cut_short_is_refused() {
         let mut payload = Preamble::<(), (), ()>::Signed((), (), ()).encode();
         payload.extend_from_slice(address);
         let encoded = payload.encode();
-        let refused = fixed.signed_account(&encoded);
+        let Err(ExtrinsicError::InvalidComponent(error)) = fixed.signed_account(&encoded) else {
+            panic!("{address:?}: expected InvalidComponent");
+        };
         assert!(
-            matches!(
-                refused,
-                Err(ExtrinsicError::InvalidComponent(ref error))
-                    if matches!(crate::support::decode::cause(error), DecodeError::UnexpectedEnd)
-            ),
-            "{address:?}: {refused:?}"
+            matches!(crate::support::decode::cause(&error), DecodeError::UnexpectedEnd),
+            "{address:?}: {error}"
         );
     }
     let unfixed = body(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));

@@ -6,18 +6,18 @@ use crate::{query, recorded};
 
 pub(crate) fn run() {
     let (_built, head, owner) = recorded::whole();
-    let account = recorded::account();
+    let holder = recorded::holder();
     let answer = |sql: &str| assert_eq!(query::rows(&owner, &head, sql), 1, "{sql}");
     shukuzo_test_utils::bench::bench("answer SELECT 1", 50, || answer("SELECT 1"));
     for (place, block) in recorded::places(&head).into_iter().filter(|(place, _)| *place != "first")
     {
         let number = format!(r#"SELECT value FROM "System"."Number" VERSION AS OF {block}"#);
         shukuzo_test_utils::bench::bench(&format!("answer Number {place}"), 50, || answer(&number));
-        let account = format!(
-            "SELECT value FROM System.Account VERSION AS OF {block} WHERE key_0 = '{account}'"
+        let by_key = format!(
+            "SELECT value FROM System.Account VERSION AS OF {block} WHERE key_0 = '{holder}'"
         );
         shukuzo_test_utils::bench::bench(&format!("answer Account {place}"), 50, || {
-            answer(&account)
+            answer(&by_key)
         });
     }
 }

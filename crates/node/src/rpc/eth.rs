@@ -1,3 +1,5 @@
+//! The Ethereum JSON-RPC methods.
+
 use std::sync::Arc;
 
 use jsonrpsee::RpcModule;
@@ -19,7 +21,7 @@ use crate::rpc::{self, RpcError};
 mod block;
 mod fee;
 pub(crate) mod filters;
-mod logs;
+pub mod logs;
 mod pending;
 mod read;
 mod receipt;
@@ -343,7 +345,6 @@ pub(crate) fn module(
     context: &Arc<simulation::Simulation>,
     system: Arc<RemoteSystem>,
     version: String,
-    clock: fn() -> std::time::Instant,
 ) -> Result<RpcModule<()>, RegisterMethodError> {
     let client = Arc::clone(&context.calls.client);
     let mut module = context.module()?;
@@ -351,7 +352,7 @@ pub(crate) fn module(
     let pool_exempt: Vec<_> = read.method_names().collect();
     module.merge(read)?;
     let mut module = rpc::answer::pool_exempt(module, &pool_exempt);
-    module.merge(read::stored(Arc::clone(context), clock)?)?;
+    module.merge(read::stored(Arc::clone(context))?)?;
     module.merge(stateless_module()?)?;
     module.merge(native_module(Native { client, system, version })?)?;
     Ok(module)

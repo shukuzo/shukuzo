@@ -21,8 +21,14 @@
 use crate::{
     addresses::PublicAddresses,
     error::{Error, ImmediateDialError, SubstreamError},
-    protocol::{connection::ConnectionHandle, InnerTransportEvent, TransportEvent},
-    transport::{manager::TransportManagerHandle, Endpoint},
+    protocol::{
+        connection::{ConnectionHandle, Usage},
+        InnerTransportEvent, TransportEvent,
+    },
+    transport::{
+        manager::{address::AddressSource, TransportManagerHandle},
+        Endpoint,
+    },
     types::{protocol::ProtocolName, ConnectionId, SubstreamId},
     PeerId, DEFAULT_CHANNEL_SIZE,
 };
@@ -41,7 +47,7 @@ use std::{
         Arc,
     },
     task::{Context, Poll, Waker},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Logging target for the file.
@@ -97,17 +103,17 @@ impl ConnectionContext {
         );
     }
 
-    /// Try to upgrade the connection to active state.
-    fn try_upgrade(&mut self, connection_id: &ConnectionId) {
+    /// Try to upgrade the connection to active state and get its use.
+    fn try_upgrade(&mut self, connection_id: &ConnectionId) -> Option<Usage> {
         if self.primary.connection_id() == connection_id {
             self.primary.try_upgrade();
-            return;
+            return Some(self.primary.usage());
         }
 
         if let Some(handle) = &mut self.secondary {
             if handle.connection_id() == connection_id {
                 handle.try_upgrade();
-                return;
+                return Some(handle.usage());
             }
         }
 
@@ -118,22 +124,22 @@ impl ConnectionContext {
             ?connection_id,
             "connection doesn't exist, cannot upgrade",
         );
+        None
     }
 }
 
 /// Tracks connection keep-alive timeouts.
 ///
 /// A connection keep-alive timeout is started when a connection is established.
-/// If no substreams are opened over the connection within the timeout,
-/// the connection is downgraded. However, if a substream is opened over the connection,
-/// the timeout is reset.
+/// If the connection has no substreams open for the whole timeout, it is downgraded: an answer
+/// that takes longer than the timeout to cross a slow line does not end its connection.
 #[derive(Debug)]
 struct KeepAliveTracker {
     /// Close the connection if no substreams are open within this time frame.
     keep_alive_timeout: Duration,
 
-    /// Track substream last activity.
-    last_activity: HashMap<(PeerId, ConnectionId), Instant>,
+    /// Use of the tracked connections.
+    connections: HashMap<(PeerId, ConnectionId), Usage>,
 
     /// Pending keep-alive timeouts.
     pending_keep_alive_timeouts: FuturesUnordered<BoxFuture<'static, (PeerId, ConnectionId)>>,
@@ -147,26 +153,25 @@ impl KeepAliveTracker {
     pub fn new(keep_alive_timeout: Duration) -> Self {
         Self {
             keep_alive_timeout,
-            last_activity: HashMap::new(),
+            connections: HashMap::new(),
             pending_keep_alive_timeouts: FuturesUnordered::new(),
             waker: None,
         }
     }
 
     /// Called on connection established event to add a new keep-alive timeout.
-    pub fn on_connection_established(&mut self, peer: PeerId, connection_id: ConnectionId) {
-        self.substream_activity(peer, connection_id);
+    pub fn on_connection_established(&mut self, peer: PeerId, handle: &ConnectionHandle) {
+        self.substream_activity(peer, *handle.connection_id(), handle.usage());
     }
 
     /// Called on connection closed event.
     pub fn on_connection_closed(&mut self, peer: PeerId, connection_id: ConnectionId) {
-        self.last_activity.remove(&(peer, connection_id));
+        self.connections.remove(&(peer, connection_id));
     }
 
-    /// Called on substream opened event to track the last activity.
-    pub fn substream_activity(&mut self, peer: PeerId, connection_id: ConnectionId) {
-        // Keep track of the connection ID and the time the substream was opened.
-        if self.last_activity.insert((peer, connection_id), Instant::now()).is_none() {
+    /// Called on substream opened event to track the connection.
+    pub fn substream_activity(&mut self, peer: PeerId, connection_id: ConnectionId, usage: Usage) {
+        if self.connections.insert((peer, connection_id), usage).is_none() {
             // Refill futures if there is no pending keep-alive timeout.
             let timeout = self.keep_alive_timeout;
             self.pending_keep_alive_timeouts.push(Box::pin(async move {
@@ -180,7 +185,7 @@ impl KeepAliveTracker {
             ?peer,
             ?connection_id,
             ?self.keep_alive_timeout,
-            last_activity = ?self.last_activity.len(),
+            connections = ?self.connections.len(),
             pending_keep_alive_timeouts = ?self.pending_keep_alive_timeouts.len(),
             "substream activity",
         );
@@ -204,13 +209,12 @@ impl Stream for KeepAliveTracker {
 
         match self.pending_keep_alive_timeouts.poll_next_unpin(cx) {
             Poll::Ready(Some(key)) => {
-                // Check last-activity time.
-                let Some(last_activity) = self.last_activity.get(&key) else {
+                let Some(usage) = self.connections.get(&key) else {
                     tracing::debug!(
                         target: LOG_TARGET,
                         peer = ?key.0,
                         connection_id = ?key.1,
-                        "Last activity no longer tracks the connection (closed event triggered)",
+                        "connection no longer tracked (closed event triggered)",
                     );
 
                     // We have effectively ignored this `Poll::Ready` event. To prevent the
@@ -221,7 +225,7 @@ impl Stream for KeepAliveTracker {
                 };
 
                 // Keep-alive timeout not reached yet.
-                let inactive_for = last_activity.elapsed();
+                let inactive_for = usage.unused_for();
                 if inactive_for < self.keep_alive_timeout {
                     let timeout = self.keep_alive_timeout.saturating_sub(inactive_for);
 
@@ -239,8 +243,8 @@ impl Stream for KeepAliveTracker {
                         key
                     }));
 
-                    // This is similar to the `last_activity` check above, we need to inform
-                    // the executor that this object may produce more events.
+                    // This is similar to the check above, we need to inform the executor that this
+                    // object may produce more events.
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
@@ -252,7 +256,7 @@ impl Stream for KeepAliveTracker {
                     connection_id = ?key.1,
                     "keep-alive timeout triggered",
                 );
-                self.last_activity.remove(&key);
+                self.connections.remove(&key);
                 Poll::Ready(Some(key))
             }
             Poll::Ready(None) | Poll::Pending => Poll::Pending,
@@ -323,7 +327,7 @@ impl TransportService {
         self.transport_handle.public_addresses()
     }
 
-    /// Get the list of listen addresses of the node.
+    /// Get the list of listen addresses of the node, without its peer ID.
     pub fn listen_addresses(&self) -> HashSet<Multiaddr> {
         self.transport_handle.listen_addresses()
     }
@@ -358,7 +362,7 @@ impl TransportService {
                     None
                 }
                 None => {
-                    self.keep_alive_tracker.on_connection_established(peer, connection_id);
+                    self.keep_alive_tracker.on_connection_established(peer, &handle);
 
                     context.secondary = Some(handle);
 
@@ -366,9 +370,9 @@ impl TransportService {
                 }
             },
             None => {
-                self.connections.insert(peer, ConnectionContext::new(handle));
+                self.keep_alive_tracker.on_connection_established(peer, &handle);
 
-                self.keep_alive_tracker.on_connection_established(peer, connection_id);
+                self.connections.insert(peer, ConnectionContext::new(handle));
 
                 Some(TransportEvent::ConnectionEstablished { peer, endpoint })
             }
@@ -463,9 +467,10 @@ impl TransportService {
         self.transport_handle.dial_address(address)
     }
 
-    /// Add one or more addresses for `peer`.
+    /// Add one or more addresses for `peer` that another node reported.
     ///
-    /// The list is filtered for duplicates and unsupported transports.
+    /// The list is filtered for duplicates and unsupported transports. A private address is dialed
+    /// only in a network this host is attached to.
     pub fn add_known_address(&mut self, peer: &PeerId, addresses: impl Iterator<Item = Multiaddr>) {
         let addresses: HashSet<Multiaddr> = addresses
             .filter_map(|address| {
@@ -477,7 +482,8 @@ impl TransportService {
             })
             .collect();
 
-        self.transport_handle.add_known_address(peer, addresses.into_iter());
+        self.transport_handle
+            .add_known_address(peer, addresses.into_iter(), AddressSource::Peer);
     }
 
     /// Open substream to `peer`.
@@ -507,7 +513,8 @@ impl TransportService {
             "open substream",
         );
 
-        self.keep_alive_tracker.substream_activity(peer, connection_id);
+        self.keep_alive_tracker
+            .substream_activity(peer, connection_id, connection.usage());
         connection.try_upgrade();
 
         connection
@@ -585,9 +592,12 @@ impl Stream for TransportService {
                     connection_id,
                 }) => {
                     if protocol == self.protocol {
-                        self.keep_alive_tracker.substream_activity(peer, connection_id);
-                        if let Some(context) = self.connections.get_mut(&peer) {
-                            context.try_upgrade(&connection_id);
+                        if let Some(usage) = self
+                            .connections
+                            .get_mut(&peer)
+                            .and_then(|context| context.try_upgrade(&connection_id))
+                        {
+                            self.keep_alive_tracker.substream_activity(peer, connection_id, usage);
                         }
                     }
 
@@ -1012,7 +1022,7 @@ mod tests {
         };
 
         // verify the first connection state is correct
-        assert_eq!(service.keep_alive_tracker.last_activity.len(), 1);
+        assert_eq!(service.keep_alive_tracker.connections.len(), 1);
         match service.connections.get(&peer) {
             Some(context) => {
                 assert_eq!(
@@ -1045,7 +1055,7 @@ mod tests {
 
         // Because the connection was closed, the peer is no longer tracked for keep-alive.
         // This leads to better tracking overall since we don't have to track stale connections.
-        assert!(service.keep_alive_tracker.last_activity.is_empty());
+        assert!(service.keep_alive_tracker.connections.is_empty());
         assert!(service.connections.get(&peer).is_none());
 
         // Register new primary connection.
@@ -1071,7 +1081,7 @@ mod tests {
             panic!("expected event from `TransportService`");
         };
 
-        assert_eq!(service.keep_alive_tracker.last_activity.len(), 1);
+        assert_eq!(service.keep_alive_tracker.connections.len(), 1);
         match service.connections.get(&peer) {
             Some(context) => {
                 assert_eq!(
@@ -1130,7 +1140,7 @@ mod tests {
         };
 
         // verify the first connection state is correct
-        assert_eq!(service.keep_alive_tracker.last_activity.len(), 1);
+        assert_eq!(service.keep_alive_tracker.connections.len(), 1);
         match service.connections.get(&peer) {
             Some(context) => {
                 assert_eq!(
@@ -1162,7 +1172,7 @@ mod tests {
             None => panic!("expected {peer} to exist"),
         }
 
-        assert_eq!(service.keep_alive_tracker.last_activity.len(), 0);
+        assert_eq!(service.keep_alive_tracker.connections.len(), 0);
     }
 
     #[tokio::test]
@@ -1175,7 +1185,7 @@ mod tests {
         let peer = PeerId::random();
 
         // register first connection
-        let (cmd_tx1, _cmd_rx1) = channel(64);
+        let (cmd_tx1, mut cmd_rx1) = channel(64);
         sender
             .send(InnerTransportEvent::ConnectionEstablished {
                 peer,
@@ -1198,7 +1208,7 @@ mod tests {
         };
 
         // verify the first connection state is correct
-        assert_eq!(service.keep_alive_tracker.last_activity.len(), 1);
+        assert_eq!(service.keep_alive_tracker.connections.len(), 1);
         match service.connections.get(&peer) {
             Some(context) => {
                 assert_eq!(
@@ -1220,13 +1230,14 @@ mod tests {
         // want to open a substream.
         // We are still tracking the same peer.
         service.open_substream(peer).unwrap();
-        assert_eq!(service.keep_alive_tracker.last_activity.len(), 1);
+        drop(cmd_rx1.recv().await.unwrap());
+        assert_eq!(service.keep_alive_tracker.connections.len(), 1);
 
         poll_service(&mut service).await;
         // The keep alive timeout should be advanced.
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         poll_service(&mut service).await;
-        assert_eq!(service.keep_alive_tracker.last_activity.len(), 1);
+        assert_eq!(service.keep_alive_tracker.connections.len(), 1);
         // If the `service.open_substream` wasn't called, the connection would have been downgraded.
         // Instead the keep-alive was forwarded `KEEP_ALIVE_TIMEOUT` seconds into the future.
         // Verify the connection is still active.
@@ -1246,7 +1257,7 @@ mod tests {
         tokio::time::sleep(KEEP_ALIVE_TIMEOUT).await;
         poll_service(&mut service).await;
 
-        assert_eq!(service.keep_alive_tracker.last_activity.len(), 0);
+        assert_eq!(service.keep_alive_tracker.connections.len(), 0);
 
         // The connection had no substream activity for `KEEP_ALIVE_TIMEOUT` seconds.
         // Verify the connection is downgraded.
@@ -1296,7 +1307,7 @@ mod tests {
         };
 
         // verify the first connection state is correct
-        assert_eq!(service.keep_alive_tracker.last_activity.len(), 1);
+        assert_eq!(service.keep_alive_tracker.connections.len(), 1);
         match service.connections.get(&peer) {
             Some(context) => {
                 assert_eq!(
@@ -1413,8 +1424,9 @@ mod tests {
         let (mut service, sender, _) = transport_service();
         let peer = PeerId::random();
 
-        // register first connection
+        // register first connection, which another protocol keeps open
         let (cmd_tx1, mut cmd_rx1) = channel(64);
+        let other = cmd_tx1.clone();
         sender
             .send(InnerTransportEvent::ConnectionEstablished {
                 peer,
@@ -1437,7 +1449,7 @@ mod tests {
         };
 
         // verify the first connection state is correct
-        assert_eq!(service.keep_alive_tracker.last_activity.len(), 1);
+        assert_eq!(service.keep_alive_tracker.connections.len(), 1);
         match service.connections.get(&peer) {
             Some(context) => {
                 assert_eq!(
@@ -1492,9 +1504,21 @@ mod tests {
             _ => panic!("expected `ProtocolCommand::OpenSubstream`"),
         }
 
-        // Sleep to trigger keep-alive timeout.
+        // The connection stays active while a substream is open, and for the keep-alive timeout
+        // from when the last one is closed. The second poll arms the timer again.
+        let second = Duration::from_secs(1);
         poll_service(&mut service).await;
-        tokio::time::sleep(KEEP_ALIVE_TIMEOUT + std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(KEEP_ALIVE_TIMEOUT + second).await;
+        poll_service(&mut service).await;
+        poll_service(&mut service).await;
+        assert!(service.connections[&peer].primary.is_active());
+        tokio::time::sleep(2 * second).await;
+        permits.clear();
+        tokio::time::sleep(KEEP_ALIVE_TIMEOUT - second).await;
+        poll_service(&mut service).await;
+        poll_service(&mut service).await;
+        assert!(service.connections[&peer].primary.is_active());
+        tokio::time::sleep(2 * second).await;
         poll_service(&mut service).await;
 
         // Verify the connection is downgraded.
@@ -1510,10 +1534,10 @@ mod tests {
             }
             None => panic!("expected {peer} to exist"),
         }
-        assert_eq!(service.keep_alive_tracker.last_activity.len(), 0);
+        assert_eq!(service.keep_alive_tracker.connections.len(), 0);
 
-        // Open a new substream to the peer. This will succeed as long as we still have
-        // at least substream permit.
+        // Open a new substream to the peer. This will succeed as long as another protocol keeps
+        // the connection open.
         let substream_id = service.open_substream(peer).unwrap();
         let protocol_command = cmd_rx1.recv().await.unwrap();
         match protocol_command {
@@ -1547,10 +1571,11 @@ mod tests {
             }
             None => panic!("expected {peer} to exist"),
         }
-        assert_eq!(service.keep_alive_tracker.last_activity.len(), 1);
+        assert_eq!(service.keep_alive_tracker.connections.len(), 1);
 
         // Drop all substreams
         drop(permits);
+        drop(other);
 
         // The connection is still active, because it was upgraded by the last substream open.
         match service.connections.get(&peer) {
@@ -1565,7 +1590,7 @@ mod tests {
             }
             None => panic!("expected {peer} to exist"),
         }
-        assert_eq!(service.keep_alive_tracker.last_activity.len(), 1);
+        assert_eq!(service.keep_alive_tracker.connections.len(), 1);
 
         // Sleep to trigger keep-alive timeout.
         poll_service(&mut service).await;
@@ -1603,8 +1628,9 @@ mod tests {
         let (peer2, connection2) = (PeerId::random(), ConnectionId::from(2usize));
         let added_keys = HashSet::from([(peer1, connection1), (peer2, connection2)]);
 
-        tracker.on_connection_established(peer1, connection1);
-        tracker.on_connection_established(peer2, connection2);
+        let handle = |connection| ConnectionHandle::new(connection, channel(1).0);
+        tracker.on_connection_established(peer1, &handle(connection1));
+        tracker.on_connection_established(peer2, &handle(connection2));
 
         tokio::time::sleep(Duration::from_secs(2)).await;
 
@@ -1616,6 +1642,6 @@ mod tests {
 
         // No more elements.
         assert!(tracker.pending_keep_alive_timeouts.is_empty());
-        assert!(tracker.last_activity.is_empty());
+        assert!(tracker.connections.is_empty());
     }
 }

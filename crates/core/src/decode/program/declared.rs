@@ -911,10 +911,9 @@ impl Compiler<'_, '_> {
             .map_err(|error| member_error(error, "item"))?;
         let pass = self.repeat(part.pass, length);
         let Some(node) = output else { return Ok(Part { pass, write: None, direct: false }) };
-        let child = program::first_child(node.resolve(&self.nodes));
         let item = self.operation(&part);
-        let fixed = if part.direct {
-            decode::fixed::fixed(&self.ops, &self.nodes, item, child)
+        let fixed = if part.direct || matches!(part.pass, Skip::Bytes { size: 0, exact: _ }) {
+            decode::fixed::fixed(&self.ops, item, depth)
         } else {
             None
         };

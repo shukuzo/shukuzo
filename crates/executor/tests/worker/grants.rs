@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rustix::fs::OFlags;
-use rustix::process::Resource;
 use shukuzo_executor::{Executor, Worker};
+use shukuzo_platform::testing;
 use shukuzo_wasm_form::Directory;
 use shukuzo_workers::pool::{self, Limits, Pool, Request};
 use shukuzo_workers::zygote;
@@ -82,36 +82,33 @@ impl ReadRuntimeVersion for Sample {
 
 fn sample(mut socket: &UnixStream) -> io::Result<()> {
     let count = shukuzo_allocator::data_bytes().unwrap();
-    let soft =
-        usize::try_from(rustix::process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let soft = shukuzo_allocator::limit_bytes();
     socket.write_all(&count.to_le_bytes())?;
     socket.write_all(&soft.to_le_bytes())?;
     socket.read_exact(&mut [0])
 }
 
 fn descriptors(forms: usize) {
-    let files = std::fs::read_dir("/proc/self/fd").unwrap();
-    // The directory itself, three standard streams, two sockets, statm and the mapped forms.
-    assert_eq!(files.count(), 7 + forms);
-    assert_eq!(std::fs::read_dir("/proc/self/task").unwrap().count(), 1);
+    let files = std::fs::read_dir("/dev/fd").unwrap();
+    // The directory itself, three standard streams, two sockets and the mapped forms. Linux reads
+    // its count from one more.
+    let others = if shukuzo_platform::memory::COUNTS_ADDRESS_SPACE { 6 } else { 7 };
+    assert_eq!(files.count(), others + forms);
+    assert_eq!(testing::threads(rustix::process::getpid()), 1);
 }
 
-fn serve(state: Declaration, mut socket: UnixStream) -> io::Result<()> {
+fn serve(state: &Declaration, mut socket: UnixStream) -> io::Result<()> {
     let mut command = [0];
     socket.read_exact(&mut command)?;
     let Declaration { worker, directory, name } = state;
     let mut ext = BasicExternalities::new_empty();
     match command {
-        [b'l'] => {
-            let Err(error) = worker.link(directory.open(&name)?) else { panic!("linked") };
-            writeln!(socket, "{error}")?;
-        }
         [b'i'] => {
             let error = worker.call(worker.head().unwrap().1, &mut ext, "run", &[]).unwrap_err();
             writeln!(socket, "{error}")?;
         }
         [b'g'] => {
-            let linked = match worker.link(directory.open(&name)?) {
+            let linked = match worker.link(directory.open(name)?) {
                 Ok(linked) => linked,
                 Err(error) => return writeln!(socket, "{error}"),
             };
@@ -120,7 +117,7 @@ fn serve(state: Declaration, mut socket: UnixStream) -> io::Result<()> {
         }
         [b'k'] => {
             let socket = Arc::new(socket);
-            let file = directory.open(&name)?;
+            let file = directory.open(name)?;
             sample(&socket)?;
             let linked = worker.link(file).unwrap();
             sample(&socket)?;
@@ -130,7 +127,7 @@ fn serve(state: Declaration, mut socket: UnixStream) -> io::Result<()> {
             let socket = Arc::new(socket);
             ext.register_extension(ReadRuntimeVersionExt::new(Sample(Arc::clone(&socket))));
             descriptors(1);
-            let file = directory.open(&name)?;
+            let file = directory.open(name)?;
             assert_eq!(rustix::fs::fcntl_getfl(file.file())? & OFlags::ACCMODE, OFlags::RDONLY);
             descriptors(2);
             sample(&socket)?;
@@ -176,7 +173,7 @@ fn checkpoints(request: &Request) {
 }
 
 async fn run(pool: &Pool<()>, command: u8) -> pool::Ending {
-    let call = pool.acquire().await.unwrap();
+    let call = pool.acquire(None).await.unwrap();
     let request = call.request;
     tokio::task::spawn_blocking(move || {
         request.socket().write_all(&[command]).unwrap();
@@ -189,7 +186,6 @@ async fn run(pool: &Pool<()>, command: u8) -> pool::Ending {
             let mut error = String::new();
             let _ = request.socket().read_to_string(&mut error).unwrap();
             let expected = match command {
-                b'l' => "cannot create module: Cannot allocate memory",
                 b'i' => "failed to instantiate",
                 b'g' => "Allocator ran out of space",
                 _ => unreachable!(),
@@ -209,7 +205,7 @@ async fn run(pool: &Pool<()>, command: u8) -> pool::Ending {
 async fn exercise(pool: Pool<()>, commands: &[u8]) {
     for &command in commands {
         let ending = run(&pool, command).await;
-        assert_eq!(ending.refusal.is_none(), matches!(command, b'l' | b's' | b'k'));
+        assert_eq!(ending.refusal.is_none(), matches!(command, b's' | b'k'));
     }
 }
 
@@ -265,7 +261,8 @@ pub(crate) fn check_limits() {
     let (other, bytes) = prepare(WASM);
     assert!(bytes >= u64::try_from(INITIAL).unwrap());
     let path = std::fs::read_dir(cache.path()).unwrap().next().unwrap().unwrap().path();
-    check(&path, &head, &other, (INITIAL, 48 << 20), b"li");
+    // The form's file is as large as the budget, which it takes nothing from.
+    check(&path, &head, &other, (INITIAL, 48 << 20), b"ki");
     check(&path, &head, &other, (BUDGET, 48 << 20), b"sg");
     check(&path, &head, &small, (BUDGET, 24 << 20), b"k");
 }

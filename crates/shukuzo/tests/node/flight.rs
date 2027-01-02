@@ -9,14 +9,16 @@ use arrow::array::{
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Schema, UInt32Type, UInt64Type};
+use arrow::ipc::CompressionType;
 use arrow::ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::client::FlightSqlServiceClient;
 use arrow_flight::sql::{
-    ActionCreatePreparedStatementRequest, ActionCreatePreparedStatementResult, Any,
-    CommandGetDbSchemas, CommandGetTables, CommandPreparedStatementQuery, CommandStatementQuery,
-    ProstMessageExt as _, SqlInfo, TicketStatementQuery,
+    ActionCancelQueryRequest, ActionCancelQueryResult, ActionCreatePreparedStatementRequest,
+    ActionCreatePreparedStatementResult, Any, CommandGetDbSchemas, CommandGetTables,
+    CommandPreparedStatementQuery, CommandStatementQuery, ProstMessageExt as _, SqlInfo,
+    TicketStatementQuery,
 };
 use arrow_flight::{
     Action, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus, FlightData,
@@ -84,12 +86,13 @@ fn build_store(path: &Path) -> (Arc<Store>, shukuzo_store::chain::Request, Vec<F
         let _ =
             state.insert([&prefix[..], &Encode::encode(&(key as u32))].concat(), packet.encode());
     }
-    // reason: history begins after the bootstrap block, so 99 bootstraps the state 100 keeps.
-    let headers = history::chain(
-        99,
-        sp_core::H256::zero(),
-        core::iter::repeat_n(LayoutV1::<BlakeTwo256>::trie_root(&state), 4),
-    );
+    // reason: history begins after the bootstrap block, so 99 bootstraps the state 100 keeps. It
+    // changed the runtime, so the code that executed it is not held.
+    let root = LayoutV1::<BlakeTwo256>::trie_root(&state);
+    let mut imported = history::header(99, sp_core::H256::zero(), root);
+    imported.digest.push(sp_runtime::DigestItem::RuntimeEnvironmentUpdated);
+    let later = history::chain(100, imported.hash(), [root; 3]);
+    let headers: Vec<_> = core::iter::once(imported).chain(later).collect();
     let forks: Vec<_> = headers
         .iter()
         .map(|header| spec::fork(header.number.into(), (header.hash(), header.number)))
@@ -223,7 +226,7 @@ async fn start(store: Arc<Store>) -> (String, Serving) {
     let task = Serving::new(async move {
         let server = sql.server();
         let _keep = sql;
-        flight::serve_serving(vec![listener], server, Duration::from_secs(10)).await.unwrap();
+        flight::serve_serving(vec![listener], server, Duration::from_secs(10)).await;
     });
     (uri, task)
 }
@@ -266,8 +269,12 @@ async fn create_prepared_descriptor(
     )
 }
 
-fn parameter_messages(descriptor: &FlightDescriptor, column: ArrayRef) -> Vec<FlightData> {
-    let options = IpcWriteOptions::default();
+fn parameter_messages(
+    descriptor: &FlightDescriptor,
+    column: ArrayRef,
+    compression: Option<CompressionType>,
+) -> Vec<FlightData> {
+    let options = IpcWriteOptions::default().try_with_compression(compression).unwrap();
     let batch = RecordBatch::try_from_iter([("value", column)]).unwrap();
     let mut dictionaries = DictionaryTracker::new(false);
     let mut schema: FlightData = IpcDataGenerator::default()
@@ -349,7 +356,8 @@ fn catalogs(batches: &[RecordBatch]) {
 }
 
 /// Waits until only `owners` own the store: the caller, the server's head owner, and, once a
-/// call read the latest finalized head, the tables that owner holds for it.
+/// call read the latest finalized head, the tables that owner holds for it and the head kept for
+/// the next call.
 async fn released(store: &Arc<Store>, owners: usize, serving: &Serving) {
     wait::eventually(
         "the connections' store owners ended",
@@ -593,7 +601,7 @@ async fn flight_sql() {
             "{sql}"
         );
     }
-    released(&store, 3, &task).await;
+    released(&store, 4, &task).await;
 
     let info = task
         .wait("the Flight query executes", client.execute("SELECT 9 AS value".into(), None))
@@ -617,6 +625,15 @@ async fn flight_sql() {
     );
     assert!(task.wait("the Flight response message", response.message()).await.unwrap().is_none());
     drop(response);
+    let query = ActionCancelQueryRequest { info: info.encode_to_vec().into() };
+    let action = Action::new("CancelQuery", query.as_any().encode_to_vec());
+    let mut answer =
+        task.wait("the older cancellation starts", client.do_action(action)).await.unwrap();
+    let result = task.wait("the older cancellation", answer.message()).await.unwrap().unwrap();
+    let result = Any::decode(result.body).unwrap();
+    let result = result.unpack::<ActionCancelQueryResult>().unwrap().unwrap();
+    assert_eq!(result.result, CancelStatus::NotCancellable as i32);
+    drop(answer);
     assert_eq!(rows(&mut client, info.clone(), &task).await[0].num_rows(), 1);
     let mut stream = task
         .wait("the Flight result stream opens", client.inner_mut().do_get(ticket(&info)))
@@ -626,7 +643,7 @@ async fn flight_sql() {
     while task.wait("the Flight result frame arrives", stream.message()).await.unwrap().is_some() {}
     assert!(stream.trailers().await.unwrap().unwrap().contains_key("shukuzo-cost"));
     drop(stream);
-    released(&store, 3, &task).await;
+    released(&store, 4, &task).await;
 
     let sql = "SELECT block FROM blocks WHERE block >= 100";
     let info = task
@@ -634,7 +651,7 @@ async fn flight_sql() {
         .await
         .unwrap();
     drop(client);
-    released(&store, 3, &task).await;
+    released(&store, 4, &task).await;
     let mut fresh = crate::flight::client(&uri, &task).await;
     assert_eq!(
         rows(&mut fresh, info, &task).await.iter().map(RecordBatch::num_rows).sum::<usize>(),
@@ -659,7 +676,7 @@ async fn flight_forwards_parameter_bindings_to_the_worker() {
     let descriptor =
         create_prepared_descriptor(&mut client, &task, "SELECT $1 WHERE ($1 || '') IS NOT NULL")
             .await;
-    let messages = |column: ArrayRef| parameter_messages(&descriptor, column);
+    let messages = |column: ArrayRef| parameter_messages(&descriptor, column, None);
     let binary: ArrayRef = Arc::new(BinaryArray::from(vec![[7_u8; 64].as_slice()]));
     let struct_column: ArrayRef = Arc::new(StructArray::new(
         vec![Field::new("data", DataType::Binary, false)].into(),
@@ -712,45 +729,58 @@ async fn flight_forwards_parameter_bindings_to_the_worker() {
     let wide: ArrayRef = Arc::new(
         arrow::array::FixedSizeBinaryArray::try_from_iter([vec![0_u8; 12345]].into_iter()).unwrap(),
     );
-    let mut hostile = messages(wide);
-    let header = hostile[0].data_header.to_vec();
+    let mut negative = messages(wide);
+    let header = negative[0].data_header.to_vec();
     let width = 12345_i32.to_le_bytes();
     let at = header.windows(4).position(|bytes| bytes == width).unwrap();
     let mut patched = header.clone();
     patched[at..at + 4].copy_from_slice(&(-1_i32).to_le_bytes());
-    hostile[0].data_header = patched.into();
-    let mut bound = task
-        .wait(
-            "the hostile parameter handle is accepted undecoded",
-            client.inner_mut().do_put(futures::stream::iter(hostile)),
-        )
-        .await
-        .unwrap()
-        .into_inner();
-    let reply = task
-        .wait("the hostile binding handle is returned", bound.message())
-        .await
-        .unwrap()
-        .unwrap();
-    let hostile_handle =
-        arrow_flight::sql::DoPutPreparedStatementResult::decode(reply.app_metadata)
+    negative[0].data_header = patched.into();
+    // A few kilobytes that unpack to more than the memory of every statement together.
+    let zeros: ArrayRef = Arc::new(BinaryArray::from(vec![vec![0_u8; 256 << 20].as_slice()]));
+    let fields =
+        (0..5).map(|name| Field::new(format!("{name}"), DataType::Binary, false)).collect();
+    let packed = parameter_messages(
+        &descriptor,
+        Arc::new(StructArray::new(fields, vec![zeros; 5], None)),
+        Some(CompressionType::ZSTD),
+    );
+    for (hostile, code, text) in [
+        (negative, Code::InvalidArgument, "nonnegative"),
+        (packed, Code::ResourceExhausted, "the statement holds "),
+    ] {
+        let mut bound = task
+            .wait(
+                "the hostile parameter handle is accepted undecoded",
+                client.inner_mut().do_put(futures::stream::iter(hostile)),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        let reply = task
+            .wait("the hostile binding handle is returned", bound.message())
+            .await
+            .unwrap()
+            .unwrap();
+        let handle = arrow_flight::sql::DoPutPreparedStatementResult::decode(reply.app_metadata)
             .unwrap()
             .prepared_statement_handle
             .unwrap();
-    let hostile_descriptor = FlightDescriptor::new_cmd(
-        CommandPreparedStatementQuery { prepared_statement_handle: hostile_handle }
-            .as_any()
-            .encode_to_vec(),
-    );
-    let error = task
-        .wait(
-            "the worker refuses the hostile parameter width",
-            client.inner_mut().get_flight_info(hostile_descriptor),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), Code::InvalidArgument, "{error}");
-    assert!(error.message().contains("nonnegative"), "{error}");
+        let descriptor = FlightDescriptor::new_cmd(
+            CommandPreparedStatementQuery { prepared_statement_handle: handle }
+                .as_any()
+                .encode_to_vec(),
+        );
+        let error = task
+            .wait(
+                "the worker refuses the hostile parameters",
+                client.inner_mut().get_flight_info(descriptor),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), code, "{error}");
+        assert!(error.message().contains(text), "{error}");
+    }
     let flat: Vec<ArrayRef> = vec![
         Arc::new(UInt64Array::from(vec![u64::MAX])),
         Arc::new(Int32Array::from(vec![-7])),
@@ -1048,8 +1078,9 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
     assert!(status.message().contains("$1"));
     let descriptor =
         create_prepared_descriptor(&mut client, &task, "SELECT $1 WHERE $1 <> X'00'").await;
-    let messages =
-        |value: &[u8]| parameter_messages(&descriptor, Arc::new(BinaryArray::from(vec![value])));
+    let messages = |value: &[u8]| {
+        parameter_messages(&descriptor, Arc::new(BinaryArray::from(vec![value])), None)
+    };
     let mut bound = task
         .wait(
             "the previous parameters are uploaded",

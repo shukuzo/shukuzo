@@ -262,7 +262,7 @@ where
                                 "Dialer: Received confirmation for protocol: {}",
                                 p
                             );
-                            let io = Negotiated::completed(io.into_inner());
+                            let io = Negotiated::completed(io.into_inner()?);
                             return Poll::Ready(Ok((protocol, io)));
                         }
                         Message::NotAvailable => {

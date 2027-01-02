@@ -156,7 +156,9 @@ fn matches(store: &Store, sdk: &Sdk, header: &Header) {
 fn imports_match_the_sdk_under_each_version_and_its_change() {
     for base in [StateVersion::V0, StateVersion::V1] {
         for next in [StateVersion::V0, StateVersion::V1] {
-            history(base, next);
+            for mode in [crate::HeadTrie::Full, crate::HeadTrie::Compact] {
+                history(base, next, mode);
+            }
         }
     }
 }
@@ -281,8 +283,9 @@ fn after_reopen(
     sdk: &mut Sdk,
     fifth: &Header,
     next: StateVersion,
+    mode: crate::HeadTrie,
 ) {
-    let reopened = chain.reopen(directory.path());
+    let reopened = chain.reopen_with_head_trie(directory.path(), mode);
     matches(&reopened, sdk, fifth);
     let sixth = import(
         &reopened,
@@ -298,13 +301,13 @@ fn after_reopen(
 }
 
 /// Blocks under `base` whose second block declares `next`, the version of those after it.
-fn history(base: StateVersion, next: StateVersion) {
+fn history(base: StateVersion, next: StateVersion, mode: crate::HeadTrie) {
     let chain = Signed::bootstrapped(vec![(
         None,
         vec![(Vec::from(sp_storage::well_known_keys::CODE), Some(code(base)))],
     )]);
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), None);
+    let store = chain.open_with_head_trie(directory.path(), None, mode);
     let genesis = chain.headers[0].clone();
     let mut sdk = Sdk::new();
     let _ = sdk.insert(genesis.hash(), genesis_state(&store, &genesis));
@@ -363,5 +366,5 @@ fn history(base: StateVersion, next: StateVersion) {
     Backend::unpin_block(&*store, fork_tip.hash());
     drop(store);
 
-    after_reopen(&chain, &directory, &mut sdk, &fifth, next);
+    after_reopen(&chain, &directory, &mut sdk, &fifth, next, mode);
 }

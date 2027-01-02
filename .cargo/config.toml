@@ -1,3 +1,10 @@
 # A version is resolved only after it has been public for two weeks.
 [registry]
 global-min-publish-age = "14 days"
+
+# The oldest macOS that a build runs on.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "15.0"
+# The huge page the allocator's reserve is counted in. Unset, jemalloc takes the building machine's,
+# which is 32 MiB on an ARM Linux with pages of 16 KiB.
+JEMALLOC_SYS_WITH_LG_HUGEPAGE = "21"

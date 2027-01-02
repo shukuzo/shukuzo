@@ -3,32 +3,73 @@
 use core::ops::{Bound, RangeInclusive};
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray as _, TimestampMillisecondBuilder};
+use arrow::array::{ArrayRef, TimestampMillisecondArray};
 use arrow::compute::SortOptions;
-use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit, UInt32Type};
-use datafusion::catalog::TableProvider;
-use datafusion::catalog::view::ViewTable;
+use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
-use datafusion::datasource;
+use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
-use datafusion::logical_expr::{self, ColumnarValue, Expr, LogicalPlanBuilder, Volatility};
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::PlanProperties;
 use shukuzo_store::{Clock, StoreError};
 
+use crate::block::set::BlockSet;
 use crate::boundary::{Client, Failure};
-use crate::error::{self, SqlError};
-use crate::relation::Span;
+use crate::error::{self, Place as _, SqlError};
+use crate::relation::{self, Exact, Span};
 use crate::session::arithmetic;
 
 const MILLIS: i128 = 1_000_000;
+const DAY: i128 = 86_400 * 1_000 * MILLIS;
 
-pub(crate) fn literal(expr: &Expr) -> Option<i128> {
+fn literal(expr: &Expr) -> Option<i128> {
     let Expr::Literal(value, _) = expr else { return None };
     value_nanos(value)
+}
+
+/// The instants that `filter` admits as the time of a block.
+pub(crate) fn span(filter: &Expr) -> Option<(Span<i128>, Exact)> {
+    relation::admitted(filter, |filter| match relation::compared(filter, column, literal) {
+        Some(span) => Some(span),
+        None => dated(filter),
+    })
+}
+
+fn column(expr: &Expr) -> bool {
+    relation::column(expr, "timestamp")
+}
+
+/// The instants of the days that one comparison of a block's date admits.
+fn dated(filter: &Expr) -> Option<(Span<i128>, Exact)> {
+    let (days, _) = relation::compared(filter, is_date, day)?;
+    let low = match days.low {
+        Bound::Included(day) => Bound::Included(day * DAY),
+        Bound::Excluded(day) => Bound::Included((day + 1) * DAY),
+        Bound::Unbounded => Bound::Unbounded,
+    };
+    let high = match days.high {
+        Bound::Included(day) => Bound::Excluded((day + 1) * DAY),
+        Bound::Excluded(day) => Bound::Excluded(day * DAY),
+        Bound::Unbounded => Bound::Unbounded,
+    };
+    Some((Span { low, high }, Exact::Hull))
+}
+
+fn is_date(expr: &Expr) -> bool {
+    matches!(expr, Expr::Cast(cast) if *cast.field.data_type() == DataType::Date32
+        && matches!(&*cast.expr, Expr::Column(column) if column.name == "timestamp"))
+}
+
+fn day(expr: &Expr) -> Option<i128> {
+    let Expr::Literal(value, _) = expr else { return None };
+    if value.try_as_str().is_none() && value.data_type() != DataType::Date32 {
+        return None;
+    }
+    let ScalarValue::Date32(day) = value.cast_to(&DataType::Date32).ok()? else { return None };
+    day.map(i128::from)
 }
 
 pub(crate) fn value_nanos(value: &ScalarValue) -> Option<i128> {
@@ -49,12 +90,15 @@ pub(crate) fn value_nanos(value: &ScalarValue) -> Option<i128> {
 }
 
 pub(crate) fn instant(value: &ScalarValue) -> Option<i128> {
-    #[expect(clippy::wildcard_enum_match_arm, reason = "only timestamp scalars name instants")]
+    #[expect(clippy::wildcard_enum_match_arm, reason = "only timestamps and dates name instants")]
     match value {
         ScalarValue::TimestampSecond(Some(value), _) => Some(i128::from(*value) * 1_000_000_000),
-        ScalarValue::TimestampMillisecond(Some(value), _) => Some(i128::from(*value) * MILLIS),
+        ScalarValue::TimestampMillisecond(Some(value), _) | ScalarValue::Date64(Some(value)) => {
+            Some(i128::from(*value) * MILLIS)
+        }
         ScalarValue::TimestampMicrosecond(Some(value), _) => Some(i128::from(*value) * 1000),
         ScalarValue::TimestampNanosecond(Some(value), _) => Some(i128::from(*value)),
+        ScalarValue::Date32(Some(day)) => Some(i128::from(*day) * DAY),
         _ => None,
     }
 }
@@ -75,7 +119,7 @@ pub(crate) fn from(client: &Client) -> Result<u32> {
 }
 
 fn timestamp(failure: Failure) -> DataFusionError {
-    failure.into_error().context("timestamp")
+    failure.into_error().at("timestamp")
 }
 
 /// Refuses `reached` when it begins below the blocks whose time the node can state.
@@ -146,9 +190,7 @@ pub(crate) struct Filter {
 /// Extracts the combined `timestamp` span and a human-readable written predicate from pushed-down
 /// `filters`.
 pub(crate) fn filter(filters: &[Expr]) -> Option<Filter> {
-    let mut spans = filters.iter().filter_map(|expr| {
-        crate::relation::span(expr, "timestamp", literal).map(|(span, _)| (span, expr))
-    });
+    let mut spans = filters.iter().filter_map(|expr| span(expr).map(|(span, _)| (span, expr)));
     let (mut span, first) = spans.next()?;
     for (other, _) in spans {
         span = span.intersect(other);
@@ -164,13 +206,14 @@ fn format_nanos(nanos: i128) -> String {
 
 fn format_filter(expr: &Expr) -> String {
     if let Expr::BinaryExpr(binary) = expr
-        && let Some((op, other)) = crate::relation::comparison(binary, "timestamp")
+        && let Some((op, other)) = relation::comparison(binary, column)
         && let Some(nanos) = literal(other)
     {
         return format!("timestamp {op} '{}'", format_nanos(nanos));
     }
     if let Expr::Between(between) = expr
         && !between.negated
+        && column(&between.expr)
         && let (Some(low), Some(high)) = (literal(&between.low), literal(&between.high))
     {
         return format!("timestamp BETWEEN '{}' AND '{}'", format_nanos(low), format_nanos(high));
@@ -186,8 +229,10 @@ pub(crate) fn order(
 ) -> Result<PlanProperties> {
     let schema = properties.eq_properties.schema();
     let Some((index, _)) = schema.fields().find("timestamp") else { return Ok(properties) };
-    let _ = from(client)?;
-    // Unavailable durations prevent proof of order. Only a scan reaching them must fail.
+    // Unavailable times prevent proof of order. Only a scan reaching them must fail.
+    if from(client).is_err() {
+        return Ok(properties);
+    }
     if client.shorter_durations(blocks.clone()).map_err(timestamp)? != Some(false) {
         return Ok(properties);
     }
@@ -249,6 +294,24 @@ pub(crate) fn select(
     Ok(start..=after - 1)
 }
 
+/// The numbers in `blocks` that `times` admit, with those whose time the node cannot state; all of
+/// them where a shorter duration can invert their order.
+pub(crate) fn admitted(
+    client: &Client,
+    blocks: RangeInclusive<u32>,
+    times: &Span<i128>,
+) -> Result<BlockSet> {
+    let Ok(from) = from(client) else { return Ok(BlockSet::from(blocks)) };
+    let first = (*blocks.start()).max(1);
+    let end = *blocks.end();
+    let timed = first.max(from)..=end;
+    if client.shorter_durations(timed.clone()).map_err(timestamp)? != Some(false) {
+        return Ok(BlockSet::from(blocks));
+    }
+    let timed = select(client, timed, times, &"timestamp")?;
+    Ok([first..=end.min(from.saturating_sub(1)), timed].into_iter().collect())
+}
+
 fn floor(nanos: i128) -> i128 {
     nanos.checked_div_euclid(MILLIS).expect("a millisecond is positive")
 }
@@ -266,42 +329,30 @@ pub(crate) fn gather<I: Iterator<Item = Option<u32>>>(
 ) -> Result<ArrayRef> {
     // Rows of one block share its time, and blocks that follow each other share a run.
     let mut rows = Vec::with_capacity(count);
-    let mut runs: Vec<(u32, u32)> = Vec::new();
-    let mut previous = 0;
-    for block in blocks {
-        let block = block.unwrap_or(0);
-        rows.push(block);
-        if block == 0 || block == previous {
-            continue;
+    for (row, block) in blocks.enumerate() {
+        if let Some(block) = block
+            && block != 0
+        {
+            rows.push((block, row));
         }
-        previous = block;
+    }
+    rows.sort_unstable();
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &(block, _) in &rows {
         match runs.last_mut() {
-            Some((first, last)) if extends(*first, *last, block) => *last = block,
+            Some((_, last)) if block - *last <= 1 => *last = block,
             Some(_) | None => runs.push((block, block)),
         }
     }
-    let mut times = client.gather(runs).map_err(timestamp)?.into_iter();
-    let mut builder = TimestampMillisecondBuilder::with_capacity(count);
-    let mut held = (0, 0);
-    for block in rows {
-        if block == 0 {
-            builder.append_null();
-            continue;
+    let mut gathered = client.gather(runs).map_err(timestamp)?.into_iter();
+    let mut times = vec![None; count];
+    for same in rows.chunk_by(|(left, _), (right, _)| left == right) {
+        let Some(time) = gathered.next() else { return Err(timestamp(Failure::Malformed)) };
+        for &(_, row) in same {
+            *times.get_mut(row).expect("a row for each block") = Some(time);
         }
-        if block != held.0 {
-            let Some(time) = times.next() else { return Err(timestamp(Failure::Malformed)) };
-            held = (block, time);
-        }
-        builder.append_value(held.1);
     }
-    Ok(Arc::new(builder.finish().with_timezone("UTC")))
-}
-
-/// Whether `block` follows the run from `first` to `last`. A run of one block goes either way.
-fn extends(first: u32, last: u32, block: u32) -> bool {
-    let up = first <= last && last.checked_add(1) == Some(block);
-    let down = first >= last && last.checked_sub(1) == Some(block);
-    up || down
+    Ok(Arc::new(TimestampMillisecondArray::from(times).with_timezone("UTC")))
 }
 
 fn insert<T>(fields: &mut Vec<T>, block: usize, timestamp: T) {
@@ -314,43 +365,6 @@ pub(crate) fn fields(schema: &SchemaRef) -> SchemaRef {
     let block = schema.index_of("block").expect("a timed relation has a block");
     insert(&mut fields, block, Arc::new(crate::block::BlocksColumn::Timestamp.field()));
     Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
-}
-
-/// A projection lets the planner drop the gather entirely when time is unused.
-pub(crate) fn projected(
-    table: Arc<dyn TableProvider>,
-    client: Arc<Client>,
-    writes: Option<RangeInclusive<u32>>,
-) -> Result<ViewTable> {
-    let time = logical_expr::create_udf(
-        "slot_start",
-        vec![DataType::UInt32],
-        DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC"))),
-        Volatility::Immutable,
-        Arc::new(move |arguments| {
-            let arrays = ColumnarValue::values_to_arrays(arguments)?;
-            let [blocks] = arrays.as_slice() else {
-                return Err(error::defect("slot_start takes one block"));
-            };
-            let numbers = blocks.as_primitive::<UInt32Type>();
-            let times = gather(&client, numbers.len(), numbers.iter())?;
-            Ok(ColumnarValue::Array(times))
-        }),
-    );
-    let mut input = LogicalPlanBuilder::scan("timed", datasource::provider_as_source(table), None)?;
-    if let Some(writes) = writes {
-        input = input.filter(
-            logical_expr::col("block")
-                .between(logical_expr::lit(*writes.start()), logical_expr::lit(*writes.end())),
-        )?;
-    }
-    let mut fields: Vec<_> = input.schema().columns().into_iter().map(Expr::Column).collect();
-    let block = input
-        .schema()
-        .index_of_column_by_name(None, "block")
-        .expect("a timed relation has a block");
-    insert(&mut fields, block, time.call(vec![logical_expr::col("block")]).alias("timestamp"));
-    Ok(ViewTable::new(input.project(fields)?.build()?, None))
 }
 
 /// `DataFusion`'s cast simplifier can replace a widening timestamp cast on a column with

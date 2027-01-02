@@ -2,17 +2,26 @@
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BinaryBuilder, GenericByteBuilder, StringArray, StringBuilder};
+use arrow::array::{
+    ArrayBuilder, ArrayRef, BinaryBuilder, GenericByteBuilder, StringArray, StringBuilder,
+};
 use arrow::datatypes::ByteArrayType;
 use parity_scale_codec::{Compact, Decode as _};
 
 use crate::decode::program::{self, Padded};
 use crate::decode::{DecodeError, admission};
-use crate::memory::Charge;
+use crate::memory::{Charge, MemoryError};
 
 impl<T: ByteArrayType> Padded for GenericByteBuilder<T> {
-    fn pad(&mut self, count: usize) {
+    #[inline]
+    fn rows(&self) -> usize {
+        ArrayBuilder::len(self)
+    }
+
+    #[inline]
+    fn pad(&mut self, count: usize) -> Result<(), MemoryError> {
         self.append_nulls(count);
+        Ok(())
     }
 }
 

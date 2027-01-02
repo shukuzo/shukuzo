@@ -58,20 +58,39 @@ impl Predicate {
             .create_physical_expr(written.clone(), &DFSchema::try_from(Arc::clone(&schema))?)?;
         Ok(Some(Arc::new(Self { schema, paths, expression, written })))
     }
-
-    pub(crate) fn retain<T>(&self, batch: &RecordBatch, rows: &mut Vec<T>) -> Result<()> {
-        let mask = self.expression.evaluate(batch)?.into_array(batch.num_rows())?;
-        let mut keep = mask.as_boolean().iter();
-        rows.retain(|_| keep.next() == Some(Some(true)));
-        Ok(())
-    }
 }
 
-pub(crate) fn describe(
+/// Keeps the rows of `rows` whose columns, in `batch`, `filter` holds on.
+pub(crate) fn retain<T>(
+    filter: &Arc<dyn PhysicalExpr>,
+    batch: &RecordBatch,
+    rows: &mut Vec<T>,
+) -> Result<()> {
+    let mask = filter.evaluate(batch)?.into_array(batch.num_rows())?;
+    let mut keep = mask.as_boolean().iter();
+    rows.retain(|_| keep.next() == Some(Some(true)));
+    Ok(())
+}
+
+pub(crate) fn describe<'filter, I: IntoIterator<Item = &'filter Predicate>>(
     detail: &mut String,
     direction: shukuzo_store::import::Direction,
     fetch: Option<usize>,
-    predicate: Option<&Predicate>,
+    predicates: I,
+) -> Result<()> {
+    describe_exprs(
+        detail,
+        direction,
+        fetch,
+        predicates.into_iter().map(|predicate| predicate.written.clone()),
+    )
+}
+
+pub(crate) fn describe_exprs<I: IntoIterator<Item = Expr>>(
+    detail: &mut String,
+    direction: shukuzo_store::import::Direction,
+    fetch: Option<usize>,
+    written: I,
 ) -> Result<()> {
     if direction == shukuzo_store::import::Direction::Reverse {
         detail.push_str(", newest first");
@@ -79,8 +98,8 @@ pub(crate) fn describe(
     if let Some(rows) = fetch {
         write!(detail, ", until {rows} rows").expect("writing to a string succeeds");
     }
-    if let Some(predicate) = predicate {
-        let written = ValuePaths::describe(predicate.written.clone())?;
+    if let Some(written) = utils::conjunction(written) {
+        let written = ValuePaths::describe(written)?;
         write!(detail, ", where {written}").expect("writing to a string succeeds");
     }
     Ok(())
@@ -88,10 +107,7 @@ pub(crate) fn describe(
 
 pub(crate) fn ranged(filter: &Expr) -> bool {
     matches!(relation::blocks(filter, "block"), Some((_, Exact::Yes)))
-        || matches!(
-            relation::span(filter, "timestamp", block::time::literal),
-            Some((_, Exact::Yes))
-        )
+        || matches!(block::time::span(filter), Some((_, Exact::Yes)))
 }
 
 pub(crate) fn hashed(filter: &Expr) -> bool {

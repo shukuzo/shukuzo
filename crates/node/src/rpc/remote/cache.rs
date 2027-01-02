@@ -13,9 +13,10 @@ use std::sync::Arc;
 
 use parking_lot::{Condvar, Mutex};
 use shukuzo_core::block::Header;
-use shukuzo_core::memory::Budget;
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_store::SeedableRandomState;
 use shukuzo_store::cache::{Lease, PoolKey, Resident, SharedPool};
+use shukuzo_store::frame::FrameError;
 use shukuzo_workers::shared_page::Snapshot;
 use sp_core::H256;
 use sp_runtime::generic::DigestItem;
@@ -69,32 +70,6 @@ fn version_bytes(version: &RuntimeVersion, json_len: usize) -> usize {
             .saturating_add(apis),
     )
     .saturating_add(shared(json_len))
-}
-
-/// Finality provenance recorded on cached storage values and runtime code metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StateProvenance {
-    /// Proven canonical finalized block at `number` (checked against `SharedPage` or finalized `BlockHash`).
-    FinalizedCanonical(u32),
-    /// Not yet proven finalized canonical; valid on hit only while `block == snap.best_hash`.
-    Unfinalized,
-}
-
-impl StateProvenance {
-    /// Returns `true` iff `SharedPage` synchronously proves state at `block` is live and unpruned.
-    pub(crate) fn is_state_live(self, block: &H256, snap: &Snapshot) -> bool {
-        if !block.is_zero() && *block == H256(snap.best_hash) {
-            return true;
-        }
-        match self {
-            Self::FinalizedCanonical(number) => {
-                snap.has_finalized_state()
-                    && number <= snap.finalized_number
-                    && snap.first_kept_state().is_some_and(|floor| number >= floor)
-            }
-            Self::Unfinalized => false,
-        }
-    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -175,8 +150,8 @@ enum CachedEntry {
     Header(Arc<Header>),
     BlockHash(H256),
     CanonicalNumber(u32),
-    Storage { provenance: StateProvenance, value: StorageBytes },
-    StateCode { provenance: StateProvenance, reply: Arc<StateCodeReply>, version_json: Arc<[u8]> },
+    Storage(StorageBytes),
+    StateCode { reply: Arc<StateCodeReply>, version_json: Arc<[u8]> },
 }
 
 /// The JSON of `version` that `state_getRuntimeVersion` answers.
@@ -189,10 +164,10 @@ impl Resident for CachedEntry {
         match self {
             Self::Header(header) => header_bytes(header),
             Self::BlockHash(_) | Self::CanonicalNumber(_) => 0,
-            Self::Storage { provenance: _, value } => {
-                value.as_ref().map(|bytes| leased_bytes(bytes.len())).unwrap_or(0)
+            Self::Storage(value) => {
+                value.as_ref().map(|bytes| Leased::<Lease>::bytes(bytes.len())).unwrap_or(0)
             }
-            Self::StateCode { provenance: _, reply, version_json } => {
+            Self::StateCode { reply, version_json } => {
                 version_bytes(&reply.version.0, version_json.len())
             }
         }
@@ -200,11 +175,11 @@ impl Resident for CachedEntry {
 
     fn leased(&self) -> usize {
         match self {
-            Self::Storage { provenance: _, value: _ } => self.bytes(),
+            Self::Storage(_) => self.bytes(),
             Self::Header(_)
             | Self::BlockHash(_)
             | Self::CanonicalNumber(_)
-            | Self::StateCode { provenance: _, reply: _, version_json: _ } => 0,
+            | Self::StateCode { reply: _, version_json: _ } => 0,
         }
     }
 }
@@ -215,25 +190,33 @@ pub(crate) fn leased<K: PoolKey, V: Resident, S: BuildHasher + Clone>(
     pool: &SharedPool<K, V, S>,
     value: bytes::Bytes,
 ) -> Result<bytes::Bytes, bytes::Bytes> {
-    match pool.lease(leased_bytes(value.len())) {
+    match pool.lease(Leased::<Lease>::bytes(value.len())) {
         Some(lease) => Ok(bytes::Bytes::from_owner(Leased { value, lease })),
         None => Err(value),
     }
 }
 
-/// The bytes behind a leased value: its own allocation and the owner that leases it.
-pub(crate) const fn leased_bytes(length: usize) -> usize {
-    shared(length) + shared(size_of::<Leased>())
+/// `value` as `lease` accounts it, until its last reader drops it.
+pub(crate) fn charged(value: bytes::Bytes, lease: Charge) -> bytes::Bytes {
+    bytes::Bytes::from_owner(Leased { value, lease })
 }
 
-struct Leased {
+/// A value and the `lease` that accounts its bytes.
+pub(crate) struct Leased<L> {
     value: bytes::Bytes,
     #[expect(dead_code, reason = "the last reader of the value returns its bytes on drop")]
-    lease: Lease,
+    lease: L,
+}
+
+impl<L> Leased<L> {
+    /// The bytes behind a value of `length` bytes: its own allocation and this owner.
+    pub(crate) const fn bytes(length: usize) -> usize {
+        shared(length) + shared(size_of::<Self>())
+    }
 }
 
 // plainstyle-allow(banned-trait-impl): `bytes::Bytes::from_owner` takes the leased value as its owner and requires `AsRef<[u8]>`.
-impl AsRef<[u8]> for Leased {
+impl<L> AsRef<[u8]> for Leased<L> {
     fn as_ref(&self) -> &[u8] {
         &self.value
     }
@@ -453,6 +436,7 @@ pub(crate) struct ReadCache {
     entries: SharedPool<CacheKey, CachedEntry, SeedableRandomState>,
     hasher: SeedableRandomState,
     pending: PendingReads,
+    memory: Arc<Budget>,
 }
 
 impl ReadCache {
@@ -473,6 +457,7 @@ impl ReadCache {
                 values: InFlight::new(hasher),
                 codes: InFlight::new(hasher),
             },
+            memory: Arc::clone(memory),
         })
     }
 
@@ -504,14 +489,14 @@ impl ReadCache {
         }
     }
 
-    /// Returns `true` iff `SharedPage` + cached canonical provenance synchronously prove `block`'s
-    /// state is live and unpruned.
+    /// Returns `true` iff `SharedPage` and the cached finalized numbers prove `block`'s state is
+    /// live and unpruned.
     pub(crate) fn is_state_live(&self, block: &H256, snap: &Snapshot) -> bool {
         if !block.is_zero() && *block == H256(snap.best_hash) {
             return true;
         }
         let Some(number) = self.known_finalized_canonical(block, snap) else { return false };
-        StateProvenance::FinalizedCanonical(number).is_state_live(block, snap)
+        snap.has_finalized_state() && snap.first_kept_state().is_some_and(|floor| number >= floor)
     }
 
     /// Records a finalized canonical `(number, hash)` mapping (`number <= snap.finalized_number`).
@@ -559,9 +544,10 @@ impl ReadCache {
         }
     }
 
-    /// Stores a header and, when finalized canonical with `number > 0`, records its parent as finalized canonical too.
-    pub(crate) fn put_header(&self, hash: &H256, header: Arc<Header>, provenance: StateProvenance) {
-        if let StateProvenance::FinalizedCanonical(number) = provenance {
+    /// Stores a header and, for the `finalized` block of that number above genesis, records its
+    /// parent as finalized too.
+    pub(crate) fn put_header(&self, hash: &H256, header: Arc<Header>, finalized: Option<u32>) {
+        if let Some(number) = finalized {
             self.put_finalized_block_hash(number, hash);
             if number > 0 && !header.parent_hash.is_zero() {
                 self.put_finalized_block_hash(number - 1, &header.parent_hash);
@@ -578,35 +564,40 @@ impl ReadCache {
         key: &[u8],
         snap: &Snapshot,
     ) -> Option<StorageBytes> {
-        let Some(CachedEntry::Storage { provenance, value }) =
-            self.lookup_raw(&CacheKeyRef::Storage { block: *block, child, key })
-        else {
+        if !self.is_state_live(block, snap) {
             return None;
-        };
-        self.check_or_upgrade(block, snap, provenance, |upgraded| {
-            let entry = CachedEntry::Storage { provenance: upgraded, value: value.clone() };
-            self.insert(&CacheKey::Storage(StorageRead::new(block, child, key)), &entry);
-        })?;
-        Some(value)
+        }
+        match self.lookup_raw(&CacheKeyRef::Storage { block: *block, child, key }) {
+            Some(CachedEntry::Storage(value)) => Some(value),
+            _ => None,
+        }
     }
 
-    /// Caches a storage value and returns it as the cache accounts it.
+    /// Caches a storage value and returns it as the cache accounts it, or charged alone when the
+    /// cache lacks the room.
     pub(crate) fn put_storage(
         &self,
         read: Arc<StorageRead>,
         value: StorageBytes,
-        provenance: StateProvenance,
-    ) -> StorageBytes {
+    ) -> Result<StorageBytes, BoundaryError> {
         let value = match value {
             Some(bytes) => match leased(&self.entries, bytes) {
                 Ok(bytes) => Some(bytes),
-                Err(bytes) => return Some(bytes),
+                Err(bytes) => return self.uncached(bytes).map(Some),
             },
             None => None,
         };
-        let entry = CachedEntry::Storage { provenance, value: value.clone() };
-        self.insert(&CacheKey::Storage(read), &entry);
-        value
+        self.insert(&CacheKey::Storage(read), &CachedEntry::Storage(value.clone()));
+        Ok(value)
+    }
+
+    /// A value the cache does not keep, charged until its last reader drops it.
+    pub(crate) fn uncached(&self, value: bytes::Bytes) -> Result<bytes::Bytes, BoundaryError> {
+        let lease = self
+            .memory
+            .charge(Leased::<Charge>::bytes(value.len()))
+            .map_err(|_error| BoundaryError::Frame(FrameError::Limit))?;
+        Ok(charged(value, lease))
     }
 
     /// Looks up a cached `StateCodeReply` if proven live and unpruned against `snap`.
@@ -619,18 +610,10 @@ impl ReadCache {
         self.state_code_entry(block, snap).map(|(_, json)| json)
     }
 
-    /// Stores a `StateCodeReply` tagged with its `StateProvenance` and pre-encoded version JSON.
-    pub(crate) fn put_state_code(
-        &self,
-        block: &H256,
-        reply: Arc<StateCodeReply>,
-        provenance: StateProvenance,
-    ) {
+    /// Stores a `StateCodeReply` with its pre-encoded version JSON.
+    pub(crate) fn put_state_code(&self, block: &H256, reply: Arc<StateCodeReply>) {
         let version_json = runtime_version_json(&reply.version.0);
-        self.insert(
-            &CacheKey::StateCode(*block),
-            &CachedEntry::StateCode { provenance, reply, version_json },
-        );
+        self.insert(&CacheKey::StateCode(*block), &CachedEntry::StateCode { reply, version_json });
     }
 
     fn state_code_entry(
@@ -638,41 +621,13 @@ impl ReadCache {
         block: &H256,
         snap: &Snapshot,
     ) -> Option<(Arc<StateCodeReply>, Arc<[u8]>)> {
-        let Some(CachedEntry::StateCode { provenance, reply, version_json }) =
-            self.lookup_raw(&CacheKeyRef::StateCode(*block))
-        else {
-            return None;
-        };
-        self.check_or_upgrade(block, snap, provenance, |upgraded| {
-            self.insert(
-                &CacheKey::StateCode(*block),
-                &CachedEntry::StateCode {
-                    provenance: upgraded,
-                    reply: Arc::clone(&reply),
-                    version_json: Arc::clone(&version_json),
-                },
-            );
-        })?;
-        Some((reply, version_json))
-    }
-
-    fn check_or_upgrade<F: FnOnce(StateProvenance)>(
-        &self,
-        block: &H256,
-        snap: &Snapshot,
-        provenance: StateProvenance,
-        upgrade: F,
-    ) -> Option<()> {
-        if provenance.is_state_live(block, snap) {
-            return Some(());
-        }
-        let number = self.known_finalized_canonical(block, snap)?;
-        let upgraded = StateProvenance::FinalizedCanonical(number);
-        if !upgraded.is_state_live(block, snap) {
+        if !self.is_state_live(block, snap) {
             return None;
         }
-        upgrade(upgraded);
-        Some(())
+        match self.lookup_raw(&CacheKeyRef::StateCode(*block)) {
+            Some(CachedEntry::StateCode { reply, version_json }) => Some((reply, version_json)),
+            _ => None,
+        }
     }
 
     fn hash_key<K: Hash>(&self, key: &K) -> (u64, usize) {
@@ -687,7 +642,7 @@ impl ReadCache {
 
     fn insert(&self, key: &CacheKey, value: &CachedEntry) {
         let (_, index) = self.hash_key(key);
-        self.entries.replace(index, key, value);
+        shukuzo_allocator::balance_exclude(|| self.entries.replace(index, key, value));
     }
 }
 
@@ -712,10 +667,29 @@ mod tests {
         assert_eq!(flight.wait_async().await.unwrap(), Some(found));
     }
 
+    #[test]
+    fn one_fetch_serves_every_blocking_reader() {
+        let cache = ReadCache::new(&memory(), 4096, SeedableRandomState::fixed());
+        let hashes = &cache.pending.hashes;
+        let found = Some(H256::repeat_byte(1));
+        let Claim { flight, owner } = hashes.enter_flight(1, Reader::Blocking);
+        std::thread::scope(|scope| {
+            let readers = [(); 7].map(|()| {
+                scope.spawn(|| hashes.coalesce_sync(1, |_| panic!("duplicate fetch")).unwrap())
+            });
+            // Bound: every reader joins the flight, which the map, its owner and this test hold too.
+            while Arc::strong_count(&flight) < 7 + 3 {
+                std::thread::yield_now();
+            }
+            owner.unwrap().run(|_| Ok(found));
+            assert_eq!(readers.map(|reader| reader.join().unwrap()), [found; 7]);
+        });
+    }
+
     #[tokio::test]
     async fn cancelled_leader_keeps_admission_until_fetch_returns() {
         let cache = ReadCache::new(&memory(), 4096, SeedableRandomState::fixed());
-        let pool = Arc::new(tokio::sync::Semaphore::new(2));
+        let pool = Arc::new(crate::rpc::concurrency::Pool::new(2, None));
         let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 2);
         let (start, started) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
@@ -736,12 +710,12 @@ mod tests {
             |_| panic!("duplicate fetch"),
         ));
         assert!(futures::poll!(&mut waiter).is_pending());
-        assert_eq!(pool.available_permits(), 0);
+        assert_eq!(pool.calls().available_permits(), 0);
         drop(waiter);
         drop(leader);
-        assert_eq!(pool.available_permits(), 1);
+        assert_eq!(pool.calls().available_permits(), 1);
         release.send(()).unwrap();
-        let _both = pool.acquire_many(2).await.unwrap();
+        let _both = pool.calls().acquire_many(2).await.unwrap();
     }
 
     #[test]
@@ -753,11 +727,9 @@ mod tests {
             cache.put_finalized_block_hash(number, &H256::from_low_u64_be(u64::from(number)));
         }
         let code = bytes::Bytes::from(vec![0xAB; 2 << 20]);
-        let _ = cache.put_storage(
-            StorageRead::new(&block, None, b":code"),
-            Some(code.clone()),
-            StateProvenance::Unfinalized,
-        );
+        let _ = cache
+            .put_storage(StorageRead::new(&block, None, b":code"), Some(code.clone()))
+            .unwrap();
         cache.put_finalized_block_hash(50_001, &H256::from_low_u64_be(50_001));
         assert_eq!(cache.storage(&block, None, b":code", &snap), Some(Some(code)));
         assert!(cache.used_bytes() <= 16 << 20);
@@ -772,7 +744,7 @@ mod tests {
         let put = |key: u8| {
             let read = StorageRead::new(&H256::zero(), None, &[key]);
             let value = Some(bytes::Bytes::from(vec![key; VALUE]));
-            cache.put_storage(read, value, StateProvenance::Unfinalized).unwrap()
+            cache.put_storage(read, value).unwrap().unwrap()
         };
         let held: Vec<_> = (0..3).map(put).collect();
         let _ = (3..32).map(put).count();
@@ -790,7 +762,7 @@ mod tests {
         let put = |key: u8, bytes: usize| {
             let read = StorageRead::new(&H256::zero(), None, &[key]);
             let value = Some(bytes::Bytes::from(vec![key; bytes]));
-            cache.put_storage(read, value, StateProvenance::Unfinalized).unwrap()
+            cache.put_storage(read, value).unwrap().unwrap()
         };
         let charged = || widen(memory.limit() - memory.remaining());
         let held: Vec<_> = (0..3).map(|key| put(key, VALUE)).collect();

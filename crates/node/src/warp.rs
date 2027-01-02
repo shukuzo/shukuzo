@@ -1,8 +1,8 @@
 //! Startup warp sync.
 //!
 //! The warp asks for finality proofs from the declared checkpoint's parent and
-//! verifies them, public SDK `WarpSync` downloads the proven target block, the target's state
-//! arrives as verified `/state/2` proofs written to disk as each response arrives, and the SDK's
+//! verifies them, the proven target block is fetched by its hash, the target's state arrives as
+//! verified `/state/2` proofs written to disk as each response arrives, and the SDK's
 //! `import_single_block` imports it through the node's verifier and block import. SDK chain
 //! sync knows no peer until then, so it requests nothing while the warp runs: its peers join at
 //! the target, as SDK sync starts chain sync once its own warp completes.
@@ -14,39 +14,43 @@ use std::sync::Arc;
 
 use futures::StreamExt as _;
 use futures::channel::oneshot;
-use futures::stream::FusedStream as _;
+use futures::stream::{FusedStream as _, Stream};
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use sc_consensus::{BlockImportError, BlockImportStatus, ImportedState, IncomingBlock};
-use sc_network::request_responses::{OutboundFailure, RequestFailure};
+use sc_network::request_responses::RequestFailure;
 use sc_network::service::traits::NetworkService;
 use sc_network::{IfDisconnected, PeerId, ProtocolName};
-use sc_network_common::sync::message::{BlockAnnounce, BlockData, BlockRequest};
+use sc_network_common::sync::message::{BlockAnnounce, BlockData, BlockRequest, FromBlock};
 use sc_network_sync::block_relay_protocol::BlockResponseError;
 use sc_network_sync::service::network::NetworkServiceHandle;
 use sc_network_sync::strategy::warp::{
-    EncodedProof, VerificationResult, WarpProofRequest, WarpSync, WarpSyncPhase, WarpSyncProvider,
-    WarpSyncResult,
+    EncodedProof, VerificationResult, WarpProofRequest, WarpSyncPhase, WarpSyncProvider,
 };
 use sc_network_sync::strategy::{StrategyKey, SyncingAction, SyncingStrategy};
 use sc_network_sync::types::{BadPeer, SyncState, SyncStatus};
 use sc_network_sync::{SyncEvent, SyncEventStream as _, SyncingService};
 use shukuzo_core::block::{Block, Header};
-use shukuzo_store::Store;
 use shukuzo_store::execution::{Completed, Pool, Requests};
 use shukuzo_store::prepare::Target;
+use shukuzo_store::{Store, finality};
 use sp_consensus::BlockOrigin;
 use sp_consensus_grandpa::{AuthorityList, SetId};
 use sp_core::H256;
-use sp_runtime::SaturatedConversion as _;
 use sp_runtime::traits::BlakeTwo256;
+use sp_runtime::{Justifications, SaturatedConversion as _};
 use sp_trie::{LayoutV0, LayoutV1, TrieConfiguration as _};
 
+use crate::backfill::Handlers;
 use crate::execution::state::{Peers, Reception};
 use crate::history::Start;
+use crate::history::cursor::{self, Fetched};
 
 /// How often the warp reads the sync service's peers and their best blocks.
 const PEERS: Duration = Duration::from_secs(1);
+
+/// The least time between two requests to one peer for a warp proof from the same start.
+const AGAIN: Duration = Duration::from_secs(10);
 
 /// Reasons the startup warp stops.
 #[derive(Debug)]
@@ -89,9 +93,9 @@ pub enum WarpError {
         /// The warp target.
         target: u32,
     },
-    /// The received state refused to read the target's `:code`; its message is attached, the
+    /// The received state refused to read an entry of the target's; its message is attached, the
     /// only form the state's backend gives it in.
-    ReadCode(String),
+    ReadState(String),
     /// The hash files do not record block `number` as the block above it names it.
     Records {
         /// The block's number.
@@ -110,8 +114,6 @@ pub enum WarpError {
         /// The block's number.
         number: u32,
     },
-    /// The SDK's warp sync finished without a target.
-    Untargeted,
 }
 
 impl core::fmt::Display for WarpError {
@@ -132,7 +134,7 @@ impl core::fmt::Display for WarpError {
                 "the store's head #{head} is at or above #{target}, the finalized block peers \
                  proved; start again once they follow the chain past it"
             ),
-            Self::ReadCode(message) => write!(f, "state read failed: {message}"),
+            Self::ReadState(message) => write!(f, "state read failed: {message}"),
             Self::Records { number } => {
                 write!(f, "the hash files do not record block #{number} as its child names it")
             }
@@ -141,7 +143,6 @@ impl core::fmt::Display for WarpError {
             Self::Store(source) => core::fmt::Display::fmt(source, f),
             Self::Task(_) => f.write_str("warp task failed"),
             Self::Unrecorded { number } => write!(f, "no hash file records block #{number}"),
-            Self::Untargeted => f.write_str("SDK warp sync finished without a target"),
         }
     }
 }
@@ -158,12 +159,11 @@ impl core::error::Error for WarpError {
             Self::Foreign { path: _ }
             | Self::MissingCode { number: _ }
             | Self::Passed { head: _, target: _ }
-            | Self::ReadCode(_)
+            | Self::ReadState(_)
             | Self::Records { number: _ }
             | Self::Refused(_)
             | Self::Stopped
-            | Self::Unrecorded { number: _ }
-            | Self::Untargeted => None,
+            | Self::Unrecorded { number: _ } => None,
         }
     }
 }
@@ -201,7 +201,7 @@ impl From<tokio::task::JoinError> for WarpError {
 /// What the startup warp is doing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Warping {
-    /// SDK warp sync proving the target and downloading its block.
+    /// Proving the target and fetching its block, in SDK warp sync's phases.
     Proving(WarpSyncPhase<Block>),
     /// No listed peer remains to ask: each has left this warp without a proof that verifies from
     /// the declared checkpoint, or failed in transport and waits for the next read of the sync
@@ -244,6 +244,12 @@ pub(crate) enum Mode {
     Warp,
 }
 
+/// The best block of a connected peer, in its handshake and now.
+struct Peer {
+    greeted: (H256, u32),
+    best: (H256, u32),
+}
+
 /// SDK sync's strategy.
 ///
 /// During a warping start, chain sync's peers join at the first best block the
@@ -259,7 +265,7 @@ pub struct Strategy {
     store: Arc<Store>,
     blocks: Arc<crate::request::Downloader>,
     budgeted: BTreeSet<PeerId>,
-    peers: BTreeMap<PeerId, (H256, u32)>,
+    peers: BTreeMap<PeerId, Peer>,
     warping: bool,
     committed: Option<u32>,
     /// The highest best any connected full peer announced, with that peer.
@@ -323,7 +329,8 @@ impl Strategy {
 impl SyncingStrategy<Block> for Strategy {
     fn add_peer(&mut self, peer_id: PeerId, best_hash: H256, best_number: u32) {
         let _ = self.budgeted.remove(&peer_id);
-        let _ = self.peers.insert(peer_id, (best_hash, best_number));
+        let best = (best_hash, best_number);
+        let _ = self.peers.insert(peer_id, Peer { greeted: best, best });
         self.announcement(&peer_id, best_number);
         if !self.warping {
             self.sdk.add_peer(peer_id, best_hash, best_number);
@@ -345,6 +352,9 @@ impl SyncingStrategy<Block> for Strategy {
         peer_id: PeerId,
         announce: &BlockAnnounce<Header>,
     ) -> Option<(H256, u32)> {
+        if announce.header.number > crate::request::HIGHEST {
+            return None;
+        }
         if !self.warping && self.blocks.take_denied_peer(&peer_id) {
             // The announcement may arrive before actions consumes the completed cancellation.
             self.sdk.remove_peer(&peer_id);
@@ -353,7 +363,7 @@ impl SyncingStrategy<Block> for Strategy {
         let best =
             if is_best { Some((announce.header.hash(), announce.header.number)) } else { None };
         if let Some(best) = best
-            && let Some(known) = self.peers.get_mut(&peer_id)
+            && let Some(Peer { best: known, greeted: _ }) = self.peers.get_mut(&peer_id)
         {
             let changed = *known != best;
             *known = best;
@@ -401,19 +411,35 @@ impl SyncingStrategy<Block> for Strategy {
         peer_id: &PeerId,
         key: StrategyKey,
         protocol_name: ProtocolName,
-        response: Box<dyn core::any::Any + Send>,
+        mut response: Box<dyn core::any::Any + Send>,
     ) {
-        let failed = response
-            .downcast_ref::<(
-                BlockRequest<Block>,
-                Result<Vec<BlockData<Block>>, BlockResponseError>,
-            )>()
-            .is_some_and(|(_, blocks)| blocks.is_err());
+        let failed = if let Some((request, blocks)) = response.downcast_mut::<(
+            BlockRequest<Block>,
+            Result<Vec<BlockData<Block>>, BlockResponseError>,
+        )>() {
+            // A handshake gives a hash and a number without the header that has both, and chain
+            // sync planned the request with that number.
+            if let FromBlock::Hash(hash) = &request.from
+                && let Ok(answer) = &*blocks
+                && let Some(header) = answer.first().and_then(|block| block.header.as_ref())
+                && let Some(Peer { greeted, best: _ }) = self.peers.get(peer_id)
+                && greeted.0 == *hash
+                && greeted.1 != header.number
+            {
+                *blocks = Err(BlockResponseError::ExtractionFailed(format!(
+                    "block {} is number {} in the peer's handshake",
+                    header.number, greeted.1
+                )));
+            }
+            blocks.is_err()
+        } else {
+            false
+        };
         self.sdk.on_generic_response(peer_id, key, protocol_name, response);
         if failed
             && !self.warping
             && !self.budgeted.contains(peer_id)
-            && let Some(&(hash, number)) = self.peers.get(peer_id)
+            && let Some(&Peer { best: (hash, number), greeted: _ }) = self.peers.get(peer_id)
         {
             // A conversion error returns before SDK chain sync clears its download. A reserved
             // connection can survive its DropPeer action, so release the download through peer
@@ -447,7 +473,7 @@ impl SyncingStrategy<Block> for Strategy {
         // the target move the best block too, so the hold ends here and not on a best block.
         if core::mem::take(&mut self.warping) {
             self.sdk.update_chain_info(hash, number);
-            for (peer, (best_hash, best_number)) in &self.peers {
+            for (peer, Peer { best: (best_hash, best_number), greeted: _ }) in &self.peers {
                 self.sdk.add_peer(*peer, *best_hash, *best_number);
             }
         }
@@ -459,7 +485,7 @@ impl SyncingStrategy<Block> for Strategy {
         self.committed = Some(best_number);
         if advanced && !self.warping {
             for peer in core::mem::take(&mut self.budgeted) {
-                if let Some(&(hash, number)) = self.peers.get(&peer) {
+                if let Some(&Peer { best: (hash, number), greeted: _ }) = self.peers.get(&peer) {
                     self.sdk.add_peer(peer, hash, number);
                 }
             }
@@ -548,52 +574,65 @@ pub struct Network {
 ///
 /// A history start, given with the data path, receives the history below the target
 /// (`history::receive`), whose cursor fetches the target block and gives it materialized over the
-/// committed head; any other has SDK warp sync, `sdk` given the target, download the target block
-/// and receives the target's state. SDK warp sync refuses a store holding state, as a history
-/// start's does. Either is imported through `engines`, whose import restores the target's
-/// consensus mode and makes it the best block SDK sync announces, and SDK sync is told the target
-/// is finalized; chain sync's peers join at it (`Strategy`). History then ends
-/// (`history::complete`).
-pub async fn warp<F: FnOnce(Header) -> WarpSync<Block, crate::service::Client>>(
+/// committed head; any other fetches the target block and receives its state. Either is imported
+/// through `engines`, whose import restores the target's consensus mode and makes it the best block
+/// SDK sync announces, and SDK sync is told the target is finalized; chain sync's peers join at it
+/// (`Strategy`). History then ends (`history::complete`).
+pub async fn warp(
     store: Arc<Store>,
     proving: Proving,
-    sdk: F,
     engines: crate::service::consensus::Consensus,
     network: Network,
     history: (Start, std::path::PathBuf),
     status: tokio::sync::watch::Sender<Option<Warping>>,
 ) -> Result<(), WarpError> {
     let (start, data) = &history;
-    let (from, received, warped) = match *start {
+    let least = crate::history::least(&store, data)?;
+    let target = proofs(proving, least, &network, &status).await?;
+    let (number, hash) = (target.number, target.hash());
+    let (blocks_per_request, timeout) = network.fetch;
+    let mut peers = crate::history::Peers {
+        downloader: &network.blocks,
+        events: network.sync.event_stream("warp-download"),
+        connected: crate::fetch::Connected::new(),
+        blocks_per_request,
+        timeout,
+        ahead: 2 * store.chain().blocks_per_file(),
+        handlers: Handlers {
+            report: &|peer, change| network.service.report_peer(peer, change),
+            disconnect: &|peer| network.service.disconnect_peer(peer, network.announce.clone()),
+        },
+        status: &status,
+    };
+    let (from, received, block) = match *start {
         Start::History(received) => {
-            let top = proofs(proving, &network, &status).await?;
             let calls = engines.calls();
-            let (from, received, warped) =
-                crate::history::receive(&store, &top, received, data, calls, &network, &status)
+            let (from, received, block) =
+                crate::history::receive(&store, &target, received, data, calls, &network, peers)
                     .await?;
-            (Some(from), received, warped)
+            (Some(from), received, block)
         }
         // reason: a full start does not warp.
         Start::Full | Start::Warp => {
-            let warped = prove(proving, sdk, &network, &status).await?;
-            let top = warped.target_header.clone();
-            let completed = receive(&store, top, &network, &status).await?;
-            (None, Target::Received(Arc::new(completed)), warped)
+            let fetching = Warping::Proving(WarpSyncPhase::DownloadingTargetBlock);
+            let _ = status.send_replace(Some(fetching));
+            let block = cursor::fetch_block(&mut peers, number, &hash).await?;
+            // reason: nothing reads its events from here on.
+            drop(peers);
+            let completed =
+                receive(&store, target, &network, futures::stream::pending(), &status).await?;
+            (None, Target::Received(Arc::new(completed)), block)
         }
     };
-    let WarpSyncResult { target_header: target, target_body: body, target_justifications } = warped;
-    let (number, hash) = (target.number, target.hash());
     let _ = status.send_replace(Some(Warping::Importing { number, hash }));
     let engines = engines.receiving(received.clone());
     let runtime = tokio::runtime::Handle::current();
-    let header = target.clone();
+    let header = block.header.clone();
     let state = Arc::clone(&store);
     let imported = crate::blocking::run(move || {
-        let Some(code) = code(&state, &received)? else {
-            return Err(WarpError::MissingCode { number });
-        };
+        let entries = imported(&state, &received, number)?;
         drop(received);
-        let block = target_block(&hash, target, body, target_justifications, code);
+        let block = target_block(&hash, block, entries);
         let mut importing = engines.clone();
         Ok::<_, WarpError>(runtime.block_on(sc_consensus::import_single_block(
             &mut importing,
@@ -615,21 +654,20 @@ pub async fn warp<F: FnOnce(Header) -> WarpSync<Block, crate::service::Client>>(
     Ok(())
 }
 
-/// Builds the incoming warp target block carrying only its runtime `:code` entry, as SDK state
-/// sync imports its target (`strategy/state.rs:222-233`).
-fn target_block(
-    hash: &H256,
-    target: Header,
-    body: Option<Vec<sp_runtime::OpaqueExtrinsic>>,
-    justifications: Option<sp_runtime::Justifications>,
-    code: Vec<u8>,
-) -> IncomingBlock<Block> {
+/// Keys and values of a state.
+type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Builds the incoming warp target block with the `entries` of its state that its import reads, as
+/// SDK state sync imports its target (`strategy/state.rs:222-233`).
+fn target_block(hash: &H256, target: Fetched, entries: Entries) -> IncomingBlock<Block> {
+    let Fetched { header, body, justification } = target;
     IncomingBlock {
         hash: *hash,
-        header: Some(target),
-        body,
+        header: Some(header),
+        body: Some(body),
         indexed_body: None,
-        justifications,
+        justifications: justification
+            .map(|proof| Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof))),
         origin: None,
         allow_missing_state: true,
         import_existing: true,
@@ -639,22 +677,32 @@ fn target_block(
             state: sp_state_machine::KeyValueStates(vec![sp_state_machine::KeyValueStorageLevel {
                 state_root: Vec::new(),
                 parent_storage_keys: Vec::new(),
-                key_values: vec![(Vec::from(sp_storage::well_known_keys::CODE), code)],
+                key_values: entries,
             }]),
         }),
     }
 }
 
-/// The `:code` of the warp target's state: the received state's, or the materialized target's
-/// over the committed head.
-fn code(store: &Store, target: &Target) -> Result<Option<Vec<u8>>, WarpError> {
+/// The entries that the import of the warp target reads, from the received state or the
+/// materialized target's over the committed head: the runtime's code and a scheduled authority
+/// change, with which GRANDPA starts from no state (`import.rs:698-715`).
+fn imported(store: &Store, target: &Target, number: u32) -> Result<Entries, WarpError> {
+    let code = Vec::from(sp_storage::well_known_keys::CODE);
+    let runtime = stored(store, target, &code)?.ok_or(WarpError::MissingCode { number })?;
+    let change =
+        [sp_core::hashing::twox_128(b"Grandpa"), sp_core::hashing::twox_128(b"PendingChange")]
+            .concat();
+    let scheduled = stored(store, target, &change)?.map(|value| (change, value));
+    Ok(core::iter::once((code, runtime)).chain(scheduled).collect())
+}
+
+fn stored(store: &Store, target: &Target, key: &[u8]) -> Result<Option<Vec<u8>>, WarpError> {
     match target {
         Target::Received(completed) => {
-            sp_state_machine::Backend::storage(&**completed, sp_storage::well_known_keys::CODE)
-                .map_err(WarpError::ReadCode)
+            sp_state_machine::Backend::storage(&**completed, key).map_err(WarpError::ReadState)
         }
         Target::Committed { block, body: _ } => {
-            Ok(block.code(&store.state().map_err(Box::new)?).map_err(Box::new)?)
+            Ok(block.storage(&store.state().map_err(Box::new)?, key).map_err(Box::new)?)
         }
     }
 }
@@ -673,123 +721,116 @@ pub struct Proving {
 /// A warp proof request's answer, or its cancellation by the network.
 type ProofAnswer = Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, oneshot::Canceled>;
 
-/// The warp proof `peer` answered, as `provider` verifies it from set `set_id` of
-/// `authorities`; `None` where the proof does not verify, which names the peer and the cause.
+/// The warp proof `peer` answered, as `proving` verifies it; `None` where the proof does not verify,
+/// with which the peer has `left` the warp.
 fn verify_proof(
-    provider: &dyn WarpSyncProvider<Block>,
+    proving: &Proving,
+    left: &mut BTreeSet<PeerId>,
     peer: &PeerId,
     bytes: Vec<u8>,
-    set_id: SetId,
-    authorities: AuthorityList,
 ) -> Result<Option<VerificationResult<Block>>, WarpError> {
-    match provider.verify(&EncodedProof(bytes), set_id, authorities) {
-        Ok(verified) => Ok(Some(verified)),
+    let authorities = proving.authorities.clone();
+    match proving.provider.verify(&EncodedProof(bytes), proving.set_id, authorities) {
+        Ok(verified) => return Ok(Some(verified)),
         Err(error) => match error.downcast::<shukuzo_store::StoreError>() {
             Ok(local) if local.kind() != shukuzo_store::ErrorKind::Source => {
-                Err(WarpError::Store(local))
+                return Err(WarpError::Store(local));
             }
-            Ok(local) => Ok(refused(peer, &*local)),
-            Err(error) => Ok(refused(peer, &*error)),
+            Ok(local) => refused(left, peer, &*local),
+            Err(error) => refused(left, peer, &*error),
         },
     }
+    Ok(None)
 }
 
-/// Names `peer` leaving the warp for `reason`: its answer proves nothing.
+/// Names `peer`, which has `left` the warp for `reason`: its answer proves nothing.
 fn refused(
+    left: &mut BTreeSet<PeerId>,
     peer: &PeerId,
     reason: &(dyn core::error::Error + 'static),
-) -> Option<VerificationResult<Block>> {
+) {
     crate::cli::logging::event::Warp::Refused { peer: &format!("{peer}"), reason }.emit();
-    None
+    let _ = left.insert(*peer);
 }
 
-/// Proves a warp target, then drives SDK warp sync with it, `target`, until it has downloaded the
-/// target block.
-async fn prove<
-    C: sp_blockchain::HeaderBackend<Block> + 'static,
-    F: FnOnce(Header) -> WarpSync<Block, C>,
->(
-    proving: Proving,
-    target: F,
-    network: &Network,
-    status: &tokio::sync::watch::Sender<Option<Warping>>,
-) -> Result<WarpSyncResult<Block>, WarpError> {
-    let header = proofs(proving, network, status).await?;
-    download(&header, &mut target(header.clone()), network, status).await
-}
-
-/// Asks the sync peers, one at a time, for a warp proof from `proving`'s start, and continues a
-/// partial proof from its last verified fragment, as SDK warp sync does, until a proof completes;
-/// SDK warp sync always asks from genesis (`warp.rs:323-336`). A peer that refuses, lacks the
-/// protocol or answers a proof that does not verify leaves this warp and nothing else: it keeps
-/// its reputation and its connection, so it still serves the target block and state, which their
-/// own proofs check. A peer whose request failed in transport is reported and disconnected as
-/// SDK sync does, and is asked again only once the next read of the sync peers lists it. The
-/// least recently asked peer at or above the peers' median best block is asked next. A peer that
-/// has left is not asked again in this warp, for the declared start or a continuation: an honest
-/// one answers from the blocks it holds, which a new request does not change. Where no listed
-/// peer remains to ask, the warp says so once and waits for the next peer the sync peers list,
-/// the only peer that can still prove the target.
+/// Asks every sync peer at once for a warp proof from `proving`'s start and verifies the answer that
+/// ends highest, or the next highest where one does not verify; SDK warp sync takes the first
+/// answer (`warp.rs:323-336`). A partial proof moves the start to its last block, as in SDK warp
+/// sync. A complete one that ends at block `least` or above proves the target, for no peer showed a
+/// later one; its last block is no start for the others, since a peer that holds the declared start
+/// and the set changes may not hold that block.
+///
+/// A peer that refuses, lacks the protocol or answers a proof that does not verify leaves this warp
+/// and nothing else: it keeps its reputation and its connection, so it still serves the target
+/// block and state, which their own proofs check. It is not asked again in this warp: an honest one
+/// answers from the blocks it holds, which a new request does not change. A peer whose request
+/// failed in transport is reported and disconnected as SDK sync does. While it stays listed it is
+/// asked again after `AGAIN`, as is one that has not finalized `least`. Where no listed peer is due,
+/// the warp says so once and waits.
 async fn proofs(
-    proving: Proving,
+    mut proving: Proving,
+    least: u32,
     network: &Network,
     status: &tokio::sync::watch::Sender<Option<Warping>>,
 ) -> Result<Header, WarpError> {
-    let Proving { provider, mut begin, mut set_id, mut authorities, protocol, required } = proving;
-    let mut listed = Vec::<(PeerId, u32)>::new();
+    let mut listed = Vec::new();
     let mut left = BTreeSet::new();
-    let mut asked = BTreeMap::<PeerId, u64>::new();
-    let mut asks = 0;
+    let mut asked = BTreeMap::<PeerId, tokio::time::Instant>::new();
     let mut started = false;
-    let mut pending = None::<futures::future::BoxFuture<'static, (PeerId, ProofAnswer)>>;
+    // The lowest block a proof from the start may begin with.
+    let mut from = 0;
+    let mut pending = futures::stream::FuturesUnordered::new();
+    // The proofs of this round, each under the number after its last block and its peer.
+    let mut answers = BTreeMap::<(u32, PeerId), Vec<u8>>::new();
     let mut events = network.sync.event_stream("warp-proofs").fuse();
     let mut clock = tokio::time::interval(PEERS);
     // Bound: each pass handles one proof answer, peer event or peer-list refresh, stopping on
     // verified completion, failure or cancellation.
     loop {
-        if started
-            && pending.is_none()
-            && let Some(peer) = next_peer(&listed, &left, &asked)
-        {
-            asks += 1;
-            let _ = asked.insert(peer, asks);
-            pending = Some(ask_proof(&network.handle, &peer, protocol.clone(), &begin));
-        }
-        let _ = status.send_replace(Some(match (started, &pending) {
-            (false, _) => {
-                Warping::Proving(WarpSyncPhase::AwaitingPeers { required_peers: required })
+        let idle = started && pending.is_empty();
+        for peer in listed.iter().filter(|peer| idle && !left.contains(*peer)) {
+            if asked.get(peer).is_none_or(|at| at.elapsed() >= AGAIN) {
+                let _ = asked.insert(*peer, tokio::time::Instant::now());
+                pending.push(ask_proof(&network.handle, peer, &proving));
             }
-            (true, Some(_)) => Warping::Proving(WarpSyncPhase::DownloadingWarpProofs),
-            (true, None) => Warping::Unproven,
+        }
+        let _ = status.send_replace(Some(match (started, pending.is_empty()) {
+            (false, _) => {
+                Warping::Proving(WarpSyncPhase::AwaitingPeers { required_peers: proving.required })
+            }
+            (true, false) => Warping::Proving(WarpSyncPhase::DownloadingWarpProofs),
+            (true, true) => Warping::Unproven,
         }));
         tokio::select! {
-            Some((peer, answer)) = futures::future::OptionFuture::from(pending.as_mut()) => {
-                pending = None;
-                let verified = match answer {
-                    Ok(Ok((bytes, _))) => {
-                        verify_proof(&*provider, &peer, bytes, set_id, authorities.clone())?
-                    }
+            Some((peer, answer)) = pending.next() => {
+                match answer {
+                    Ok(Ok((bytes, _))) => match finality::well_formed_warp(&bytes, from) {
+                        Ok((next, finished)) if !finished || next > least => {
+                            let _ = answers.insert((next, peer), bytes);
+                        }
+                        Ok(_) => {}
+                        Err(error) => refused(&mut left, &peer, &error),
+                    },
                     // reason: the network backend answers a request to a peer without the
                     // protocol as refused (`litep2p/shim/request_response/mod.rs:431-471`).
-                    Ok(Err(failure @ RequestFailure::Refused)) => refused(&peer, &failure),
-                    Ok(Err(failure)) => {
-                        listed.retain(|(listed, _)| *listed != peer);
-                        punish(network, &peer, &failure);
-                        continue;
+                    Ok(Err(failure @ RequestFailure::Refused)) => {
+                        refused(&mut left, &peer, &failure);
                     }
+                    Ok(Err(failure)) => punish(network, &peer, &failure),
                     Err(oneshot::Canceled) => {
-                        listed.retain(|(listed, _)| *listed != peer);
                         network.handle.disconnect_peer(peer, network.announce.clone());
-                        continue;
                     }
-                };
-                match verified {
-                    Some(VerificationResult::Partial(next, voters, last)) => {
-                        (set_id, authorities, begin) = (next, voters, last);
-                    }
-                    Some(VerificationResult::Complete(_, _, header)) => return Ok(header),
-                    None => {
-                        let _ = left.insert(peer);
+                }
+                while pending.is_empty() && let Some(((next, highest), bytes)) = answers.pop_last() {
+                    match verify_proof(&proving, &mut left, &highest, bytes)? {
+                        Some(VerificationResult::Complete(_, _, header)) => return Ok(header),
+                        Some(VerificationResult::Partial(set_id, authorities, last)) => {
+                            proving = Proving { begin: last, set_id, authorities, ..proving };
+                            from = next;
+                            asked.clear();
+                            answers.clear();
+                        }
+                        None => {}
                     }
                 }
             }
@@ -797,27 +838,26 @@ async fn proofs(
                 if matches!(event, Some(SyncEvent::PeerConnected(_))) {
                     listed = listed_peers(network).await?;
                     // reason: the SDK's waiting phase ends once and for all (`warp.rs:313-327`).
-                    started |= listed.len() >= required;
+                    started |= listed.len() >= proving.required;
                 }
             }
             _ = clock.tick() => {
                 listed = listed_peers(network).await?;
                 // reason: the SDK's waiting phase ends once and for all (`warp.rs:313-327`).
-                started |= listed.len() >= required;
+                started |= listed.len() >= proving.required;
             }
         }
     }
 }
 
-/// Asks `peer` for a warp proof from `begin` on `protocol`, once the returned future is polled.
+/// Asks `peer` for a warp proof from `proving`'s start, once the returned future is polled.
 fn ask_proof(
     handle: &NetworkServiceHandle,
     peer: &PeerId,
-    protocol: ProtocolName,
-    begin: &H256,
+    proving: &Proving,
 ) -> futures::future::BoxFuture<'static, (PeerId, ProofAnswer)> {
-    let (handle, peer) = (handle.clone(), *peer);
-    let payload = WarpProofRequest::<Block> { begin: *begin }.encode();
+    let (handle, peer, protocol) = (handle.clone(), *peer, proving.protocol.clone());
+    let payload = WarpProofRequest::<Block> { begin: proving.begin }.encode();
     Box::pin(async move {
         let (sender, receiver) = oneshot::channel();
         handle.start_request(peer, protocol, payload, sender, IfDisconnected::ImmediateError);
@@ -825,28 +865,9 @@ fn ask_proof(
     })
 }
 
-/// The peer that is asked next: the least recently asked of those at or above the median best.
-fn next_peer(
-    listed: &[(PeerId, u32)],
-    left: &BTreeSet<PeerId>,
-    asked: &BTreeMap<PeerId, u64>,
-) -> Option<PeerId> {
-    let candidates: Vec<&(PeerId, u32)> =
-        listed.iter().filter(|(peer, _)| !left.contains(peer)).collect();
-    let mut bests: Vec<u32> = candidates.iter().map(|(_, best)| *best).collect();
-    bests.sort_unstable();
-    let median = bests.get(bests.len() / 2)?;
-    let (peer, _) = candidates
-        .iter()
-        .filter(|(_, best)| best >= median)
-        .min_by_key(|(peer, _)| (asked.get(peer), *peer))
-        .expect("the median is a candidate's");
-    Some(*peer)
-}
-
-async fn listed_peers(network: &Network) -> Result<Vec<(PeerId, u32)>, WarpError> {
+async fn listed_peers(network: &Network) -> Result<Vec<PeerId>, WarpError> {
     let Ok(infos) = network.sync.peers_info().await else { return Err(WarpError::Stopped) };
-    Ok(infos.into_iter().map(|(peer, info)| (peer, info.best_number)).collect())
+    Ok(infos.into_iter().map(|(peer, _)| peer).collect())
 }
 
 fn punish(network: &Network, peer: &PeerId, failure: &RequestFailure) {
@@ -858,266 +879,6 @@ fn punish(network: &Network, peer: &PeerId, failure: &RequestFailure) {
     );
 }
 
-/// Drives SDK warp sync, given the proven target, until it has downloaded the target block,
-/// checking each body against the proven root before the SDK retains it, sending its requests
-/// and settling their responses and failures as SDK sync's engine does
-/// (`engine.rs:579-652,988-1047`). A peer that refused or whose response did not advance the
-/// warp leaves it at once, so the next request goes to another peer; it rejoins only after it has
-/// left the connected peers, and a peer without the block protocol never rejoins this warp. A
-/// peer whose request failed in transport is asked again once the next read of the sync peers
-/// lists it and SDK warp sync's back-off for a peer removed during a request has passed
-/// (`strategy/warp.rs:288-297`, `strategy/disconnected_peers.rs:41`), as in SDK sync.
-async fn download<C: sp_blockchain::HeaderBackend<Block> + 'static>(
-    target: &Header,
-    warp: &mut WarpSync<Block, C>,
-    network: &Network,
-    status: &tokio::sync::watch::Sender<Option<Warping>>,
-) -> Result<WarpSyncResult<Block>, WarpError> {
-    // A fixed warp target has one pending SDK request; dropping the slot cancels its future.
-    let mut pending = None::<Pending>;
-    let mut known = BTreeSet::new();
-    let mut excluded = Excluded::default();
-    let mut events = network.sync.event_stream("warp-download").fuse();
-    let mut clock = tokio::time::interval(PEERS);
-    // Bound: each pass applies warp actions, one response, peer event or refresh, stopping on
-    // `Finished`, failure or cancellation.
-    loop {
-        if let Some(result) = apply_actions(warp, network, &mut pending) {
-            return result;
-        }
-        let _ = status.send_replace(Some(Warping::Proving(warp.progress().phase)));
-        tokio::select! {
-            Some(response) = futures::future::OptionFuture::from(
-                pending.as_mut().map(|pending| &mut pending.request),
-            ) => {
-                let Pending { peer, key: _, request: _ } =
-                    pending.take().expect("the pending request answered");
-                match response {
-                    Ok(Ok((response, protocol))) => {
-                        let failed = &mut excluded.failed;
-                        settle(response, protocol, &peer, target, warp, network, failed).await?;
-                    }
-                    Ok(Err(failure)) => refuse(warp, network, &peer, &failure, &mut excluded),
-                    Err(oneshot::Canceled) => cancel(warp, network, &peer, &mut excluded),
-                }
-            }
-            event = events.next(), if !events.is_terminated() => {
-                if matches!(
-                    event,
-                    Some(SyncEvent::PeerConnected(_) | SyncEvent::PeerDisconnected(_))
-                ) {
-                    refresh(warp, network, &mut pending, &mut known, &mut excluded).await?;
-                }
-            }
-            _ = clock.tick() => {
-                refresh(warp, network, &mut pending, &mut known, &mut excluded).await?;
-            }
-        }
-    }
-}
-
-/// A request that SDK warp sync started, with its peer and strategy.
-struct Pending {
-    peer: PeerId,
-    key: StrategyKey,
-    request: Answer,
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "the SDK's request future yields its response as `Box<dyn Any + Send>`"
-)]
-type Answer = futures::future::BoxFuture<
-    'static,
-    Result<
-        Result<(Box<dyn core::any::Any + Send>, ProtocolName), RequestFailure>,
-        oneshot::Canceled,
-    >,
->;
-
-/// The peers that SDK warp sync is not given.
-#[derive(Default)]
-struct Excluded {
-    /// SDK sync bans a peer that lacks the protocol (`engine.rs:1004-1008`).
-    unsupported: BTreeSet<PeerId>,
-    failed: BTreeSet<PeerId>,
-    budgeted: BTreeSet<PeerId>,
-}
-
-/// Carries out the actions of SDK warp sync; returns the result once it has finished.
-fn apply_actions<C: sp_blockchain::HeaderBackend<Block> + 'static>(
-    warp: &mut WarpSync<Block, C>,
-    network: &Network,
-    pending: &mut Option<Pending>,
-) -> Option<Result<WarpSyncResult<Block>, WarpError>> {
-    let actions: Vec<SyncingAction<Block>> = warp.actions(&network.handle).collect();
-    for action in actions {
-        match action {
-            SyncingAction::StartRequest { peer_id, key, request, remove_obsolete: _ } => {
-                *pending = Some(Pending { peer: peer_id, key, request });
-            }
-            SyncingAction::CancelRequest { peer_id, key } => {
-                if pending
-                    .as_ref()
-                    .is_some_and(|current| current.peer == peer_id && current.key == key)
-                {
-                    drop(pending.take());
-                }
-            }
-            SyncingAction::DropPeer(BadPeer(peer, change)) => {
-                if pending.as_ref().is_some_and(|current| current.peer == peer) {
-                    drop(pending.take());
-                }
-                network.handle.disconnect_peer(peer, network.announce.clone());
-                network.handle.report_peer(peer, change);
-            }
-            SyncingAction::Finished => {
-                return Some(warp.take_result().ok_or(WarpError::Untargeted));
-            }
-            // reason: warp sync imports nothing itself (`warp.rs:668-733`).
-            SyncingAction::ImportBlocks { origin: _, blocks: _ }
-            | SyncingAction::ImportJustifications {
-                peer_id: _,
-                hash: _,
-                number: _,
-                justifications: _,
-            } => {
-                unreachable!("warp sync imports no blocks")
-            }
-        }
-    }
-    None
-}
-
-/// Checks the target block's response against the proven root and hands it to SDK warp sync.
-#[expect(
-    clippy::disallowed_types,
-    reason = "the SDK's request future yields its response as `Box<dyn Any + Send>`"
-)]
-async fn settle<C: sp_blockchain::HeaderBackend<Block> + 'static>(
-    response: Box<dyn core::any::Any + Send>,
-    protocol: ProtocolName,
-    peer: &PeerId,
-    target: &Header,
-    warp: &mut WarpSync<Block, C>,
-    network: &Network,
-    failed: &mut BTreeSet<PeerId>,
-) -> Result<(), WarpError> {
-    let header = target.clone();
-    let response = crate::blocking::run(move || {
-        let (_, blocks) = response
-            .downcast_ref::<(BlockRequest<Block>, Result<Vec<BlockData<Block>>, BlockResponseError>)>()
-            .expect("SDK target block response");
-        if let Ok(blocks) = blocks {
-            verify_body(&header, blocks)?;
-        }
-        Ok::<_, sc_network::ReputationChange>(response)
-    })
-    .await?;
-    let response = match response {
-        Ok(response) => response,
-        Err(change) => {
-            warp.remove_peer(peer);
-            let _ = failed.insert(*peer);
-            network.handle.report_peer(*peer, change);
-            network.handle.disconnect_peer(*peer, network.announce.clone());
-            return Ok(());
-        }
-    };
-    let before = warp.progress();
-    warp.on_generic_response(peer, protocol, response);
-    // reason: SDK warp sync marks the peer available before it checks the
-    // response (`warp.rs:393-395,451-453`) and schedules the next request
-    // before it hands over the drop (`warp.rs:672-733`); a response that
-    // advanced nothing would otherwise send that request to the same peer.
-    if warp.progress() == before {
-        warp.remove_peer(peer);
-        let _ = failed.insert(*peer);
-    }
-    Ok(())
-}
-
-fn refuse<C: sp_blockchain::HeaderBackend<Block> + 'static>(
-    warp: &mut WarpSync<Block, C>,
-    network: &Network,
-    peer: &PeerId,
-    failure: &RequestFailure,
-    excluded: &mut Excluded,
-) {
-    warp.remove_peer(peer);
-    match failure {
-        RequestFailure::Network(OutboundFailure::UnsupportedProtocols) => {
-            let _ = excluded.unsupported.insert(*peer);
-        }
-        RequestFailure::Refused => {
-            let _ = excluded.failed.insert(*peer);
-        }
-        RequestFailure::NotConnected
-        | RequestFailure::UnknownProtocol
-        | RequestFailure::Obsolete
-        | RequestFailure::Network(_) => {}
-    }
-    punish(network, peer, failure);
-}
-
-fn cancel<C: sp_blockchain::HeaderBackend<Block> + 'static>(
-    warp: &mut WarpSync<Block, C>,
-    network: &Network,
-    peer: &PeerId,
-    excluded: &mut Excluded,
-) {
-    warp.remove_peer(peer);
-    if network.blocks.take_denied_peer(peer) {
-        let _ = excluded.budgeted.insert(*peer);
-        return;
-    }
-    network.handle.disconnect_peer(*peer, network.announce.clone());
-}
-
-async fn refresh<C: sp_blockchain::HeaderBackend<Block> + 'static>(
-    warp: &mut WarpSync<Block, C>,
-    network: &Network,
-    pending: &mut Option<Pending>,
-    known: &mut BTreeSet<PeerId>,
-    excluded: &mut Excluded,
-) -> Result<(), WarpError> {
-    let Ok(peers) = network.sync.peers_info().await else { return Err(WarpError::Stopped) };
-    let connected: BTreeSet<PeerId> = peers.iter().map(|(peer, _)| *peer).collect();
-    // reason: SDK sync drops a removed peer's pending requests with it (`engine.rs:817-818`).
-    if pending.as_ref().is_some_and(|current| !connected.contains(&current.peer)) {
-        drop(pending.take());
-    }
-    for gone in known.difference(&connected) {
-        warp.remove_peer(gone);
-    }
-    excluded.failed.retain(|peer| connected.contains(peer));
-    excluded.budgeted.retain(|peer| connected.contains(peer));
-    // A peer without a request is added again, which refreshes its best block.
-    for (peer, info) in peers {
-        let barred = excluded.failed.contains(&peer)
-            || excluded.budgeted.contains(&peer)
-            || excluded.unsupported.contains(&peer);
-        if !barred && pending.as_ref().is_none_or(|pending| pending.peer != peer) {
-            warp.add_peer(peer, info.best_hash, info.best_number);
-        }
-    }
-    *known = connected;
-    Ok(())
-}
-
-fn verify_body(
-    target: &Header,
-    blocks: &[BlockData<Block>],
-) -> Result<(), sc_network::ReputationChange> {
-    for body in blocks.iter().filter_map(|block| block.body.as_ref()) {
-        let encoded: Vec<Vec<u8>> = body.iter().map(parity_scale_codec::Encode::encode).collect();
-        if !commits(target, &encoded) {
-            return Err(crate::request::rep::VERIFICATION_FAIL);
-        }
-    }
-    Ok(())
-}
-
 /// Whether `encoded`, a block's extrinsics each in its SCALE encoding, is the body whose root, in
 /// either trie layout, `header` names.
 pub(crate) fn commits(header: &Header, encoded: &[Vec<u8>]) -> bool {
@@ -1125,12 +886,13 @@ pub(crate) fn commits(header: &Header, encoded: &[Vec<u8>]) -> bool {
         || LayoutV1::<BlakeTwo256>::ordered_trie_root(encoded) == header.extrinsics_root
 }
 
-/// Receives the state of `target`, waiting with the same target and verified nodes while no
-/// connected peer serves it.
-pub(crate) async fn receive(
+/// Receives the state of `target` from sync's peers and the peers `found` last gave, waiting with
+/// the same target and verified nodes while none serves it.
+pub(crate) async fn receive<F: Stream<Item = BTreeSet<PeerId>>>(
     store: &Arc<Store>,
     target: Header,
     network: &Network,
+    found: F,
     status: &tokio::sync::watch::Sender<Option<Warping>>,
 ) -> Result<Completed, WarpError> {
     let (number, hash) = (target.number, target.hash());
@@ -1142,15 +904,13 @@ pub(crate) async fn receive(
     .map_err(Box::new)?;
     let mut reception = Reception::new(pool);
     let shown = reception.progress();
-    let connected = Mutex::new(crate::fetch::Latencies::new());
-    let mut served = BTreeSet::new();
+    let known = Mutex::new(crate::fetch::Connected::new());
     let (wake, mut woken) = tokio::sync::watch::channel(false);
     let receiving = async {
-        let mut peers = Peers {
+        let peers = Peers {
             network: &network.service,
             protocol: network.state.clone(),
-            connected: &connected,
-            served: &mut served,
+            known: &known,
             parallel: network.parallel,
         };
         // Bound: each pass runs state reception until complete, failed or `woken` closes.
@@ -1160,7 +920,7 @@ pub(crate) async fn receive(
                 hash,
                 bytes: *shown.borrow(),
             }));
-            if reception.run(&network.requests, &mut peers, &mut woken).await? {
+            if reception.run(&network.requests, &peers, &mut woken).await? {
                 return Ok::<_, WarpError>(());
             }
             let _ = status.send_replace(Some(Warping::Waiting { number, hash }));
@@ -1169,27 +929,30 @@ pub(crate) async fn receive(
     };
     tokio::select! {
         received = receiving => received?,
-        stopped = follow(network, number, &connected, &wake, &shown, status) => match stopped? {},
+        stopped = follow(network, number, found, &known, &wake, &shown, status) => match stopped? {},
     }
     drop(shown);
     Ok(crate::blocking::run(move || reception.complete()).await?.map_err(Box::new)?)
 }
 
-/// Keeps `connected` to the peers whose best block reaches the target `number`, waking the
-/// reception through `wake` when they change, and shows the `shown` progress on `status` while
-/// it receives.
-async fn follow(
+/// Keeps `known` to sync's peers whose best block reaches the target `number` and the peers `found`
+/// last gave, waking the reception through `wake` when they change, and shows the `shown` progress
+/// on `status` while it receives.
+async fn follow<F: Stream<Item = BTreeSet<PeerId>>>(
     network: &Network,
     number: u32,
-    connected: &Mutex<crate::fetch::Latencies>,
+    found: F,
+    known: &Mutex<crate::fetch::Connected>,
     wake: &tokio::sync::watch::Sender<bool>,
     shown: &tokio::sync::watch::Receiver<u64>,
     status: &tokio::sync::watch::Sender<Option<Warping>>,
 ) -> Result<Infallible, WarpError> {
     let mut events = network.sync.event_stream("warp-follow").fuse();
     let mut clock = tokio::time::interval(PEERS);
-    // Bound: each pass refreshes serving peers on one sync event or tick, stopping when refresh
-    // fails or the caller's `select!` drops this future.
+    let mut found = core::pin::pin!(found.fuse());
+    let mut providers = BTreeSet::new();
+    // Bound: each pass refreshes serving peers on one sync event, tick or lookup's result, stopping
+    // when refresh fails or the caller's `select!` drops this future.
     loop {
         tokio::select! {
             event = events.next(), if !events.is_terminated() => {
@@ -1197,11 +960,15 @@ async fn follow(
                     event,
                     Some(SyncEvent::PeerConnected(_) | SyncEvent::PeerDisconnected(_))
                 ) {
-                    refresh_serving(network, number, connected, wake).await?;
+                    refresh_serving(network, number, &providers, known, wake).await?;
                 }
             }
+            Some(named) = found.next() => {
+                providers = named;
+                refresh_serving(network, number, &providers, known, wake).await?;
+            }
             _ = clock.tick() => {
-                refresh_serving(network, number, connected, wake).await?;
+                refresh_serving(network, number, &providers, known, wake).await?;
                 let _ = status.send_if_modified(|current| match current {
                     Some(Warping::Receiving { bytes, number: _, hash: _ }) => {
                         let now = *shown.borrow();
@@ -1227,7 +994,8 @@ async fn follow(
 async fn refresh_serving(
     network: &Network,
     number: u32,
-    connected: &Mutex<crate::fetch::Latencies>,
+    providers: &BTreeSet<PeerId>,
+    known: &Mutex<crate::fetch::Connected>,
     wake: &tokio::sync::watch::Sender<bool>,
 ) -> Result<(), WarpError> {
     let Ok(peers) = network.sync.peers_info().await else { return Err(WarpError::Stopped) };
@@ -1235,17 +1003,18 @@ async fn refresh_serving(
         .iter()
         .filter(|(_, info)| info.best_number >= number)
         .map(|(peer, _)| *peer)
+        .chain(providers.iter().copied())
         .collect();
     let changed = {
-        let mut connected = connected.lock();
-        let before = connected.len();
-        connected.retain(|peer, _| serving.contains(peer));
-        let removed = connected.len() != before;
-        let kept = connected.len();
+        let mut known = known.lock();
+        let before = known.len();
+        known.retain(|peer, _| serving.contains(peer));
+        let removed = known.len() != before;
+        let kept = known.len();
         for peer in serving {
-            let _ = connected.entry(peer).or_insert(None);
+            let _ = known.entry(peer).or_insert(crate::request::Peer::Unasked);
         }
-        removed || connected.len() != kept
+        removed || known.len() != kept
     };
     if changed {
         let _ = wake.send_replace(true);

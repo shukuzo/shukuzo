@@ -20,73 +20,43 @@
 
 //! Memory store implementation for Kademlia.
 
-use crate::{
-    protocol::libp2p::kademlia::{
-        config::{DEFAULT_PROVIDER_REFRESH_INTERVAL, DEFAULT_PROVIDER_TTL},
-        record::{ContentProvider, Key, ProviderRecord, Record},
-        types::Key as KademliaKey,
-    },
-    utils::futures_stream::FuturesStream,
-    PeerId,
+use crate::protocol::libp2p::kademlia::{
+    config::DEFAULT_PROVIDER_TTL,
+    record::{ContentProvider, Key, ProviderRecord, Record},
 };
 
-use futures::{future::BoxFuture, StreamExt};
 use std::{
     collections::{hash_map::Entry, HashMap},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Logging target for the file.
 const LOG_TARGET: &str = "litep2p::ipfs::kademlia::store";
 
-/// Memory store events.
-#[derive(Debug, PartialEq, Eq)]
-pub enum MemoryStoreAction {
-    RefreshProvider {
-        provided_key: Key,
-        provider: ContentProvider,
-    },
-}
+/// Bytes of a provider record in one place of the store, which an ordinary record with all its
+/// addresses does not fill.
+const PLACE_BYTES: usize = 4096;
 
 /// Memory store.
 pub struct MemoryStore {
-    /// Local peer ID. Used to track local providers.
-    local_peer_id: PeerId,
     /// Configuration.
     config: MemoryStoreConfig,
     /// Records.
     records: HashMap<Key, Record>,
     /// Provider records.
     provider_keys: HashMap<Key, Vec<ProviderRecord>>,
-    /// Local providers.
-    local_providers: HashMap<Key, ContentProvider>,
-    /// Futures to signal it's time to republish a local provider.
-    pending_provider_refresh: FuturesStream<BoxFuture<'static, Key>>,
+    /// Free places for provider records.
+    free_places: usize,
 }
 
 impl MemoryStore {
-    /// Create new [`MemoryStore`].
-    #[cfg(test)]
-    pub fn new(local_peer_id: PeerId) -> Self {
-        Self {
-            local_peer_id,
-            config: MemoryStoreConfig::default(),
-            records: HashMap::new(),
-            provider_keys: HashMap::new(),
-            local_providers: HashMap::new(),
-            pending_provider_refresh: FuturesStream::new(),
-        }
-    }
-
     /// Create new [`MemoryStore`] with the provided configuration.
-    pub fn with_config(local_peer_id: PeerId, config: MemoryStoreConfig) -> Self {
+    pub fn with_config(config: MemoryStoreConfig) -> Self {
         Self {
-            local_peer_id,
+            free_places: config.max_providers,
             config,
             records: HashMap::new(),
             provider_keys: HashMap::new(),
-            local_providers: HashMap::new(),
-            pending_provider_refresh: FuturesStream::new(),
         }
     }
 
@@ -153,9 +123,9 @@ impl MemoryStore {
     ///
     /// Returns a non-empty list of providers, if any.
     pub fn get_providers(&mut self, key: &Key) -> Vec<ContentProvider> {
+        let now = Instant::now();
         let drop_key = self.provider_keys.get_mut(key).is_some_and(|providers| {
-            let now = std::time::Instant::now();
-            providers.retain(|p| !p.is_expired(now));
+            retain(providers, &mut self.free_places, |p| !p.is_expired(now));
 
             providers.is_empty()
         });
@@ -184,172 +154,136 @@ impl MemoryStore {
     ///
     /// Returns `true` if the provider was added, `false` otherwise.
     pub fn put_provider(&mut self, key: Key, provider: ContentProvider) -> bool {
-        // Helper to schedule local provider refresh.
-        let mut schedule_local_provider_refresh = |provider_record: ProviderRecord| {
-            let key = provider_record.key.clone();
-            let refresh_interval = self.config.provider_refresh_interval;
-            self.local_providers.insert(
-                key.clone(),
-                ContentProvider {
-                    peer: provider_record.provider,
-                    addresses: provider_record.addresses,
-                },
-            );
-            self.pending_provider_refresh.push(Box::pin(async move {
-                tokio::time::sleep(refresh_interval).await;
-                key
-            }));
-        };
-
         // Make sure we have no more than `max_provider_addresses`.
-        let provider_record = {
-            let mut record = ProviderRecord {
-                key,
-                provider: provider.peer,
-                addresses: provider.addresses,
-                expires: std::time::Instant::now() + self.config.provider_ttl,
-            };
-            record.addresses.truncate(self.config.max_provider_addresses);
-            record
+        let ContentProvider { peer, mut addresses } = provider;
+        addresses.truncate(self.config.max_provider_addresses);
+        addresses.shrink_to_fit();
+
+        let now = Instant::now();
+        let provider_record = ProviderRecord {
+            key,
+            provider: peer,
+            addresses,
+            expires: now + self.config.provider_ttl,
         };
+        let needed = places(&provider_record);
+        if needed > self.config.max_providers || self.config.max_providers_per_key == 0 {
+            return false;
+        }
 
-        let can_insert_new_key = self.provider_keys.len() < self.config.max_provider_keys;
+        // Expire stale entries for this key, reject a distant provider, or handle replacement
+        // before making room.
+        if let Some(providers) = self.provider_keys.get_mut(&provider_record.key) {
+            retain(providers, &mut self.free_places, |p| !p.is_expired(now));
 
-        match self.provider_keys.entry(provider_record.key.clone()) {
-            Entry::Vacant(entry) =>
-                if can_insert_new_key {
-                    if provider_record.provider == self.local_peer_id {
-                        schedule_local_provider_refresh(provider_record.clone());
+            // Providers under every key are sorted by distance from the provided key, with
+            // equal distances meaning peer IDs (more strictly, their hashes) are equal.
+            let distance = provider_record.distance();
+            match providers.binary_search_by(|p| p.distance().cmp(&distance)) {
+                Ok(i) => {
+                    self.free_places += places(&providers[i]);
+                    if needed <= self.free_places {
+                        providers[i] = provider_record;
+                        self.free_places -= needed;
+                        return true;
                     }
-
-                    entry.insert(vec![provider_record]);
-
-                    true
-                } else {
-                    tracing::warn!(
+                    providers.remove(i);
+                }
+                Err(i) if i == self.config.max_providers_per_key => {
+                    tracing::trace!(
                         target: LOG_TARGET,
-                        max_provider_keys = self.config.max_provider_keys,
-                        "discarding a provider record, because the provider key limit reached",
+                        key = ?provider_record.key,
+                        provider = ?provider_record.provider,
+                        max_providers_per_key = self.config.max_providers_per_key,
+                        "discarding a provider record, because it's further than \
+                         existing `max_providers_per_key`",
                     );
 
-                    false
-                },
-            Entry::Occupied(mut entry) => {
-                let providers = entry.get_mut();
-
-                // Providers under every key are sorted by distance from the provided key, with
-                // equal distances meaning peer IDs (more strictly, their hashes)
-                // are equal.
-                let provider_position =
-                    providers.binary_search_by(|p| p.distance().cmp(&provider_record.distance()));
-
-                match provider_position {
-                    Ok(i) => {
-                        if provider_record.provider == self.local_peer_id {
-                            schedule_local_provider_refresh(provider_record.clone());
-                        }
-                        // Update the provider in place.
-                        providers[i] = provider_record.clone();
-
-                        true
+                    return false;
+                }
+                Err(i) => {
+                    if providers.len() == self.config.max_providers_per_key {
+                        let furthest = providers.pop().expect("max_providers_per_key > 0; qed");
+                        self.free_places += places(&furthest);
                     }
-                    Err(i) => {
-                        // `Err(i)` contains the insertion point.
-                        if i == self.config.max_providers_per_key {
-                            tracing::trace!(
-                                target: LOG_TARGET,
-                                key = ?provider_record.key,
-                                provider = ?provider_record.provider,
-                                max_providers_per_key = self.config.max_providers_per_key,
-                                "discarding a provider record, because it's further than \
-                                 existing `max_providers_per_key`",
-                            );
-
-                            false
-                        } else {
-                            if providers.len() == self.config.max_providers_per_key {
-                                providers.pop();
-                            }
-
-                            if provider_record.provider == self.local_peer_id {
-                                schedule_local_provider_refresh(provider_record.clone());
-                            }
-
-                            providers.insert(i, provider_record.clone());
-
-                            true
-                        }
+                    if needed <= self.free_places {
+                        providers.insert(i, provider_record);
+                        self.free_places -= needed;
+                        return true;
                     }
                 }
             }
+            if providers.is_empty() {
+                self.provider_keys.remove(&provider_record.key);
+            }
+        }
+
+        if needed > self.free_places {
+            self.make_room(needed, now);
+        }
+
+        let providers = self.provider_keys.entry(provider_record.key.clone()).or_default();
+        let i = providers
+            .binary_search_by(|p| p.distance().cmp(&provider_record.distance()))
+            .unwrap_or_else(|i| i);
+        providers.insert(i, provider_record);
+        self.free_places -= needed;
+
+        true
+    }
+
+    /// Discard provider records until `needed` places are free: the expired ones, then, while that
+    /// is not enough, the half that expires first of what the providers with the most places have.
+    fn make_room(&mut self, needed: usize, now: Instant) {
+        self.retain_providers(|record| !record.is_expired(now));
+
+        while needed > self.free_places {
+            let mut held = HashMap::new();
+            for record in self.provider_keys.values().flatten() {
+                *held.entry(record.provider).or_insert(0) += places(record);
+            }
+
+            let most = *held.values().max().expect("needed <= max_providers; qed");
+
+            let records = self.provider_keys.values().flatten();
+            let mut expires: Vec<_> =
+                records.filter(|p| held[&p.provider] == most).map(|p| p.expires).collect();
+            let middle = (expires.len() - 1) / 2;
+            let last = *expires.select_nth_unstable(middle).1;
+            self.retain_providers(|p| held[&p.provider] != most || p.expires > last);
         }
     }
 
-    /// Remove local provider for `key`.
-    pub fn remove_local_provider(&mut self, key: Key) {
-        if self.local_providers.remove(&key).is_none() {
-            tracing::warn!(?key, "trying to remove nonexistent local provider",);
-            return;
-        };
-
-        match self.provider_keys.entry(key.clone()) {
-            Entry::Vacant(_) => {
-                tracing::error!(?key, "local provider key not found during removal",);
-                debug_assert!(false);
-            }
-            Entry::Occupied(mut entry) => {
-                let providers = entry.get_mut();
-
-                // Providers are sorted by distance.
-                let local_provider_distance =
-                    KademliaKey::from(self.local_peer_id).distance(&KademliaKey::new(key.clone()));
-                let provider_position =
-                    providers.binary_search_by(|p| p.distance().cmp(&local_provider_distance));
-
-                match provider_position {
-                    Ok(i) => {
-                        providers.remove(i);
-                    }
-                    Err(_) => {
-                        tracing::error!(?key, "local provider not found during removal",);
-                        debug_assert!(false);
-                        return;
-                    }
-                }
-
-                if providers.is_empty() {
-                    entry.remove();
-                }
-            }
-        };
+    /// Discard the other provider records and credit their places.
+    fn retain_providers(&mut self, keep: impl Fn(&ProviderRecord) -> bool) {
+        self.provider_keys.retain(|_, providers| {
+            retain(providers, &mut self.free_places, &keep);
+            !providers.is_empty()
+        });
     }
+}
 
-    /// Poll next action from the store.
-    pub async fn next_action(&mut self) -> Option<MemoryStoreAction> {
-        // [`FuturesStream`] never terminates, so `and_then()` below is always triggered.
-        self.pending_provider_refresh.next().await.and_then(|key| {
-            if let Some(provider) = self.local_providers.get(&key).cloned() {
-                tracing::trace!(
-                    target: LOG_TARGET,
-                    ?key,
-                    "refresh provider"
-                );
+/// Places a provider record takes in the store.
+fn places(record: &ProviderRecord) -> usize {
+    let bytes = size_of::<ProviderRecord>() +
+        record.key.as_ref().len() +
+        record.addresses.iter().map(|address| size_of_val(address) + address.len()).sum::<usize>();
+    bytes.div_ceil(PLACE_BYTES)
+}
 
-                Some(MemoryStoreAction::RefreshProvider {
-                    provided_key: key,
-                    provider,
-                })
-            } else {
-                tracing::trace!(
-                    target: LOG_TARGET,
-                    ?key,
-                    "it's time to refresh a provider, but we do not provide this key anymore",
-                );
-
-                None
-            }
-        })
-    }
+/// Keep matching records and credit the places of discarded ones.
+fn retain(
+    providers: &mut Vec<ProviderRecord>,
+    free_places: &mut usize,
+    keep: impl Fn(&ProviderRecord) -> bool,
+) {
+    providers.retain(|p| {
+        let kept = keep(p);
+        if !kept {
+            *free_places += places(p);
+        }
+        kept
+    });
 }
 
 pub struct MemoryStoreConfig {
@@ -359,8 +293,9 @@ pub struct MemoryStoreConfig {
     /// Maximum size of a record in bytes.
     pub max_record_size_bytes: usize,
 
-    /// Maximum number of provider keys this node stores.
-    pub max_provider_keys: usize,
+    /// Maximum number of provider records this node stores. A record larger than 4 KiB counts as
+    /// several.
+    pub max_providers: usize,
 
     /// Maximum number of cached addresses per provider.
     pub max_provider_addresses: usize,
@@ -368,9 +303,6 @@ pub struct MemoryStoreConfig {
     /// Maximum number of providers per key. Only providers with peer IDs closest to the key are
     /// kept.
     pub max_providers_per_key: usize,
-
-    /// Local providers republish interval.
-    pub provider_refresh_interval: Duration,
 
     /// Provider record TTL.
     pub provider_ttl: Duration,
@@ -381,10 +313,9 @@ impl Default for MemoryStoreConfig {
         Self {
             max_records: 1024,
             max_record_size_bytes: 65 * 1024,
-            max_provider_keys: 1024,
+            max_providers: 1024 * 20,
             max_provider_addresses: 30,
             max_providers_per_key: 20,
-            provider_refresh_interval: DEFAULT_PROVIDER_REFRESH_INTERVAL,
             provider_ttl: DEFAULT_PROVIDER_TTL,
         }
     }
@@ -398,7 +329,7 @@ mod tests {
 
     #[test]
     fn put_get_record() {
-        let mut store = MemoryStore::new(PeerId::random());
+        let mut store = MemoryStore::with_config(Default::default());
         let key = Key::from(vec![1, 2, 3]);
         let record = Record::new(key.clone(), vec![4, 5, 6]);
 
@@ -408,14 +339,11 @@ mod tests {
 
     #[test]
     fn max_records() {
-        let mut store = MemoryStore::with_config(
-            PeerId::random(),
-            MemoryStoreConfig {
-                max_records: 1,
-                max_record_size_bytes: 1024,
-                ..Default::default()
-            },
-        );
+        let mut store = MemoryStore::with_config(MemoryStoreConfig {
+            max_records: 1,
+            max_record_size_bytes: 1024,
+            ..Default::default()
+        });
 
         let key1 = Key::from(vec![1, 2, 3]);
         let key2 = Key::from(vec![4, 5, 6]);
@@ -431,7 +359,7 @@ mod tests {
 
     #[test]
     fn expired_record_removed() {
-        let mut store = MemoryStore::new(PeerId::random());
+        let mut store = MemoryStore::with_config(Default::default());
         let key = Key::from(vec![1, 2, 3]);
         let record = Record {
             key: key.clone(),
@@ -448,7 +376,7 @@ mod tests {
 
     #[test]
     fn new_record_overwrites() {
-        let mut store = MemoryStore::new(PeerId::random());
+        let mut store = MemoryStore::with_config(Default::default());
         let key = Key::from(vec![1, 2, 3]);
         let record1 = Record {
             key: key.clone(),
@@ -472,14 +400,11 @@ mod tests {
 
     #[test]
     fn max_record_size() {
-        let mut store = MemoryStore::with_config(
-            PeerId::random(),
-            MemoryStoreConfig {
-                max_records: 1024,
-                max_record_size_bytes: 2,
-                ..Default::default()
-            },
-        );
+        let mut store = MemoryStore::with_config(MemoryStoreConfig {
+            max_records: 1024,
+            max_record_size_bytes: 2,
+            ..Default::default()
+        });
 
         let key = Key::from(vec![1, 2, 3]);
         let record = Record::new(key.clone(), vec![4, 5]);
@@ -493,7 +418,7 @@ mod tests {
 
     #[test]
     fn put_get_provider() {
-        let mut store = MemoryStore::new(PeerId::random());
+        let mut store = MemoryStore::with_config(Default::default());
         let key = Key::from(vec![1, 2, 3]);
         let provider = ContentProvider {
             peer: PeerId::random(),
@@ -506,7 +431,7 @@ mod tests {
 
     #[test]
     fn multiple_providers_per_key() {
-        let mut store = MemoryStore::new(PeerId::random());
+        let mut store = MemoryStore::with_config(Default::default());
         let key = Key::from(vec![1, 2, 3]);
         let provider1 = ContentProvider {
             peer: PeerId::random(),
@@ -528,7 +453,7 @@ mod tests {
 
     #[test]
     fn providers_sorted_by_distance() {
-        let mut store = MemoryStore::new(PeerId::random());
+        let mut store = MemoryStore::with_config(Default::default());
         let key = Key::from(vec![1, 2, 3]);
         let providers = (0..10)
             .map(|_| ContentProvider {
@@ -557,13 +482,10 @@ mod tests {
 
     #[test]
     fn max_providers_per_key() {
-        let mut store = MemoryStore::with_config(
-            PeerId::random(),
-            MemoryStoreConfig {
-                max_providers_per_key: 10,
-                ..Default::default()
-            },
-        );
+        let mut store = MemoryStore::with_config(MemoryStoreConfig {
+            max_providers_per_key: 10,
+            ..Default::default()
+        });
         let key = Key::from(vec![1, 2, 3]);
         let providers = (0..20)
             .map(|_| ContentProvider {
@@ -580,13 +502,10 @@ mod tests {
 
     #[test]
     fn closest_providers_kept() {
-        let mut store = MemoryStore::with_config(
-            PeerId::random(),
-            MemoryStoreConfig {
-                max_providers_per_key: 10,
-                ..Default::default()
-            },
-        );
+        let mut store = MemoryStore::with_config(MemoryStoreConfig {
+            max_providers_per_key: 10,
+            ..Default::default()
+        });
         let key = Key::from(vec![1, 2, 3]);
         let providers = (0..20)
             .map(|_| ContentProvider {
@@ -616,13 +535,10 @@ mod tests {
 
     #[test]
     fn furthest_provider_discarded() {
-        let mut store = MemoryStore::with_config(
-            PeerId::random(),
-            MemoryStoreConfig {
-                max_providers_per_key: 10,
-                ..Default::default()
-            },
-        );
+        let mut store = MemoryStore::with_config(MemoryStoreConfig {
+            max_providers_per_key: 10,
+            ..Default::default()
+        });
         let key = Key::from(vec![1, 2, 3]);
         let providers = (0..11)
             .map(|_| ContentProvider {
@@ -655,13 +571,10 @@ mod tests {
 
     #[test]
     fn update_provider_in_place() {
-        let mut store = MemoryStore::with_config(
-            PeerId::random(),
-            MemoryStoreConfig {
-                max_providers_per_key: 10,
-                ..Default::default()
-            },
-        );
+        let mut store = MemoryStore::with_config(MemoryStoreConfig {
+            max_providers_per_key: 10,
+            ..Default::default()
+        });
         let key = Key::from(vec![1, 2, 3]);
         let peer_ids = (0..10).map(|_| PeerId::random()).collect::<Vec<_>>();
         let peer_id0 = peer_ids[0];
@@ -714,13 +627,10 @@ mod tests {
 
     #[tokio::test]
     async fn provider_record_expires() {
-        let mut store = MemoryStore::with_config(
-            PeerId::random(),
-            MemoryStoreConfig {
-                provider_ttl: std::time::Duration::from_secs(1),
-                ..Default::default()
-            },
-        );
+        let mut store = MemoryStore::with_config(MemoryStoreConfig {
+            provider_ttl: std::time::Duration::from_secs(1),
+            ..Default::default()
+        });
         let key = Key::from(vec![1, 2, 3]);
         let provider = ContentProvider {
             peer: PeerId::random(),
@@ -737,15 +647,36 @@ mod tests {
         assert_eq!(store.get_providers(&key), vec![]);
     }
 
+    #[test]
+    fn expired_providers_leave_room() {
+        let key = Key::from(vec![1, 2, 3]);
+        let config = MemoryStoreConfig {
+            provider_ttl: Duration::ZERO,
+            max_providers: 1,
+            max_providers_per_key: 1,
+            ..Default::default()
+        };
+        let mut store = MemoryStore::with_config(config);
+        let mut providers = (0..2)
+            .map(|_| ContentProvider {
+                peer: PeerId::random(),
+                addresses: vec![],
+            })
+            .collect::<Vec<_>>();
+        providers
+            .sort_by_key(|p| KademliaKey::from(p.peer).distance(&KademliaKey::new(key.clone())));
+
+        store.put_provider(key.clone(), providers[0].clone());
+        assert!(store.put_provider(key, providers[1].clone()));
+        assert!(store.put_provider(Key::from(vec![4, 5, 6]), providers[0].clone()));
+    }
+
     #[tokio::test]
     async fn individual_provider_record_expires() {
-        let mut store = MemoryStore::with_config(
-            PeerId::random(),
-            MemoryStoreConfig {
-                provider_ttl: std::time::Duration::from_secs(8),
-                ..Default::default()
-            },
-        );
+        let mut store = MemoryStore::with_config(MemoryStoreConfig {
+            provider_ttl: std::time::Duration::from_secs(8),
+            ..Default::default()
+        });
         let key = Key::from(vec![1, 2, 3]);
         let provider1 = ContentProvider {
             peer: PeerId::random(),
@@ -777,13 +708,10 @@ mod tests {
 
     #[test]
     fn max_addresses_per_provider() {
-        let mut store = MemoryStore::with_config(
-            PeerId::random(),
-            MemoryStoreConfig {
-                max_provider_addresses: 2,
-                ..Default::default()
-            },
-        );
+        let mut store = MemoryStore::with_config(MemoryStoreConfig {
+            max_provider_addresses: 2,
+            ..Default::default()
+        });
         let key = Key::from(vec![1, 2, 3]);
         let provider = ContentProvider {
             peer: PeerId::random(),
@@ -804,272 +732,87 @@ mod tests {
     }
 
     #[test]
-    fn max_provider_keys() {
-        let mut store = MemoryStore::with_config(
-            PeerId::random(),
-            MemoryStoreConfig {
-                max_provider_keys: 2,
-                ..Default::default()
-            },
-        );
-
-        let key1 = Key::from(vec![1, 1, 1]);
-        let provider1 = ContentProvider {
+    fn the_largest_provider_makes_room() {
+        let mut store = MemoryStore::with_config(MemoryStoreConfig {
+            max_providers: 4,
+            ..Default::default()
+        });
+        let provider = || ContentProvider {
             peer: PeerId::random(),
             addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(10001u16))],
         };
-        let key2 = Key::from(vec![2, 2, 2]);
-        let provider2 = ContentProvider {
-            peer: PeerId::random(),
-            addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(10002u16))],
-        };
-        let key3 = Key::from(vec![3, 3, 3]);
-        let provider3 = ContentProvider {
+        let key = |byte| Key::from(vec![byte; 3]);
+        let (one, other, last) = (provider(), provider(), provider());
+
+        assert!(store.put_provider(key(0), other.clone()));
+        for byte in 1..=4 {
+            assert!(store.put_provider(key(byte), one.clone()));
+        }
+        assert_eq!(store.get_providers(&key(0)), vec![other.clone()]);
+        assert_eq!(store.get_providers(&key(1)), vec![]);
+        assert_eq!(store.get_providers(&key(2)), vec![]);
+        assert_eq!(store.get_providers(&key(3)), vec![one.clone()]);
+        assert_eq!(store.get_providers(&key(4)), vec![one.clone()]);
+
+        // A record larger than a place takes several.
+        let large = Key::from(vec![5; PLACE_BYTES]);
+        assert!(store.put_provider(large.clone(), one.clone()));
+        assert_eq!(store.get_providers(&key(0)), vec![other.clone()]);
+        assert_eq!(store.get_providers(&key(3)), vec![]);
+        assert_eq!(store.get_providers(&key(4)), vec![one.clone()]);
+        assert_eq!(store.get_providers(&large), vec![one.clone()]);
+
+        // Between equals the records that expire first go.
+        assert!(store.put_provider(key(6), provider()));
+        assert!(store.put_provider(key(7), last.clone()));
+        for byte in 8..=9 {
+            assert!(store.put_provider(key(byte), provider()));
+        }
+        assert_eq!(store.get_providers(&key(0)), vec![]);
+        assert_eq!(store.get_providers(&key(6)), vec![]);
+        assert_eq!(store.get_providers(&key(7)), vec![last]);
+    }
+
+    #[test]
+    fn rejected_and_refreshed_providers_do_not_evict() {
+        let mut store = MemoryStore::with_config(MemoryStoreConfig {
+            max_providers: 3,
+            max_providers_per_key: 2,
+            ..Default::default()
+        });
+        let key = Key::from(vec![1, 2, 3]);
+        let other_key = Key::from(vec![4, 5, 6]);
+        let mut peers: Vec<_> = (0..3u16)
+            .map(|port| ContentProvider {
+                peer: PeerId::random(),
+                addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(10000 + port))],
+            })
+            .collect();
+        peers.sort_by_key(|p| KademliaKey::from(p.peer).distance(&KademliaKey::new(key.clone())));
+        let other = ContentProvider {
             peer: PeerId::random(),
             addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(10003u16))],
         };
 
-        assert!(store.put_provider(key1.clone(), provider1.clone()));
-        assert!(store.put_provider(key2.clone(), provider2.clone()));
-        assert!(!store.put_provider(key3.clone(), provider3.clone()));
+        assert!(store.put_provider(key.clone(), peers[0].clone()));
+        assert!(store.put_provider(key.clone(), peers[1].clone()));
+        assert!(store.put_provider(other_key.clone(), other.clone()));
 
-        assert_eq!(store.get_providers(&key1), vec![provider1]);
-        assert_eq!(store.get_providers(&key2), vec![provider2]);
-        assert_eq!(store.get_providers(&key3), vec![]);
-    }
+        // A record larger than the store is rejected without evicting anything.
+        let oversized = Key::from(vec![7; 3 * PLACE_BYTES]);
+        assert!(!store.put_provider(oversized, other.clone()));
 
-    #[test]
-    fn local_provider_registered() {
-        let local_peer_id = PeerId::random();
-        let mut store = MemoryStore::new(local_peer_id);
+        // A provider further than `max_providers_per_key` is rejected without evicting anything.
+        assert!(!store.put_provider(key.clone(), peers[2].clone()));
 
-        let key = Key::from(vec![1, 2, 3]);
-        let local_provider = ContentProvider {
-            peer: local_peer_id,
-            addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(10001u16))],
+        // Refreshing an existing provider in a full store evicts nothing.
+        let refreshed = ContentProvider {
+            peer: peers[0].peer,
+            addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(20000u16))],
         };
+        assert!(store.put_provider(key.clone(), refreshed.clone()));
 
-        assert!(store.local_providers.is_empty());
-        assert_eq!(store.pending_provider_refresh.len(), 0);
-
-        assert!(store.put_provider(key.clone(), local_provider.clone()));
-
-        assert_eq!(store.local_providers.get(&key), Some(&local_provider),);
-        assert_eq!(store.pending_provider_refresh.len(), 1);
-    }
-
-    #[test]
-    fn local_provider_registered_after_remote_provider() {
-        let local_peer_id = PeerId::random();
-        let mut store = MemoryStore::new(local_peer_id);
-
-        let key = Key::from(vec![1, 2, 3]);
-
-        let remote_peer_id = PeerId::random();
-        let remote_provider = ContentProvider {
-            peer: remote_peer_id,
-            addresses: vec![multiaddr!(Ip4([192, 168, 0, 1]), Tcp(10000u16))],
-        };
-
-        let local_provider = ContentProvider {
-            peer: local_peer_id,
-            addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(10001u16))],
-        };
-
-        assert!(store.local_providers.is_empty());
-        assert_eq!(store.pending_provider_refresh.len(), 0);
-
-        assert!(store.put_provider(key.clone(), remote_provider.clone()));
-        assert!(store.put_provider(key.clone(), local_provider.clone()));
-
-        let got_providers = store.get_providers(&key);
-        assert_eq!(got_providers.len(), 2);
-        assert!(got_providers.contains(&remote_provider));
-        assert!(got_providers.contains(&local_provider));
-
-        assert_eq!(store.local_providers.get(&key), Some(&local_provider),);
-        assert_eq!(store.pending_provider_refresh.len(), 1);
-    }
-
-    #[test]
-    fn local_provider_removed() {
-        let local_peer_id = PeerId::random();
-        let mut store = MemoryStore::new(local_peer_id);
-
-        let key = Key::from(vec![1, 2, 3]);
-        let local_provider = ContentProvider {
-            peer: local_peer_id,
-            addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(10001u16))],
-        };
-
-        assert!(store.local_providers.is_empty());
-
-        assert!(store.put_provider(key.clone(), local_provider.clone()));
-
-        assert_eq!(store.local_providers.get(&key), Some(&local_provider),);
-
-        store.remove_local_provider(key.clone());
-
-        assert!(store.get_providers(&key).is_empty());
-        assert!(store.local_providers.is_empty());
-    }
-
-    #[test]
-    fn local_provider_removed_when_remote_providers_present() {
-        let local_peer_id = PeerId::random();
-        let mut store = MemoryStore::new(local_peer_id);
-
-        let key = Key::from(vec![1, 2, 3]);
-
-        let remote_peer_id = PeerId::random();
-        let remote_provider = ContentProvider {
-            peer: remote_peer_id,
-            addresses: vec![multiaddr!(Ip4([192, 168, 0, 1]), Tcp(10000u16))],
-        };
-
-        let local_provider = ContentProvider {
-            peer: local_peer_id,
-            addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(10001u16))],
-        };
-
-        assert!(store.put_provider(key.clone(), remote_provider.clone()));
-        assert!(store.put_provider(key.clone(), local_provider.clone()));
-
-        let got_providers = store.get_providers(&key);
-        assert_eq!(got_providers.len(), 2);
-        assert!(got_providers.contains(&remote_provider));
-        assert!(got_providers.contains(&local_provider));
-
-        assert_eq!(store.local_providers.get(&key), Some(&local_provider),);
-
-        store.remove_local_provider(key.clone());
-
-        assert_eq!(store.get_providers(&key), vec![remote_provider]);
-        assert!(store.local_providers.is_empty());
-    }
-
-    #[tokio::test]
-    async fn local_provider_refresh() {
-        let local_peer_id = PeerId::random();
-        let mut store = MemoryStore::with_config(
-            local_peer_id,
-            MemoryStoreConfig {
-                provider_refresh_interval: Duration::from_secs(5),
-                ..Default::default()
-            },
-        );
-
-        let key = Key::from(vec![1, 2, 3]);
-        let local_provider = ContentProvider {
-            peer: local_peer_id,
-            addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(10001u16))],
-        };
-
-        assert!(store.put_provider(key.clone(), local_provider.clone()));
-
-        assert_eq!(store.get_providers(&key), vec![local_provider.clone()]);
-        assert_eq!(store.local_providers.get(&key), Some(&local_provider));
-
-        // No actions are instantly generated.
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), store.next_action()).await,
-            Err(_),
-        ));
-        // The local provider is refreshed.
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(10), store.next_action())
-                .await
-                .unwrap(),
-            Some(MemoryStoreAction::RefreshProvider {
-                provided_key: key,
-                provider: local_provider
-            }),
-        );
-    }
-
-    #[tokio::test]
-    async fn local_provider_inserted_after_remote_provider_refresh() {
-        let local_peer_id = PeerId::random();
-        let mut store = MemoryStore::with_config(
-            local_peer_id,
-            MemoryStoreConfig {
-                provider_refresh_interval: Duration::from_secs(5),
-                ..Default::default()
-            },
-        );
-
-        let key = Key::from(vec![1, 2, 3]);
-
-        let remote_peer_id = PeerId::random();
-        let remote_provider = ContentProvider {
-            peer: remote_peer_id,
-            addresses: vec![multiaddr!(Ip4([192, 168, 0, 1]), Tcp(10000u16))],
-        };
-
-        let local_provider = ContentProvider {
-            peer: local_peer_id,
-            addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(10001u16))],
-        };
-
-        assert!(store.put_provider(key.clone(), remote_provider.clone()));
-        assert!(store.put_provider(key.clone(), local_provider.clone()));
-
-        let got_providers = store.get_providers(&key);
-        assert_eq!(got_providers.len(), 2);
-        assert!(got_providers.contains(&remote_provider));
-        assert!(got_providers.contains(&local_provider));
-
-        assert_eq!(store.local_providers.get(&key), Some(&local_provider));
-
-        // No actions are instantly generated.
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), store.next_action()).await,
-            Err(_),
-        ));
-        // The local provider is refreshed.
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(10), store.next_action())
-                .await
-                .unwrap(),
-            Some(MemoryStoreAction::RefreshProvider {
-                provided_key: key,
-                provider: local_provider
-            }),
-        );
-    }
-
-    #[tokio::test]
-    async fn removed_local_provider_not_refreshed() {
-        let local_peer_id = PeerId::random();
-        let mut store = MemoryStore::with_config(
-            local_peer_id,
-            MemoryStoreConfig {
-                provider_refresh_interval: Duration::from_secs(1),
-                ..Default::default()
-            },
-        );
-
-        let key = Key::from(vec![1, 2, 3]);
-        let local_provider = ContentProvider {
-            peer: local_peer_id,
-            addresses: vec![multiaddr!(Ip4([127, 0, 0, 1]), Tcp(10001u16))],
-        };
-
-        assert!(store.put_provider(key.clone(), local_provider.clone()));
-
-        assert_eq!(store.get_providers(&key), vec![local_provider.clone()]);
-        assert_eq!(store.local_providers.get(&key), Some(&local_provider));
-
-        store.remove_local_provider(key);
-
-        // The local provider is not refreshed in 10 secs (future fires at 1 sec and yields `None`).
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), store.next_action()).await,
-            Ok(None),
-        );
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(5), store.next_action()).await,
-            Err(_),
-        ));
+        assert_eq!(store.get_providers(&key), vec![refreshed, peers[1].clone()]);
+        assert_eq!(store.get_providers(&other_key), vec![other]);
     }
 }

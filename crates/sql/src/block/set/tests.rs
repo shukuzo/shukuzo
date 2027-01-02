@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use parity_scale_codec::{Decode as _, Encode as _};
+use shukuzo_core::memory::Budget;
 use shukuzo_store::import::Direction;
 
 use crate::block::set::BlockSet;
@@ -46,6 +48,21 @@ fn a_set_holds_its_blocks_in_ranges_that_never_touch() {
     }
     let shuffled = [(5, 9), (0, 3), (9, 2), (4, 6)].to_vec().encode();
     assert_eq!(BlockSet::decode(&mut shuffled.as_slice()).unwrap(), BlockSet::from(0..=9));
+}
+
+#[test]
+fn gathered_ranges_take_the_memory_of_their_set() {
+    let budget = Arc::new(Budget::try_new(4 * 64 * size_of::<(u32, u32)>()).unwrap());
+    let mut charge = budget.charge(0).unwrap();
+    let mut ranges = Vec::new();
+    // 64 ranges that do not touch, each run of eight of them given a hundred times.
+    for start in (0..100).flat_map(|_| (0..64_u32).step_by(8)) {
+        let more: Vec<_> = (start..start + 8).map(|at| 4 * at..=4 * at + 1).collect();
+        BlockSet::gather(&mut ranges, &more, &mut charge).unwrap();
+        assert_eq!(charge.bytes(), ranges.capacity() * size_of::<(u32, u32)>());
+    }
+    let expected = (0..64).map(|at| 4 * at..=4 * at + 1).collect();
+    assert_eq!(BlockSet::joined(ranges), expected);
 }
 
 #[test]

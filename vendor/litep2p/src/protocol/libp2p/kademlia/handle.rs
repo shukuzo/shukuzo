@@ -68,8 +68,7 @@ pub enum RoutingTableUpdateMode {
 /// Incoming record validation mode.
 #[derive(Debug, Copy, Clone)]
 pub enum IncomingRecordValidationMode {
-    /// Don't insert incoming records automatically to the local DHT store
-    /// and let the user do that by calling [`KademliaHandle::store_record()`].
+    /// Leave incoming records out of the local DHT store.
     Manual,
 
     /// Automatically accept all incoming records.
@@ -149,9 +148,6 @@ pub enum KademliaCommand {
     StartProviding {
         /// Provided key.
         key: RecordKey,
-
-        /// Query ID for the query.
-        query_id: QueryId,
     },
 
     /// Stop providing the key locally and refreshing the provider.
@@ -220,8 +216,8 @@ pub enum KademliaEvent {
         /// Provided key.
         provided_key: RecordKey,
 
-        /// Found providers with cached addresses. Returned providers are sorted by distane to the
-        /// provided key.
+        /// Found providers, sorted by distance to the provided key. Their addresses are already
+        /// known to the transport manager and left out.
         providers: Vec<ContentProvider>,
     },
 
@@ -242,17 +238,14 @@ pub enum KademliaEvent {
         query_id: QueryId,
     },
 
-    /// Incoming `PUT_VALUE` request received.
-    ///
-    /// In case of using [`IncomingRecordValidationMode::Manual`] and successful validation
-    /// the record must be manually inserted into the local DHT store with
-    /// [`KademliaHandle::store_record()`].
+    /// Incoming `PUT_VALUE` request received. Never sent: the SDK's network backend matches on it,
+    /// and nothing behind it reads the record.
     IncomingRecord {
         /// Record.
         record: Record,
     },
 
-    /// Incoming `ADD_PROVIDER` request received.
+    /// Incoming `ADD_PROVIDER` request received. Never sent, as [`KademliaEvent::IncomingRecord`].
     IncomingProvider {
         /// Provided key.
         provided_key: RecordKey,
@@ -358,13 +351,10 @@ impl KademliaHandle {
 
     /// Register as a content provider on the DHT.
     ///
-    /// Register the local peer ID & its `public_addresses` as a provider for a given `key`.
-    /// Returns [`Err`] only if `Kademlia` is terminating.
-    pub async fn start_providing(&mut self, key: RecordKey) -> QueryId {
-        let query_id = self.next_query_id();
-        let _ = self.cmd_tx.send(KademliaCommand::StartProviding { key, query_id }).await;
-
-        query_id
+    /// The local peer ID is announced as a provider for `key` while the node has
+    /// `public_addresses`, again whenever these change, and at every refresh interval.
+    pub async fn start_providing(&mut self, key: RecordKey) {
+        let _ = self.cmd_tx.send(KademliaCommand::StartProviding { key }).await;
     }
 
     /// Stop providing the key on the DHT.
@@ -386,8 +376,7 @@ impl KademliaHandle {
         query_id
     }
 
-    /// Store the record in the local store. Used in combination with
-    /// [`IncomingRecordValidationMode::Manual`].
+    /// Store the record in the local store.
     pub async fn store_record(&mut self, record: Record) {
         let _ = self.cmd_tx.send(KademliaCommand::StoreRecord { record }).await;
     }

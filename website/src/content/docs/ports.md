@@ -36,9 +36,24 @@ Serves metrics at `http://127.0.0.1:9615/metrics` ([Metrics](/docs/metrics)). `-
 
 ## Flight SQL
 
-Serves SQL over kept relations, runtime API calls and view functions. `shukuzo query` connects over `http://`, while ADBC, `pyarrow.flight` and Arrow JDBC connect over plain gRPC ([SQL](/docs/sql#other-flight-sql-clients)).
+Serves SQL over kept relations, runtime API calls and view functions. `shukuzo query` connects over `http://`, or over `https://` to a TLS proxy, while ADBC, `pyarrow.flight` and Arrow JDBC connect over plain gRPC ([SQL](/docs/sql#other-flight-sql-clients)).
 
 > **Warning** JSON-RPC, Flight SQL and Prometheus have no authentication or TLS. `--rpc-external` and `--prometheus-external` log `Warning Public listeners`. Expose them only behind an authenticating TLS reverse proxy.
+
+A [Caddy](https://caddyserver.com) site that serves JSON-RPC and Flight SQL on one domain, over TLS:
+
+```text
+node.example.org {
+	@flight header Content-Type application/grpc*
+	reverse_proxy /arrow.flight.protocol.FlightService/* h2c://127.0.0.1:8815
+	reverse_proxy @flight h2c://127.0.0.1:8815
+	reverse_proxy 127.0.0.1:9944 {
+		header_up Host {upstream_hostport}
+	}
+}
+```
+
+Routing `/arrow.flight.protocol.FlightService/*` alongside `@flight` sends browser `OPTIONS` preflights to port 8815. Start the node with `--rpc-methods safe`, because every request reaches it from localhost, and add authentication to the site unless anyone may use it. For browser clients, pass `--rpc-cors https://app.example.org` (localhost listeners only allow local origins by default) and let `OPTIONS` preflights bypass authentication. Clients, `shukuzo query` and `shukuzo status` among them, then connect to `https://node.example.org`.
 
 ## When a port is in use
 

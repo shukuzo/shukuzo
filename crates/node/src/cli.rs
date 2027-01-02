@@ -57,6 +57,11 @@ use tracing_subscriber::filter::Directive;
 )]
 const FINNEY: &[u8] = include_bytes!("../../../vectors/chain/finney/source.json.zst");
 
+/// The test network's raw chain spec, zstd-compressed: Subtensor's
+/// `chainspecs/raw_spec_testfinney.json` with an id of its own, so both networks fit under one base
+/// path, and a `grandpaWarpSyncCheckpoint` at block 5,534,451.
+const TEST_FINNEY: &[u8] = include_bytes!("../../../vectors/chain/test-finney/source.json.zst");
+
 /// The standard runtime shared by the pinned development and local specs.
 #[expect(clippy::large_include_file, reason = "the local presets share one embedded runtime")]
 const LOCAL_RUNTIME: &[u8] = include_bytes!("../../../vectors/chain/local/runtime.wasm");
@@ -117,13 +122,8 @@ const SDK_DATABASE_CACHE: usize = 1024;
 /// Concurrent runtime calls admitted across all runtimes, matching sc-cli's default per-runtime
 /// count (`RuntimeParams`, 8), with one slot reserved for on-chain work.
 const HEAD_INSTANCES: usize = 8;
-/// Linked runtimes kept by the executor, matching the store's code bound.
-const RUNTIME_CACHE: u8 = {
-    let [runtimes @ 1..=u8::MAX, 0, 0, 0] = shukuzo_store::runtime::RUNTIMES.to_le_bytes() else {
-        panic!("the store runtime bound fits in 1..=u8::MAX");
-    };
-    runtimes
-};
+/// Linked runtimes kept by the executor: the head's, and the other side of an upgrade.
+const RUNTIME_CACHE: u8 = 2;
 
 /// The data directory's names for the peer key and the keystore, as the SDK's node names them.
 const NETWORK_DIRECTORY: &str = "network";
@@ -184,6 +184,8 @@ pub struct Log {
 pub enum Chain {
     /// Finney, from the spec built into the binary.
     Finney,
+    /// Bittensor's test network, from the spec built into the binary.
+    TestFinney,
     Dev,
     Local,
     /// The chain spec in this file.
@@ -328,6 +330,7 @@ pub struct Run {
     pub rpc_max_connections: Option<NonZeroU32>,
     pub rpc_max_subscriptions_per_connection: u32,
     pub warp_sync_checkpoint_rpc: Option<()>,
+    pub query_storage_rpc: Option<()>,
     pub cors: Option<Cors>,
     pub rate_limit: RateLimit,
     /// Who may read the node's metrics.
@@ -343,7 +346,6 @@ pub struct Run {
     pub node_key: NodeKey,
     pub keystore: Keystore,
     pub sync: Option<SyncMode>,
-    pub private_ip: Option<bool>,
     pub validator: bool,
     pub dev_key: Option<&'static str>,
     pub grandpa: Grandpa,
@@ -367,6 +369,7 @@ impl Run {
         rpc_max_connections: None,
         rpc_max_subscriptions_per_connection: RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION,
         warp_sync_checkpoint_rpc: None,
+        query_storage_rpc: None,
         cors: None,
         rate_limit: RateLimit {
             calls_per_minute: None,
@@ -384,7 +387,6 @@ impl Run {
         node_key: NodeKey::Default,
         keystore: Keystore { path: None, password: Password::None },
         sync: None,
-        private_ip: None,
         validator: false,
         dev_key: None,
         grandpa: Grandpa::Enabled,
@@ -599,7 +601,7 @@ impl Chain {
     /// Loads the network fields and genesis, reading a file through a bounded buffer.
     pub fn document(&self, runtime: Option<&std::ffi::OsStr>) -> Result<Input, ConfigurationError> {
         let source = self.source()?;
-        if matches!(self, Self::File(_) | Self::Finney) {
+        if matches!(self, Self::File(_) | Self::Finney | Self::TestFinney) {
             return Input::read(source).map_err(|error| ConfigurationError::Input(Box::new(error)));
         }
         let wasm = match runtime {
@@ -619,6 +621,9 @@ impl Chain {
             }
             Self::Finney => {
                 Box::new(zstd::Decoder::new(FINNEY).expect("the built-in Finney spec is zstd"))
+            }
+            Self::TestFinney => {
+                Box::new(zstd::Decoder::new(TEST_FINNEY).expect("the built-in test spec is zstd"))
             }
             Self::File(path) => {
                 Box::new(std::fs::File::open(path).map_err(|source| {
@@ -908,7 +913,9 @@ fn network(
             listen_addresses.push(address);
         }
     }
-    let local = matches!(spec.chain_type(), ChainType::Local | ChainType::Development);
+    // Subtensor's spec of the public test network calls itself a development chain.
+    let local = run.chain != Chain::TestFinney
+        && matches!(spec.chain_type(), ChainType::Local | ChainType::Development);
     let mut boot_nodes = Vec::from(spec.boot_nodes());
     boot_nodes.extend(run.bootnodes.iter().cloned());
     Ok(NetworkConfiguration {
@@ -932,10 +939,7 @@ fn network(
             None => String::from(run.dev_key.unwrap_or("")),
         },
         client_version: format!("{NAME}/v{}", version()),
-        transport: TransportConfig::Normal {
-            enable_mdns: run.mdns,
-            allow_private_ip: run.private_ip.unwrap_or(local),
-        },
+        transport: TransportConfig::Normal { enable_mdns: run.mdns, allow_private_ip: true },
         max_parallel_downloads: PARALLEL_DOWNLOADS,
         max_blocks_per_request: MAX_BLOCKS_PER_REQUEST,
         min_peers_to_start_warp_sync: None,

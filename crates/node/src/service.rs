@@ -20,7 +20,7 @@ pub use engines::Engines;
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt as _, StreamExt as _};
 use parking_lot::Mutex;
-use sc_client_api::backend::Backend as _;
+use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use sc_client_api::execution_extensions::ExecutionExtensions;
 use sc_client_api::{BlockchainEvents as _, HeaderBackend as _};
 use sc_consensus::{BasicQueue, ImportQueue as _, LongestChain};
@@ -38,7 +38,7 @@ use sc_network_sync::SyncEventStream as _;
 use sc_network_sync::block_request_handler::BlockRequestHandler;
 use sc_network_sync::engine::SyncingEngine;
 use sc_network_sync::service::network::NetworkServiceProvider;
-use sc_network_sync::strategy::warp::{WarpSync, WarpSyncProvider};
+use sc_network_sync::strategy::warp::WarpSyncProvider;
 use sc_service::config::{ExecutorConfiguration, SyncMode};
 use sc_service::{
     BuildGenesisBlock, BuildNetworkAdvancedParams, ClientConfig, Configuration, KeystoreContainer,
@@ -67,12 +67,14 @@ pub use crate::pool::validation::Valid;
 pub use crate::prepared::{HeadExecuting, Import};
 pub use crate::rpc::{Listeners, reserve};
 use crate::service::consensus::{Consensus, Shutdown};
+use crate::service::network::NetworkClient;
 use crate::service::proof::WarpProvider;
 
 mod authoring;
 pub mod consensus;
 pub(crate) mod engines;
 pub(crate) mod keystore;
+mod network;
 mod proof;
 mod sealing;
 
@@ -236,15 +238,18 @@ impl SpawnEssentialNamed for Startup {
 /// (`node/src/command.rs:369`), an executor default of the one native pin.
 pub const HEAP_PAGES: u32 = 60_000;
 
-/// The store splits one 256 MiB budget among its page, trie node, native file and value caches.
+/// The store splits one 256 MiB budget among redb's pages, its native files and its values, which
+/// share theirs with rebuilt trie nodes.
 pub const CACHE_BYTES: u64 = 256 << 20;
 
 pub const STATE_REQUEST_CACHE_BYTES: usize = 1 << 20;
 
 /// Wasmtime compilation and BLS share one Rayon pool to stay within one CPU budget.
 pub fn global_pool(cpus: core::num::NonZero<usize>) -> Result<(), std::io::Error> {
+    let nice = shukuzo_platform::process::thread_nice()?;
     rayon::ThreadPoolBuilder::new()
         .num_threads(cpus.get())
+        .start_handler(move |_| shukuzo_platform::process::keep_nice(nice))
         .build_global()
         // plainstyle-allow(io-error-constructor): a pool enum changes the public result type.
         .map_err(std::io::Error::other)
@@ -313,6 +318,43 @@ pub fn store_directory(data: &Path) -> PathBuf {
 /// The compiled runtime cache under the chain's data path.
 pub fn executor_cache_directory(data: &Path) -> PathBuf {
     data.join("executor")
+}
+
+/// The directory root under which [`data_path`] and [`data_directories`] handle a default base
+/// path `base`.
+///
+/// Returns `base` itself when it or its parent exists, otherwise the highest missing ancestor
+/// below the nearest existing directory. An explicit `--base-path` does not call this, so a
+/// missing parent there is still refused.
+///
+/// # Errors
+///
+/// Returns the first ancestor that cannot be inspected, is not a directory, or is a link whose
+/// target is missing.
+pub fn default_base_root(base: &Path) -> Result<PathBuf, std::io::Error> {
+    let normalized: PathBuf = base.components().collect();
+    let mut child = None;
+    let mut current = normalized.as_path();
+    // Bound: each step strips one normal component from `current`.
+    loop {
+        match existing_directory(current) {
+            Ok(true) => return Ok(child.unwrap_or(current).to_path_buf()),
+            Ok(false) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotADirectory
+                    && std::fs::symlink_metadata(current).is_err() => {}
+            Err(error) => return Err(error),
+        }
+        let Some(parent) = current
+            .file_name()
+            .and_then(|_| current.parent())
+            .filter(|parent| !parent.as_os_str().is_empty())
+        else {
+            return Ok(current.to_path_buf());
+        };
+        child = Some(current);
+        current = parent;
+    }
 }
 
 /// Checks, without making anything, that the data path `data` descends from the operator's base
@@ -406,7 +448,10 @@ pub fn resources(
     shukuzo_store::Resources {
         hasher,
         effects,
-        budgets: shukuzo_store::Budgets { cache_bytes: CACHE_BYTES },
+        budgets: shukuzo_store::Budgets {
+            cache_bytes: CACHE_BYTES,
+            ..shukuzo_store::Budgets::DEFAULT
+        },
     }
 }
 
@@ -1062,7 +1107,7 @@ fn new_full(
             ipfs_server: config.network.ipfs_server,
             announce_block: config.announce_block,
             net_config,
-            client: Arc::clone(&client),
+            client: Arc::new(NetworkClient::new(Arc::clone(&client))),
             transaction_pool: Arc::clone(&transaction_pool),
             spawn_handle: task_manager.spawn_handle(),
             import_queue,
@@ -1178,6 +1223,7 @@ fn new_full(
         config.chain_spec.fork_id(),
     );
     let (warp_status, warped) = tokio::sync::watch::channel(None);
+    let (done, until_done) = tokio::sync::oneshot::channel();
     let warp_protocol = {
         let (sender, _requests) = async_channel::bounded(1);
         sc_network_sync::warp_request_handler::generate_request_response_config::<
@@ -1202,13 +1248,12 @@ fn new_full(
             begin,
             set_id,
             authorities,
-            protocol: warp_protocol.clone(),
+            protocol: warp_protocol,
             required: config
                 .network
                 .min_peers_to_start_warp_sync
                 .unwrap_or(MIN_PEERS_TO_START_WARP_SYNC),
         };
-        let (sdk_client, sdk_downloader) = (Arc::clone(&client), Arc::clone(&downloader));
         let warp_network = crate::warp::Network {
             sync: Arc::clone(&sync_service),
             handle: warp_handle,
@@ -1224,29 +1269,26 @@ fn new_full(
         spawn.spawn(
             "warp",
             Some("networking"),
-            supervised(
-                Arc::downgrade(&store),
-                "warp",
-                crate::warp::warp(
+            supervised(Arc::downgrade(&store), "warp", {
+                let receiving = crate::warp::warp(
                     Arc::clone(&store),
                     proving,
-                    move |target| {
-                        WarpSync::new(
-                            sdk_client,
-                            WarpSyncConfig::WithTarget(target),
-                            Some(warp_protocol),
-                            sdk_downloader,
-                            None,
-                        )
-                    },
                     engines,
                     warp_network,
                     (start, config.data_path.clone()),
                     warp_status,
-                ),
-            )
+                );
+                async move {
+                    receiving.await?;
+                    // reason: only a backfill that has ended drops its receiver.
+                    done.send(()).unwrap_or(());
+                    Ok::<_, crate::warp::WarpError>(())
+                }
+            })
             .boxed(),
         );
+    } else {
+        done.send(()).expect("the backfill below still holds the receiver");
     }
     // reason: the blocks below the store's lowest authenticated block come newest first from the
     // peers sync is connected to, each response kept once the store authenticates it.
@@ -1260,6 +1302,7 @@ fn new_full(
             crate::backfill::backfill(
                 Arc::clone(&store),
                 downloader,
+                until_done,
                 move || sync.event_stream("block-backfill"),
                 crate::backfill::Watches { waiting: backfill_waiting, counts: backfill_counts },
                 crate::backfill::Limits {
@@ -1382,6 +1425,9 @@ fn new_full(
         shared_page,
     };
     let voter_keys = voter_keystore(&config, &keystore);
+    if voter_keys.is_none() {
+        store.follow_finality();
+    }
     spawn.spawn(
         "on-transaction-imported",
         Some("transaction-pool"),
@@ -1688,6 +1734,21 @@ fn publish_chain_snapshot(
     chain_events.publish_current_event(writer, update);
 }
 
+/// Compiles the workers' form of the runtime at `block`, the best one, before older forms that
+/// wait, so that no call there waits for all of it. A state without code runs no calls.
+fn compile_best_form(store: &Store, block: &H256, compiled: &mut Option<[u8; H256::len_bytes()]>) {
+    let Ok(state) = store.state_at(*block, TrieCacheContext::Untrusted) else { return };
+    let Ok(selected) = state.code() else { return };
+    let code = selected.code().hash();
+    if compiled.replace(code) == Some(code) {
+        return;
+    }
+    // A call that needs a form which cannot be compiled reports the reason.
+    if let Ok(form) = store.worker_form(&code) {
+        store.chain().executor().advance(&form);
+    }
+}
+
 fn spawn_shared_page_chain(
     spawn: &dyn SpawnNamed,
     client: &Arc<Client>,
@@ -1701,6 +1762,9 @@ fn spawn_shared_page_chain(
     let mut finality = client.finality_notification_stream();
     let sync_service = Arc::clone(sync_service);
     let mut consensus = consensus.clone();
+    let mut compiled = None;
+    compile_best_form(store, &client.info().best_hash, &mut compiled);
+    let held = Arc::downgrade(store);
     spawn.spawn(
         "shared-page-chain",
         None,
@@ -1720,9 +1784,15 @@ fn spawn_shared_page_chain(
                                 origin: crate::boundary::wire::WireBlockOrigin::from(import.origin),
                                 is_new_best: import.is_new_best,
                                 is_major_syncing: sync_service.is_major_syncing(),
+                                code_hash: held
+                                    .upgrade()
+                                    .and_then(|kept| kept.unfinalized_code(&import.hash)),
                             },
                         );
                         append_chain_event(event, &consensus, &chain_events, &writer);
+                        if import.is_new_best && let Some(open) = held.upgrade() {
+                            compile_best_form(&open, &import.hash, &mut compiled);
+                        }
                     }
                     finalized = finality.next() => {
                         let Some(finalized) = finalized else { break };

@@ -73,10 +73,11 @@ impl Listener {
             wait::completed("the listener hands over the connection", self.receiver.recv())
                 .await
                 .expect("the listener is open");
-        accepted.stream.set_nodelay(true).unwrap();
-        accepted.stream.writable().await.unwrap();
+        let stream = TcpStream::from_std(accepted.stream).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream.writable().await.unwrap();
         Connection {
-            stream: accepted.stream,
+            stream,
             read: input::Buffer::default(),
             output: Output::default(),
             endpoint: accepted.endpoint,
@@ -183,7 +184,7 @@ async fn observed_http_input_keeps_its_place_while_waiting_for_credit() {
     let mut serving_idle = core::pin::pin!(listener.next().await.serve());
     echo(&mut idle, serving_idle.as_mut(), 2).await;
 
-    let input = Arc::clone(&listener.shared.budget);
+    let input = Arc::clone(&listener.shared.budget.root);
     let mut held = Vec::new();
     let large = input.limit().saturating_sub(shukuzo_workers::budget::SMALL_RESERVE_BYTES);
     if large > 0 {
@@ -384,7 +385,7 @@ async fn input_that_arrives_as_its_connection_is_chosen_gets_no_answer() {
         }
     };
     let calls = connection.calls(ConnectionId(0), None, None);
-    assert!(matches!(connection.request(pending, &calls).await, Next::Request));
+    assert!(matches!(connection.request(pending, &calls, None).await, Next::Request));
     drop(calls);
     assert_eq!(connection.read.bytes(), b"");
     connection.read = input::Buffer::default();
@@ -400,11 +401,9 @@ async fn input_that_arrives_as_its_connection_is_chosen_gets_no_answer() {
     );
 
     client.write_all(&tests::request(2)).await.unwrap();
-    wait::completed("the request is readable", connection.stream.readable()).await.unwrap();
-    assert!(matches!(
-        input::poll_peek(&connection.stream, &mut Context::from_waker(Waker::noop())),
-        Poll::Ready(Ok(1))
-    ));
+    let mut byte = [0];
+    let arrived = wait::completed("the request arrives", connection.stream.peek(&mut byte)).await;
+    assert_eq!(arrived.unwrap(), 1);
     let serving = connection.serve();
 
     let mut stop = listener.stop.subscribe();

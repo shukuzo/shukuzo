@@ -36,6 +36,7 @@ use sp_core::H256;
 
 use crate::block::set::BlockSet;
 use crate::boundary::Client;
+use crate::error::Place as _;
 use crate::predicate::{self, Predicate};
 use crate::pruning::Pruning;
 use crate::session::control::StatementControl;
@@ -277,7 +278,9 @@ impl Scan {
             return Ok(None);
         }
         let blocks = self.source.blocks.clone();
-        let Some(mut detail) = self.pruning.describe(blocks, &self.source.schema)? else {
+        let Some(mut detail) =
+            self.pruning.describe(&self.source.client, blocks, &self.source.schema)?
+        else {
             return Ok(None);
         };
         predicate::describe(
@@ -325,7 +328,7 @@ impl ExecutionPlan for Scan {
         Ok(Pruning::pushdown(
             self.clone(),
             &child_pushdown_result,
-            |name| name == "block",
+            |name| matches!(name, "block" | "timestamp"),
             |scan| &mut scan.pruning,
         ))
     }
@@ -438,7 +441,7 @@ pub(crate) fn narrow(client: &Client, blocks: BlockSet, filters: &[Expr]) -> Res
 fn timed(client: &Client, mut blocks: BlockSet, filters: &[Expr]) -> Result<BlockSet> {
     for filter in filters {
         if !blocks.is_empty()
-            && let Some((times, _)) = relation::span(filter, "timestamp", time::literal)
+            && let Some((times, _)) = time::span(filter)
         {
             blocks = blocks.within(&time::select(client, blocks.hull(), &times, filter)?);
         }
@@ -457,7 +460,7 @@ impl BlocksTable {
                 let number = self
                     .client
                     .numbers(vec![hash])
-                    .map_err(|failure| failure.into_error().context("blocks"))?
+                    .map_err(|failure| failure.into_error().at("blocks"))?
                     .pop()
                     .expect("one answer for the requested hash");
                 blocks = match number {
@@ -482,7 +485,7 @@ impl BlocksTable {
         let batch_size = context.session_config().batch_size();
         let control = context.session_config().get_extension::<StatementControl>();
         table::stream(Arc::clone(&self.schema), Arc::clone(&context), move || {
-            source.blocks = pruning.blocks(source.blocks, &source.schema)?;
+            source.blocks = pruning.blocks(&source.client, source.blocks, &source.schema)?;
             let filter_columns: Vec<_> = BlocksColumn::filtered(predicate.as_deref()).collect();
             let width = source
                 .columns
@@ -550,7 +553,7 @@ impl BlocksTable {
         let selected = if let Some(predicate) = condition {
             rows = blocks.numbers(self.direction()).collect();
             let batch = self.batch(blocks, columns, &predicate.schema, None, input)?;
-            predicate.retain(&batch, &mut rows)?;
+            predicate::retain(&predicate.expression, &batch, &mut rows)?;
             Some(rows.as_slice())
         } else {
             None
@@ -726,7 +729,7 @@ impl BlocksTable {
             let id = self
                 .client
                 .history(vec![request])
-                .map_err(|failure| failure.into_error().context("tables"))?;
+                .map_err(|failure| failure.into_error().at("tables"))?;
             *input.source = Some((
                 history::Capture { client: Arc::clone(&self.client), id },
                 input.file.clone(),
@@ -741,7 +744,7 @@ impl BlocksTable {
         let (rows, (requested, payloads, decodes)) = self
             .client
             .headers(capture.id, ranges, self.direction())
-            .map_err(|failure| failure.into_error().context("block"))?;
+            .map_err(|failure| failure.into_error().at("block"))?;
         input.record(&[requested, payloads, decodes]);
         input.held = rows;
         Ok(())

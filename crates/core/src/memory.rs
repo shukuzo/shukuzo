@@ -338,6 +338,13 @@ impl Budget {
         Ok(Charge { budget: Some(Arc::clone(self)), bytes })
     }
 
+    /// Whether `bytes` more for an owner already holding `own` bytes can ever fit in this budget.
+    #[must_use]
+    pub fn can_admit_for(&self, own: usize, bytes: usize) -> bool {
+        own.checked_add(bytes)
+            .is_some_and(|total| total <= self.limit.saturating_sub(self.ahead(self.size(total))))
+    }
+
     /// Admits bytes without blocking on an external preempting grant: draws only from already
     /// covered bytes or non-blocking spare room, without scheduling a preempting grow on failure.
     pub fn try_charge(self: &Arc<Self>, bytes: usize) -> Result<Charge, MemoryError> {
@@ -389,7 +396,21 @@ impl Budget {
         own: usize,
         bytes: usize,
     ) -> Result<Charge, MemoryError> {
-        self.reserve_wait(own, bytes).await?;
+        let total = own.checked_add(bytes).ok_or(MemoryError::Overflow)?;
+        self.reserve_wait(own, bytes, total).await?;
+        Ok(Charge { budget: Some(Arc::clone(self)), bytes })
+    }
+
+    /// Admits `bytes` in arrival order beside `beside` independently draining bytes of the same
+    /// connection, classifying small-reserve eligibility by `beside + bytes` without treating
+    /// `beside` as unreleasable memory of this waiter.
+    pub async fn charge_wait_beside(
+        self: &Arc<Self>,
+        beside: usize,
+        bytes: usize,
+    ) -> Result<Charge, MemoryError> {
+        let total = beside.saturating_add(bytes);
+        self.reserve_wait(0, bytes, total).await?;
         Ok(Charge { budget: Some(Arc::clone(self)), bytes })
     }
 
@@ -743,12 +764,18 @@ impl Budget {
         }
     }
 
-    /// Admits `bytes` more for an owner of `own` bytes, waiting for the others to release theirs.
-    async fn reserve_wait(&self, own: usize, bytes: usize) -> Result<(), MemoryError> {
-        let total = own.checked_add(bytes).ok_or(MemoryError::Overflow)?;
-        let size = self.size(total);
+    /// Admits `bytes` more for an owner of `own` unreleasable bytes, classifying small-reserve
+    /// eligibility by `classify` and waiting for others to release theirs.
+    async fn reserve_wait(
+        &self,
+        own: usize,
+        bytes: usize,
+        classify: usize,
+    ) -> Result<(), MemoryError> {
+        let needed = own.checked_add(bytes).ok_or(MemoryError::Overflow)?;
+        let size = self.size(classify);
         let most = self.limit - self.ahead(size);
-        if total > most {
+        if needed > most {
             return Err(MemoryError::Exhausted);
         }
         let line = if own > 0 { Line::Growing } else { Line::Fresh(size) };
@@ -774,14 +801,15 @@ impl Budget {
         loop {
             // Register before retrying so a concurrent release or grow completion cannot be missed.
             let released = place.turn.listen();
-            let admitted = match self.try_claim(line, place.ticket, own, bytes, &mut asked_epoch)? {
-                Claim::Admitted => true,
-                Claim::Wait => false,
-                Claim::Kick => {
-                    self.grow_request.notify(1);
-                    false
-                }
-            };
+            let admitted =
+                match self.try_claim(line, place.ticket, own, bytes, size, &mut asked_epoch)? {
+                    Claim::Admitted => true,
+                    Claim::Wait => false,
+                    Claim::Kick => {
+                        self.grow_request.notify(1);
+                        false
+                    }
+                };
             let next = {
                 let mut account = self.account.lock();
                 if admitted {
@@ -806,9 +834,9 @@ impl Budget {
         ticket: Option<u64>,
         own: usize,
         bytes: usize,
+        size: Size,
         asked_epoch: &mut Option<u64>,
     ) -> Result<Claim, MemoryError> {
-        let size = self.size(own + bytes);
         let mut account = self.account.lock();
         if !account.may_claim(line, ticket) {
             return Ok(Claim::Wait);
@@ -1003,7 +1031,7 @@ impl Charge {
         }
         let grown = self.bytes.checked_add(bytes).ok_or(MemoryError::Overflow)?;
         if let Some(budget) = &self.budget {
-            budget.reserve_wait(self.bytes, bytes).await?;
+            budget.reserve_wait(self.bytes, bytes, grown).await?;
         }
         self.bytes = grown;
         Ok(())
@@ -1029,6 +1057,15 @@ impl Charge {
             self.shrink(bytes);
             return Err(MemoryError::Allocation);
         }
+        Ok(())
+    }
+
+    /// Adds `added` to `items`, whose capacity at least doubles where it is too small.
+    pub fn extend<T: Copy>(&mut self, items: &mut Vec<T>, added: &[T]) -> Result<(), MemoryError> {
+        if added.len() > items.capacity() - items.len() {
+            self.reserve(items, added.len().max(items.capacity()))?;
+        }
+        items.extend_from_slice(added);
         Ok(())
     }
 

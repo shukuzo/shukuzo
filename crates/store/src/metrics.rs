@@ -280,8 +280,8 @@ impl Metrics {
     }
 }
 
-/// The gauge of kept and spilled files whose identity holds an open descriptor, which each
-/// identity raises when its first read opens the file and lowers when it drops.
+/// The gauge of kept and spilled files whose identity holds an open descriptor, which a
+/// read that opens the file raises and its close lowers.
 pub(crate) fn open_files() -> Result<Gauge<U64>, PrometheusError> {
     Gauge::new(
         "shukuzo_open_files",
@@ -551,8 +551,10 @@ impl Collector for Occupancy {
             gauge.set(u64::try_from(count).expect("a generation count fits in 64 bits"));
         }
         // reason: both sides are two-element arrays.
-        for (gauge, bytes) in
-            self.bytes.iter().zip([store.nodes().payload(), store.core().shared.cache.payload()])
+        for (gauge, bytes) in self
+            .bytes
+            .iter()
+            .zip([store.core().values.payload(), store.core().shared.cache.payload()])
         {
             gauge.set(bytes);
         }
@@ -591,9 +593,9 @@ mod tests {
             crate::pruning::Pruning { states: None, blocks: None },
         );
 
-        assert_eq!(store.core().shared.open_files.get(), 0);
+        assert_eq!(store.core().shared.open_files.count().get(), 0);
         let status = crate::metrics::Status::capture(&store);
-        assert_eq!(store.core().shared.open_files.get(), 0);
+        assert_eq!(store.core().shared.open_files.count().get(), 0);
 
         assert_eq!(status.info.best_hash, chain.headers[0].hash());
         assert_eq!(status.info.finalized_hash, chain.headers[0].hash());
@@ -683,7 +685,7 @@ mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
             },
             Some(&registry),
             &crate::testing::RANDOMNESS,
@@ -788,7 +790,7 @@ mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
             },
             Some(&registry),
             &crate::testing::RANDOMNESS,
@@ -826,35 +828,35 @@ mod tests {
         drop(state);
         reads(&registry, &[("shukuzo_publications", 1)]);
 
-        crate::nodes::tests::clear(store.nodes());
+        store.core().values.clear();
         store.core().shared.cache.clear();
         reads(
             &registry,
             &[("shukuzo_cache_bytes{cache=nodes}", 0), ("shukuzo_cache_bytes{cache=files}", 0)],
         );
-        // reason: a node's shard is its hash's first byte, and a file block's its identity's
-        // first eight bytes xor its offset, so offsets 0 and 1 and first bytes 1 and 2 each name
-        // two shards.
+        // reason: a file block's shard is its identity's first eight bytes xor its offset, so
+        // offsets 0 and 1 name two shards.
         let file = crate::File::import(&mut b"occupancy".as_slice()).unwrap();
         let role = crate::cache::Role::Payload;
-        store.nodes().insert(&sp_core::H256::repeat_byte(2), Vec::with_capacity(100));
+        let small = sp_core::H256::repeat_byte(2);
+        store.core().values.insert_node(&small, &[7; 100]);
         store.core().shared.cache.insert(&file, role, 1, 100, 0, &[7; 100]);
         reads(
             &registry,
             &[
-                ("shukuzo_cache_bytes{cache=nodes}", 100),
+                ("shukuzo_cache_bytes{cache=nodes}", 100 + 33),
                 ("shukuzo_cache_bytes{cache=files}", 100 + 23),
             ],
         );
-        // reason: 128 entries of 128 KiB exceed both one node shard and the 15 MiB native share of
-        // the 64 MiB budget, so both caches evict; what remains is counted by reading it back.
+        // reason: 128 entries of 128 KiB exceed the 16 MiB share of either cache in the 64 MiB
+        // budget, so both caches evict; what remains is counted by reading it back.
         let node = |index: u8| {
             let mut hash = sp_core::H256::repeat_byte(1);
             hash.0[1] = index;
             hash
         };
         for index in 0..128_u8 {
-            store.nodes().insert(&node(index), vec![7; LARGE]);
+            store.core().values.insert_node(&node(index), &[7; LARGE]);
             store.core().shared.cache.insert(
                 &file,
                 role,
@@ -864,20 +866,22 @@ mod tests {
                 &[7; LARGE],
             );
         }
-        let nodes =
-            (0..128_u8).filter(|index| store.nodes().get(&node(*index)).is_some()).count() as u64;
+        let nodes = (0..128_u8)
+            .filter(|index| store.core().values.node(&node(*index)).is_some())
+            .count() as u64;
         let files = (0..128_u32)
             .filter(|crc| {
                 store.core().shared.cache.get(&file, role, 0, LARGE as u32, *crc).is_some()
             })
             .count() as u64;
         assert!((1..128).contains(&nodes) && (1..128).contains(&files), "{nodes} {files}");
+        let small_node = u64::from(store.core().values.node(&small).is_some()) * (100 + 33);
         let small_file =
             u64::from(store.core().shared.cache.get(&file, role, 1, 100, 0).is_some()) * (100 + 23);
         reads(
             &registry,
             &[
-                ("shukuzo_cache_bytes{cache=nodes}", 100 + nodes * LARGE as u64),
+                ("shukuzo_cache_bytes{cache=nodes}", small_node + nodes * (LARGE as u64 + 33)),
                 ("shukuzo_cache_bytes{cache=files}", small_file + files * (LARGE as u64 + 23)),
             ],
         );
@@ -917,7 +921,7 @@ mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
             },
             Some(&registry),
             &crate::testing::RANDOMNESS,

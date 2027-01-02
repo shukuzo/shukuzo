@@ -3,6 +3,7 @@
 use core::fmt;
 use core::ops::ControlFlow;
 use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use finality_grandpa::voter_set::VoterSet;
@@ -1693,6 +1694,65 @@ impl<'bytes> Iterator for WarpSyncProof<'bytes> {
     }
 }
 
+/// The justification `proof` holds, once GRANDPA can count its votes.
+///
+/// Every vote is for the number its block has in the given ancestry, and nobody casts more than the
+/// two an equivocation has. Neither the voters nor their signatures or weight are checked.
+pub fn well_formed(proof: &[u8]) -> Result<GrandpaJustification<Block>, StoreError> {
+    let mut raw = proof;
+    let raw = WarpSyncProof::justification(&mut raw, Form::Raw).is_ok() && raw.is_empty();
+    let read = match GrandpaJustification::<Block>::decode_all(&mut &*proof) {
+        // reason: GRANDPA reads the older form where the votes of the newer one do not verify.
+        Ok(_) if raw => return Err(bad_justification("invalid commit")),
+        Ok(read) => read,
+        Err(_) => GrandpaJustification::<Block>::decode_with_legacy(proof)
+            .map_err(|_undecoded| sp_blockchain::Error::JustificationDecode)?,
+    };
+    let commit = &read.justification.commit;
+    let mut places = HashMap::from([(commit.target_hash, commit.target_number)]);
+    for header in &read.justification.votes_ancestries {
+        let Some(below) = header.number.checked_sub(1) else {
+            return Err(bad_justification("invalid commit"));
+        };
+        for (hash, number) in [(header.hash(), header.number), (header.parent_hash, below)] {
+            if *places.entry(hash).or_insert(number) != number {
+                return Err(bad_justification("invalid commit"));
+            }
+        }
+    }
+    let mut cast = BTreeMap::new();
+    for vote in &commit.precommits {
+        let count = cast.entry(&vote.id).or_insert(0_u8);
+        *count += 1;
+        let place = places.get(&vote.precommit.target_hash);
+        if *count > 2 || place != Some(&vote.precommit.target_number) {
+            return Err(bad_justification("invalid commit"));
+        }
+    }
+    Ok(read)
+}
+
+fn bad_justification(cause: &str) -> StoreError {
+    let message = format!("{cause} in grandpa justification");
+    StoreError::from(sp_blockchain::Error::BadJustification(message))
+}
+
+/// Walks the warp proof `proof`, whose blocks rise from `from` or above, each with a well formed
+/// justification: the number after its last block, and whether the proof ends there.
+pub fn well_formed_warp(proof: &[u8], mut from: u32) -> Result<(u32, bool), StoreError> {
+    for fragment in WarpSyncProof::try_new(proof)? {
+        let (mut header, justification) = fragment?;
+        let number = Header::decode_all(&mut header)?.number;
+        // reason: GRANDPA also verifies a proof that starts over at a hard fork, which the store
+        // refuses, and then no longer knows the set the other proofs go on from.
+        let next = number.checked_add(1).filter(|_| number >= from);
+        from = next.ok_or(StoreError::InvalidProof)?;
+        let _ = well_formed(justification)?;
+    }
+    // reason: the flag is the last byte of the encoding.
+    Ok((from, proof.last() == Some(&1)))
+}
+
 /// The verified justification in GRANDPA's wire and storage form.
 pub(crate) fn finalizes(
     proof: &[u8],
@@ -1700,15 +1760,13 @@ pub(crate) fn finalizes(
     set_id: u64,
     voters: &Authorities,
 ) -> Result<Vec<u8>, StoreError> {
+    let read = well_formed(proof)?;
+    if read.target() != (target.1, target.0) {
+        return Err(bad_justification("invalid commit target"));
+    }
     let activation = if voters.kind != Roster::Classical { Some(set_id) } else { None };
-    let verified = GrandpaJustification::<Block>::decode_and_verify_finalizes_with_activation(
-        proof,
-        *target,
-        set_id,
-        &voters.set,
-        activation,
-    )?;
-    Ok(verified.encode_with_legacy())
+    read.verify_with_activation(set_id, &voters.list, activation)?;
+    Ok(read.encode_with_legacy())
 }
 
 /// Checks an ordinary recovery block against its publisher's signing set.
@@ -1726,7 +1784,7 @@ pub fn verify_recovery(
     if voters.set.len().get() != authorities.len() {
         return Err(StoreError::InvalidAuthorities);
     }
-    let proof = GrandpaJustification::<Block>::decode_with_legacy(proof)?;
+    let proof = well_formed(proof)?;
     if proof.target() != (header.number, header.hash()) {
         return Err(StoreError::InvalidCheckpoint);
     }

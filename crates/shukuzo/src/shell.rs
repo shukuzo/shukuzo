@@ -7,7 +7,8 @@ use shukuzo_sql::sqlparser::tokenizer::{Location, Token, Tokenizer, TokenizerErr
 use sp_runtime::generic::BlockId;
 
 /// The commands available at the SQL prompt.
-pub(crate) const COMMANDS: &str = "\\help, \\tables, \\schema NAME, \\at BLOCK, \\head, \\quit";
+pub(crate) const COMMANDS: &str =
+    "\\help, \\tables [PATTERN], \\schema NAME, \\at BLOCK, \\head, \\quit";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Statement<'input> {
@@ -123,7 +124,7 @@ fn byte(input: &str, location: Location) -> usize {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command<'input> {
     Help,
-    Tables,
+    Tables(Option<&'input str>),
     Schema(&'input str),
     At(BlockId<Block>),
     Head,
@@ -147,7 +148,7 @@ impl<'input> Command<'input> {
         };
         match (command, argument) {
             ("\\help", None) => Ok(Self::Help),
-            ("\\tables", None) => Ok(Self::Tables),
+            ("\\tables", pattern) => Ok(Self::Tables(pattern)),
             ("\\schema", Some(name)) => Ok(Self::Schema(name)),
             ("\\at", Some(block)) => cli::block(block).map(Self::At).map_err(ParseError::Block),
             ("\\head", None) => Ok(Self::Head),

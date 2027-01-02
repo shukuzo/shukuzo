@@ -156,7 +156,9 @@ impl RoutingTable {
             entry.connection = ConnectionType::Connected;
 
             if let Endpoint::Dialer { address, .. } = endpoint {
-                entry.address_store.insert(AddressRecord::from_raw_multiaddr_with_score(
+                // reason: TCP reports the address without the peer ID that a failure names.
+                entry.address_store.insert(AddressRecord::new(
+                    &entry.peer,
                     address,
                     scores::CONNECTION_ESTABLISHED,
                 ));
@@ -230,13 +232,22 @@ impl RoutingTable {
         }
     }
 
-    /// Get `limit` closest peers to `target` from the k-buckets.
+    /// Get `limit` closest peers to `target` from the k-buckets, without those that failed. Once
+    /// all have failed, the local node was offline and all are returned again.
     pub fn closest<K: Clone>(&mut self, target: &Key<K>, limit: usize) -> Vec<KademliaPeer> {
-        ClosestBucketsIter::new(self.local_key.distance(&target))
-            .flat_map(|index| self.buckets[index.get()].closest_iter(target))
-            .take(limit)
-            .cloned()
-            .collect()
+        let peers = || {
+            ClosestBucketsIter::new(self.local_key.distance(&target))
+                .flat_map(|index| self.buckets[index.get()].closest_iter(target))
+        };
+        let is_usable = |peer: &&KademliaPeer| {
+            peer.connection == ConnectionType::Connected || peer.address_store.has_usable()
+        };
+
+        let usable: Vec<_> = peers().filter(is_usable).take(limit).cloned().collect();
+        match usable.is_empty() {
+            true => peers().take(limit).cloned().collect(),
+            false => usable,
+        }
     }
 }
 
@@ -329,7 +340,8 @@ impl Iterator for ClosestBucketsIter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::libp2p::kademlia::types::ConnectionType;
+    use crate::{protocol::libp2p::kademlia::types::ConnectionType, types::ConnectionId};
+    use std::collections::HashSet;
 
     #[test]
     fn closest_peers() {
@@ -355,6 +367,47 @@ mod tests {
 
             prev = Some(target.distance(&peer.key));
         }
+    }
+
+    #[test]
+    fn failed_peers_are_left_out_until_all_have_failed() {
+        let mut table = RoutingTable::new(Key::from(PeerId::random()));
+        let address: Multiaddr = "/ip4/192.0.2.1/tcp/30333".parse().unwrap();
+        let peers: Vec<_> = (0..3).map(|_| PeerId::random()).collect();
+        for peer in &peers {
+            let connection = ConnectionType::NotConnected;
+            table.add_known_peer(*peer, vec![address.clone()], connection);
+        }
+        let fail = |table: &mut RoutingTable, peer: PeerId| {
+            let address = address.clone().with(Protocol::P2p(peer.into()));
+            table.on_dial_failure(Key::from(peer), &[address]);
+        };
+        let closest = |table: &mut RoutingTable| {
+            let found = table.closest(&Key::from(PeerId::random()), 20);
+            found.into_iter().map(|peer| peer.peer).collect::<HashSet<_>>()
+        };
+
+        fail(&mut table, peers[0]);
+        assert_eq!(closest(&mut table), HashSet::from([peers[1], peers[2]]));
+
+        // A peer that connected answers whatever its addresses are worth.
+        for endpoint in [Endpoint::listener, Endpoint::dialer] {
+            let endpoint = endpoint(address.clone(), ConnectionId::from(0usize));
+            table.on_connection_established(Key::from(peers[0]), endpoint);
+            assert_eq!(closest(&mut table), HashSet::from_iter(peers.clone()));
+
+            let KBucketEntry::Occupied(entry) = table.entry(Key::from(peers[0])) else {
+                panic!("peer is known");
+            };
+            entry.connection = ConnectionType::NotConnected;
+            fail(&mut table, peers[0]);
+            assert_eq!(closest(&mut table), HashSet::from([peers[1], peers[2]]));
+        }
+
+        for peer in &peers[1..] {
+            fail(&mut table, *peer);
+        }
+        assert_eq!(closest(&mut table), HashSet::from_iter(peers));
     }
 
     // generate random peer that falls in to specified k-bucket.

@@ -414,6 +414,7 @@ pub(crate) mod tests {
     use shukuzo_core::merkle::Entry;
     use sp_core::crypto::AccountId32;
 
+    use crate::code::declared::reader;
     use crate::import::index::domain::TypeDomain;
     use crate::import::index::identity::Occurrence;
     use crate::import::index::{derive, extract, items, tests};
@@ -473,8 +474,7 @@ pub(crate) mod tests {
             docs: Vec::new(),
         });
         let metadata = crate::tests::prepared::decoded(raw);
-        let mut point = crate::code::declared::reader::Point::fresh(&metadata).unwrap();
-        let schema = derive::Schema::try_new(&mut point).unwrap();
+        let schema = reader::tests::declared(&metadata, derive::Schema::try_new).unwrap();
         assert!(schema.events.is_some());
         let alice = [3_u8; 32];
         let value = [Compact(1_u32).encode(), vec![1, 0, 0], alice.to_vec(), vec![0]].concat();

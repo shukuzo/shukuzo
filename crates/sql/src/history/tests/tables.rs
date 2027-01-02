@@ -256,7 +256,7 @@ async fn keep_the_captured_metadata() {
     }
     let sql = r#"SELECT value FROM "Before"."Value""#;
     let rows = after.prepare(sql, Vec::new()).await.err();
-    let call = after.prepare("SELECT Before.Value(block => 0)", Vec::new()).await.err();
+    let call = after.prepare("SELECT Before.Value()", Vec::new()).await.err();
     let missing = after
         .prepare("SELECT Never.Value()", Vec::new())
         .await
@@ -1746,6 +1746,16 @@ async fn schema_bindings_use_parameters() {
         let rows = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
         assert_eq!(rows[0].column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), count);
     }
+    for catalog in ["chain", "changes"] {
+        let sql = format!(
+            "SELECT count(*) FROM {catalog}.information_schema.tables WHERE table_name = 'Value'"
+        );
+        let count = tests::rows(&mut session, &sql).await;
+        assert_eq!(count.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 2);
+    }
+    let unknown = session.prepare("SELECT * FROM other.information_schema.tables", Vec::new());
+    let unknown = unknown.await.unwrap_err().to_string();
+    assert!(unknown.contains("table 'other.information_schema.tables' not found"), "{unknown}");
     let series = tests::rows(&mut session, "SELECT * FROM range(1, 2)").await;
     assert_eq!(series.num_rows(), 1);
     for value in [Some(2), None] {
@@ -1772,13 +1782,40 @@ async fn schema_bindings_use_parameters() {
             .unwrap();
         assert_eq!(bound, literal, "{wrapper}");
     }
-    for (literal, function) in [("[]", "make_array()"), ("ARRAY[1, 2]", "make_array(1, 2)")] {
+    let nested = "FROM (SELECT named_struct('items', [named_struct('n', 1)]) AS v) AS t";
+    for (literal, function) in [
+        ("[]", "make_array()"),
+        ("ARRAY[1, 2]", "make_array(1, 2)"),
+        ("(named_struct('n', 1)).n", "named_struct('n', 1)['n']"),
+        (
+            "named_struct('v', named_struct('n', 1)).v.n",
+            "named_struct('v', named_struct('n', 1))['v']['n']",
+        ),
+        (
+            &format!("(SELECT v.items[1].n {nested})"),
+            &format!("(SELECT v['items'][1]['n'] {nested})"),
+        ),
+        (
+            &format!("(SELECT t.v.items[1].n {nested})"),
+            &format!("(SELECT v['items'][1]['n'] {nested})"),
+        ),
+    ] {
         let explain = async |expr: &str| {
             session.prepare(&format!("EXPLAIN SELECT {expr} AS x"), Vec::new()).await.unwrap().0
         };
         assert_eq!(explain(literal).await, explain(function).await, "{literal}");
     }
-    for id in ["?", "$", "$expected"] {
+    let values = [40, 2].map(|value| ScalarValue::Int64(Some(value)).into());
+    let marked = session.prepare("SELECT ? - ? AS x, '?' AS y", values.to_vec()).await.unwrap().0;
+    let numbered =
+        session.prepare("SELECT $1 - $2 AS x, '?' AS y", values.to_vec()).await.unwrap().0;
+    assert_eq!(marked, numbered);
+    let mixed = session.prepare("SELECT ? - $2", values.to_vec()).await.unwrap_err();
+    assert_eq!(
+        crate::error::wording(&mixed).to_string(),
+        "a statement writes its parameters as ? or as $1, $2, not as both"
+    );
+    for id in ["$", "$expected"] {
         let error = session
             .prepare(&format!("SELECT {id}"), vec![ScalarValue::Int64(Some(1)).into()])
             .await
@@ -1881,6 +1918,21 @@ async fn refusals_say_what_was_written_and_what_to_write() {
     }
 }
 
+/// The rule and the expression of the engine that met a failure are not told with it.
+#[tokio::test]
+async fn a_failure_reads_as_its_cause_alone() {
+    let (_directory, store) = tests::point_read::stored(2);
+    let session = tests::session(&store).await;
+    let error = session
+        .schema("SELECT value FROM Measure.Map WHERE key_0 = 'abc'", Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        crate::error::wording(&error).to_string(),
+        "Cannot cast string 'abc' to value of UInt32 type"
+    );
+}
+
 #[tokio::test]
 async fn unsupported_versions_fail_before_table_resolution() {
     let (_directory, store) = tests::point_read::stored(2);
@@ -1889,7 +1941,7 @@ async fn unsupported_versions_fail_before_table_resolution() {
         "FOR SYSTEM_TIME AS OF 4093",
         "AT (TIMESTAMP => '2026-01-01')",
         "BEFORE (OFFSET => 3)",
-        "TIMESTAMP AS OF now()",
+        "TIMESTAMP AS OF (SELECT now())",
         "CHANGES (INFORMATION => DEFAULT) AT (TIMESTAMP => '2026-01-01')",
     ] {
         let sql = format!("SELECT * FROM Measure.Map {version}");

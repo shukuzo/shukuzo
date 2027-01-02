@@ -27,6 +27,8 @@ use crate::{ErrorKind, File, Store, StoreError};
 
 /// redb's page size, the unit in which unsynchronized writes land or are lost.
 const PAGE: usize = 4096;
+/// The bytes of a kept file's footer, which end it.
+const FOOTER: u64 = file::packed::directory::PACKED_FOOTER as u64;
 
 /// Each name in a directory, with its inode and whether it is a directory.
 type Names = BTreeMap<OsString, (u64, bool)>;
@@ -277,6 +279,15 @@ fn restore(root: &Path, image: &Image) {
     }
 }
 
+/// A scratch directory holding `image`. No power loss reaches it, so its synchronizations are not
+/// issued: macOS empties the drive's cache for each.
+fn restored(image: &Image) -> (shukuzo_test_utils::directory::Scratch, Observing) {
+    let directory = shukuzo_test_utils::directory::scratch();
+    restore(directory.path(), image);
+    let unissued = crate::sync::testing::observe(directory.path(), Arc::new(|_, _, _| {}));
+    (directory, unissued)
+}
+
 /// Seeds of `store_images_survive_power_loss`, each a power loss in import and one in
 /// range publication.
 const SEEDS: u64 = 40;
@@ -292,7 +303,7 @@ fn open(recovery: &Recovery, directory: &Path) -> Result<Arc<Store>, StoreError>
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            budgets: crate::Budgets::DEFAULT,
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -358,9 +369,8 @@ fn a_main_named_before_a_stop_stays_named_through_later_opens() {
             disk.random = SplitMix64(seed);
             disk.image()
         };
-        let restored = shukuzo_test_utils::directory::scratch();
-        restore(restored.path(), &image);
-        let path = restored.path().join("store");
+        let (directory, _unissued) = restored(&image);
+        let path = directory.path().join("store");
         assert!(
             path.join("store.redb").exists(),
             "seed {seed}: {:?}",
@@ -395,7 +405,7 @@ fn a_creation_stopped_after_publishing_its_state_is_discarded() {
         crate::chain::Request::from(Arc::clone(&recovery.chain)),
         crate::Resources {
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            budgets: crate::Budgets::DEFAULT,
             hasher: crate::SeedableRandomState::fixed(),
         },
     )
@@ -412,7 +422,7 @@ fn a_creation_stopped_after_publishing_its_state_is_discarded() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            budgets: crate::Budgets::DEFAULT,
         },
         None,
         &crate::testing::OTHER_RANDOMNESS,
@@ -559,13 +569,43 @@ fn intact(store: &Store, seed: u64) {
     }
 }
 
-/// Flips one bit in the native footer, which every kept reader consumes.
-fn damage_footer(path: &Path, length: u64, random: &mut SplitMix64) {
-    let mut bytes = fs::read(path).unwrap();
-    let bit = random
-        .within((length - file::packed::directory::PACKED_FOOTER as u64) * 8..=length * 8 - 1);
-    bytes[usize::try_from(bit / 8).unwrap()] ^= 1 << (bit % 8);
-    fs::write(path, &bytes).unwrap();
+/// Flips one bit of `bytes` of the file at `path`.
+fn damage(path: &Path, bytes: core::ops::Range<u64>, random: &mut SplitMix64) {
+    let bit = random.within(bytes.start * 8..=bytes.end * 8 - 1);
+    let mut held = fs::read(path).unwrap();
+    held[usize::try_from(bit / 8).unwrap()] ^= 1 << (bit % 8);
+    fs::write(path, &held).unwrap();
+}
+
+/// An open names the read of its database that failed, not one after it: redb answers those with
+/// an error that no longer says what happened.
+#[test]
+fn an_open_names_the_page_it_cannot_read() {
+    let state = (0..500_u32).map(|key| (key.to_be_bytes().to_vec(), Some(vec![7; 8]))).collect();
+    let signed = crate::store::backend::tests::Signed::bootstrapped(vec![(None, state)]);
+    let recovery = Recovery { chain: Arc::new(signed.chain()), ..Recovery::new() };
+    let directory = shukuzo_test_utils::directory::scratch();
+    signed.bootstrap(&open(&recovery, directory.path()).unwrap());
+    let image = PowerLoss::new(directory.path()).disk.lock().stable();
+    let mut random = SplitMix64::default();
+    for name in ["store.redb", "state.redb"] {
+        let held = image[Path::new(name)].as_ref().unwrap();
+        let mut refused = 0;
+        for (page, bytes) in held.chunks(PAGE).enumerate().filter(|(_, bytes)| bytes[0] == 2) {
+            // reason: after 8 bytes, a branch page holds its children's checksums of 16 bytes and
+            // then their page numbers of 8, whose fourth and fifth reach far past the file's end.
+            let children = usize::from(u16::from_le_bytes([bytes[2], bytes[3]])) + 1;
+            let second = (page * PAGE + 8 + 16 * children + 8) as u64;
+            let (copy, _unissued) = restored(&image);
+            damage(&copy.path().join(name), second + 3..second + 5, &mut random);
+            // reason: an open reaches no page that an earlier commit freed.
+            let Err(error) = open(&recovery, copy.path()) else { continue };
+            let text = format!("{error:?}");
+            assert!(text.contains("failed to fill whole buffer"), "{name}, page {page}: {text}");
+            refused += 1;
+        }
+        assert!(refused > 0, "{name}");
+    }
 }
 
 /// What the fault-free import and range publication of `store_images_survive_power_loss`
@@ -636,7 +676,8 @@ impl Reference {
         let damaged = store.core.shared.directory.join(file.name());
         let length = fs::metadata(&damaged).unwrap().len();
         drop(store);
-        damage_footer(&damaged, length, &mut random);
+        // An open reads every kept file's footer.
+        damage(&damaged, length - FOOTER..length, &mut random);
         let refused = open(recovery, path).and_then(|store| {
             let pin = store.pin(kind, *from)?;
             let mut rows = pin.scan_blocks(
@@ -698,7 +739,9 @@ impl Reference {
         let damaged = receiver.core.shared.directory.join(file.name());
         drop(receiver);
         let receiver = open(recovery, path).unwrap();
-        damage_footer(&damaged, bytes.len() as u64, &mut random);
+        // The first reader of a kept file reads the root of its directory, which ends at the footer.
+        let end = bytes.len() as u64 - FOOTER;
+        damage(&damaged, end - 1..end, &mut random);
         let read = || -> Result<(), StoreError> {
             let pin = receiver.pin(kind, *from)?;
             let mut rows = pin.scan_blocks(
@@ -715,7 +758,7 @@ impl Reference {
             Ok(())
         };
         let Err(error) = read() else {
-            panic!("seed {seed}: kept reader accepted a damaged footer")
+            panic!("seed {seed}: kept reader accepted a damaged directory")
         };
         assert!(
             error.kind() == ErrorKind::Damaged
@@ -856,15 +899,14 @@ const CREATION_SEEDS: u64 = 4;
 
 /// Opens one recorded creation image, preserving the creation recovery assertions.
 fn recover_creation(recovery: &Recovery, image: &Image, loss: u64, seed: u64, calls: u64) -> bool {
-    let directory = shukuzo_test_utils::directory::scratch();
-    restore(directory.path(), image);
+    let (directory, _unissued) = restored(image);
     let path = directory.path().join("store");
     let complete = match Store::open_existing(
         &path,
         crate::chain::Request::from(Arc::clone(&recovery.chain)),
         crate::Resources {
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            budgets: crate::Budgets::DEFAULT,
             hasher: crate::SeedableRandomState::fixed(),
         },
     ) {
@@ -913,8 +955,7 @@ fn recover_creation_twice(recovery: &Arc<Recovery>, image: &Image) {
                     disk.random = SplitMix64(seed);
                     disk.image()
                 };
-                let directory = shukuzo_test_utils::directory::scratch();
-                restore(directory.path(), &second);
+                let (directory, _unissued) = restored(&second);
                 let reopened = open(&recovery, &directory.path().join("store"));
                 assert!(
                     reopened.as_ref().is_ok_and(|store| store.head().is_none()),
@@ -1020,7 +1061,7 @@ fn concurrent_creation_is_refused() {
                     crate::Resources {
                         hasher: crate::SeedableRandomState::fixed(),
                         effects: crate::sync::testing::observed,
-                        budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                        budgets: crate::Budgets::DEFAULT,
                     },
                     None,
                     &crate::testing::RANDOMNESS,
@@ -1037,7 +1078,7 @@ fn concurrent_creation_is_refused() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            budgets: crate::Budgets::DEFAULT,
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1053,7 +1094,7 @@ fn concurrent_creation_is_refused() {
             chain(&[shukuzo_test_support::spec::small_genesis()]),
             crate::Resources {
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
                 hasher: crate::SeedableRandomState::fixed()
             }
         )
@@ -1066,7 +1107,7 @@ fn concurrent_creation_is_refused() {
             chain(&[shukuzo_test_support::spec::small_genesis()]),
             crate::Resources {
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
                 hasher: crate::SeedableRandomState::fixed(),
             },
         )

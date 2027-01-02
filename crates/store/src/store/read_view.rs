@@ -11,10 +11,22 @@ use sp_core::H256;
 use sp_runtime::generic::BlockId;
 
 use crate::finality::{self, Finalized};
+use crate::state::kept::Bodies;
 use crate::store::{self, Clock, Committed, Hold, Store};
 use crate::{StoreError, availability, import};
 
 type Outer = Option<Stored>;
+
+/// Extrinsics read by their positions.
+#[derive(Debug)]
+pub struct Extrinsics {
+    /// The length of each; none for a position past its block's end.
+    pub lengths: Vec<Option<u32>>,
+    /// The bytes, one extrinsic after the other.
+    pub values: Vec<u8>,
+    /// The bytes read from files.
+    pub read: u64,
+}
 
 /// A finalized block and its state root, resolved once for every state opened there.
 #[derive(Debug, Clone, Copy)]
@@ -53,7 +65,6 @@ impl fmt::Debug for ReadView {
 
 impl ReadView {
     pub(crate) fn new(store: &Arc<Store>) -> Self {
-        let _files_guard = store.core.files.read();
         Self {
             store: Arc::clone(store),
             published: store.core.published.load_full(),
@@ -90,6 +101,11 @@ impl ReadView {
     /// The slot file and code runs through this publication's finalized head.
     pub fn clock(&self) -> Result<Arc<Clock>, StoreError> {
         store::opened(&self.published.clock, || Clock::capture(self).map(Arc::new)).map(Arc::clone)
+    }
+
+    /// The commit that made this publication, as [`Store::latest_commit`] names it.
+    pub fn commit(&self) -> u64 {
+        self.published.commit
     }
 
     /// The catalogue revision of this publication.
@@ -150,20 +166,6 @@ impl ReadView {
             .filter(|header| !matches!(at, Some(BlockId::Hash(hash)) if header.hash() != *hash));
         let Some(header) = header else { return Err(store::missing(at, number)) };
         Ok(Some(header))
-    }
-
-    /// Captures the code identities and byte locations from this publication.
-    pub fn code_history(
-        &self,
-        head: &Finalized,
-        states: RangeInclusive<u32>,
-        budget: Option<&Arc<Budget>>,
-    ) -> Result<crate::code::Capture, StoreError> {
-        crate::code::capture(&self.store, head, states, budget)?.check_in(
-            &self.store,
-            &self.published,
-            crate::code::Headers::Captured,
-        )
     }
 
     /// What a statement at `head` opens with, read once per publication for its own head.
@@ -633,12 +635,12 @@ impl ReadView {
         )
     }
 
-    /// Streams all live rows of `entry` under `prefixes` at `block` in key order, optionally
-    /// resuming strictly after `after`, each batch bounded by `max_rows` and `max_bytes`. The
-    /// prefixes are in order and none of them starts another.
+    /// One page of the live rows of `entry` under `prefixes` at `block` in key order, holding
+    /// `columns`, from strictly after `after` where one is given. It reads at most `max_rows` keys
+    /// and stops at `max_bytes`. The prefixes are in order and none of them starts another.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the stream accepts the head, entry, block, prefixes, resume key, batch bounds, provenance and memory charge"
+        reason = "the read accepts the head, entry, block, prefixes, resume key, columns, page bounds and memory charge"
     )]
     pub fn as_of_rows(
         &self,
@@ -647,11 +649,11 @@ impl ReadView {
         block: u32,
         prefixes: Arc<[Vec<u8>]>,
         after: Option<&[u8]>,
+        columns: import::Columns,
         max_rows: usize,
         max_bytes: usize,
-        provenance: availability::Provenance,
-        admit: Charge,
-    ) -> Result<import::Rows<crate::file::Row>, StoreError> {
+        admit: &mut Charge,
+    ) -> Result<(import::Page, Vec<import::cursor::FileReads>), StoreError> {
         self.require_point(head, &entry, block)?;
         import::history::point::as_of_rows(
             &self.store.core,
@@ -660,11 +662,84 @@ impl ReadView {
             block,
             prefixes,
             after,
+            columns,
             max_rows,
             max_bytes,
-            provenance,
             admit,
         )
+    }
+
+    /// How many live rows `entry` held after the last block applied to the flat state; `None` for a
+    /// block before it, which no count is kept of.
+    pub fn stored_rows(&self, entry: &Entry, block: u32) -> Result<Option<u64>, StoreError> {
+        let facts = &self.published.published;
+        if !crate::state::kept::holding::flat_available(facts, block) {
+            return Ok(None);
+        }
+        store::counts::live(&facts.view, entry).map(Some)
+    }
+
+    /// How many live rows `entry` holds at `block`, and the reads counting them; `None` where
+    /// only reading the rows tells.
+    pub fn live_rows(
+        &self,
+        head: &Finalized,
+        entry: &Entry,
+        block: u32,
+        admit: &mut Charge,
+    ) -> Result<(Option<u64>, Vec<import::cursor::FileReads>), StoreError> {
+        self.require_point(head, entry, block)?;
+        let Some(stored) = self.stored_rows(entry, block)? else { return Ok((None, Vec::new())) };
+        let (core, published) = (&self.store.core, &self.published);
+        let (moved, reads) =
+            import::history::point::moved_rows(core, published, entry, block, admit)?;
+        let count = stored.checked_add_signed(moved).ok_or(StoreError::RecordMismatch)?;
+        Ok((Some(count), reads))
+    }
+
+    /// The extrinsics at `posted`, each a block and a position in it, through the block whose
+    /// extrinsics reach `max_bytes`. Keep `charge` with the result.
+    pub fn extrinsics(
+        &self,
+        posted: &[(u32, u32)],
+        max_bytes: usize,
+        charge: &mut Charge,
+    ) -> Result<Extrinsics, StoreError> {
+        let head = self.head().ok_or(StoreError::MissingHead)?.0;
+        let floor = self.published.published.first_body(self.store.pruning(), self.pin_floor);
+        let mut lengths = Vec::new();
+        let mut values = Vec::new();
+        charge.reserve(&mut lengths, posted.len())?;
+        let mut bodies = Bodies::new(self.store.chain(), &self.published, charge.split(0));
+        for group in posted.chunk_by(|(left, _), (right, _)| left == right) {
+            if values.len() >= max_bytes {
+                break;
+            }
+            import::check(charge)?;
+            let block = group.first().expect("a chunk holds a position").0;
+            if !(floor..=head).contains(&block) {
+                return Err(StoreError::MissingHistory { block });
+            }
+            let read = bodies.read(block, None, |body, refuse| {
+                let walk = crate::block::extrinsics(body, refuse)?;
+                let mut working = charge.split(0);
+                let mut encoded = Vec::new();
+                working.reserve(&mut encoded, crate::cast::widen_u32_to_usize(walk.left()))?;
+                for extrinsic in walk {
+                    encoded.push(extrinsic?.0);
+                }
+                for (_, position) in group {
+                    let found = encoded.get(crate::cast::widen_u32_to_usize(*position)).copied();
+                    let value = found.unwrap_or(&[]);
+                    charge.extend(&mut values, value)?;
+                    let length = u32::try_from(value.len()).expect("an extrinsic fits a block");
+                    lengths.push(found.map(|_| length));
+                }
+                Ok(())
+            })?;
+            read.ok_or(StoreError::MissingHistory { block })?;
+        }
+        Ok(Extrinsics { lengths, values, read: bodies.requested() })
     }
 
     /// Caps finalized head queries on this view at `head`, matching an earlier statement head
@@ -681,13 +756,13 @@ impl ReadView {
             return Ok(HeadRuntime { code: None, declaration_key });
         }
         let parent = crate::code::state(number);
-        let captured = self.code_history(head, parent..=parent, None)?;
-        let source = captured.sources().next().and_then(|(_, source)| source);
-        let code = match source {
-            Some(source) => source.prepare()?,
-            None => None,
+        let (chain, charge) = (self.store.chain(), &mut Charge::default());
+        let kept = crate::code::history::kept(chain, &self.published, &(parent..=parent), charge)?;
+        let code = if kept.is_empty() || (parent != 0 && self.header_source(parent)?.is_none()) {
+            None
+        } else {
+            selected_runtime_through(&self.published, number, number)?.1.code().map(H256)
         };
-        let code = code.map(|selection| H256(selection.code().hash()));
         Ok(HeadRuntime { code, declaration_key })
     }
 

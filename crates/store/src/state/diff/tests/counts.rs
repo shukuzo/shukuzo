@@ -1,26 +1,20 @@
 use core::ops::RangeInclusive;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use parity_scale_codec::Encode;
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::{ChildInfo, StateVersion};
 
-use crate::Store;
 use crate::file::raw::paged::Part;
 use crate::file::{Kind, Range, Storage};
-use crate::state::diff::{DiffCursor, Scan};
+use crate::state::diff::tests;
+use crate::store::Committed;
 use crate::store::backend::tests::Signed;
+use crate::{Store, StoreError};
 
 type Changes = BTreeMap<u32, BTreeMap<Vec<u8>, Option<Vec<u8>>>>;
-
-fn rows_of(keys: &[Vec<u8>], first: u32, value: &[u8]) -> Vec<crate::file::Row> {
-    keys.iter()
-        .map(|key| {
-            crate::file::raw::storage(key, first + 3, Some(StorageBytes::inline(value)), 1 << 20)
-                .unwrap()
-        })
-        .collect()
-}
 
 fn wide(count: usize) -> u64 {
     u64::try_from(count).unwrap()
@@ -43,236 +37,152 @@ fn apply(state: &mut BTreeMap<Vec<u8>, Vec<u8>>, rows: &[(Vec<u8>, Option<Vec<u8
     }
 }
 
-fn admitted_bytes(store: &Store, published: &crate::store::Published, kind: &Kind) -> usize {
-    let mut bytes = 0;
-    for ((held, _), kept) in published.catalogue.iter().filter(|((held, _), _)| held == kind) {
-        let pin = kept.held(&store.chain().genesis_hash(), held);
-        let (region, _) = pin.region().unwrap();
-        bytes += pin.region_bytes(&region).unwrap();
-    }
-    bytes
-}
-
-#[test]
-fn paused_file_difference_retains_admitted_decoding_workspaces() {
-    for cache_mib in [64, 256] {
-        for sources in [1_u32, 16] {
-            let mut chain = Signed::new();
-            chain.blocks_per_file = 32;
-            let directory = shukuzo_test_utils::directory::scratch();
-            let store = chain.open_within(directory.path(), cache_mib << 20);
-            chain.finalize_through(&store, 32 + sources * 32 - 1);
-            let keys = [0, 1].map(|tag| [[0x46; 32].as_slice(), &[tag]].concat());
-            let kind =
-                Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&keys[0]).into_owned())));
-            let value = vec![7; 30 << 10];
-            for source in 0..sources {
-                let first = 32 + source * 32;
-                let rows = rows_of(&keys, first, &value);
-                let _ = crate::import::tests::points::record(
-                    &store,
-                    &kind,
-                    Range::Changes(first..=first + 31),
-                    &rows,
-                );
-            }
-            let published = store.core().published.load_full();
-            let admitted = admitted_bytes(&store, &published.published, &kind);
-            let mut cursor = DiffCursor::try_new(
-                &published,
-                store.chain(),
-                32,
-                31 + sources * 32,
-                &Scan { child: None, prefix: &[], after: None },
-                &[&[], &[]],
-            )
-            .unwrap();
-            assert_eq!(cursor.next().unwrap(), Some(keys[0].clone()));
-            store.core().shared.cache.clear();
-            let mut retained =
-                cursor.decoder.iter().map(zstd::zstd_safe::DCtx::sizeof).sum::<usize>();
-            let mut pages = 0;
-            for rows in cursor.files.iter().flatten() {
-                let bytes = rows.decoded_bytes();
-                pages += usize::from(bytes > 0);
-                retained += bytes;
-            }
-            assert_eq!(
-                pages,
-                usize::try_from(sources).unwrap(),
-                "each unfinished file keeps its current page after cache eviction"
-            );
-            assert!(
-                retained <= admitted,
-                "{cache_mib} MiB, {sources} ranges: {retained} decoded bytes exceed their admitted {admitted} bytes"
-            );
-            assert_eq!(cursor.next().unwrap(), Some(keys[1].clone()));
-            assert_eq!(cursor.next().unwrap(), None);
-        }
-    }
-}
-
-#[test]
-fn exhausted_file_difference_releases_its_decoder() {
+/// A store of blocks 0 through 191 whose blocks 32 through 159 lie in four files, each writing
+/// one key all share and three of its own, and a generation of blocks 160 through 191.
+fn filed(directory: &std::path::Path) -> (std::sync::Arc<Store>, Committed, Vec<Vec<u8>>) {
     let mut chain = Signed::new();
     chain.blocks_per_file = 32;
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open_within(directory.path(), 0);
-    chain.finalize_through(&store, 63);
-    let kind =
-        Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&numbered(0x48, 0)).into_owned())));
-    let rows: Vec<_> = (0..64)
-        .map(|number| {
-            crate::file::raw::storage(
-                &numbered(0x48, number),
-                35,
-                Some(StorageBytes::inline(&[7; 16])),
-                8192,
-            )
-            .unwrap()
-        })
-        .collect();
-    let _ = crate::import::tests::points::record(&store, &kind, Range::Changes(32..=63), &rows);
+    let store = chain.open_within(directory, 0);
+    chain.finalize_through(&store, 159);
+    let mut all = BTreeSet::new();
+    let mut published = store.core().facts();
+    let value = [7; 64];
+    for source in 1..=4 {
+        let keys = [0, source, 10 + source, 20 + source].map(|number| numbered(0x46, number));
+        let rows: Vec<_> = keys
+            .iter()
+            .map(|key| (key.as_slice(), source * 32 + 3, Some(value.as_slice())))
+            .collect();
+        let record = crate::inventory::tests::written(
+            &store,
+            &changes_kind(),
+            Range::Changes(source * 32..=source * 32 + 31),
+            &rows,
+        );
+        published.insert(store.core(), &(changes_kind(), source * 32), &record).unwrap();
+        all.extend(keys);
+    }
     let generation =
         crate::generation::Generation::new(std::sync::Arc::new(event_listener::Event::new()));
+    let keys = [numbered(0x46, 0), numbered(0x46, 5), Vec::from(b"z")];
+    all.extend(keys.clone());
     generation
         .append(&[std::sync::Arc::new(
             crate::changes::Changes::try_new(
-                67,
+                163,
                 StateVersion::V1,
-                vec![(Vec::from(b"z1"), None), (Vec::from(b"z2"), None)],
+                keys.into_iter().map(|key| (key, None)).collect(),
                 Vec::new(),
                 &[],
             )
             .unwrap(),
         )])
         .unwrap();
-    let mut published = store.core().facts();
     published.generations = std::sync::Arc::new(vec![crate::store::LiveGeneration {
-        ordinal: 64,
-        blocks: 64..=95,
+        ordinal: 160,
+        blocks: 160..=191,
         generation,
     }]);
     let published = store.core().opened(published).unwrap();
-    let mut cursor = DiffCursor::try_new(
-        &published,
-        store.chain(),
-        32,
-        95,
-        &Scan { child: None, prefix: &[], after: None },
-        &[&[], &[]],
-    )
-    .unwrap();
-    for number in 0..64 {
-        assert_eq!(cursor.next().unwrap(), Some(numbered(0x48, number)));
-    }
-    assert!(cursor.files.iter().all(Option::is_none));
-    assert!(!cursor.rows.is_empty());
-    assert!(cursor.decoder.is_none(), "generation rows cannot reuse the last file's decoder");
-    for expected in [b"z1", b"z2"] {
-        assert_eq!(cursor.next().unwrap(), Some(Vec::from(expected)));
-    }
-    assert_eq!(cursor.next().unwrap(), None);
-    assert!(cursor.decoder.is_none());
+    (store, published, all.into_iter().collect())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "the test observes whether the generation still holds the payload"
-)]
-fn sole_payload(
-    generation: &crate::generation::Generation,
-) -> std::sync::Weak<crate::changes::Changes> {
-    let payloads = generation.source().unwrap().payloads();
-    assert_eq!(payloads.len(), 1);
-    std::sync::Arc::downgrade(&payloads[0])
+fn changes_kind() -> Kind {
+    Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&[0x46; 32]).into_owned())))
 }
 
-fn append_keys(early: &crate::generation::Generation, late: &crate::generation::Generation) {
-    for (generation, number, keys) in
-        [(early, 32, vec![Vec::from(b"a")]), (late, 64, vec![Vec::from(b"z1"), Vec::from(b"z2")])]
-    {
-        generation
-            .append(&[std::sync::Arc::new(
-                crate::changes::Changes::try_new(
-                    number,
-                    StateVersion::V1,
-                    keys.into_iter().map(|key| (key, None)).collect(),
-                    Vec::new(),
-                    &[],
-                )
-                .unwrap(),
-            )])
-            .unwrap();
-    }
+fn page_within(
+    keys: &crate::state::diff::TransitionKeys<'_>,
+    max_bytes: usize,
+    budget: Budget,
+) -> Result<(Vec<Vec<u8>>, bool), StoreError> {
+    let mut charge = std::sync::Arc::new(budget).charge(0).unwrap();
+    keys.page(None, &[], None, max_bytes, &mut charge)
 }
 
+/// Pages of any size hold every key of the files and generations once, in order, each page as
+/// many as its bytes admit and one at least.
 #[test]
-fn generation_only_difference_releases_each_payload_without_writer_capacity_or_a_decoder() {
-    let chain = Signed::new();
+fn pages_join_files_and_generations_in_key_order() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open_within(directory.path(), 0);
-    for drain_first in [false, true] {
-        let early =
-            crate::generation::Generation::new(std::sync::Arc::new(event_listener::Event::new()));
-        let late =
-            crate::generation::Generation::new(std::sync::Arc::new(event_listener::Event::new()));
-        append_keys(&early, &late);
-        let payloads = [&*early, &*late].map(sole_payload);
-        let mut published = store.core().facts();
-        published.generations = std::sync::Arc::new(vec![
-            crate::store::LiveGeneration {
-                ordinal: 32,
-                blocks: 32..=63,
-                generation: std::sync::Arc::clone(&early),
-            },
-            crate::store::LiveGeneration {
-                ordinal: 64,
-                blocks: 64..=95,
-                generation: std::sync::Arc::clone(&late),
-            },
-        ]);
-        let published = store.core().opened(published).unwrap();
-        let mut cursor = DiffCursor::try_new(
-            &published,
-            store.chain(),
-            32,
-            95,
-            &Scan { child: None, prefix: &[], after: None },
-            &[&[], &[]],
-        )
-        .unwrap();
-        drop(published);
-        assert!(cursor.files.is_empty());
-        assert!(cursor.decoder.is_none(), "no decoder before iteration");
-        let drained = if drain_first { Some((early.clear(), late.clear())) } else { None };
-        if let Some((early_rows, late_rows)) = &drained {
-            assert_eq!((early_rows.strong_count(), late_rows.strong_count()), (0, 0));
-            assert!(payloads.iter().all(|payload| payload.upgrade().is_some()));
+    let (store, published, all) = filed(directory.path());
+    let keys = tests::persisted(&store, &published, 32..=191);
+    for max_bytes in [0, 37, 38, 100, 400, 1 << 20_u32] {
+        let mut read = Vec::new();
+        let mut more = true;
+        // Bound: each page starts after the last key of the one before it.
+        while more {
+            let after = read.last().cloned();
+            let mut charge = Charge::default();
+            let (page, has_more) =
+                keys.page(None, &[], after.as_deref(), max_bytes, &mut charge).unwrap();
+            let bytes = page.iter().map(Encode::encoded_size).sum::<usize>();
+            assert!(page.len() == 1 || bytes <= max_bytes, "{} keys in {max_bytes}", page.len());
+            assert_eq!(
+                charge.bytes(),
+                page.iter().map(|key| size_of::<Vec<u8>>() + key.len()).sum::<usize>()
+            );
+            read.extend(page);
+            more = has_more;
+            if more {
+                let next = all[read.len()].encoded_size();
+                assert!(bytes + next > max_bytes, "a page of {bytes} bytes has room for {next}");
+            }
         }
-        assert_eq!(cursor.next().unwrap(), Some(Vec::from(b"a")));
-        let (early_rows, late_rows) = match drained {
-            Some(drained) => drained,
-            None => (early.clear(), late.clear()),
-        };
-        assert_eq!(
-            (early_rows.strong_count(), late_rows.strong_count()),
-            (0, 0),
-            "captured rows borrow no writer capacity"
-        );
-        assert_eq!(
-            payloads.each_ref().map(|payload| payload.upgrade().is_some()),
-            [false, true],
-            "only the payload with unfinished rows remains owned"
-        );
-        assert!(cursor.decoder.is_none(), "no decoder while paused");
-        assert_eq!(cursor.next().unwrap(), Some(Vec::from(b"z1")));
-        assert!(payloads[1].upgrade().is_some());
-        assert_eq!(cursor.next().unwrap(), Some(Vec::from(b"z2")));
-        assert!(payloads.iter().all(|payload| payload.upgrade().is_none()));
-        assert_eq!(cursor.next().unwrap(), None);
-        assert!(cursor.decoder.is_none(), "no decoder after exhaustion");
+        assert_eq!(read, all);
     }
+}
+
+/// A page charges the reader of one file at a time beside its keys, and opens none for a caller
+/// that has left.
+#[test]
+fn a_page_holds_one_file_at_a_time() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, published, all) = filed(directory.path());
+    let keys = tests::persisted(&store, &published, 32..=191);
+    let left = Budget::try_new(1 << 30_u32).unwrap().while_active(|| false);
+    assert_eq!(store.core().shared.open_files.count().get(), 0);
+    let Err(StoreError::QueryClosed) = page_within(&keys, 1 << 20_u32, left) else {
+        panic!("a file opened for a caller that has left")
+    };
+    assert_eq!(store.core().shared.open_files.count().get(), 0);
+    let only_generation = tests::persisted(&store, &published, 160..=191);
+    let Err(StoreError::QueryClosed) = page_within(
+        &only_generation,
+        1 << 20_u32,
+        Budget::try_new(1 << 30_u32).unwrap().while_active(|| false),
+    ) else {
+        panic!("a generation scanned for a caller that has left")
+    };
+    let mut readers = Vec::new();
+    for ((held, _), kept) in published.published.catalogue.iter() {
+        if *held == changes_kind() {
+            let pin = kept.held(&store.chain().genesis_hash(), held);
+            readers.push(pin.region_bytes(&pin.region().unwrap().0).unwrap());
+        }
+    }
+    assert_eq!(readers.len(), 4);
+    let reader = *readers.iter().max().unwrap();
+    let held = all.iter().map(|key| size_of::<Vec<u8>>() + key.len()).sum::<usize>();
+    let (read, more) =
+        page_within(&keys, 1 << 20_u32, Budget::try_new(reader + held).unwrap()).unwrap();
+    assert_eq!((&read, more), (&all, false));
+    let Err(StoreError::InsufficientMemory) =
+        page_within(&keys, 1 << 20_u32, Budget::try_new(reader - 1).unwrap())
+    else {
+        panic!("a reader opened beyond its budget")
+    };
+    let one_key = size_of::<Vec<u8>>() + all[0].len();
+    let tight = reader + one_key + all[1].len();
+    assert_eq!(
+        page_within(&keys, all[0].encoded_size(), Budget::try_new(tight).unwrap()).unwrap(),
+        (vec![all[0].clone()], true)
+    );
+    let Err(StoreError::InsufficientMemory) =
+        page_within(&keys, all[0].encoded_size(), Budget::try_new(tight - 1).unwrap())
+    else {
+        panic!("the page cut was kept outside its budget")
+    };
 }
 
 fn recorded() -> Changes {
@@ -455,21 +365,10 @@ fn changed(changes: &Changes, block: u32) -> u128 {
 
 fn scanned(store: &Store, published: &crate::store::Published, block: u32) -> Vec<Vec<u8>> {
     let published = store.core().opened(published.clone()).unwrap();
-    let mut cursor = DiffCursor::try_new(
-        &published,
-        store.chain(),
-        u64::from(block),
-        block,
-        &Scan { child: None, prefix: &[], after: None },
-        &[&[], &[]],
-    )
-    .unwrap();
-    let mut actual = Vec::new();
-    // Bound: take one distinct changed key until the block's cursor is exhausted.
-    while let Some(key) = cursor.next().unwrap() {
-        actual.push(key);
-    }
-    actual
+    tests::persisted(store, &published, block..=block)
+        .page(None, &[], None, usize::MAX, &mut Charge::default())
+        .unwrap()
+        .0
 }
 
 #[test]

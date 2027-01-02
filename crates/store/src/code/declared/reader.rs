@@ -293,16 +293,6 @@ fn stored(
     if matches!(step, Some(Declaration { data: Err(_), prefix: _ })) {
         charge.absorb(bytes);
     }
-    row_of(kind, state, step, retained, charge)
-}
-
-fn row_of(
-    kind: Kind,
-    state: u32,
-    step: Option<Declaration>,
-    retained: Vec<[u8; code::HASH_BYTES]>,
-    charge: &mut Charge,
-) -> Result<Row, StoreError> {
     let mut references = References::default();
     let definition = match step {
         Some(Declaration { prefix, data: Ok(data) }) => {
@@ -452,9 +442,6 @@ pub(crate) fn outers_at(
     needed: References,
     charge: &mut Charge,
 ) -> Result<(RangeInclusive<u32>, [Layout; 2]), StoreError> {
-    if !needed.calls && !needed.events {
-        return Ok((0..=u32::MAX, [None, None]));
-    }
     let table = read.open_table(code::declared::DECLARATIONS)?;
     let mut kept = charge.split(0);
     let (span, layouts) = load_outers_in(&table, state, u32::MAX, needed, &mut kept)?;
@@ -692,11 +679,11 @@ impl fmt::Debug for DefinitionRun {
     }
 }
 
-/// The source of a point declaration, either captured in `declarations/1` or freshly compiled.
+/// The recorded declarations at a source state, read from a publication or in the transaction
+/// that writes them.
 enum Input<'read> {
     Recorded { table: &'read DeclarationsTable, state: u32 },
     Written { table: Box<DeclarationsWriteTable<'read>>, state: u32 },
-    Fresh(code::declared::compile::Names),
 }
 
 fn load_table<T: redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>>(
@@ -760,13 +747,6 @@ impl Input<'_> {
         charge: &mut Charge,
     ) -> Result<Option<Row>, StoreError> {
         match self {
-            Self::Fresh(names) => {
-                let name = code::declared::Name::new(kind, pallet, member);
-                names
-                    .get(&name)
-                    .map(|step| row_of(kind, 0, Some(step.clone()), Vec::new(), charge))
-                    .transpose()
-            }
             Self::Recorded { table, state } => {
                 load_table(*table, *state, kind, pallet, member, charge)
             }
@@ -897,25 +877,10 @@ impl<'read> Point<'read> {
         Self::new(Input::Written { table: Box::new(table), state }, outcomes, Charge::default())
     }
 
-    pub(crate) fn fresh(metadata: &crate::runtime::Metadata) -> Result<Self, StoreError> {
-        let input = Input::Fresh(metadata.names()?);
-        let outcomes = metadata
-            .resolution()
-            .as_ref()
-            .map_err(|reason| StoreError::UnreadDeclaration(Box::new(reason.clone())))?
-            .clone();
-        Ok(Self::new(input, outcomes, Charge::default()))
-    }
-
     /// All active index entries declared at this point.
     pub(crate) fn indices(&self) -> Result<BTreeSet<Entry>, StoreError> {
         let mut entries = BTreeSet::new();
         match &self.input {
-            Input::Fresh(names) => {
-                for name in names.keys().filter(|name| name.kind == Kind::Index) {
-                    insert_index(&name.member, &mut entries);
-                }
-            }
             Input::Recorded { table, state } => {
                 collect_indices(*table, *state, &mut entries)?;
             }
@@ -1187,6 +1152,41 @@ fn unavailable(
     }
 }
 
+/// Visits the runtime of each block of `blocks` in order, by intervals within them, and refuses
+/// the first block whose typing `:code` is not kept or whose runtime is not recorded.
+pub(crate) fn complete<
+    F: FnMut(RangeInclusive<u32>, Runtime, &mut Charge) -> Result<(), StoreError>,
+>(
+    chain: &crate::chain::Chain,
+    current: &crate::store::Committed,
+    blocks: &RangeInclusive<u32>,
+    charge: &mut Charge,
+    mut emit: F,
+) -> Result<(), StoreError> {
+    let held = history::typed(chain, current, blocks, charge)?;
+    let missing = crate::availability::unkept_in(&held, blocks);
+    let mut recorded = false;
+    if let Some(end) = match missing {
+        Some(block) => block.checked_sub(1),
+        None => Some(*blocks.end()),
+    } {
+        visit(&current.read, blocks, end, |interval, runtime| {
+            // Every later interval begins where the one before it ends.
+            recorded |= interval.start() <= blocks.start();
+            if !recorded {
+                return Err(StoreError::MissingRecord);
+            }
+            emit((*interval.start()).max(*blocks.start())..=*interval.end(), runtime, charge)?;
+            Ok(true)
+        })?;
+    }
+    match missing {
+        Some(block) => Err(StoreError::MissingHistory { block }),
+        None if recorded || blocks.is_empty() => Ok(()),
+        None => Err(StoreError::MissingRecord),
+    }
+}
+
 /// Requires a readable selected runtime for every block in `blocks`, checking held `:code`
 /// availability before interpreting declarations.
 pub(crate) fn require(
@@ -1195,27 +1195,13 @@ pub(crate) fn require(
     blocks: &RangeInclusive<u32>,
     charge: &mut Charge,
 ) -> Result<(), StoreError> {
-    let states = code::parents(blocks);
-    let held = history::kept(chain, current, &states, charge)?;
-    let missing = crate::availability::unkept_in(&held, &states)
-        .map(|state| if state == *states.start() { *blocks.start() } else { state + 1 });
-    // State s types block s + 1, and state zero also types genesis.
-    if let Some(end) = match missing {
-        Some(block) => block.checked_sub(1),
-        None => Some(*blocks.end()),
-    } {
-        visit(&current.read, blocks, end, |interval, runtime| match runtime {
-            Runtime::Read(_) => Ok(true),
-            Runtime::Unread(_) | Runtime::Missing => {
-                let block = (*interval.start()).max(*blocks.start());
-                Err(unavailable(&current.read, runtime.code().as_ref(), block, charge))
-            }
-        })?;
-    }
-    if let Some(block) = missing {
-        return Err(StoreError::MissingHistory { block });
-    }
-    Ok(())
+    complete(chain, current, blocks, charge, |interval, runtime, spent| match runtime {
+        Runtime::Read(_) => Ok(()),
+        Runtime::Unread(_) | Runtime::Missing => {
+            let code = runtime.code();
+            Err(unavailable(&current.read, code.as_ref(), *interval.start(), spent))
+        }
+    })
 }
 
 /// One declared pallet error arm active at a source state.
@@ -1444,9 +1430,37 @@ pub(crate) mod tests {
     use redb::backends::InMemoryBackend;
 
     use super::*;
+    use crate::code::declared::{Admission, History, compile};
 
     pub(crate) fn resolved(definition: Arc<Definition>, outer: [Outer; 2]) -> Resolved {
         Resolved { definition, outer }
+    }
+
+    fn unread(reason: Unread) -> StoreError {
+        StoreError::UnreadDeclaration(Box::new(reason))
+    }
+
+    /// Reads the declarations a runtime of `metadata` records.
+    pub(crate) fn declared<T, F: FnOnce(&mut Point<'_>) -> Result<T, StoreError>>(
+        metadata: &crate::runtime::Metadata,
+        read: F,
+    ) -> Result<T, StoreError> {
+        let declared = metadata.original();
+        let pallets = crate::schema::pallets(&declared.1)
+            .ok_or_else(|| unread(Unread::Version(declared.1.version())))?;
+        let mut names = compile::Names::new();
+        let outcomes = compile::resolve(declared, &metadata.identity(), &pallets, Some(&mut names))
+            .map_err(|error| unread(compile::unread(error)))?;
+        let mut history = History::default();
+        history.select(0, Admission::new(&[0; code::HASH_BYTES], names), None);
+        let write = redb::Database::builder()
+            .create_with_backend(InMemoryBackend::new())
+            .unwrap()
+            .begin_write()?;
+        history.write(&mut write.open_table(code::declared::DECLARATIONS)?)?;
+        let table = write.open_table(code::declared::DECLARATIONS)?;
+        let mut point = Point::written(table, 0, outcomes);
+        read(&mut point)
     }
 
     #[test]

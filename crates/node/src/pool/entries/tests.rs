@@ -14,9 +14,9 @@ use crate::pool::tests::{sdk, transaction};
 use crate::pool::validation::tests::Node;
 
 fn insert_evicted(entries: &mut Entries, entry: Entry) -> Result<Vec<sp_core::H256>, Error> {
-    let mut evicted = Vec::new();
-    entries.insert(entry, &mut evicted)?;
-    Ok(evicted)
+    let displaced = entries.displaced(&entry)?;
+    entries.insert(entry, &displaced);
+    Ok(displaced)
 }
 
 fn now() -> Instant {
@@ -178,8 +178,7 @@ fn entry_growth_is_charged_and_owners_return_after_each_removal() {
             let old = entries.entries.capacity();
             let remaining = budget.remaining();
             let before = shukuzo_test_utils::allocations::thread().unwrap();
-            let mut evicted = Vec::new();
-            entries.insert(next, &mut evicted).unwrap();
+            let _ = insert_evicted(&mut entries, next).unwrap();
             let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before);
             if old != entries.entries.capacity() {
                 assert!(
@@ -200,8 +199,7 @@ fn entry_growth_is_charged_and_owners_return_after_each_removal() {
         for id in 0..count {
             let next = entry(id as u32, Some(1), time, &budget);
             let hash = next.transaction.hash;
-            let mut evicted = Vec::new();
-            entries.insert(next, &mut evicted).unwrap();
+            let _ = insert_evicted(&mut entries, next).unwrap();
             entries.remove(&[hash]);
             assert_eq!(budget.remaining(), empty);
         }
@@ -211,7 +209,7 @@ fn entry_growth_is_charged_and_owners_return_after_each_removal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retiring_validation_contexts_releases_pins_and_keeps_the_canonical_extrinsic() {
+async fn judgements_pin_no_block_and_keep_the_canonical_extrinsic() {
     let mut node = Node::new();
     let first = node.at(node.runtime(Some(sdk::validity(1, &[], &[10])), 3));
     let second = node.at(node.runtime(Some(sdk::validity(2, &[], &[10])), 3));
@@ -242,40 +240,29 @@ async fn retiring_validation_contexts_releases_pins_and_keeps_the_canonical_extr
         .await
         .unwrap()
         .unwrap();
-        let completed = match completed.validated() {
-            Ok(validated) => validated,
-            Err(_) => panic!("the runtime returns valid transactions"),
-        };
-        next.remember(completed.clone()).unwrap();
-        next.remember(completed).unwrap();
+        assert!(matches!(completed.result(), Ok(Ok(_))), "the runtime returns valid transactions");
+        next.remember(completed.judgement().unwrap()).unwrap();
+        next.remember(completed.judgement().unwrap()).unwrap();
     }
-    assert_eq!(next.validations.len(), 2);
+    assert_eq!(next.judgements.len(), 2);
     next.priority = Some(1);
     let _ = insert_evicted(&mut entries, next).unwrap();
     assert!(Arc::ptr_eq(&entries.entry_mut(&hash).unwrap().transaction, &transaction));
     drop((transaction, first, second));
-    entries.retire(|at| *at == hash_b);
     shukuzo_test_utils::wait::eventually(
-        "retired validation pin released",
+        "judged blocks released",
         shukuzo_test_utils::wait::ANSWER,
-        || format!("{} retired validation references remain", held_a.strong_count()),
+        || format!("{} and {} references remain", held_a.strong_count(), held_b.strong_count()),
         node.died(),
-        async || held_a.upgrade().is_none(),
+        async || held_a.upgrade().is_none() && held_b.upgrade().is_none(),
     )
     .await;
-    assert!(held_b.upgrade().is_some());
-    assert!(canonical.upgrade().is_some());
-    assert_eq!(entries.entry_mut(&hash).unwrap().validations.len(), 1);
+    assert_eq!(entries.entry_mut(&hash).unwrap().judgements.len(), 2);
+    entries.retire(|at| *at == hash_b);
+    assert_eq!(entries.entry_mut(&hash).unwrap().judgements.len(), 1);
     assert_eq!(queue.calls(), 2);
     entries.retire(|_| false);
-    shukuzo_test_utils::wait::eventually(
-        "last validation pin released",
-        shukuzo_test_utils::wait::ANSWER,
-        || format!("{} validation references remain", held_b.strong_count()),
-        node.died(),
-        async || held_b.upgrade().is_none(),
-    )
-    .await;
+    assert!(entries.entry_mut(&hash).unwrap().judgements.is_empty());
     assert!(canonical.upgrade().is_some());
     entries.remove(&[hash]);
     shukuzo_test_utils::wait::eventually(

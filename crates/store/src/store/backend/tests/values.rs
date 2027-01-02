@@ -411,7 +411,7 @@ fn trusted_execution_samples_one_read_while_untrusted_times_every_read() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 16 << 20 },
+            budgets: crate::Budgets { cache_bytes: 16 << 20, ..crate::Budgets::DEFAULT },
         },
         Some(&registry),
         &crate::Randomness { identity: [3; 32] },

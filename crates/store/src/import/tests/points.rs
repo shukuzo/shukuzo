@@ -226,10 +226,11 @@ fn accepted_points_choose_native_predecessors_before_one_file_search() {
                     }
                     let expected = match (index, block) {
                         (_, 3) => vec![at_snapshot],
-                        (4, _) => Vec::new(),
                         (1, 2) => vec![changed, first_snapshot],
-                        (0 | 1 | 3, 4) | (0 | 1, 5) => vec![changed, at_snapshot],
-                        _ => vec![changed],
+                        (3, 4) => vec![changed, at_snapshot],
+                        (2 | 3, 2) | (2, 4) => vec![changed],
+                        // The flat row holds the key's last write, or there is none.
+                        _ => Vec::new(),
                     };
                     assert_eq!(
                         reads.iter().map(|read| read.file).collect::<Vec<_>>(),
@@ -495,13 +496,15 @@ fn repair_excludes_an_open_of_the_replaced_inode() {
             &[shukuzo_test_support::spec::small_genesis()],
         );
         let mut damaged = bytes.clone();
-        *damaged.last_mut().unwrap() ^= 1;
+        // The last byte of the directory, which a file's first reader consumes.
+        let at = damaged.len() - crate::file::packed::directory::PACKED_FOOTER - 1;
+        damaged[at] ^= 1;
         std::fs::write(&path, &damaged).unwrap();
         // A capture opens its identity's descriptor, which the identity keeps.
         let opened = || Arc::clone(store.pin(&kind, 0).unwrap().identity());
         let previous = hold_descriptor.then(opened);
         let read = || store.pin(&kind, 0).and_then(|pin| pin.into_raw(WORK));
-        let error = read().err().expect("reader must refuse damaged footer");
+        let error = read().err().expect("reader must refuse a damaged directory");
         assert_eq!(error.kind(), crate::ErrorKind::Damaged);
         assert!(
             matches!(error, crate::StoreError::MalformedFile { file: found } if found == file),

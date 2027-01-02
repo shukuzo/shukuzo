@@ -50,7 +50,7 @@ fn difference(
     let mut after = None;
     let mut actual = Vec::new();
     // Bound: each pass advances `after` strictly past the returned key until the finite key set is exhausted.
-    while let Some(key) = keys.next(child, prefix, after.as_deref()).unwrap() {
+    while let Some(key) = next_key(&keys, child, prefix, after.as_deref()) {
         assert!(after.as_ref().is_none_or(|after| after < &key));
         let (current, before) = match child {
             Some(child) => (
@@ -71,7 +71,7 @@ fn rest(keys: &TransitionKeys<'_>, prefix: &[u8], first: Vec<u8>) -> Vec<Vec<u8>
     let mut after = Some(first.clone());
     let mut actual = vec![first];
     // Bound: each pass advances `after` strictly past the returned key until the finite key set is exhausted.
-    while let Some(key) = keys.next(None, prefix, after.as_deref()).unwrap() {
+    while let Some(key) = next_key(keys, None, prefix, after.as_deref()) {
         actual.push(key.clone());
         after = Some(key);
     }
@@ -182,7 +182,10 @@ fn next_key(
     prefix: &[u8],
     after: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
-    keys.next(child, prefix, after).unwrap()
+    keys.page(child, prefix, after, 0, &mut shukuzo_core::memory::Charge::default())
+        .unwrap()
+        .0
+        .pop()
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! Starting-state reception: each verified `/state/2` proof is written to the store's reception
-//! database as it arrives, with the key space split across the serving peers.
+//! database as it arrives, with the key space split across the requests in flight.
 use core::cmp::Reverse;
 use core::fmt;
+use core::ops::Bound;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -22,7 +23,8 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::TrieBackendBuilder;
 use sp_trie::{LayoutV0, MemoryDB};
 
-use crate::fetch::Latencies;
+use crate::fetch::Connected;
+use crate::request::Peer;
 use crate::warp::WarpError;
 
 // reason: the pinned SDK owns this state-response reputation change.
@@ -228,10 +230,10 @@ impl Interval {
         }
     }
 
-    /// The common-prefix length and differing-byte gap of `(cursor, end]`, an unbounded end read
-    /// as the byte 256, with the synthetic key splitting it into `(cursor, key]` and `(key, end]`.
-    /// `None` while a child is unfinished or when no key lies strictly inside.
-    fn split(&self) -> Option<((usize, u16), Vec<u8>)> {
+    /// The key splitting `(cursor, end]` into `(cursor, key]` and `(key, end]`: the middle one of
+    /// the shortest `subtrees` inside, the largest parts of the key space left, with their length
+    /// and number. `None` while a child is unfinished or when no subtree starts inside.
+    fn split(&self, subtrees: &BTreeSet<Vec<u8>>) -> Option<(usize, Reverse<usize>, Vec<u8>)> {
         let frontier = match self.frontier() {
             Reached::At(cursor) if !self.finished() => cursor,
             Reached::At(_) | Reached::End => return None,
@@ -241,40 +243,21 @@ impl Interval {
             [main] => main,
             _ => return None,
         };
-        let (prefix, next) = match &self.end {
-            Some(end) => {
-                // reason: the prefix ends at the shorter of the lower bound and the end.
-                let prefix = lower
-                    .iter()
-                    .zip(end)
-                    .take_while(|(lower_byte, end_byte)| lower_byte == end_byte)
-                    .count();
-                (prefix, u16::from(*end.get(prefix)?))
-            }
-            None => (0, 256),
+        let end = match &self.end {
+            Some(end) => Bound::Excluded(end.as_slice()),
+            None => Bound::Unbounded,
         };
-        match lower.get(prefix) {
-            None if next > 0 => Some(((prefix, next + 1), [lower, &[byte(next / 2)]].concat())),
-            None => match &self.end {
-                Some(end) if end.len() > prefix + 1 => Some(((prefix, 1), [lower, &[0]].concat())),
-                _ => None,
-            },
-            Some(&low) if next > u16::from(low) + 1 => {
-                let middle = byte(u16::midpoint(u16::from(low), next));
-                Some((
-                    (prefix, next - u16::from(low)),
-                    [lower.get(..prefix).expect("the byte at prefix lies inside lower"), &[middle]]
-                        .concat(),
-                ))
-            }
-            Some(&low) => Some(((prefix, next - u16::from(low)), [lower, &[0x80]].concat())),
-        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the main key of an unfinished interval's cursor lies below its end"
+        )]
+        let inside = subtrees.range::<[u8], _>((Bound::Excluded(lower), end));
+        let length = inside.clone().map(Vec::len).min()?;
+        let mut largest = inside.filter(|subtree| subtree.len() == length);
+        let count = largest.clone().count();
+        let key = largest.nth(count / 2).expect("the middle is below the count").clone();
+        Some((length, Reverse(count), key))
     }
-}
-
-/// A midpoint below `next`, which is at most 256, as a byte.
-fn byte(value: u16) -> u8 {
-    u8::try_from(value).expect("a midpoint below next fits one byte")
 }
 
 /// One answered request: its interval and start, peer, response time and outcome.
@@ -305,13 +288,38 @@ async fn verify_bytes(root: &H256, cursor: Cursor, bytes: Vec<u8>) -> Result<Rep
     crate::blocking::run(move || verify(&state_root, &response, &cursor, size)).await?
 }
 
-/// The peers a reception may ask and what it has learned of them.
+/// The starts before `start`, the nearest first. Each is a byte shorter than the one before it. The
+/// nearest is filled to 32 bytes, the two hashes a storage key begins with, so it skips next to none.
+fn earlier(mut start: Vec<Vec<u8>>) -> impl Iterator<Item = Vec<Vec<u8>>> {
+    if let Some(key) = start.last_mut()
+        && let Some(last @ 1..) = key.last_mut()
+    {
+        *last -= 1;
+        key.resize(key.len().max(H256::len_bytes()), u8::MAX);
+    }
+    core::iter::successors(Some(start), |start| {
+        let mut start = start.clone();
+        // Bound: each pass ends or takes an empty key from the start.
+        while let Some(key) = start.last_mut() {
+            if key.pop().is_some() {
+                return Some(start);
+            }
+            let _ = start.pop();
+            // The start of a child trie lies after the main keys below the child's own.
+            if start.is_empty() {
+                return Some(start);
+            }
+        }
+        None
+    })
+}
+
+/// The peers a reception may ask, dialled where they are not connected, and what is known of them.
 pub struct Peers<'peers> {
     pub network: &'peers Arc<dyn NetworkService>,
     /// The protocol name and its configured request timeout.
     pub protocol: (ProtocolName, Duration),
-    pub connected: &'peers Mutex<Latencies>,
-    pub served: &'peers mut BTreeSet<PeerId>,
+    pub known: &'peers Mutex<Connected>,
     /// `NetworkConfiguration::max_parallel_downloads`: requests in flight or being written.
     pub parallel: usize,
 }
@@ -323,7 +331,12 @@ pub struct Reception {
     block: Vec<u8>,
     intervals: BTreeMap<u64, Interval>,
     next: u64,
+    /// Where subtrees with keys still to receive start: at first those of the root's branch, as
+    /// storage keys begin with a hash, then those each response's proof names past its last key.
+    subtrees: BTreeSet<Vec<u8>>,
     excluded: BTreeSet<PeerId>,
+    /// The peers that sent a part of this state.
+    served: BTreeSet<PeerId>,
     holds: crate::request::Backoff<PeerId>,
     progress: tokio::sync::watch::Sender<u64>,
 }
@@ -337,7 +350,9 @@ impl Reception {
             block,
             intervals: BTreeMap::from([(0, Interval::new(Cursor::new(), None))]),
             next: 1,
+            subtrees: (1..16).map(|nibble| vec![nibble << 4_u8]).collect(),
             excluded: BTreeSet::new(),
+            served: BTreeSet::new(),
             holds: crate::request::Backoff::default(),
             progress: tokio::sync::watch::Sender::new(0),
         }
@@ -355,7 +370,7 @@ impl Reception {
     pub async fn run(
         &mut self,
         requests: &Arc<Requests>,
-        peers: &mut Peers<'_>,
+        peers: &Peers<'_>,
         wake: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<bool, WarpError> {
         let mut answers = FuturesUnordered::new();
@@ -367,24 +382,17 @@ impl Reception {
             // Bound: each pass queues a request or marks that peer exhausted for the interval,
             // stopping at parallel capacity or when no assignment remains.
             while answers.len() < peers.parallel {
-                let Some((interval, peer, cursor)) = self.assign(&peers.connected.lock()) else {
+                let Some((interval, peer, cursor)) = self.assign(&peers.known.lock()) else {
                     break;
                 };
-                let counts = Arc::clone(requests);
-                let key = (self.pool.header().number, self.block.clone());
-                let sent = cursor.clone();
-                let reserved = crate::blocking::run(move || {
-                    counts.reserve(&peer.to_bytes(), key.0, &key.1, &sent)
-                })
-                .await?
-                .map_err(Box::new)?;
+                let start = self.start(requests, &peer, cursor).await?;
                 let held = self
                     .intervals
                     .get_mut(&interval)
                     .expect("assign returned an interval the map holds");
-                if reserved {
+                if let Some(start) = start {
                     held.peer = Some(peer);
-                    answers.push(self.request(interval, &peer, cursor, peers));
+                    answers.push(self.request(interval, &peer, start, peers));
                 } else {
                     let _ = held.exhausted.insert(peer);
                 }
@@ -394,7 +402,7 @@ impl Reception {
             }
             let answer = tokio::select! {
                 answer = answers.next(), if !answers.is_empty() => answer,
-                () = self.holds.lapsed() => continue,
+                () = self.holds.lapsed(), if answers.len() < peers.parallel => continue,
                 changed = wake.changed() => {
                     if changed.is_err() {
                         return Err(WarpError::Stopped);
@@ -413,40 +421,69 @@ impl Reception {
         Arc::into_inner(self.pool).expect("one reception owns its pool").complete()
     }
 
-    /// An idle interval and its fastest free peer, else a free peer and the upper part of the
-    /// widest running main interval: shortest common prefix, then largest gap, then lowest.
-    fn assign(&mut self, connected: &Latencies) -> Option<(u64, PeerId, Vec<Vec<u8>>)> {
+    /// Counts a request to `peer` for the state after `cursor` and returns its start. An SDK server
+    /// bans a peer for a third request from one start, so one that served this state is asked from an
+    /// earlier start and others not at all.
+    async fn start(
+        &self,
+        requests: &Arc<Requests>,
+        peer: &PeerId,
+        cursor: Vec<Vec<u8>>,
+    ) -> Result<Option<Vec<Vec<u8>>>, WarpError> {
+        let counts = Arc::clone(requests);
+        let (number, block) = (self.pool.header().number, self.block.clone());
+        let served = self.served.contains(peer);
+        let peer = peer.to_bytes();
+        let start = crate::blocking::run(move || {
+            let before = if served { Some(earlier(cursor.clone())) } else { None };
+            for start in core::iter::once(cursor).chain(before.into_iter().flatten()) {
+                if counts.reserve(&peer, number, &block, &start)? {
+                    return Ok(Some(start));
+                }
+            }
+            Ok::<_, shukuzo_store::StoreError>(None)
+        })
+        .await?
+        .map_err(Box::new)?;
+        Ok(start)
+    }
+
+    /// An idle interval and the first peer to ask with room, else that peer and the upper part of the
+    /// running main interval whose split leaves the largest parts, or the first of several.
+    fn assign(&mut self, known: &Connected) -> Option<(u64, PeerId, Vec<Vec<u8>>)> {
         // Bad responses stay excluded for this reception. Transport failures expire separately;
         // their durable send counts remain even after a disconnect or restart.
-        self.excluded.retain(|peer| connected.contains_key(peer));
-        self.holds.retain(|peer| connected.contains_key(peer));
+        self.excluded.retain(|peer| known.contains_key(peer));
+        self.holds.retain(|peer| known.contains_key(peer));
         drop(self.holds.expired());
-        let mut busy: BTreeSet<PeerId> =
-            self.intervals.values().filter_map(|interval| interval.peer).collect();
-        busy.extend(&self.excluded);
-        busy.extend(self.holds.held());
+        let mut room = self.flying();
+        for (&id, peer) in known {
+            let flying = room.entry(id).or_insert(0);
+            if *flying >= peer.allowed()
+                || self.excluded.contains(&id)
+                || self.holds.held().any(|&held| held == id)
+            {
+                let _ = room.remove(&id);
+            }
+        }
         for (&id, interval) in &mut self.intervals {
             if interval.peer.is_none()
-                && let Some(peer) =
-                    crate::request::select_peer(connected, &busy, &interval.exhausted)
+                && let Some(peer) = crate::request::select_peer(known, |peer, _| {
+                    if interval.exhausted.contains(peer) { None } else { room.get(peer).copied() }
+                })
             {
                 interval.settle();
                 return Some((id, peer, Vec::from(interval.cursor.as_slice())));
             }
         }
-        let peer = crate::request::select_peer(connected, &busy, &BTreeSet::new())?;
-        let mut widest = None;
-        for interval in self.intervals.values_mut() {
-            if interval.peer.is_none() {
-                continue;
-            }
-            let Some(((prefix, gap), key)) = interval.split() else { continue };
-            let order = (prefix, Reverse(gap), interval.frontier().main().map(Vec::from));
-            if widest.as_ref().is_none_or(|(best, _, _)| order < *best) {
-                widest = Some((order, interval, key));
-            }
-        }
-        let (_, lower, key) = widest?;
+        let peer = crate::request::select_peer(known, |peer, _| room.get(peer).copied())?;
+        let (_, lower, key) = (self.intervals.values_mut())
+            .filter(|interval| interval.peer.is_some())
+            .filter_map(|interval| {
+                (interval.split(&self.subtrees))
+                    .map(|(length, count, key)| ((length, count), interval, key))
+            })
+            .min_by_key(|(size, _, _)| *size)?;
         let end = lower.end.replace(key.clone());
         let upper = self.next;
         self.next += 1;
@@ -455,14 +492,23 @@ impl Reception {
         Some((upper, peer, cursor))
     }
 
+    /// The number of requests in flight to each peer that has any.
+    fn flying(&self) -> BTreeMap<PeerId, usize> {
+        let mut flying = BTreeMap::new();
+        for peer in self.intervals.values().filter_map(|interval| interval.peer) {
+            *flying.entry(peer).or_insert(0) += 1;
+        }
+        flying
+    }
+
     fn request(
         &self,
         interval: u64,
         peer: &PeerId,
-        cursor: Vec<Vec<u8>>,
+        start: Vec<Vec<u8>>,
         peers: &Peers<'_>,
     ) -> futures::future::BoxFuture<'static, Answer> {
-        let start = Cursor::from_vec(cursor);
+        let start = Cursor::from_vec(start);
         let network = Arc::clone(peers.network);
         let protocol = peers.protocol.0.clone();
         let target = *peer;
@@ -475,9 +521,9 @@ impl Reception {
         .encode_to_vec();
         Box::pin(async move {
             let started = tokio::time::Instant::now();
-            let response = network
-                .request(target, protocol, payload, None, IfDisconnected::ImmediateError)
-                .await;
+            // reason: a provider the DHT named may not be connected yet.
+            let response =
+                network.request(target, protocol, payload, None, IfDisconnected::TryConnect).await;
             let elapsed = started.elapsed();
             let reply = match response {
                 Ok((bytes, _)) => verify_bytes(&root, start.clone(), bytes).await,
@@ -513,6 +559,7 @@ impl Reception {
         reached: Reached,
         mut rows: Response,
     ) -> Result<(), WarpError> {
+        self.subtrees.extend(rows.beyond());
         rows.retain_main(|key| self.unwritten(key));
         let pool = Arc::clone(&self.pool);
         crate::blocking::run(move || pool.insert(&rows)).await?.map_err(Box::new)?;
@@ -526,28 +573,26 @@ impl Reception {
                 }
             }
         }
+        let mut subtrees = core::mem::take(&mut self.subtrees);
+        subtrees.retain(|subtree| self.unwritten(subtree));
+        self.subtrees = subtrees;
         Ok(())
     }
 
-    async fn answered(&mut self, answer: Answer, peers: &mut Peers<'_>) -> Result<(), WarpError> {
+    async fn answered(&mut self, answer: Answer, peers: &Peers<'_>) -> Result<(), WarpError> {
         let Answer { interval, start, peer, elapsed, reply } = answer;
+        // An answer from an earlier start can end before the interval's cursor. The next one would
+        // too.
+        if let Ok(Reply::Verified(verified)) = &reply
+            && let Some(held) = self.intervals.get_mut(&interval)
+            && verified.0 <= Reached::At(held.cursor.clone())
+        {
+            let _ = held.exhausted.insert(peer);
+        }
         self.release(interval);
         self.holds.remove(&peer);
         match reply? {
-            Reply::Silent(RequestFailure::Refused) => {
-                peers.network.report_peer(peer, crate::request::rep::REFUSED);
-                // Preserve SDK state reception's known-server retry policy. The independent
-                // durable count still refuses a third identical cursor.
-                if !peers.served.contains(&peer) {
-                    self.holds.hold(peer, peers.protocol.1.saturating_sub(elapsed));
-                }
-            }
-            Reply::Silent(failure) if crate::request::failed(&failure).transient => {
-                self.holds.hold(peer, peers.protocol.1.saturating_sub(elapsed));
-            }
-            Reply::Silent(_) => {
-                let _ = self.excluded.insert(peer);
-            }
+            Reply::Silent(failure) => self.silent(&peer, elapsed, &failure, peers),
             Reply::BadMessage => {
                 peers.network.report_peer(peer, crate::request::rep::BAD_RESPONSE);
                 let _ = self.excluded.insert(peer);
@@ -558,17 +603,52 @@ impl Reception {
                 let _ = self.excluded.insert(peer);
             }
             Reply::Verified(verified) => {
-                let (verified, rows, size) = *verified;
-                if let Some(time) = peers.connected.lock().get_mut(&peer) {
-                    *time = Some(elapsed);
+                let (reached, rows, size) = *verified;
+                let _ = self.served.insert(peer);
+                if let Some(known) = peers.known.lock().get_mut(&peer) {
+                    known.accepted(elapsed, peers.protocol.1);
                 }
-                let _ = peers.served.insert(peer);
-                self.verified(start, verified, rows).await?;
+                self.verified(start, reached, rows).await?;
                 self.progress.send_modify(|bytes| *bytes += size);
             }
         }
         self.prune();
         Ok(())
+    }
+
+    /// Applies `failure`, a request's to `peer` after `elapsed`. A refusal beside others in flight to
+    /// it only says that its queue is full. A peer that has served may be asked again at once after
+    /// one alone, as SDK state sync asks it, but rests after the next.
+    fn silent(
+        &mut self,
+        peer: &PeerId,
+        elapsed: Duration,
+        failure: &RequestFailure,
+        peers: &Peers<'_>,
+    ) {
+        let flying = self.flying().remove(peer).unwrap_or(0);
+        let refused = matches!(failure, RequestFailure::Refused);
+        if refused && flying == 0 {
+            peers.network.report_peer(*peer, crate::request::rep::REFUSED);
+        }
+        let mut known = peers.known.lock();
+        let Some(known) = known.get_mut(peer) else { return };
+        if refused && flying > 0 {
+            known.full(flying);
+            return;
+        }
+        let last = core::mem::replace(known, Peer::Failed);
+        if matches!(
+            (failure, last),
+            (RequestFailure::Refused, Peer::Served { latency: _, allowed: _, full: _ })
+        ) {
+            return;
+        }
+        if crate::request::failed(failure).transient {
+            self.holds.hold(*peer, peers.protocol.1.saturating_sub(elapsed));
+        } else {
+            let _ = self.excluded.insert(*peer);
+        }
     }
 
     /// Frees `interval` from its answered request and moves it to any place proven meanwhile.

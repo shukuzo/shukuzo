@@ -16,6 +16,7 @@ use sc_transaction_pool_api::{
     TxInvalidityReportMap,
 };
 use shukuzo_core::block::Block;
+use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_store::frame::FrameError;
 use shukuzo_workers::shared_page::SharedPageReader;
 use sp_core::H256;
@@ -51,31 +52,18 @@ impl ReadyEvent {
     }
 }
 
-/// Validated native block hash, ready revision, and transactions captured from one pool publication.
-#[derive(Debug, Clone)]
-pub struct PoolInventory {
-    /// Native block hash at which the transactions were validated.
-    pub at: H256,
-    /// Monotonic pool ready-queue revision for this publication.
-    pub ready_revision: u64,
-    /// Ordered transactions from that publication.
-    pub transactions: Vec<Arc<RemoteTransaction>>,
-}
-
-/// Transaction record held by `RemotePool` snapshots and removal replies.
+/// Transaction record held by `RemotePool` snapshots and removal replies: what the JSON-RPC methods
+/// read. Priority, longevity, requirements and propagation stay in the node, which alone orders
+/// and gossips.
 #[derive(Debug, Clone)]
 pub struct RemoteTransaction {
     hash: H256,
     data: Arc<OpaqueExtrinsic>,
-    priority: TransactionPriority,
-    longevity: u64,
-    requires: Vec<TransactionTag>,
-    provides: Vec<TransactionTag>,
-    propagate: bool,
+    first_provides: Option<TransactionTag>,
 }
 
 const _: () = assert!(
-    size_of::<RemoteTransaction>() <= 128,
+    size_of::<RemoteTransaction>() <= 64,
     "RemoteTransaction stays compact inside cached pool snapshot vectors"
 );
 
@@ -84,15 +72,7 @@ impl RemoteTransaction {
     pub fn decode(wire: PooledTransaction) -> Result<Self, BoundaryError> {
         let data = OpaqueExtrinsic::from_bytes(&wire.extrinsic)
             .map_err(|_error| BoundaryError::Frame(FrameError::Malformed))?;
-        Ok(Self {
-            hash: wire.hash,
-            data: Arc::new(data),
-            priority: wire.priority,
-            longevity: wire.longevity,
-            requires: wire.requires,
-            provides: wire.provides,
-            propagate: wire.propagate,
-        })
+        Ok(Self { hash: wire.hash, data: Arc::new(data), first_provides: wire.first_provides })
     }
 }
 
@@ -109,37 +89,52 @@ impl InPoolTransaction for RemoteTransaction {
     }
 
     fn priority(&self) -> &TransactionPriority {
-        &self.priority
+        &0
     }
 
     fn longevity(&self) -> &u64 {
-        &self.longevity
+        &u64::MAX
     }
 
     fn requires(&self) -> &[TransactionTag] {
-        &self.requires
+        &[]
     }
 
     fn provides(&self) -> &[TransactionTag] {
-        &self.provides
+        self.first_provides.as_slice()
     }
 
     fn is_propagable(&self) -> bool {
-        self.propagate
+        true
     }
 }
 
-/// Iterator over ready transactions returned by `RemotePool::ready`.
-#[derive(Debug)]
+/// Iterator over ready transactions returned by `RemotePool::ready`, holding the publication's
+/// memory charge until the iterator drops.
 pub struct RemoteReadyIterator {
-    inner: std::vec::IntoIter<Arc<RemoteTransaction>>,
+    inventory: Option<Arc<PoolInventory>>,
+    index: usize,
+}
+
+impl fmt::Debug for RemoteReadyIterator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let remaining = self
+            .inventory
+            .as_ref()
+            .map(|inventory| inventory.ready.len().saturating_sub(self.index))
+            .unwrap_or(0);
+        f.debug_struct("RemoteReadyIterator").field("remaining", &remaining).finish()
+    }
 }
 
 impl Iterator for RemoteReadyIterator {
     type Item = Arc<RemoteTransaction>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next()
+        let inventory = self.inventory.as_ref()?;
+        let item = inventory.ready.get(self.index).cloned()?;
+        self.index += 1;
+        Some(item)
     }
 }
 
@@ -147,32 +142,49 @@ impl ReadyTransactions for RemoteReadyIterator {
     fn report_invalid(&mut self, _tx: &Self::Item) {}
 }
 
-struct CachedSnapshot {
-    ready_revision: u64,
-    at: Option<H256>,
-    ready: Vec<Arc<RemoteTransaction>>,
-    future: Vec<Arc<RemoteTransaction>>,
+/// One pool publication as every call reads it, charged until the last of them lets go.
+pub struct PoolInventory {
+    /// Native block hash at which the transactions were validated, or `None` when the pool is
+    /// parked and empty.
+    pub at: Option<H256>,
+    /// Monotonic pool ready-queue revision for this publication.
+    pub ready_revision: u64,
+    /// Ready transactions in execution order.
+    pub ready: Vec<Arc<RemoteTransaction>>,
+    /// Transactions whose requirements are not met yet.
+    pub future: Vec<Arc<RemoteTransaction>>,
+    /// Returned when the last reader lets go.
+    pub room: Charge,
 }
 
-impl CachedSnapshot {
-    fn decode(reply: PoolSnapshotReply) -> Result<Self, BoundaryError> {
-        let ready: Result<Vec<_>, _> = reply
-            .ready
-            .into_iter()
-            .map(|entry| RemoteTransaction::decode(entry).map(Arc::new))
-            .collect();
-        let future: Result<Vec<_>, _> = reply
-            .future
-            .into_iter()
-            .map(|entry| RemoteTransaction::decode(entry).map(Arc::new))
-            .collect();
-        Ok(Self {
-            ready_revision: reply.ready_revision,
-            at: reply.at,
-            ready: ready?,
-            future: future?,
-        })
+impl PoolInventory {
+    fn decode(reply: PoolSnapshotReply, room: Charge) -> Result<Self, BoundaryError> {
+        let PoolSnapshotReply { ready_revision, at, ready, future } = reply;
+        let ready = transactions(ready)?;
+        let future = transactions(future)?;
+        Ok(Self { at, ready_revision, ready, future, room })
     }
+
+    /// What the transactions of `reply` take once decoded.
+    fn bytes(reply: &PoolSnapshotReply) -> usize {
+        reply.ready.iter().chain(&reply.future).map(decoded_bytes).sum()
+    }
+}
+
+/// What a decoded transaction takes beside its bytes: the place in the list, and the two shared
+/// allocations with their counts.
+const TRANSACTION_BYTES: usize =
+    size_of::<RemoteTransaction>() + size_of::<OpaqueExtrinsic>() + size_of::<[usize; 8]>();
+
+fn decoded_bytes(entry: &PooledTransaction) -> usize {
+    let provides = entry.first_provides.as_ref().map(Vec::len).unwrap_or(0);
+    TRANSACTION_BYTES + entry.extrinsic.len() + provides
+}
+
+fn transactions(
+    entries: Vec<PooledTransaction>,
+) -> Result<Vec<Arc<RemoteTransaction>>, BoundaryError> {
+    entries.into_iter().map(|entry| RemoteTransaction::decode(entry).map(Arc::new)).collect()
 }
 
 /// Statuses a watcher's stream holds for a client that has not read them yet.
@@ -187,7 +199,7 @@ struct Watcher {
 
 struct PoolCache {
     watchers: BTreeMap<H256, Vec<Watcher>>,
-    cached_snapshot: Option<Arc<CachedSnapshot>>,
+    inventory: Option<Arc<PoolInventory>>,
     ready_cursor: u64,
     ready_tx: broadcast::Sender<ReadyEvent>,
     import_sinks: Vec<mpsc::Sender<H256>>,
@@ -200,16 +212,22 @@ pub struct RemotePool {
     cache: Arc<Mutex<PoolCache>>,
     watcher_notify: Arc<Notify>,
     pool_notify: Notify,
+    memory: Arc<Budget>,
 }
 
 impl RemotePool {
-    /// Creates a remote pool sharing `client` and `shared_page`.
-    pub fn new(client: BoundaryClient, shared_page: Arc<SharedPageReader>) -> Self {
+    /// Creates a remote pool sharing `client` and `shared_page`, whose publications are charged to
+    /// `memory`.
+    pub fn new(
+        memory: &Arc<Budget>,
+        client: BoundaryClient,
+        shared_page: Arc<SharedPageReader>,
+    ) -> Self {
         let ready_cursor = shared_page.snapshot().pool_seq;
         let (ready_tx, _) = broadcast::channel(pool::ANNOUNCEMENTS);
         let cache = PoolCache {
             watchers: BTreeMap::new(),
-            cached_snapshot: None,
+            inventory: None,
             ready_cursor,
             ready_tx,
             import_sinks: Vec::new(),
@@ -220,6 +238,7 @@ impl RemotePool {
             cache: Arc::new(Mutex::new(cache)),
             watcher_notify: Arc::new(Notify::new()),
             pool_notify: Notify::new(),
+            memory: Arc::clone(memory),
         }
     }
 
@@ -234,14 +253,36 @@ impl RemotePool {
     }
 
     /// Awaits registration of a new transaction watcher so the wakeup task polls immediately
-    /// without waiting for a subsequent `eventfd` edge.
+    /// without waiting for a subsequent wakeup.
     pub async fn wait_for_watcher(&self) {
         self.watcher_notify.notified().await;
     }
 
-    /// Returns ready transactions in execution order from the latest pool publication.
-    pub fn ready_transactions(&self) -> Result<Vec<Arc<RemoteTransaction>>, BoundaryError> {
-        Ok(self.try_cached_snapshot()?.ready.clone())
+    /// Submits the SCALE-encoded `extrinsic` and returns its statuses.
+    pub(crate) async fn watch(
+        &self,
+        at: &H256,
+        source: WireTransactionSource,
+        extrinsic: bytes::Bytes,
+    ) -> Result<mpsc::Receiver<TransactionStatus<H256, H256>>, RemotePoolError> {
+        let request = PoolSubmitRequest { at: *at, source, extrinsic, watch: true };
+        let client = self.client.clone();
+        let cache = Arc::clone(&self.cache);
+        let watcher_notify = Arc::clone(&self.watcher_notify);
+        tokio::task::spawn_blocking(move || {
+            let submitted = client.call(request).map_err(RemotePoolError::from_boundary)?;
+            let (tx, rx) = mpsc::channel(QUEUED_STATUSES);
+            cache
+                .lock()
+                .watchers
+                .entry(submitted.hash)
+                .or_insert(Vec::new())
+                .push(Watcher { next_index: submitted.start_index, sink: Some(tx) });
+            watcher_notify.notify_one();
+            Ok::<_, RemotePoolError>(rx)
+        })
+        .await
+        .map_err(|_join| RemotePoolError::Boundary(BoundaryError::Frame(FrameError::Closed)))?
     }
 
     /// Removes invalid or cancelled transactions via `PoolRemove`, propagating boundary errors.
@@ -275,15 +316,14 @@ impl RemotePool {
         Ok(output)
     }
 
-    /// Returns the native block hash and all ready + future transactions from one pool publication,
-    /// or `None` when the pool is parked.
-    pub fn inventory(&self) -> Result<Option<PoolInventory>, BoundaryError> {
-        let snapshot = self.try_cached_snapshot()?;
-        let Some(at) = snapshot.at else { return Ok(None) };
-        let mut transactions = Vec::with_capacity(snapshot.ready.len() + snapshot.future.len());
-        transactions.extend(snapshot.ready.iter().cloned());
-        transactions.extend(snapshot.future.iter().cloned());
-        Ok(Some(PoolInventory { at, ready_revision: snapshot.ready_revision, transactions }))
+    /// The latest pool publication.
+    pub fn inventory(&self) -> Result<Arc<PoolInventory>, BoundaryError> {
+        if let Some(cached) = self.cached_inventory() {
+            return Ok(cached);
+        }
+        let reply = self.client.call(PoolSnapshotRequest)?;
+        let room = self.memory.charge(PoolInventory::bytes(&reply)).map_err(no_room)?;
+        Ok(self.install(PoolInventory::decode(reply, room)?))
     }
 
     /// Waits locally on the shared page until the pool maintains `at` (or `timeout` elapses),
@@ -293,24 +333,11 @@ impl RemotePool {
         &self,
         at: &H256,
         timeout: Option<Duration>,
-    ) -> Result<Option<PoolInventory>, BoundaryError> {
+    ) -> Result<Option<Arc<PoolInventory>>, BoundaryError> {
         self.wait_for_maintained(at, timeout).await;
-        let snapshot = self.cached_snapshot_async().await?;
-        match snapshot.at {
-            Some(validated_at) if validated_at == *at => Ok(Some(PoolInventory {
-                at: validated_at,
-                ready_revision: snapshot.ready_revision,
-                transactions: snapshot.ready.clone(),
-            })),
-            None if snapshot.ready.is_empty() && snapshot.future.is_empty() => {
-                Ok(Some(PoolInventory {
-                    at: *at,
-                    ready_revision: snapshot.ready_revision,
-                    transactions: Vec::new(),
-                }))
-            }
-            Some(_) | None => Ok(None),
-        }
+        let inventory = self.inventory_async().await?;
+        let usable = inventory.at.is_none_or(|validated| validated == *at);
+        Ok(if usable { Some(inventory) } else { None })
     }
 
     /// Polls per-transaction `PoolStatuses` records for all watched transactions, requesting each
@@ -439,49 +466,55 @@ impl RemotePool {
         Ok(())
     }
 
-    fn try_cached_snapshot(&self) -> Result<Arc<CachedSnapshot>, BoundaryError> {
-        if let Some(cached) = self.cached_snapshot_current() {
-            return Ok(cached);
-        }
-        let reply = self.client.call(PoolSnapshotRequest)?;
-        self.install_snapshot(reply)
-    }
-
-    async fn cached_snapshot_async(&self) -> Result<Arc<CachedSnapshot>, BoundaryError> {
-        if let Some(cached) = self.cached_snapshot_current() {
+    async fn inventory_async(&self) -> Result<Arc<PoolInventory>, BoundaryError> {
+        if let Some(cached) = self.cached_inventory() {
             return Ok(cached);
         }
         let reply = self.client.call_blocking(PoolSnapshotRequest).await?;
-        self.install_snapshot(reply)
+        let room = self.memory.charge_async(PoolInventory::bytes(&reply)).await.map_err(no_room)?;
+        Ok(self.install(PoolInventory::decode(reply, room)?))
     }
 
-    fn cached_snapshot_current(&self) -> Option<Arc<CachedSnapshot>> {
+    fn cached_inventory(&self) -> Option<Arc<PoolInventory>> {
         let revision = self.shared_page.snapshot().ready_revision;
-        let cache = self.cache.lock();
-        cache.cached_snapshot.as_ref().filter(|snap| snap.ready_revision == revision).cloned()
+        let stale = {
+            let mut cache = self.cache.lock();
+            if cache.inventory.as_ref().is_some_and(|kept| kept.ready_revision == revision) {
+                return cache.inventory.clone();
+            }
+            cache.inventory.take()
+        };
+        drop(stale);
+        None
     }
 
-    fn install_snapshot(
-        &self,
-        reply: PoolSnapshotReply,
-    ) -> Result<Arc<CachedSnapshot>, BoundaryError> {
-        let snapshot = Arc::new(CachedSnapshot::decode(reply)?);
-        let mut cache = self.cache.lock();
-        if cache
-            .cached_snapshot
-            .as_ref()
-            .is_none_or(|existing| snapshot.ready_revision >= existing.ready_revision)
-        {
-            cache.cached_snapshot = Some(Arc::clone(&snapshot));
-        }
-        Ok(snapshot)
+    fn install(&self, inventory: PoolInventory) -> Arc<PoolInventory> {
+        let inventory = Arc::new(inventory);
+        let replaced = {
+            let mut cache = self.cache.lock();
+            if cache
+                .inventory
+                .as_ref()
+                .is_none_or(|existing| inventory.ready_revision >= existing.ready_revision)
+            {
+                cache.inventory.replace(Arc::clone(&inventory))
+            } else {
+                None
+            }
+        };
+        drop(replaced);
+        inventory
     }
 }
 
-fn ready_iterator_from(
-    snapshot: &CachedSnapshot,
+fn no_room(_refused: MemoryError) -> BoundaryError {
+    BoundaryError::Frame(FrameError::Limit)
+}
+
+fn ready_iterator(
+    inventory: Result<Arc<PoolInventory>, BoundaryError>,
 ) -> Box<dyn ReadyTransactions<Item = Arc<RemoteTransaction>> + Send> {
-    Box::new(RemoteReadyIterator { inner: snapshot.ready.clone().into_iter() })
+    Box::new(RemoteReadyIterator { inventory: inventory.ok(), index: 0 })
 }
 
 fn requested_watch_index(watches: &[(H256, u64)], target: &H256) -> Result<u64, BoundaryError> {
@@ -616,6 +649,7 @@ impl RemotePoolError {
             other @ (BoundaryError::Frame(_)
             | BoundaryError::ReadOnly
             | BoundaryError::Remote(_)
+            | BoundaryError::Ended { ran: _, waited: _ }
             | BoundaryError::Unsupported) => Self::Boundary(other),
         }
     }
@@ -658,7 +692,7 @@ impl TransactionPool for RemotePool {
                 let request = PoolSubmitRequest {
                     at,
                     source: wire_source,
-                    extrinsic: xt.encode(),
+                    extrinsic: bytes::Bytes::from(xt.encode()),
                     watch: false,
                 };
                 results.push(
@@ -682,8 +716,12 @@ impl TransactionPool for RemotePool {
     ) -> Result<Self::Hash, Self::Error> {
         let wire_source = WireTransactionSource::try_from(source)
             .map_err(|error| RemotePoolError::Pool(error.into_sdk_error()))?;
-        let request =
-            PoolSubmitRequest { at, source: wire_source, extrinsic: xt.encode(), watch: false };
+        let request = PoolSubmitRequest {
+            at,
+            source: wire_source,
+            extrinsic: bytes::Bytes::from(xt.encode()),
+            watch: false,
+        };
         self.client
             .call_blocking(request)
             .await
@@ -699,26 +737,7 @@ impl TransactionPool for RemotePool {
     ) -> Result<Pin<Box<TransactionStatusStreamFor<Self>>>, Self::Error> {
         let wire_source = WireTransactionSource::try_from(source)
             .map_err(|error| RemotePoolError::Pool(error.into_sdk_error()))?;
-        let request =
-            PoolSubmitRequest { at, source: wire_source, extrinsic: xt.encode(), watch: true };
-        let client = self.client.clone();
-        let cache = Arc::clone(&self.cache);
-        let watcher_notify = Arc::clone(&self.watcher_notify);
-        let rx = tokio::task::spawn_blocking(move || {
-            let submitted = client.call(request).map_err(RemotePoolError::from_boundary)?;
-            let (tx, rx) = mpsc::channel(QUEUED_STATUSES);
-            cache
-                .lock()
-                .watchers
-                .entry(submitted.hash)
-                .or_insert(Vec::new())
-                .push(Watcher { next_index: submitted.start_index, sink: Some(tx) });
-            watcher_notify.notify_one();
-            Ok::<_, RemotePoolError>(rx)
-        })
-        .await
-        .map_err(|_join| RemotePoolError::Boundary(BoundaryError::Frame(FrameError::Closed)))??;
-        Ok(Box::pin(rx))
+        Ok(Box::pin(self.watch(&at, wire_source, bytes::Bytes::from(xt.encode())).await?))
     }
 
     async fn ready_at(
@@ -726,25 +745,18 @@ impl TransactionPool for RemotePool {
         at: H256,
     ) -> Box<dyn ReadyTransactions<Item = Arc<Self::InPoolTransaction>> + Send> {
         self.wait_for_maintained(&at, None).await;
-        let snapshot = self
-            .cached_snapshot_async()
-            .await
-            .expect("boundary pool snapshot call succeeds on live connection");
-        ready_iterator_from(&snapshot)
+        ready_iterator(self.inventory_async().await)
     }
 
     fn ready(&self) -> Box<dyn ReadyTransactions<Item = Arc<Self::InPoolTransaction>> + Send> {
-        let snapshot = self
-            .try_cached_snapshot()
-            .expect("boundary pool snapshot call succeeds on live connection");
-        ready_iterator_from(&snapshot)
+        ready_iterator(self.inventory())
     }
 
     fn futures(&self) -> Vec<Self::InPoolTransaction> {
-        let snapshot = self
-            .try_cached_snapshot()
-            .expect("boundary pool snapshot call succeeds on live connection");
-        snapshot.future.iter().map(|tx| (**tx).clone()).collect()
+        match self.inventory() {
+            Ok(inventory) => inventory.future.iter().map(|tx| (**tx).clone()).collect(),
+            Err(_) => Vec::new(),
+        }
     }
 
     fn status(&self) -> PoolStatus {
@@ -772,10 +784,8 @@ impl TransactionPool for RemotePool {
     }
 
     fn ready_transaction(&self, hash: &Self::Hash) -> Option<Arc<Self::InPoolTransaction>> {
-        let snapshot = self
-            .try_cached_snapshot()
-            .expect("boundary pool snapshot call succeeds on live connection");
-        snapshot.ready.iter().find(|tx| tx.hash() == hash).cloned()
+        let inventory = self.inventory().ok()?;
+        inventory.ready.iter().find(|tx| tx.hash() == hash).cloned()
     }
 
     fn report_invalid(
@@ -783,8 +793,10 @@ impl TransactionPool for RemotePool {
         at: Option<H256>,
         invalid_tx_errors: TxInvalidityReportMap<Self::Hash>,
     ) -> Vec<Arc<Self::InPoolTransaction>> {
-        self.remove_invalid(at.as_ref(), invalid_tx_errors)
-            .expect("boundary pool remove call succeeds on live connection")
+        match self.remove_invalid(at.as_ref(), invalid_tx_errors) {
+            Ok(removed) => removed,
+            Err(_) => Vec::new(),
+        }
     }
 
     async fn ready_at_with_timeout(
@@ -793,11 +805,7 @@ impl TransactionPool for RemotePool {
         timeout: Duration,
     ) -> Box<dyn ReadyTransactions<Item = Arc<Self::InPoolTransaction>> + Send> {
         self.wait_for_maintained(&at, Some(timeout)).await;
-        let snapshot = self
-            .cached_snapshot_async()
-            .await
-            .expect("boundary pool snapshot call succeeds on live connection");
-        ready_iterator_from(&snapshot)
+        ready_iterator(self.inventory_async().await)
     }
 }
 
@@ -920,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_invalid_and_ready_transactions_propagate_boundary_limit() {
+    fn remove_invalid_and_inventory_propagate_boundary_limit() {
         let transport = tests::scripted(|request, _| match request {
             Request::PoolSnapshot(_) | Request::PoolRemove(_) => {
                 Err(BoundaryError::Remote(WireError::Limit))
@@ -928,12 +936,75 @@ mod tests {
             other => panic!("unexpected request: {other:?}"),
         });
         let reader = tests::make_reader(&Snapshot::initial(&[1; 32], 0));
-        let pool = RemotePool::new(BoundaryClient::new(transport), reader);
+        let pool = RemotePool::new(&tests::memory(), BoundaryClient::new(transport), reader);
 
-        assert!(matches!(pool.ready_transactions(), Err(BoundaryError::Remote(WireError::Limit))));
+        assert!(matches!(pool.inventory(), Err(BoundaryError::Remote(WireError::Limit))));
         assert!(matches!(
             pool.remove_invalid(None, core::iter::once((H256::repeat_byte(7), None)).collect()),
             Err(BoundaryError::Remote(WireError::Limit))
         ));
+        assert!(pool.ready().next().is_none());
+        assert!(pool.futures().is_empty());
+        assert!(pool.ready_transaction(&H256::repeat_byte(7)).is_none());
+        assert!(
+            pool.report_invalid(None, core::iter::once((H256::repeat_byte(7), None)).collect())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn advancing_ready_revision_releases_the_stale_inventory_before_charging_the_next() {
+        let payload = vec![0xAB; 4096].encode();
+        let entry = |bytes: &[u8], byte| PooledTransaction {
+            hash: H256::repeat_byte(byte),
+            extrinsic: Vec::from(bytes),
+            first_provides: None,
+        };
+        let revision = Arc::new(core::sync::atomic::AtomicU64::new(1));
+        let seen = Arc::clone(&revision);
+        let reply_payload = payload.clone();
+        let transport = tests::scripted(move |request, _| match request {
+            Request::PoolSnapshot(_) => {
+                let current = seen.load(core::sync::atomic::Ordering::Relaxed);
+                let reply = PoolSnapshotReply {
+                    ready_revision: current,
+                    at: Some(H256::repeat_byte(1)),
+                    ready: vec![entry(&reply_payload, u8::try_from(current).unwrap())],
+                    future: Vec::new(),
+                };
+                Ok(reply.encode())
+            }
+            other => panic!("unexpected request: {other:?}"),
+        });
+        let initial = Snapshot { ready_revision: 1, ..Snapshot::initial(&[1; 32], 0) };
+        let writer = shukuzo_workers::shared_page::SharedPageWriter::try_new(&initial).unwrap();
+        let reader = Arc::new(writer.reader().unwrap());
+        let one = PoolInventory::bytes(&PoolSnapshotReply {
+            ready_revision: 1,
+            at: Some(H256::repeat_byte(1)),
+            ready: vec![entry(&payload, 1)],
+            future: Vec::new(),
+        });
+        let memory = Arc::new(Budget::try_new(one).unwrap());
+        let pool = RemotePool::new(&memory, BoundaryClient::new(transport), reader);
+
+        let first = pool.inventory().unwrap();
+        assert_eq!(first.ready_revision, 1);
+        drop(first);
+
+        revision.store(2, core::sync::atomic::Ordering::Relaxed);
+        writer.publish_pool(&shukuzo_workers::shared_page::PoolUpdate {
+            seq: 1,
+            status_seq: 0,
+            ready_revision: 2,
+            maintained: Some((0, [1; 32])),
+            ready: 1,
+            ready_bytes: 4096,
+            future: 0,
+            future_bytes: 0,
+        });
+        let second = pool.inventory().unwrap();
+        assert_eq!(second.ready_revision, 2);
+        assert_eq!(second.ready[0].hash(), &H256::repeat_byte(2));
     }
 }

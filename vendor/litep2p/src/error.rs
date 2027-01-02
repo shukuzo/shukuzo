@@ -434,7 +434,10 @@ impl From<io::Error> for Error {
 
 impl From<io::Error> for SubstreamError {
     fn from(error: io::Error) -> SubstreamError {
-        SubstreamError::IoError(error.kind())
+        match error.downcast::<crate::multistream_select::NegotiationError>() {
+            Ok(refused) => NegotiationError::from(refused).into(),
+            Err(error) => SubstreamError::IoError(error.kind()),
+        }
     }
 }
 

@@ -16,8 +16,9 @@ use shukuzo_store::code::declared::{Definition, Held, Method};
 
 use crate::boundary::Client;
 use crate::call::{Descriptor, Function, MethodKind};
+use crate::error::{self, Place as _};
+use crate::relation;
 use crate::storage::{self, Disagreement, Fold};
-use crate::{error, relation};
 
 /// Width in bytes of a view function identifier.
 const VIEW_ID_BYTES: usize = 32;
@@ -240,7 +241,7 @@ impl Methods {
             Ok(input) => Ok(Some((index, input))),
             Err(failure) => {
                 let spec = spec_at(&self.client, block)?;
-                Err(failure.context(format!("block {block} (spec {spec})")))
+                Err(failure.at(format!("block {block} (spec {spec})")))
             }
         }
     }
@@ -435,7 +436,7 @@ fn encode_argument(
     let Some(bytes) = domain
         .shape()
         .native_literal(value.as_ref(), 0, format)
-        .map_err(|error| declaration_error(error).context(format!("argument {name}")))?
+        .map_err(|error| declaration_error(error).at(format!("argument {name}")))?
     else {
         return Err(error::declared::argument(field));
     };
@@ -444,7 +445,7 @@ fn encode_argument(
 
 fn array(value: &ScalarValue, domain: &Column<()>) -> Result<ArrayRef> {
     let field = domain.field();
-    if domain.is_account() && relation::is_binary(&value.data_type()) {
+    if domain.shape().is_account(&[]) && relation::is_binary(&value.data_type()) {
         let fixed = Field::new(
             field.name(),
             arrow::datatypes::DataType::FixedSizeBinary(crate::ss58::account_len()),

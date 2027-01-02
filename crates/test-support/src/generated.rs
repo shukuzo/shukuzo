@@ -57,7 +57,11 @@ pub fn post_quantum_aura(authority: Vec<u8>) -> Vec<u8> {
 }
 
 /// The generated consensus APIs, an account nonce and transaction validity selected by nonce.
-pub fn transactions(account: sp_core::crypto::AccountId32, nonce: u32, offset: usize) -> Vec<u8> {
+pub fn transactions(
+    account: sp_core::crypto::AccountId32,
+    sequence: u32,
+    offset: usize,
+) -> Vec<u8> {
     let mut exports = exports("generated", 1);
     let mut version = version("generated", 1);
     version.apis.to_mut().extend([
@@ -66,14 +70,14 @@ pub fn transactions(account: sp_core::crypto::AccountId32, nonce: u32, offset: u
     ]);
     exports[0].1 = version.encode();
     exports.extend([
-        ("AccountNonceApi_account_nonce", nonce.encode()),
+        ("AccountNonceApi_account_nonce", sequence.encode()),
         ("BlockBuilder_apply_extrinsic", sp_runtime::ApplyExtrinsicResult::Ok(Ok(())).encode()),
     ]);
-    let results = (nonce..nonce + 4)
+    let results = (sequence..sequence + 4)
         .map(|next| {
             let validity = sp_runtime::transaction_validity::ValidTransaction {
                 priority: 1,
-                requires: if next == nonce {
+                requires: if next == sequence {
                     Vec::new()
                 } else {
                     vec![(account.clone(), next - 1).encode()]

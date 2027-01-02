@@ -1,6 +1,39 @@
 use bytes::Bytes;
 use parity_scale_codec::{Decode, Encode};
+use shukuzo_core::merkle::Entry;
 use shukuzo_store::import::Occurrence;
+
+/// Node-side tag filter applied to an `Occurrence::Events` posting seek.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub enum EventFilter {
+    /// Intersect `Events(member)` with `EventNames` on `event_entry` for these sorted unique tags.
+    Intersect {
+        /// The storage entry holding `System.Events` for this runtime.
+        event_entry: Entry,
+        /// Sorted unique `[pallet, variant]` tags to match.
+        tags: Vec<[u8; 2]>,
+    },
+    /// Filter `Events(member)` postings in `N` without opening `EventNames` cursors.
+    Broad {
+        /// Sorted unique pallet discriminants matched whole.
+        pallets: Vec<u8>,
+        /// Sorted unique `[pallet, variant]` tags matched individually.
+        arms: Vec<[u8; 2]>,
+    },
+}
+
+/// Companion `events/H256` lookup for 12-zero-padded `EVM.Log` topics.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct TopicCompanion {
+    /// The `H256` index entry (`Entry::Index(h256_path())`).
+    pub entry: Entry,
+    /// Encoded `[0u8; 12] || addr20` prefix in `entry`'s `TypeDomain`.
+    pub prefix: Vec<u8>,
+    /// The storage entry holding `System.Events` for this runtime.
+    pub event_entry: Entry,
+    /// The `[pallet, variant]` discriminant of `EVM.Log`.
+    pub tag: [u8; 2],
+}
 
 /// Refusals whose block determines the reader's next step retain it on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
@@ -39,6 +72,24 @@ pub enum Failure {
     Oversized,
     /// The other end closed before answering.
     Closed,
+}
+
+/// The keys a scan reads.
+#[derive(Debug, Clone, Decode, Encode)]
+pub enum Sought {
+    /// These keys, whose writes the store knows the blocks of.
+    Keys(Vec<Vec<u8>>),
+    /// Every key under one of these.
+    Prefixes(Vec<Vec<u8>>),
+}
+
+/// What a scan answers of the rows it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
+pub enum Wanted {
+    /// The writes themselves.
+    Rows,
+    /// How many there are.
+    Count,
 }
 
 /// The SQL statement and undecoded bound parameters, or a raw Flight SQL discovery command.
@@ -84,7 +135,7 @@ pub enum Terminal {
         blocks: u64,
         /// Bytes fetched from storage.
         bytes: u64,
-        /// Peak mapped worker memory in bytes, or `None` when unmeasured on this platform.
+        /// Peak mapped worker memory in bytes, or `None` where no process has a bound.
         peak: Option<u64>,
     },
     /// Discovery execution completed with no SQL cost trailer.

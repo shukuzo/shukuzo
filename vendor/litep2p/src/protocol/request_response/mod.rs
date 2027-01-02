@@ -22,7 +22,6 @@
 
 use crate::{
     error::{Error, NegotiationError, SubstreamError},
-    multistream_select::NegotiationError::Failed as MultistreamFailed,
     protocol::{
         request_response::handle::InnerRequestResponseEvent, Direction, TransportEvent,
         TransportService,
@@ -173,7 +172,7 @@ pub(crate) struct RequestResponseProtocol {
     >,
 
     /// Pending dials for outbound requests.
-    pending_dials: HashMap<PeerId, RequestContext>,
+    pending_dials: HashMap<PeerId, Vec<RequestContext>>,
 
     /// TX channel for sending events to the user protocol.
     event_tx: Sender<InnerRequestResponseEvent>,
@@ -184,7 +183,7 @@ pub(crate) struct RequestResponseProtocol {
     /// Next request ID.
     next_request_id: Arc<AtomicUsize>,
 
-    /// Timeout for outbound requests.
+    /// Timeout for a request in either direction.
     timeout: Duration,
 
     /// Maximum concurrent inbound requests, if specified.
@@ -231,64 +230,15 @@ impl RequestResponseProtocol {
             return Err(Error::PeerAlreadyExists(peer));
         };
 
-        match self.pending_dials.remove(&peer) {
-            None => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    ?peer,
-                    protocol = %self.protocol,
-                    "peer connected without pending dial",
-                );
-                entry.insert(PeerContext::new());
+        entry.insert(PeerContext::new());
+
+        for context in self.pending_dials.remove(&peer).unwrap_or_default() {
+            let request_id = context.request_id;
+
+            // The connection may already have been closed by the keep-alive timeout.
+            if let Err(error) = self.open_request_substream(context) {
+                self.report_request_failure(peer, request_id, error).await?;
             }
-            Some(context) => match self.service.open_substream(peer) {
-                Ok(substream_id) => {
-                    tracing::trace!(
-                        target: LOG_TARGET,
-                        ?peer,
-                        protocol = %self.protocol,
-                        request_id = ?context.request_id,
-                        ?substream_id,
-                        "dial succeeded, open substream",
-                    );
-
-                    entry.insert(PeerContext {
-                        active: HashSet::from_iter([context.request_id]),
-                        active_inbound: HashMap::new(),
-                    });
-                    self.pending_outbound.insert(
-                        substream_id,
-                        RequestContext::new(
-                            peer,
-                            context.request_id,
-                            context.request,
-                            context.fallback,
-                        ),
-                    );
-                }
-                // only reason the substream would fail to open would be that the connection
-                // would've been reported to the protocol with enough delay that the keep-alive
-                // timeout had expired and no other protocol had opened a substream to it, causing
-                // the connection to be closed
-                Err(error) => {
-                    tracing::warn!(
-                        target: LOG_TARGET,
-                        ?peer,
-                        protocol = %self.protocol,
-                        request_id = ?context.request_id,
-                        ?error,
-                        "failed to open substream",
-                    );
-
-                    return self
-                        .report_request_failure(
-                            peer,
-                            context.request_id,
-                            RequestResponseError::Rejected(error.into()),
-                        )
-                        .await;
-                }
-            },
         }
 
         Ok(())
@@ -305,7 +255,7 @@ impl RequestResponseProtocol {
             tracing::error!(
                 target: LOG_TARGET,
                 ?peer,
-                "Peer does not exist or substream open failed during connection establishment",
+                "peer does not exist",
             );
             return;
         };
@@ -399,7 +349,7 @@ impl RequestResponseProtocol {
                     peer,
                     request_id,
                     fallback_protocol,
-                    Err(RequestResponseError::Rejected(error.into())),
+                    Err(error.into()),
                 ),
                 Ok(Ok(_)) => {
                     tokio::select! {
@@ -436,7 +386,7 @@ impl RequestResponseProtocol {
                                 (peer, request_id, fallback_protocol, Ok(response.freeze().into()))
                             },
                             Some(Err(error)) => {
-                                (peer, request_id, fallback_protocol, Err(RequestResponseError::Rejected(error.into())))
+                                (peer, request_id, fallback_protocol, Err(error.into()))
                             },
                             None => {
                                 tracing::debug!(
@@ -610,11 +560,13 @@ impl RequestResponseProtocol {
             .active_inbound
             .insert(request_id, fallback);
 
+        let timeout = self.timeout;
         self.pending_inbound_requests.push(Box::pin(async move {
-            let request = match substream.next().await {
-                Some(Ok(request)) => Ok(request),
-                Some(Err(error)) => Err(error),
-                None => Err(SubstreamError::ConnectionClosed),
+            let request = match tokio::time::timeout(timeout, substream.next()).await {
+                Ok(Some(Ok(request))) => Ok(request),
+                Ok(Some(Err(error))) => Err(error),
+                Ok(None) => Err(SubstreamError::ConnectionClosed),
+                Err(_) => Err(NegotiationError::Timeout.into()),
             };
 
             (peer, request_id, request, substream)
@@ -624,13 +576,9 @@ impl RequestResponseProtocol {
     }
 
     async fn on_dial_failure(&mut self, peer: PeerId) {
-        if let Some(context) = self.pending_dials.remove(&peer) {
+        for context in self.pending_dials.remove(&peer).unwrap_or_default() {
             tracing::debug!(target: LOG_TARGET, ?peer, protocol = %self.protocol, "failed to dial peer");
 
-            let _ = self
-                .peers
-                .get_mut(&peer)
-                .map(|peer_context| peer_context.active.remove(&context.request_id));
             let _ = self
                 .report_request_failure(
                     peer,
@@ -681,12 +629,7 @@ impl RequestResponseProtocol {
             .send(InnerRequestResponseEvent::RequestFailed {
                 peer,
                 request_id,
-                error: match error {
-                    SubstreamError::NegotiationError(NegotiationError::MultistreamSelectError(
-                        MultistreamFailed,
-                    )) => RequestResponseError::UnsupportedProtocol,
-                    _ => RequestResponseError::Rejected(error.into()),
-                },
+                error: error.into(),
             })
             .await
             .map_err(From::from)
@@ -727,7 +670,9 @@ impl RequestResponseProtocol {
             "send request to remote peer",
         );
 
-        let Some(context) = self.peers.get_mut(&peer) else {
+        let context = RequestContext::new(peer, request_id, request, fallback);
+
+        if !self.peers.contains_key(&peer) {
             match dial_options {
                 DialOptions::Reject => {
                     tracing::debug!(
@@ -741,50 +686,58 @@ impl RequestResponseProtocol {
 
                     return Err(RequestResponseError::NotConnected);
                 }
-                DialOptions::Dial => match self.service.dial(&peer) {
-                    Ok(_) => {
-                        tracing::trace!(
-                            target: LOG_TARGET,
-                            ?peer,
-                            protocol = %self.protocol,
-                            ?request_id,
-                            "started dialing peer",
-                        );
+                DialOptions::Dial => {
+                    if !self.pending_dials.contains_key(&peer) {
+                        match self.service.dial(&peer) {
+                            Ok(_) => tracing::trace!(
+                                target: LOG_TARGET,
+                                ?peer,
+                                protocol = %self.protocol,
+                                ?request_id,
+                                "started dialing peer",
+                            ),
+                            Err(error) => {
+                                tracing::debug!(
+                                    target: LOG_TARGET,
+                                    ?peer,
+                                    protocol = %self.protocol,
+                                    ?error,
+                                    "failed to dial peer"
+                                );
 
-                        self.pending_dials.insert(
-                            peer,
-                            RequestContext::new(peer, request_id, request, fallback),
-                        );
-                        return Ok(());
+                                return Err(RequestResponseError::Rejected(
+                                    RejectReason::DialFailed(Some(error)),
+                                ));
+                            }
+                        }
                     }
-                    Err(error) => {
-                        tracing::debug!(
-                            target: LOG_TARGET,
-                            ?peer,
-                            protocol = %self.protocol,
-                            ?error,
-                            "failed to dial peer"
-                        );
 
-                        return Err(RequestResponseError::Rejected(RejectReason::DialFailed(
-                            Some(error),
-                        )));
-                    }
-                },
+                    self.pending_dials.entry(peer).or_default().push(context);
+                    return Ok(());
+                }
             }
-        };
+        }
 
-        // open substream and push it pending outbound substreams
-        // once the substream is opened, send the request.
+        self.open_request_substream(context)
+    }
+
+    /// Open the substream on which the request is sent once it is open.
+    fn open_request_substream(
+        &mut self,
+        context: RequestContext,
+    ) -> Result<(), RequestResponseError> {
+        let RequestContext {
+            peer, request_id, ..
+        } = context;
+
         match self.service.open_substream(peer) {
             Ok(substream_id) => {
-                let unique_request_id = context.active.insert(request_id);
-                debug_assert!(unique_request_id);
-
-                self.pending_outbound.insert(
-                    substream_id,
-                    RequestContext::new(peer, request_id, request, fallback),
-                );
+                self.peers
+                    .get_mut(&peer)
+                    .expect("requests are sent to connected peers")
+                    .active
+                    .insert(request_id);
+                self.pending_outbound.insert(substream_id, context);
 
                 Ok(())
             }

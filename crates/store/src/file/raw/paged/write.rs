@@ -1038,7 +1038,7 @@ impl Copying<'_, '_> {
         let (length, crc) = segment.descriptor.sections[crate::file::raw::paged::ARRAYS];
         let at = segment.base + segment.descriptor.start(crate::file::raw::paged::ARRAYS);
         let mut copied = 0;
-        copy(segment.file.file()?, at, length, &mut self.buffer, |chunk| {
+        copy(&*segment.file.file()?, at, length, &mut self.buffer, |chunk| {
             copied = crc32c::crc32c_append(copied, chunk);
             self.output.write(chunk)
         })?;

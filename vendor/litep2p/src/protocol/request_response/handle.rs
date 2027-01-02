@@ -19,8 +19,8 @@
 // DEALINGS IN THE SOFTWARE.
 
 use crate::{
-    error::{ImmediateDialError, SubstreamError},
-    multistream_select::ProtocolError,
+    error::{ImmediateDialError, NegotiationError, SubstreamError},
+    multistream_select::{NegotiationError::Failed as MultistreamFailed, ProtocolError},
     types::{protocol::ProtocolName, RequestId},
     Error, PeerId,
 };
@@ -65,6 +65,17 @@ pub enum RequestResponseError {
 
     /// Protocol not supported.
     UnsupportedProtocol,
+}
+
+impl From<SubstreamError> for RequestResponseError {
+    fn from(error: SubstreamError) -> Self {
+        match error {
+            SubstreamError::NegotiationError(NegotiationError::MultistreamSelectError(
+                MultistreamFailed,
+            )) => Self::UnsupportedProtocol,
+            error => Self::Rejected(error.into()),
+        }
+    }
 }
 
 /// The reason why a request was rejected.

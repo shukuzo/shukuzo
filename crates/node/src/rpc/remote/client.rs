@@ -5,12 +5,9 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
-use parking_lot::{Mutex, RwLock};
-#[cfg(target_os = "linux")]
-use sc_client_api::backend::FinalizeSummary;
-use sc_client_api::backend::{Backend as _, StorageProvider, TrieCacheContext};
+use parking_lot::Mutex;
+use sc_client_api::backend::{Backend as _, FinalizeSummary, StorageProvider, TrieCacheContext};
 use sc_client_api::execution_extensions::ExecutionExtensions;
-use sc_client_api::notifications::StorageNotifications;
 use sc_client_api::{
     BlockBackend, BlockImportNotification, BlockchainEvents, CallExecutor as _, ExecutorProvider,
     FinalityNotification, FinalityNotifications, HeaderBackend, ImportNotifications, KeysIter,
@@ -21,9 +18,7 @@ use serde_json::value::RawValue;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_store::frame::FrameError;
-use shukuzo_workers::shared_page::SharedPageReader;
-#[cfg(target_os = "linux")]
-use shukuzo_workers::shared_page::Snapshot;
+use shukuzo_workers::shared_page::{SharedPageReader, Snapshot};
 use sp_api::{
     ApiError, ApiRef, CallApiAt, CallApiAtParams, ConstructRuntimeApi, ProvideRuntimeApi,
 };
@@ -33,45 +28,33 @@ use sp_core::H256;
 use sp_externalities::Extensions;
 use sp_runtime::generic::{BlockId, SignedBlock};
 use sp_runtime::{Justifications, OpaqueExtrinsic};
-use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{Backend as _, KeyValueStates, KeyValueStorageLevel, StorageProof};
 use sp_storage::{ChildInfo, StorageData, StorageKey};
 use sp_trie::{CompactProof, MerkleValue};
 use sp_version::RuntimeVersion;
 use tokio::sync::broadcast;
 
-use crate::boundary::BoundaryError;
-#[cfg(target_os = "linux")]
-use crate::boundary::OnFatal;
 use crate::boundary::wire::{
-    self, BlockChangesCursor, BlockChangesRequest, StateAvailability, StateHashRequest,
+    self, BlockChangesRequest, BlockImportRecord, ChainEventKind, ChainEventsRequest,
+    StateAvailability, StateHashRequest, WireBlockchainError, WireError,
 };
-#[cfg(target_os = "linux")]
-use crate::boundary::wire::{
-    BlockImportRecord, ChainEventKind, ChainEventsRequest, HeaderRequest, WireBlockchainError,
-    WireError,
-};
+use crate::boundary::{BoundaryError, OnFatal};
 use crate::rpc::answer::ResponseLimit;
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
 use crate::rpc::remote::cache::FlightError;
 use crate::rpc::remote::executor::RemoteCallExecutor;
-#[cfg(target_os = "linux")]
 use crate::rpc::remote::services::{RemotePool, RemoteSystem};
 use crate::service::runtime_apis::RuntimeApi;
-
-struct ChildMutations {
-    entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-}
 
 /// Warning threshold on unbounded notification channels before tracing logs backpressure.
 const NOTIFICATION_WARNING_THRESHOLD: usize = 100_000;
 
-/// Classification of an imported block for `import_notification_stream` vs `every_import_notification_stream`.
+/// Whether a block arrived at the head or while the node was still catching up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportSync {
-    /// Normal live import; delivered to both `import_notification_stream` and `every_import_notification_stream`.
+    /// Delivered to `import_notification_stream` and the head, storage and version feeds.
     Live,
-    /// Major sync import; delivered only to `every_import_notification_stream`.
+    /// Announced as a best head only.
     MajorSync,
 }
 
@@ -165,10 +148,7 @@ impl BlockTopChanges {
         watched: &[Vec<u8>],
         mut visit: F,
     ) -> bool {
-        if self.entries.is_empty() || watched.is_empty() {
-            return true;
-        }
-        if watched.len().saturating_mul(8) < self.entries.len() {
+        if watched.len() < self.entries.len() {
             for key in watched {
                 if let Ok(index) =
                     self.entries.binary_search_by(|entry| entry.key.as_slice().cmp(key.as_slice()))
@@ -179,16 +159,10 @@ impl BlockTopChanges {
                 }
             }
         } else {
-            let mut left = 0;
-            let mut right = 0;
-            // Bound: advances at least one index toward `self.entries.len()` or `watched.len()`.
-            while let (Some(entry), Some(key)) = (self.entries.get(left), watched.get(right)) {
-                let order = entry.key.as_slice().cmp(key.as_slice());
-                if order.is_eq() && !visit(entry) {
+            for entry in &self.entries {
+                if watched.binary_search(&entry.key).is_ok() && !visit(entry) {
                     return false;
                 }
-                left += usize::from(order.is_le());
-                right += usize::from(order.is_ge());
             }
         }
         true
@@ -293,13 +267,15 @@ pub(crate) enum StorageSnapshotError {
     Boundary(BoundaryError),
     /// Serving root budget refused raw snapshot bytes.
     Busy,
+    /// The subscriber left before its snapshot was read.
+    Closed,
     /// Encoded snapshot would exceed the caller's configured response byte limit.
     Exceeded { maximum: usize },
 }
 
-impl From<BoundaryError> for StorageSnapshotError {
-    fn from(error: BoundaryError) -> Self {
-        Self::Boundary(error)
+impl StorageSnapshotError {
+    fn from_boundary(error: BoundaryError) -> Self {
+        if crate::rpc::is_busy_boundary(&error) { Self::Busy } else { Self::Boundary(error) }
     }
 }
 
@@ -336,7 +312,6 @@ impl<T: Clone, C: Default> TrackedFeed<T, C> {
         broadcast_send(&self.tx, value);
     }
 
-    #[cfg(target_os = "linux")]
     fn clear_delivered(&mut self) {
         self.last_delivered = None;
     }
@@ -428,7 +403,6 @@ impl SharedFeeds {
         self.storage_filtered.last_delivered = Some(*hash);
     }
 
-    #[cfg(target_os = "linux")]
     fn has_any_subscribers(&self) -> bool {
         let has_head = self.best_heads.receiver_count() > 0
             || self.new_heads.has_subscribers()
@@ -439,7 +413,6 @@ impl SharedFeeds {
         has_head || has_state
     }
 
-    #[cfg(target_os = "linux")]
     fn clear_delivered(&mut self) {
         self.new_heads.clear_delivered();
         self.finalized_heads.clear_delivered();
@@ -514,7 +487,6 @@ fn assemble_storage_change_set(prefix: &str, pairs: &[&str]) -> Box<RawValue> {
     RawValue::from_string(json).expect("assembled storage change set is valid JSON")
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) struct ChainTracker {
     chain_seq: u64,
     pool_seq: u64,
@@ -527,7 +499,6 @@ pub(crate) struct ChainTracker {
     finalized_hash: H256,
 }
 
-#[cfg(target_os = "linux")]
 impl ChainTracker {
     pub(crate) fn from_snapshot(snapshot: &Snapshot) -> Self {
         Self {
@@ -552,34 +523,29 @@ impl ChainTracker {
     }
 }
 
-#[cfg(target_os = "linux")]
 enum ChainOutcome {
     Delivered,
     Lagged,
 }
 
-#[cfg(target_os = "linux")]
 enum RouteOutcome<T> {
     Found(T),
     Lagged,
 }
 
 /// Handle to the dedicated OS thread draining `SharedPageReader::wakeup_fd()` and `RemotePool::wait_for_watcher()`.
-#[cfg(target_os = "linux")]
 #[clippy::has_significant_drop]
 pub struct WakeupThread {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     handle: Option<std::thread::JoinHandle<Result<(), BoundaryError>>>,
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WatcherPoll {
     OnChange,
     Force,
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for WakeupThread {
     fn drop(&mut self) {
         self.shutdown = None;
@@ -589,7 +555,6 @@ impl Drop for WakeupThread {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl fmt::Debug for WakeupThread {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WakeupThread").field("running", &self.handle.is_some()).finish()
@@ -601,10 +566,8 @@ pub struct RemoteClient {
     backend: Arc<RemoteBackend>,
     executor: RemoteCallExecutor,
     shared_page: Arc<SharedPageReader>,
-    storage_notifications: RwLock<StorageNotifications<Block>>,
     unpin_tx: TracingUnboundedSender<UnpinWorkerMessage<Block>>,
     import_sinks: Mutex<Vec<TracingUnboundedSender<BlockImportNotification<Block>>>>,
-    every_import_sinks: Mutex<Vec<TracingUnboundedSender<BlockImportNotification<Block>>>>,
     finality_sinks: Mutex<Vec<TracingUnboundedSender<FinalityNotification<Block>>>>,
     feeds: Mutex<SharedFeeds>,
     header_init: tokio::sync::Mutex<()>,
@@ -624,10 +587,8 @@ impl RemoteClient {
             backend,
             executor,
             shared_page,
-            storage_notifications: RwLock::new(StorageNotifications::new(None)),
             unpin_tx,
             import_sinks: Mutex::new(Vec::new()),
-            every_import_sinks: Mutex::new(Vec::new()),
             finality_sinks: Mutex::new(Vec::new()),
             feeds: Mutex::new(SharedFeeds::with_capacity(SHARED_FEED_CAPACITY)),
             header_init: tokio::sync::Mutex::new(()),
@@ -741,17 +702,15 @@ impl RemoteClient {
         block: &H256,
         keys: &[StorageKey],
         limit: ResponseLimit,
-        root: Option<&Arc<Budget>>,
+        root: &Arc<Budget>,
+        closed: &dyn Fn() -> bool,
     ) -> Result<StorageSnapshot, StorageSnapshotError> {
         let prefix_len = br#"{"block":"0x"#.len()
             + 2 * H256::len_bytes()
             + br#"","changes":["#.len()
             + b"]}".len();
         let dedup = deduplicate_storage_keys(keys, prefix_len, limit)?;
-        let mut held = match root {
-            Some(budget) => budget.try_charge(0).map_err(|_error| StorageSnapshotError::Busy)?,
-            None => Charge::default(),
-        };
+        let mut held = root.try_charge(0).map_err(|_error| StorageSnapshotError::Busy)?;
         let table_bytes = dedup
             .unique_keys
             .len()
@@ -778,8 +737,9 @@ impl RemoteClient {
                 chunk.iter().map(|key| StorageKey(Vec::from(*key))).collect();
             let batch = self
                 .backend
-                .storage_batch_sync(block, None, &batch_keys, &|| false)?
-                .expect("uncancellable storage batch always returns values");
+                .storage_batch_sync(block, None, &batch_keys, closed)
+                .map_err(StorageSnapshotError::from_boundary)?
+                .ok_or(StorageSnapshotError::Closed)?;
             collector.append_chunk(batch_keys, counts, batch)?;
         }
         Ok(StorageSnapshot {
@@ -808,7 +768,6 @@ impl RemoteClient {
     /// a newly upgraded form to compile. Any non-pruning dispatch error invokes `on_fatal` with
     /// the exact boundary error so the serving process exits cleanly for supervisor respawn
     /// instead of leaving form waiters parked indefinitely.
-    #[cfg(target_os = "linux")]
     pub fn spawn_wakeup_thread(
         self: &Arc<Self>,
         pool: Arc<RemotePool>,
@@ -825,6 +784,8 @@ impl RemoteClient {
             .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
         let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
         let wakeup = WakeupLoop { client: Arc::clone(self), pool, system, on_fatal, tracker };
+        let nice = shukuzo_platform::process::thread_nice()
+            .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
         #[expect(
             clippy::disallowed_methods,
             reason = "WakeupThread owns and joins its dedicated OS thread on drop"
@@ -832,7 +793,10 @@ impl RemoteClient {
         let handle = std::thread::Builder::new()
             .name(String::from("remote-wakeup"))
             .stack_size(shukuzo_workers::budget::THREAD_STACK_BYTES)
-            .spawn(move || runtime.block_on(run_wakeup_loop(wakeup, shutdown_receiver)))
+            .spawn(move || {
+                shukuzo_platform::process::keep_nice(nice);
+                runtime.block_on(run_wakeup_loop(wakeup, shutdown_receiver))
+            })
             .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
         Ok(WakeupThread { shutdown: Some(shutdown_sender), handle: Some(handle) })
     }
@@ -847,6 +811,7 @@ impl RemoteClient {
         head_role: HeadRole,
         tree_route: Option<Arc<sp_blockchain::TreeRoute<Block>>>,
         sync: ImportSync,
+        code_hash: Option<&H256>,
     ) -> Result<(), BoundaryError> {
         let hash = header.hash();
         let number = header.number;
@@ -855,7 +820,7 @@ impl RemoteClient {
                 self.deliver_live_storage(&hash, head_role)?;
                 self.broadcast_shared_head(&hash, &header, head_role);
                 if head_role == HeadRole::NewBest {
-                    self.check_runtime_version_update(&hash)?;
+                    self.check_runtime_version_update(&hash, code_hash)?;
                 }
             }
             ImportSync::MajorSync => {
@@ -864,9 +829,7 @@ impl RemoteClient {
                 }
             }
         }
-        let need_every = !self.every_import_sinks.lock().is_empty();
-        let need_live = sync == ImportSync::Live && !self.import_sinks.lock().is_empty();
-        if need_every || need_live {
+        if sync == ImportSync::Live && !self.import_sinks.lock().is_empty() {
             let notification = BlockImportNotification::new(
                 hash,
                 origin,
@@ -875,12 +838,7 @@ impl RemoteClient {
                 tree_route,
                 self.unpin_tx.clone(),
             );
-            if need_every {
-                broadcast_notification(&self.every_import_sinks, &notification);
-            }
-            if need_live {
-                broadcast_notification(&self.import_sinks, &notification);
-            }
+            broadcast_notification(&self.import_sinks, &notification);
         }
         if head_role == HeadRole::NewBest {
             broadcast_send(&self.feeds.lock().best_heads, (number, hash));
@@ -888,7 +846,6 @@ impl RemoteClient {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn dispatch_snapshot(
         &self,
         tracker: &mut ChainTracker,
@@ -939,13 +896,10 @@ impl RemoteClient {
     }
 
     /// Closes and rotates all open chain subscription channels after a chain-event lag.
-    #[cfg(target_os = "linux")]
     pub(crate) fn close_chain_subscriptions(&self) {
         self.import_sinks.lock().clear();
-        self.every_import_sinks.lock().clear();
         self.finality_sinks.lock().clear();
         *self.feeds.lock() = SharedFeeds::with_capacity(SHARED_FEED_CAPACITY);
-        *self.storage_notifications.write() = StorageNotifications::new(None);
     }
 
     fn fetch_and_cache_header(
@@ -1026,7 +980,11 @@ impl RemoteClient {
         }
     }
 
-    fn check_runtime_version_update(&self, hash: &H256) -> Result<(), BoundaryError> {
+    fn check_runtime_version_update(
+        &self,
+        hash: &H256,
+        code_hash: Option<&H256>,
+    ) -> Result<(), BoundaryError> {
         {
             let mut feeds = self.feeds.lock();
             if !feeds.runtime_version.has_subscribers() {
@@ -1034,7 +992,11 @@ impl RemoteClient {
                 feeds.runtime_version.cached = None;
                 return Ok(());
             }
-            if feeds.runtime_version.cached.as_ref().is_some_and(|entry| entry.block == *hash) {
+            if let Some(cached) = feeds.runtime_version.cached.as_mut()
+                && (cached.block == *hash
+                    || code_hash.is_some_and(|code| code.0 == cached.update.code_hash))
+            {
+                cached.block = *hash;
                 feeds.runtime_version.last_delivered = Some(*hash);
                 return Ok(());
             }
@@ -1067,23 +1029,17 @@ impl RemoteClient {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     fn has_chain_subscribers(&self) -> bool {
-        let has_legacy = !self.import_sinks.lock().is_empty()
-            || !self.every_import_sinks.lock().is_empty()
-            || !self.finality_sinks.lock().is_empty();
-        has_legacy
+        !self.import_sinks.lock().is_empty()
+            || !self.finality_sinks.lock().is_empty()
             || self.feeds.lock().has_any_subscribers()
-            || self.has_legacy_storage_subscribers()
     }
 
-    #[cfg(target_os = "linux")]
     fn lag_chain_subscriptions(&self, tracker: &mut ChainTracker, seq: u64, snapshot: &Snapshot) {
         self.close_chain_subscriptions();
         tracker.advance_chain_to(seq, snapshot);
     }
 
-    #[cfg(target_os = "linux")]
     fn dispatch_chain_events(
         &self,
         tracker: &mut ChainTracker,
@@ -1130,22 +1086,20 @@ impl RemoteClient {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn deliver_imported_event(
         &self,
         tracker: &mut ChainTracker,
         import: &BlockImportRecord,
     ) -> Result<ChainOutcome, BoundaryError> {
-        let header = match self.backend.boundary().call(HeaderRequest { block: import.hash }) {
-            Ok(Some(header)) => header,
+        let header = match self.backend.announced_header(&import.hash) {
+            Ok(Some(header)) => Arc::unwrap_or_clone(header),
             Ok(None) => return Ok(ChainOutcome::Lagged),
             Err(error) if is_block_gone(&error) => return Ok(ChainOutcome::Lagged),
             Err(error) => return Err(error),
         };
         let sync = if import.is_major_syncing { ImportSync::MajorSync } else { ImportSync::Live };
-        let need_legacy = !self.every_import_sinks.lock().is_empty()
-            || (sync == ImportSync::Live && !self.import_sinks.lock().is_empty());
-        let tree_route = if need_legacy {
+        let need_route = sync == ImportSync::Live && !self.import_sinks.lock().is_empty();
+        let tree_route = if need_route {
             let RouteOutcome::Found(route) =
                 self.compute_import_tree_route(&tracker.best_hash, import)
             else {
@@ -1157,7 +1111,14 @@ impl RemoteClient {
         };
         let head_role = if import.is_new_best { HeadRole::NewBest } else { HeadRole::Fork };
         let origin = BlockOrigin::from(import.origin);
-        match self.notify_block_import(header, origin, head_role, tree_route, sync) {
+        match self.notify_block_import(
+            header,
+            origin,
+            head_role,
+            tree_route,
+            sync,
+            import.code_hash.as_ref(),
+        ) {
             Ok(()) => {}
             Err(error) if is_block_gone(&error) => return Ok(ChainOutcome::Lagged),
             Err(error) => return Err(error),
@@ -1168,7 +1129,6 @@ impl RemoteClient {
         Ok(ChainOutcome::Delivered)
     }
 
-    #[cfg(target_os = "linux")]
     fn compute_import_tree_route(
         &self,
         prev_best: &H256,
@@ -1186,7 +1146,6 @@ impl RemoteClient {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn deliver_finalized_event(
         &self,
         tracker: &mut ChainTracker,
@@ -1202,7 +1161,7 @@ impl RemoteClient {
                 return Ok(ChainOutcome::Delivered);
             }
         }
-        let header = match self.backend.boundary().call(HeaderRequest { block: *hash }) {
+        let header = match self.backend.announced_header(hash) {
             Ok(Some(header)) => header,
             Ok(None) => return Ok(ChainOutcome::Lagged),
             Err(error) if is_block_gone(&error) => return Ok(ChainOutcome::Lagged),
@@ -1214,7 +1173,8 @@ impl RemoteClient {
             else {
                 return Ok(ChainOutcome::Lagged);
             };
-            let summary = FinalizeSummary { header, finalized, stale_heads };
+            let summary =
+                FinalizeSummary { header: Arc::unwrap_or_clone(header), finalized, stale_heads };
             let notification = FinalityNotification::from_summary(summary, self.unpin_tx.clone());
             self.notify_finality(&notification);
         } else {
@@ -1224,7 +1184,6 @@ impl RemoteClient {
         Ok(ChainOutcome::Delivered)
     }
 
-    #[cfg(target_os = "linux")]
     fn finalized_route(&self, prev_finalized: &H256, hash: &H256) -> RouteOutcome<Vec<H256>> {
         if *prev_finalized == H256::zero() || *prev_finalized == *hash {
             return RouteOutcome::Found(vec![*hash]);
@@ -1240,22 +1199,8 @@ impl RemoteClient {
         RouteOutcome::Found(route.enacted().iter().map(|entry| entry.hash).collect())
     }
 
-    fn has_legacy_storage_subscribers(&self) -> bool {
-        let mut active = false;
-        self.storage_notifications.read().trigger(
-            &H256::zero(),
-            core::iter::from_fn(|| {
-                active = true;
-                None::<(Vec<u8>, Option<Vec<u8>>)>
-            }),
-            core::iter::empty::<(Vec<u8>, core::iter::Empty<(Vec<u8>, Option<Vec<u8>>)>)>(),
-        );
-        active
-    }
-
     fn deliver_live_storage(&self, block: &H256, head_role: HeadRole) -> Result<(), BoundaryError> {
-        let has_legacy = self.has_legacy_storage_subscribers();
-        if !has_legacy {
+        {
             let mut feeds = self.feeds.lock();
             if !feeds.has_storage_subscribers() {
                 if head_role == HeadRole::NewBest {
@@ -1264,37 +1209,18 @@ impl RemoteClient {
                 return Ok(());
             }
         }
-        let mut top = Vec::new();
-        let mut children: BTreeMap<Vec<u8>, ChildMutations> = BTreeMap::new();
-        let mut cursor: Option<BlockChangesCursor> = None;
-        // Bound: each page with `next.is_some()` must advance the cursor strictly.
+        let mut top: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        // Bound: a page holds at least one change, all of them after the last one of `top`.
         loop {
-            let page = self
-                .backend
-                .boundary()
-                .call(BlockChangesRequest { block: *block, cursor: cursor.clone() })?;
+            let after = top.last().map(|(key, _)| key.clone());
+            let page =
+                self.backend.boundary().call(BlockChangesRequest { block: *block, after })?;
             top.extend(page.top);
-            if has_legacy {
-                for (child, entries) in page.children {
-                    append_child_mutations(&mut children, child, entries);
-                }
-            }
-            match page.next {
-                None => break,
-                Some(next) if cursor.as_ref() == Some(&next) => {
-                    return Err(BoundaryError::Frame(FrameError::Malformed));
-                }
-                Some(next) => cursor = Some(next),
+            if !page.has_more {
+                break;
             }
         }
         self.broadcast_storage_changes(block, &top, head_role);
-        if has_legacy {
-            self.storage_notifications.read().trigger(
-                block,
-                top.into_iter(),
-                children.into_iter().map(|(child, batch)| (child, batch.entries.into_iter())),
-            );
-        }
         Ok(())
     }
 
@@ -1352,34 +1278,6 @@ impl RemoteClient {
             }
         }
     }
-
-    fn prove<E: fmt::Display, F: FnOnce(RemoteTrie) -> Result<StorageProof, E>>(
-        &self,
-        hash: &H256,
-        read: F,
-    ) -> Result<StorageProof, Box<sp_blockchain::Error>> {
-        let state = self.backend.state_at(*hash, TrieCacheContext::Untrusted)?;
-        let db = state.as_trie_backend().backend_storage().clone();
-        read(state).map_err(|error| {
-            Box::new(match db.take_blockchain_error() {
-                Some(cause) => cause,
-                None => sp_blockchain::Error::Execution(Box::new(format!("{error}"))),
-            })
-        })
-    }
-}
-
-fn append_child_mutations(
-    children: &mut BTreeMap<Vec<u8>, ChildMutations>,
-    child: Vec<u8>,
-    entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-) {
-    match children.entry(child) {
-        Entry::Occupied(mut slot) => slot.get_mut().entries.extend(entries),
-        Entry::Vacant(slot) => {
-            let _ = slot.insert(ChildMutations { entries });
-        }
-    }
 }
 
 struct DeduplicatedKeys<'keys> {
@@ -1417,9 +1315,7 @@ impl SnapshotCollector {
                     return Err(StorageSnapshotError::Exceeded { maximum: self.limit.maximum() });
                 }
             }
-            let raw_bytes =
-                key.0.len().saturating_add(value.as_ref().map(bytes::Bytes::len).unwrap_or(0));
-            self.held.grow(raw_bytes).map_err(|_error| StorageSnapshotError::Busy)?;
+            self.held.grow(key.0.len()).map_err(|_error| StorageSnapshotError::Busy)?;
             self.unique.push((key.0, value));
         }
         Ok(())
@@ -1470,7 +1366,6 @@ fn encode_runtime_version(version: &RuntimeVersion) -> Arc<RawValue> {
     Arc::<RawValue>::from(raw)
 }
 
-#[cfg(target_os = "linux")]
 const fn is_block_gone(error: &BoundaryError) -> bool {
     matches!(
         error,
@@ -1483,7 +1378,6 @@ const fn is_block_gone(error: &BoundaryError) -> bool {
     )
 }
 
-#[cfg(target_os = "linux")]
 struct WakeupLoop {
     client: Arc<RemoteClient>,
     pool: Arc<RemotePool>,
@@ -1492,7 +1386,6 @@ struct WakeupLoop {
     tracker: ChainTracker,
 }
 
-#[cfg(target_os = "linux")]
 async fn run_wakeup_loop(
     mut wakeup: WakeupLoop,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
@@ -1510,7 +1403,6 @@ async fn run_wakeup_loop(
     }
 }
 
-#[cfg(target_os = "linux")]
 async fn run_wakeup_inner(
     wakeup: &mut WakeupLoop,
     shutdown: &mut tokio::sync::oneshot::Receiver<()>,
@@ -1525,12 +1417,16 @@ async fn run_wakeup_inner(
     )
     .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
 
-    let mut drain_eventfd = true;
+    let mut drain_wakeup = true;
     let mut watchers = WatcherPoll::OnChange;
     // Bound: exits when shutdown is signaled or a boundary error terminates the loop.
     loop {
-        if drain_eventfd {
-            wakeup.client.shared_page.drain_wakeup().map_err(errno_to_boundary)?;
+        if drain_wakeup {
+            wakeup
+                .client
+                .shared_page
+                .drain_wakeup()
+                .map_err(|error| BoundaryError::Frame(FrameError::from_io(error)))?;
         }
         wakeup.client.dispatch_snapshot(
             &mut wakeup.tracker,
@@ -1545,20 +1441,15 @@ async fn run_wakeup_inner(
             ready = async_fd.readable() => {
                 let mut guard = ready.map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
                 guard.clear_ready();
-                drain_eventfd = true;
+                drain_wakeup = true;
                 watchers = WatcherPoll::OnChange;
             }
             () = wakeup.pool.wait_for_watcher() => {
-                drain_eventfd = false;
+                drain_wakeup = false;
                 watchers = WatcherPoll::Force;
             }
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn errno_to_boundary(errno: rustix::io::Errno) -> BoundaryError {
-    BoundaryError::Frame(FrameError::Io(std::io::Error::from_raw_os_error(errno.raw_os_error())))
 }
 
 fn broadcast_notification<T: Clone>(sinks: &Mutex<Vec<TracingUnboundedSender<T>>>, event: &T) {
@@ -1817,20 +1708,19 @@ impl StorageProvider<Block, RemoteBackend> for RemoteClient {
 impl ProofProvider<Block> for RemoteClient {
     fn read_proof(
         &self,
-        hash: H256,
-        keys: &mut dyn Iterator<Item = &[u8]>,
+        _hash: H256,
+        _keys: &mut dyn Iterator<Item = &[u8]>,
     ) -> sp_blockchain::Result<StorageProof> {
-        self.prove(&hash, |state| sp_state_machine::prove_read(state, keys)).map_err(|error| *error)
+        Err(BoundaryError::Unsupported.into_blockchain_error())
     }
 
     fn read_child_proof(
         &self,
-        hash: H256,
-        child_info: &ChildInfo,
-        keys: &mut dyn Iterator<Item = &[u8]>,
+        _hash: H256,
+        _child_info: &ChildInfo,
+        _keys: &mut dyn Iterator<Item = &[u8]>,
     ) -> sp_blockchain::Result<StorageProof> {
-        self.prove(&hash, |state| sp_state_machine::prove_child_read(state, child_info, keys))
-            .map_err(|error| *error)
+        Err(BoundaryError::Unsupported.into_blockchain_error())
     }
 
     fn execution_proof(
@@ -1879,12 +1769,8 @@ impl BlockchainEvents<Block> for RemoteClient {
     }
 
     fn every_import_notification_stream(&self) -> ImportNotifications<Block> {
-        let (tx, rx) = mpsc::tracing_unbounded(
-            "remote-every-import-notifications",
-            NOTIFICATION_WARNING_THRESHOLD,
-        );
-        self.every_import_sinks.lock().push(tx);
-        rx
+        mpsc::tracing_unbounded("remote-every-import-notifications", NOTIFICATION_WARNING_THRESHOLD)
+            .1
     }
 
     fn finality_notification_stream(&self) -> FinalityNotifications<Block> {
@@ -1898,10 +1784,10 @@ impl BlockchainEvents<Block> for RemoteClient {
 
     fn storage_changes_notification_stream(
         &self,
-        filter_keys: Option<&[StorageKey]>,
-        child_filter_keys: Option<&[(StorageKey, Option<Vec<StorageKey>>)]>,
+        _filter_keys: Option<&[StorageKey]>,
+        _child_filter_keys: Option<&[(StorageKey, Option<Vec<StorageKey>>)]>,
     ) -> sp_blockchain::Result<StorageEventStream<H256>> {
-        Ok(self.storage_notifications.read().listen(filter_keys, child_filter_keys))
+        Err(BoundaryError::Unsupported.into_blockchain_error())
     }
 }
 
@@ -1909,7 +1795,6 @@ impl BlockchainEvents<Block> for RemoteClient {
 mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    use parity_scale_codec::Encode as _;
     use shukuzo_store::runtime::RecordedVersion;
     use sp_core::storage::StorageChangeSet;
     use sp_runtime::Digest;
@@ -2028,12 +1913,11 @@ mod tests {
                 let _ = counted.fetch_add(1, Ordering::SeqCst);
                 let (spec_version, code_hash) =
                     if params.block == first_hash { (1, [1; 32]) } else { (2, [2; 32]) };
-                Ok(StateCodeReply {
+                Ok(tests::unfinalized(StateCodeReply {
                     root: H256::zero(),
                     code_hash,
                     version: RecordedVersion(RuntimeVersion { spec_version, ..Default::default() }),
-                }
-                .encode())
+                }))
             }
             other => panic!("unexpected request: {other:?}"),
         });
@@ -2065,6 +1949,7 @@ mod tests {
                 HeadRole::NewBest,
                 None,
                 ImportSync::Live,
+                Some(&H256([2; 32])),
             )
             .unwrap();
 
@@ -2080,5 +1965,20 @@ mod tests {
         assert_eq!(third_head, second_hash);
         assert_eq!(third_initial.unwrap().code_hash, [2; 32]);
         assert_eq!(state_code_calls.load(Ordering::SeqCst), 2);
+
+        // Only a block that may hold other code is asked for its version.
+        for (number, code, calls) in [(3, Some(H256([2; 32])), 2), (4, None, 3)] {
+            client
+                .notify_block_import(
+                    test_header(number),
+                    BlockOrigin::NetworkBroadcast,
+                    HeadRole::NewBest,
+                    None,
+                    ImportSync::Live,
+                    code.as_ref(),
+                )
+                .unwrap();
+            assert_eq!(state_code_calls.load(Ordering::SeqCst), calls);
+        }
     }
 }

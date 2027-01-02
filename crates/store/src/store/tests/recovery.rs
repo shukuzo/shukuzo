@@ -137,7 +137,7 @@ impl Recovery {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                budgets: crate::Budgets::DEFAULT,
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -919,7 +919,7 @@ mod tests {
             blocks.clone().collect::<Vec<_>>()
         );
         let mut rows = history.scan(&kind, blocks.clone()).unwrap();
-        rows.restrict_prefix(b"key".to_vec()).unwrap();
+        rows.restrict_prefixes([b"key".to_vec()].into()).unwrap();
         let refused =
             rows.read_with(&mut Charge::default(), &|_| Err(StoreError::InsufficientMemory), None);
         assert_eq!(refused.unwrap_err().kind(), ErrorKind::Exhausted);
@@ -927,7 +927,7 @@ mod tests {
             rows.read_with(&mut Charge::default(), &|_| Ok(()), None).unwrap().unwrap();
         assert_eq!(actual, expected[..actual.len()]);
         assert!(actual.len() < expected.len(), "the loaded generation yields one logical row");
-        let error = rows.restrict_prefix(b"key".to_vec()).unwrap_err();
+        let error = rows.restrict_prefixes([b"key".to_vec()].into()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Request);
         for index in 2..5 {
             recovery.commit(&store, index).unwrap();
@@ -954,7 +954,7 @@ mod tests {
             ErrorKind::Unavailable
         );
         let mut absent = history.scan(&kind, blocks).unwrap();
-        absent.restrict_prefix(b"missing".to_vec()).unwrap();
+        absent.restrict_prefixes([b"missing".to_vec()].into()).unwrap();
         assert_eq!(collect(&mut absent), []);
     }
 

@@ -23,14 +23,14 @@ use crate::{
     protocol::notification::{
         handle::NotificationHandle,
         types::{
-            InnerNotificationEvent, NotificationCommand, ASYNC_CHANNEL_SIZE, SYNC_CHANNEL_SIZE,
+            InnerNotificationEvent, NotificationCommand, ReceivedNotification, ASYNC_CHANNEL_SIZE,
+            SYNC_CHANNEL_SIZE,
         },
     },
     types::protocol::ProtocolName,
-    PeerId, DEFAULT_CHANNEL_SIZE,
+    DEFAULT_CHANNEL_SIZE,
 };
 
-use bytes::BytesMut;
 use parking_lot::RwLock;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 
@@ -46,7 +46,7 @@ pub struct Config {
     pub(crate) codec: ProtocolCodec,
 
     /// Maximum notification size.
-    _max_notification_size: usize,
+    pub(crate) max_notification_size: usize,
 
     /// Handshake bytes.
     pub(crate) handshake: Arc<RwLock<Vec<u8>>>,
@@ -61,7 +61,7 @@ pub struct Config {
     pub(crate) event_tx: Sender<InnerNotificationEvent>,
 
     /// TX channel for sending notifications from the connection handlers.
-    pub(crate) notif_tx: Sender<(PeerId, BytesMut)>,
+    pub(crate) notif_tx: Sender<ReceivedNotification>,
 
     /// RX channel passed to the protocol used for receiving commands.
     pub(crate) command_rx: Receiver<NotificationCommand>,
@@ -100,7 +100,7 @@ impl Config {
             Self {
                 protocol_name,
                 codec: ProtocolCodec::UnsignedVarint(Some(max_notification_size)),
-                _max_notification_size: max_notification_size,
+                max_notification_size,
                 auto_accept,
                 handshake,
                 fallback_names,

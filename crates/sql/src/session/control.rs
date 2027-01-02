@@ -4,6 +4,7 @@ use core::fmt;
 use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
+use std::collections::btree_map::{BTreeMap, Entry};
 
 use arrow::array::RecordBatch;
 use datafusion::common::runtime::JoinSetTracer;
@@ -11,8 +12,6 @@ use datafusion::common::{DataFusionError, Result};
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt as _};
 use parking_lot::Mutex;
-
-use crate::block::set::BlockSet;
 
 /// The three measurements of a completed statement, in Flight wire order.
 ///
@@ -54,11 +53,43 @@ cfg_select! {
     _ => { type PointFiles = (); }
 }
 
+/// Distinct blocks, a bit for each: a chunk's words hold the bits of 4,096 successive blocks.
+#[derive(Default)]
+struct Blocks(BTreeMap<u32, Box<[u64; Self::WORDS]>>);
+
+impl Blocks {
+    const WORDS: usize = 64;
+
+    fn insert_range(&mut self, range: RangeInclusive<u32>) {
+        let (first, last) = range.into_inner();
+        for word in first / u64::BITS..=last / u64::BITS {
+            let start = word * u64::BITS;
+            let low = u64::MAX.unbounded_shl(first.saturating_sub(start));
+            let high = u64::MAX.unbounded_shr((start + (u64::BITS - 1)).saturating_sub(last));
+            let index = usize::try_from(word).expect("a word index fits the address space");
+            let words = match self.0.entry(word / u64::BITS) {
+                Entry::Vacant(chunk) => chunk.insert(Box::new([0; Self::WORDS])),
+                Entry::Occupied(chunk) => chunk.into_mut(),
+            };
+            *words.get_mut(index % Self::WORDS).expect("a remainder is below its divisor") |=
+                low & high;
+        }
+    }
+
+    fn count(&self) -> u64 {
+        self.0
+            .values()
+            .flat_map(|words| words.iter())
+            .map(|word| u64::from(word.count_ones()))
+            .sum()
+    }
+}
+
 /// One statement's per-request scope: actual read counts.
 #[derive(Default)]
 pub(crate) struct StatementControl {
     point_files: PointFiles,
-    blocks: Mutex<BlockSet>,
+    blocks: Mutex<Blocks>,
     #[expect(
         clippy::disallowed_types,
         reason = "concurrent operators share one statement's total of bytes fetched"
@@ -126,7 +157,7 @@ impl StatementControl {
 
     /// The total distinct blocks whose data this statement actually read.
     pub(crate) fn blocks_read(&self) -> u64 {
-        u64::try_from(self.blocks.lock().count()).expect("a block count fits in u64")
+        self.blocks.lock().count()
     }
 
     /// The bytes this statement requested from closed files, excluding cache hits.
@@ -137,7 +168,7 @@ impl StatementControl {
 
     /// Clears recorded read counts between statements served by one reused worker.
     pub(crate) fn reset(&self) {
-        *self.blocks.lock() = BlockSet::default();
+        *self.blocks.lock() = Blocks::default();
         // reason: reset runs between statements while no operator holds a reference.
         self.bytes_fetched.store(0, Ordering::Relaxed);
     }

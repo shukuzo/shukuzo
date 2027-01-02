@@ -1,18 +1,21 @@
 use parity_scale_codec::Encode as _;
 use shukuzo_core::block::Header;
-use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
+use shukuzo_core::scale::decode_all;
+use shukuzo_test_support::spec;
 
 use crate::StoreError;
-use crate::proof::Proof;
 use crate::proof::kind::Kind;
+use crate::proof::{Proof, verify};
 
 #[test]
 fn proof_refuses_another_version_before_decoding_its_body() {
+    let chain = crate::chain::tests::chain(&[spec::fork(0, (sp_core::H256::zero(), 1))]);
     for version in [0, 2] {
         for body in [&[][..], &[255, 255, 255][..]] {
             let bytes = [&[version, 0, 0, 0][..], body].concat();
-            let error = Proof::read(&bytes[..], &mut Charge::default()).unwrap_err();
+            let error =
+                verify::verify(&bytes[..], &chain, &crate::store::tests::budget()).unwrap_err();
             assert!(matches!(
                 error,
                 StoreError::UnsupportedProofVersion { version: found } if found == u32::from(version)
@@ -73,7 +76,7 @@ fn point_proof_preserves_the_complete_version_one_envelope() {
         proof: sp_trie::StorageProof::new([vec![0xAB, 0xCD]]),
     });
     assert_eq!(proof.encode(), bytes);
-    assert_eq!(Proof::read(&bytes[..], &mut Charge::default()).unwrap().encode(), bytes);
+    assert_eq!(decode_all::<Proof>(&bytes).unwrap().encode(), bytes);
 }
 
 #[test]
@@ -100,14 +103,5 @@ fn interval_proof_preserves_the_complete_version_one_envelope() {
         files: vec![crate::File::import(&mut std::io::Cursor::new(b"kept")).unwrap()],
     });
     assert_eq!(proof.encode(), bytes);
-    assert_eq!(Proof::read(&bytes[..], &mut Charge::default()).unwrap().encode(), bytes);
-}
-
-#[test]
-fn proof_read_accepts_short_buffered_chunks() {
-    let bytes = envelope(&[0, 7, 0, 0, 0, 0, 4, 4, b'k', 1, 4, b'v', 4, 8, 0xAB, 0xCD]);
-    for capacity in [1, 2, 3] {
-        let reader = std::io::BufReader::with_capacity(capacity, &bytes[..]);
-        assert_eq!(Proof::read(reader, &mut Charge::default()).unwrap().encode(), bytes);
-    }
+    assert_eq!(decode_all::<Proof>(&bytes).unwrap().encode(), bytes);
 }

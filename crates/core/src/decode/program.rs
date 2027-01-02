@@ -13,12 +13,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayBuilder, ArrayRef, BinaryBuilder, BooleanBuilder, Decimal256Builder,
-    FixedSizeBinaryBuilder, FixedSizeListArray, Int8Builder, Int16Builder, Int32Builder,
-    Int64Builder, ListArray, NullBufferBuilder, PrimitiveBuilder, StringArray, StringBuilder,
-    StructArray, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
+    Array as _, ArrayBuilder, ArrayRef, BinaryArray, BooleanArray, BooleanBufferBuilder,
+    Decimal256Builder, FixedSizeBinaryBuilder, FixedSizeListArray, Int8Builder, Int16Builder,
+    Int32Builder, Int64Builder, ListArray, NullBufferBuilder, PrimitiveBuilder, StringArray,
+    StringBuilder, StructArray, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
 };
-use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+use arrow::buffer::{Buffer, MutableBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{ArrowPrimitiveType, DataType, FieldRef, i256};
 use parity_scale_codec::{Compact, Decode, Encode as _};
 use scale_bits::scale::format::Format;
@@ -349,12 +349,6 @@ pub(crate) struct Node {
 impl Variant {
     fn arm(&self, position: usize) -> Option<OpId> {
         *self.arms.get(position).expect("a position names an arm")
-    }
-}
-
-impl Node {
-    pub(crate) const fn children(&self) -> &[NodeId] {
-        self.children.as_slice()
     }
 }
 
@@ -863,6 +857,9 @@ impl<'tree, 'report> Compiler<'tree, 'report> {
     }
 
     fn repeat(&mut self, skip: Skip, length: Option<u32>) -> Skip {
+        if length == Some(0) {
+            return self.fixed(0);
+        }
         if let (Skip::Bytes { size, exact }, Some(length)) = (skip, length)
             && let Some(total) = size.checked_mul(u64::from(length))
             && usize::try_from(total).is_ok()
@@ -1086,9 +1083,72 @@ impl Width {
     }
 }
 
+/// A boolean column whose bitmaps grow fallibly.
+struct Booleans {
+    values: BooleanBufferBuilder,
+    nulls: NullBufferBuilder,
+}
+
+impl Booleans {
+    fn try_new(rows: usize) -> Result<Self, MemoryError> {
+        let buffer = MutableBuffer::try_with_capacity(rows.div_ceil(8))
+            .map_err(|_error| MemoryError::Allocation)?;
+        Ok(Self {
+            values: BooleanBufferBuilder::new_from_buffer(buffer, 0),
+            nulls: NullBufferBuilder::new(rows),
+        })
+    }
+
+    fn append_true(&mut self, count: usize) -> Result<(), MemoryError> {
+        reserve_bits(&mut self.values, count)?;
+        reserve_nulls(&mut self.nulls, count, NullGrowth::Keep)?;
+        self.values.append_n(count, true);
+        self.nulls.append_n_non_nulls(count);
+        Ok(())
+    }
+
+    fn finish(mut self) -> BooleanArray {
+        BooleanArray::new(self.values.finish(), self.nulls.finish())
+    }
+}
+
+/// A binary column whose offsets and validity grow fallibly.
+struct Binaries {
+    values: Vec<u8>,
+    offsets: Vec<i32>,
+    nulls: NullBufferBuilder,
+}
+
+impl Binaries {
+    fn try_new(rows: usize) -> Result<Self, MemoryError> {
+        Ok(Self {
+            values: Vec::new(),
+            offsets: new_offsets(rows)?,
+            nulls: NullBufferBuilder::new(rows),
+        })
+    }
+
+    fn append_value(&mut self, value: &[u8]) -> Result<(), DecodeError> {
+        extent(self.values.len(), to_u64(value.len()))?;
+        self.values.extend_from_slice(value);
+        self.offsets.push(to_offset(self.values.len()));
+        self.nulls.append_non_null();
+        Ok(())
+    }
+
+    fn finish(mut self) -> BinaryArray {
+        BinaryArray::try_new(
+            OffsetBuffer::new(ScalarBuffer::from(self.offsets)),
+            Buffer::from_vec(self.values),
+            self.nulls.finish(),
+        )
+        .expect("the decoder builds a binary column's offsets over its bytes")
+    }
+}
+
 /// One node's column of a batch, created when first written.
 enum Values {
-    Boolean(BooleanBuilder),
+    Boolean(Booleans),
     UInt8(UInt8Builder),
     UInt16(UInt16Builder),
     UInt32(UInt32Builder),
@@ -1100,20 +1160,20 @@ enum Values {
     Decimal(Decimal256Builder),
     Fixed(FixedSizeBinaryBuilder),
     Text(StringBuilder),
-    Binary(BinaryBuilder),
+    Binary(Binaries),
     Struct(NullBufferBuilder),
     List { offsets: Vec<i32>, nulls: NullBufferBuilder },
     FixedList(NullBufferBuilder),
 }
 
 impl Values {
-    fn new(data: &DataType, rows: usize) -> Self {
+    fn try_new(data: &DataType, rows: usize) -> Result<Self, MemoryError> {
         #[expect(
             clippy::wildcard_enum_match_arm,
             reason = "declared schemas map SCALE to the Arrow types listed"
         )]
-        match data {
-            DataType::Boolean => Self::Boolean(BooleanBuilder::with_capacity(rows)),
+        Ok(match data {
+            DataType::Boolean => Self::Boolean(Booleans::try_new(rows)?),
             DataType::UInt8 => Self::UInt8(UInt8Builder::with_capacity(rows)),
             DataType::UInt16 => Self::UInt16(UInt16Builder::with_capacity(rows)),
             DataType::UInt32 => Self::UInt32(UInt32Builder::with_capacity(rows)),
@@ -1129,21 +1189,41 @@ impl Values {
                 Self::Fixed(FixedSizeBinaryBuilder::with_capacity(rows, *width))
             }
             DataType::Utf8 => Self::Text(StringBuilder::with_capacity(rows, 0)),
-            DataType::Binary => Self::Binary(BinaryBuilder::with_capacity(rows, 0)),
+            DataType::Binary => Self::Binary(Binaries::try_new(rows)?),
             DataType::Struct(_) => Self::Struct(NullBufferBuilder::new(rows)),
             DataType::List(_) => {
-                let mut offsets = Vec::with_capacity(rows + 1);
-                offsets.push(0);
-                Self::List { offsets, nulls: NullBufferBuilder::new(rows) }
+                Self::List { offsets: new_offsets(rows)?, nulls: NullBufferBuilder::new(rows) }
             }
             DataType::FixedSizeList(_, _) => Self::FixedList(NullBufferBuilder::new(rows)),
             // reason: a Null node is never written; the rest are declared Arrow types.
             _ => unreachable!("accepted written Arrow type"),
+        })
+    }
+
+    #[inline]
+    fn rows(&self) -> usize {
+        match self {
+            Self::Boolean(values) => values.rows(),
+            Self::UInt8(values) => values.rows(),
+            Self::UInt16(values) => values.rows(),
+            Self::UInt32(values) => values.rows(),
+            Self::UInt64(values) => values.rows(),
+            Self::Int8(values) => values.rows(),
+            Self::Int16(values) => values.rows(),
+            Self::Int32(values) => values.rows(),
+            Self::Int64(values) => values.rows(),
+            Self::Decimal(values) => values.rows(),
+            Self::Fixed(values) => values.rows(),
+            Self::Text(values) => values.rows(),
+            Self::Binary(values) => values.rows(),
+            Self::Struct(nulls) | Self::FixedList(nulls) | Self::List { offsets: _, nulls } => {
+                nulls.len()
+            }
         }
     }
 
     /// Extends the column with nulls up to `rows`, in one fill.
-    fn pad(&mut self, rows: usize) {
+    fn pad(&mut self, rows: usize) -> Result<(), MemoryError> {
         match self {
             Self::Boolean(values) => values.pad_to(rows),
             Self::UInt8(values) => values.pad_to(rows),
@@ -1158,22 +1238,165 @@ impl Values {
             Self::Fixed(values) => values.pad_to(rows),
             Self::Text(values) => values.pad_to(rows),
             Self::Binary(values) => values.pad_to(rows),
-            Self::Struct(nulls) | Self::FixedList(nulls) => {
-                nulls.append_n_nulls(rows.saturating_sub(nulls.len()));
-            }
+            Self::Struct(nulls) | Self::FixedList(nulls) => pad_nulls(nulls, rows),
             Self::List { offsets, nulls } => {
                 if rows > nulls.len() {
-                    pad_list(offsets, nulls, rows - nulls.len());
+                    pad_list(offsets, nulls, rows - nulls.len())?;
                 }
+                Ok(())
             }
         }
     }
 }
 
-fn pad_list(offsets: &mut Vec<i32>, nulls: &mut NullBufferBuilder, count: usize) {
+fn new_offsets(rows: usize) -> Result<Vec<i32>, MemoryError> {
+    let slots = rows.checked_add(1).ok_or(MemoryError::Overflow)?;
+    let mut offsets = Vec::new();
+    reserve_slots(&mut offsets, slots)?;
+    offsets.push(0_i32);
+    Ok(offsets)
+}
+
+#[inline]
+fn pad_nulls(nulls: &mut NullBufferBuilder, rows: usize) -> Result<(), MemoryError> {
+    if rows > nulls.len() {
+        let gap = rows - nulls.len();
+        reserve_nulls(nulls, gap, NullGrowth::Materialize)?;
+        nulls.append_n_nulls(gap);
+    }
+    Ok(())
+}
+
+fn append_empty_offsets(
+    offsets: &mut Vec<i32>,
+    nulls: &mut NullBufferBuilder,
+    count: usize,
+) -> Result<(), MemoryError> {
+    reserve_list(offsets, count)?;
+    reserve_nulls(nulls, count, NullGrowth::Keep)?;
+    let last = *offsets.last().expect("an offset column starts with its zero offset");
+    offsets.resize(offsets.len() + count, last);
+    nulls.append_n_non_nulls(count);
+    Ok(())
+}
+
+fn pad_list(
+    offsets: &mut Vec<i32>,
+    nulls: &mut NullBufferBuilder,
+    count: usize,
+) -> Result<(), MemoryError> {
+    reserve_list(offsets, count)?;
+    reserve_nulls(nulls, count, NullGrowth::Materialize)?;
     let last = *offsets.last().expect("a list column starts with its zero offset");
     offsets.resize(offsets.len() + count, last);
     nulls.append_n_nulls(count);
+    Ok(())
+}
+
+#[inline]
+fn reserve_list(offsets: &mut Vec<i32>, additional: usize) -> Result<(), MemoryError> {
+    let _ = offsets.len().checked_add(additional).ok_or(MemoryError::Overflow)?;
+    if additional > offsets.capacity() - offsets.len() {
+        grow_offsets(offsets, additional)?;
+    }
+    Ok(())
+}
+
+// reason: keeping offset growth out of line keeps reserve_list small and cuts 256-row extrinsic decoding by 3%.
+#[cold]
+fn grow_offsets(offsets: &mut Vec<i32>, additional: usize) -> Result<(), MemoryError> {
+    offsets.try_reserve(additional).map_err(|_error| MemoryError::Allocation)
+}
+
+// reason: keeping bitmap growth out of line keeps reserve_nulls small and cuts 256-row extrinsic decoding by 3%.
+#[cold]
+fn grow_bitmap(
+    len: usize,
+    bytes: usize,
+    capacity: usize,
+    existing: Option<&[u8]>,
+) -> Result<MutableBuffer, MemoryError> {
+    let mut grown = MutableBuffer::try_with_capacity(bytes.max(capacity.saturating_mul(2)))
+        .map_err(|_error| MemoryError::Allocation)?;
+    match existing {
+        Some(slice) => grown.extend_from_slice(slice),
+        None => grown.resize(len.div_ceil(8), 0xFF),
+    }
+    Ok(grown)
+}
+
+#[inline]
+fn reserve_bits(builder: &mut BooleanBufferBuilder, additional: usize) -> Result<(), MemoryError> {
+    let bytes = builder.len().checked_add(additional).ok_or(MemoryError::Overflow)?.div_ceil(8);
+    let capacity = builder.capacity() / 8;
+    if bytes > capacity {
+        let grown = grow_bitmap(builder.len(), bytes, capacity, Some(builder.as_slice()))?;
+        *builder = BooleanBufferBuilder::new_from_buffer(grown, builder.len());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum NullGrowth {
+    Keep,
+    Materialize,
+}
+
+#[inline]
+fn reserve_nulls(
+    nulls: &mut NullBufferBuilder,
+    additional: usize,
+    growth: NullGrowth,
+) -> Result<(), MemoryError> {
+    let total = nulls.len().checked_add(additional).ok_or(MemoryError::Overflow)?;
+    let existing = nulls.as_slice();
+    if existing.is_none() && matches!(growth, NullGrowth::Keep) {
+        return Ok(());
+    }
+    let bytes = total.div_ceil(8);
+    let capacity = nulls.allocated_size();
+    if existing.is_none() || bytes > capacity {
+        let grown = grow_bitmap(nulls.len(), bytes, capacity, existing)?;
+        *nulls = NullBufferBuilder::new_from_buffer(grown, nulls.len());
+    }
+    Ok(())
+}
+
+fn valid_span(rows: &[usize], current: usize) -> Result<Option<(usize, NullGrowth)>, MemoryError> {
+    let Some(&last) = rows.last() else { return Ok(None) };
+    let end = last.checked_add(1).ok_or(MemoryError::Overflow)?;
+    let additional = end.saturating_sub(current);
+    let growth = if additional > rows.len() { NullGrowth::Materialize } else { NullGrowth::Keep };
+    Ok(Some((additional, growth)))
+}
+
+fn append_valid_booleans(values: &mut Booleans, rows: &[usize]) -> Result<(), MemoryError> {
+    let Some((additional, growth)) = valid_span(rows, values.rows())? else { return Ok(()) };
+    reserve_bits(&mut values.values, additional)?;
+    reserve_nulls(&mut values.nulls, additional, growth)?;
+    for &row in rows {
+        let gap = row.saturating_sub(values.rows());
+        if gap != 0 {
+            values.values.append_n(gap, false);
+            values.nulls.append_n_nulls(gap);
+        }
+        values.values.append(true);
+        values.nulls.append_non_null();
+    }
+    Ok(())
+}
+
+fn append_valid_nulls(nulls: &mut NullBufferBuilder, rows: &[usize]) -> Result<(), MemoryError> {
+    let Some((additional, growth)) = valid_span(rows, nulls.len())? else { return Ok(()) };
+    reserve_nulls(nulls, additional, growth)?;
+    for &row in rows {
+        let gap = row.saturating_sub(nulls.len());
+        if gap != 0 {
+            nulls.append_n_nulls(gap);
+        }
+        nulls.append_non_null();
+    }
+    Ok(())
 }
 
 /// Whether the items of every list lie whole within its input, `size` bytes each: `counts` holds
@@ -1282,10 +1505,10 @@ const _: () = assert!(
     "each decoder scratch holds five vector headers",
 );
 
-/// Reserves room in `list` for `additional` items, returning a decode error on allocator refusal.
-fn reserve_slots<T>(list: &mut Vec<T>, additional: usize) -> Result<(), DecodeError> {
+/// Reserves room in `list` for `additional` items, returning a memory error on allocator refusal.
+fn reserve_slots<T>(list: &mut Vec<T>, additional: usize) -> Result<(), MemoryError> {
     if list.try_reserve_exact(additional).is_err() {
-        return Err(DecodeError::Memory(MemoryError::Allocation));
+        return Err(MemoryError::Allocation);
     }
     Ok(())
 }
@@ -1293,7 +1516,7 @@ fn reserve_slots<T>(list: &mut Vec<T>, additional: usize) -> Result<(), DecodeEr
 /// Empties `list` and reserves room for `count` elements.
 fn room<T>(list: &mut Vec<T>, count: usize) -> Result<(), DecodeError> {
     list.clear();
-    reserve_slots(list, count)
+    reserve_slots(list, count).map_err(DecodeError::Memory)
 }
 
 /// The items of `encoded`, `size` bytes each.
@@ -1316,7 +1539,7 @@ fn integers<T: ArrowPrimitiveType, const WIDTH: usize, F: FnMut([u8; WIDTH]) -> 
     grouped: &Grouped<'_>,
     column: &decode::fixed::Column,
     mut decode: F,
-) {
+) -> Result<(), MemoryError> {
     groups(values, grouped, |builder, encoded, count| {
         let start = builder.len();
         builder.append_value_n(T::Native::default(), count);
@@ -1339,7 +1562,7 @@ fn integers<T: ArrowPrimitiveType, const WIDTH: usize, F: FnMut([u8; WIDTH]) -> 
                 *value = decode(bytes);
             }
         }
-    });
+    })
 }
 
 /// Appends the 128-bit field of each grouped item to a decimal column, read as unsigned for
@@ -1349,7 +1572,7 @@ fn decimals(
     grouped: &Grouped<'_>,
     column: &decode::fixed::Column,
     leaf: Leaf,
-) {
+) -> Result<(), MemoryError> {
     groups(values, grouped, |builder, encoded, _| {
         for bytes in whole_items(encoded, grouped.size) {
             // reason: the compiled 128-bit column fits in the complete item.
@@ -1365,7 +1588,7 @@ fn decimals(
                 i256::from_i128(i128::from_le_bytes(bytes))
             });
         }
-    });
+    })
 }
 
 /// Appends the field of each grouped item to a fixed-width byte column.
@@ -1373,14 +1596,14 @@ fn fields(
     values: &mut FixedSizeBinaryBuilder,
     grouped: &Grouped<'_>,
     column: &decode::fixed::Column,
-) {
+) -> Result<(), MemoryError> {
     groups(values, grouped, |builder, encoded, _| {
         for bytes in whole_items(encoded, grouped.size) {
             builder
                 .append_value(field_bytes(bytes, column.offset(), column.byte_len()))
                 .expect("a fixed column is as wide as its field");
         }
-    });
+    })
 }
 
 pub(crate) const WIDE_BYTES: usize = 32;
@@ -1389,7 +1612,7 @@ fn wide_values(
     values: &mut FixedSizeBinaryBuilder,
     grouped: &Grouped<'_>,
     column: &decode::fixed::Column,
-) {
+) -> Result<(), MemoryError> {
     groups(values, grouped, |builder, encoded, _| {
         for bytes in whole_items(encoded, grouped.size) {
             let bytes = field_bytes(bytes, column.offset(), column.byte_len());
@@ -1398,7 +1621,7 @@ fn wide_values(
             value.reverse();
             builder.append_value(value).expect("a wide column is 32 bytes wide");
         }
-    });
+    })
 }
 
 fn short() -> DecodeError {
@@ -1721,6 +1944,7 @@ impl<'program, 'input> Decoder<'program, 'input> {
         let program = self.program;
         let mut columns = self.columns;
         build(program, &mut columns, NodeId::new(0), self.rows, decode::ARROW)
+            .map_err(DecodeError::Memory)
     }
 
     fn run_with<'run>(
@@ -1742,26 +1966,22 @@ impl<'program, 'input> Decoder<'program, 'input> {
 }
 
 /// Finishes a node's column at `rows`, its children first.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one match over every column kind, each arm building its array"
-)]
 fn build(
     program: &Layout,
     columns: &mut [Option<Values>],
     node: NodeId,
     rows: usize,
     depth: Depth,
-) -> Result<ArrayRef, DecodeError> {
+) -> Result<ArrayRef, MemoryError> {
     let below = depth.descend().expect("a schema's column nests within the walk budget");
     let node_entry = node.resolve(&program.nodes);
     let data = node_entry.field.data_type();
     let Some(mut values) = entry_mut(columns, node.get()).take() else {
         return Ok(arrow::array::new_null_array(data, rows));
     };
-    values.pad(rows);
+    values.pad(rows)?;
     Ok(match values {
-        Values::Boolean(mut values) => Arc::new(values.finish()),
+        Values::Boolean(values) => Arc::new(values.finish()),
         Values::UInt8(mut values) => Arc::new(values.finish()),
         Values::UInt16(mut values) => Arc::new(values.finish()),
         Values::UInt32(mut values) => Arc::new(values.finish()),
@@ -1773,7 +1993,7 @@ fn build(
         Values::Decimal(mut values) => Arc::new(values.finish()),
         Values::Fixed(mut values) => Arc::new(values.finish()),
         Values::Text(mut values) => Arc::new(values.finish()),
-        Values::Binary(mut values) => Arc::new(values.finish()),
+        Values::Binary(values) => Arc::new(values.finish()),
         Values::Struct(mut nulls) => {
             let fields = members(&node_entry.field);
             let mut arrays: Vec<ArrayRef> = Vec::with_capacity(node_entry.children.len());
@@ -1815,16 +2035,10 @@ fn build(
             let DataType::FixedSizeList(item, width) = data else {
                 unreachable!("fixed list column")
             };
-            let child = build(
-                program,
-                columns,
-                first_child(node_entry),
-                admission::multiply(
-                    rows,
-                    usize::try_from(*width).expect("a width is not negative"),
-                )?,
-                below,
-            )?;
+            let child_rows = rows
+                .checked_mul(usize::try_from(*width).expect("a width is not negative"))
+                .ok_or(MemoryError::Overflow)?;
+            let child = build(program, columns, first_child(node_entry), child_rows, below)?;
             Arc::new(
                 FixedSizeListArray::try_new(Arc::clone(item), *width, child, nulls.finish())
                     .expect("the decoder builds a fixed list's items at its width"),
@@ -1834,32 +2048,70 @@ fn build(
 }
 
 /// A typed column builder the decoder writes values into, its skipped rows left null.
-trait Padded: ArrayBuilder {
-    fn pad_to(&mut self, row: usize) {
-        if row > self.len() {
-            self.pad(row - self.len());
+trait Padded {
+    fn rows(&self) -> usize;
+
+    #[inline]
+    fn pad_to(&mut self, row: usize) -> Result<(), MemoryError> {
+        if row > self.rows() {
+            self.pad(row - self.rows())?;
         }
+        Ok(())
     }
 
     /// Leaves the next `count` rows null.
-    fn pad(&mut self, count: usize);
+    fn pad(&mut self, count: usize) -> Result<(), MemoryError>;
 }
 
-impl Padded for BooleanBuilder {
-    fn pad(&mut self, count: usize) {
-        self.append_nulls(count);
+impl Padded for Booleans {
+    #[inline]
+    fn rows(&self) -> usize {
+        self.values.len()
+    }
+
+    fn pad(&mut self, count: usize) -> Result<(), MemoryError> {
+        reserve_bits(&mut self.values, count)?;
+        reserve_nulls(&mut self.nulls, count, NullGrowth::Materialize)?;
+        self.values.append_n(count, false);
+        self.nulls.append_n_nulls(count);
+        Ok(())
+    }
+}
+
+impl Padded for Binaries {
+    #[inline]
+    fn rows(&self) -> usize {
+        self.nulls.len()
+    }
+
+    fn pad(&mut self, count: usize) -> Result<(), MemoryError> {
+        pad_list(&mut self.offsets, &mut self.nulls, count)
     }
 }
 
 impl<T: ArrowPrimitiveType> Padded for PrimitiveBuilder<T> {
-    fn pad(&mut self, count: usize) {
+    #[inline]
+    fn rows(&self) -> usize {
+        ArrayBuilder::len(self)
+    }
+
+    #[inline]
+    fn pad(&mut self, count: usize) -> Result<(), MemoryError> {
         self.append_nulls(count);
+        Ok(())
     }
 }
 
 impl Padded for FixedSizeBinaryBuilder {
-    fn pad(&mut self, count: usize) {
+    #[inline]
+    fn rows(&self) -> usize {
+        ArrayBuilder::len(self)
+    }
+
+    #[inline]
+    fn pad(&mut self, count: usize) -> Result<(), MemoryError> {
         self.append_nulls(count);
+        Ok(())
     }
 }
 
@@ -1880,7 +2132,9 @@ fn each<
         let rows = match at {
             At::From(first) => {
                 if run.start != 0 {
-                    values.pad_to(first + run.start);
+                    values
+                        .pad_to(first + run.start)
+                        .map_err(|source| (run.start, DecodeError::Memory(source)))?;
                 }
                 &[][..]
             }
@@ -1892,7 +2146,9 @@ fn each<
         let group = inputs.get_mut(run).expect("a run lies within the inputs");
         for (index, input) in group.iter_mut().enumerate() {
             if let Some(&row) = sparse.next() {
-                values.pad_to(row);
+                values
+                    .pad_to(row)
+                    .map_err(|source| (start + index, DecodeError::Memory(source)))?;
             }
             write(values, input).map_err(|source| (start + index, source))?;
         }
@@ -1921,7 +2177,7 @@ fn groups<Builder: Padded, F: FnMut(&mut Builder, &[u8], usize)>(
     values: &mut Builder,
     grouped: &Grouped<'_>,
     mut write: F,
-) {
+) -> Result<(), MemoryError> {
     let Grouped { inputs, counts, first, rows, size } = *grouped;
     let mut position = 0;
     // reason: the counts hold one count for each input.
@@ -1932,12 +2188,13 @@ fn groups<Builder: Padded, F: FnMut(&mut Builder, &[u8], usize)>(
             } else {
                 *rows.get(position).expect("a row is listed for each item")
             };
-            values.pad_to(row);
+            values.pad_to(row)?;
             let encoded = input.get(..count * size).expect("a counted group lies within its input");
             write(values, encoded, count);
         }
         position += count;
     }
+    Ok(())
 }
 
 /// Which inputs of a group an op writes.
@@ -2069,22 +2326,29 @@ fn report(values: &mut Vec<ScannedMember>, value: ScannedMember) -> Result<usize
     Ok(position)
 }
 
+fn new_column(program: &Layout, capacity: usize, node: NodeId) -> Result<Values, MemoryError> {
+    let described = node.resolve(&program.nodes);
+    let data = described.field.data_type();
+    let rows = match described.rows {
+        Some(rows) => rows.checked_mul(capacity).ok_or(MemoryError::Overflow)?,
+        None => 0,
+    };
+    Values::try_new(data, rows)
+}
+
 impl<'input> Run<'_, '_, 'input> {
     /// The column of `node`, created on first use and extended with nulls to row `at`.
-    fn column(&mut self, node: NodeId, at: usize) -> Result<&mut Values, DecodeError> {
+    #[inline]
+    fn column(&mut self, node: NodeId, at: usize) -> Result<&mut Values, MemoryError> {
         let slot = entry_mut(self.columns, node.get());
         let values = if let Some(values) = slot {
             values
         } else {
-            let described = node.resolve(&self.program.nodes);
-            let data = described.field.data_type();
-            let rows = match described.rows {
-                Some(rows) => admission::multiply(rows, self.capacity)?,
-                None => 0,
-            };
-            slot.insert(Values::new(data, rows))
+            slot.insert(new_column(self.program, self.capacity, node)?)
         };
-        values.pad(at);
+        if at > values.rows() {
+            values.pad(at)?;
+        }
         Ok(values)
     }
 
@@ -2112,8 +2376,9 @@ impl<'input> Run<'_, '_, 'input> {
             }
             .map_err(|error| program.refusal(Some(node), position, error))?;
             let row = at.row(position);
-            self.valid(node, At::From(row), 1)
-                .map_err(|error| program.refusal(Some(node), position, error))?;
+            self.valid(node, At::From(row), 1).map_err(|error| {
+                program.refusal(Some(node), position, DecodeError::Memory(error))
+            })?;
             if let Some(target) = pallet {
                 self.write_text(target, row, &resolved.pallet)
                     .map_err(|error| program.refusal(Some(node), position, error))?;
@@ -2134,44 +2399,94 @@ impl<'input> Run<'_, '_, 'input> {
         &mut self,
         node: NodeId,
         row: usize,
-    ) -> Result<(&mut Vec<i32>, &mut NullBufferBuilder), DecodeError> {
+    ) -> Result<(&mut Vec<i32>, &mut NullBufferBuilder), MemoryError> {
         let Values::List { offsets, nulls } = self.column(node, row)? else {
             unreachable!("list column")
         };
         Ok((offsets, nulls))
     }
 
-    fn text_column(&mut self, node: NodeId, row: usize) -> Result<&mut StringBuilder, DecodeError> {
+    fn text_column(&mut self, node: NodeId, row: usize) -> Result<&mut StringBuilder, MemoryError> {
         let Values::Text(values) = self.column(node, row)? else { unreachable!("a label is text") };
         Ok(values)
     }
 
     fn write_text(&mut self, node: NodeId, row: usize, text: &str) -> Result<(), DecodeError> {
-        bytes::append(self.text_column(node, row)?, text)
+        bytes::append(self.text_column(node, row).map_err(DecodeError::Memory)?, text)
+    }
+
+    fn write_binary(&mut self, node: NodeId, row: usize, value: &[u8]) -> Result<(), DecodeError> {
+        let Values::Binary(values) = self.column(node, row).map_err(DecodeError::Memory)? else {
+            unreachable!("encoded calls are binary")
+        };
+        values.append_value(value)
     }
 
     /// Writes `count` rows valid from `at`.
-    fn valid(&mut self, node: NodeId, at: At<'_>, count: usize) -> Result<(), DecodeError> {
+    #[inline]
+    fn valid(&mut self, node: NodeId, at: At<'_>, count: usize) -> Result<(), MemoryError> {
         let values = self.column(node, at.row(0))?;
         match (values, at) {
-            (Values::Boolean(values), At::From(_)) => values.append_n(count, true),
-            (Values::Boolean(values), At::Each(rows)) => {
-                for &row in rows {
-                    values.append_nulls(row - values.len());
-                    values.append_value(true);
-                }
+            (Values::Boolean(values), At::From(_)) if count == 1 => {
+                values.values.append(true);
+                values.nulls.append_non_null();
+            }
+            (Values::Boolean(values), At::From(_)) => values.append_true(count)?,
+            (Values::Boolean(values), At::Each(rows)) => append_valid_booleans(values, rows)?,
+            (Values::Struct(nulls) | Values::FixedList(nulls), At::From(_)) if count == 1 => {
+                nulls.append_non_null();
             }
             (Values::Struct(nulls) | Values::FixedList(nulls), At::From(_)) => {
-                nulls.append_n_non_nulls(count)
+                reserve_nulls(nulls, count, NullGrowth::Keep)?;
+                nulls.append_n_non_nulls(count);
             }
             (Values::Struct(nulls) | Values::FixedList(nulls), At::Each(rows)) => {
-                for &row in rows {
-                    nulls.append_n_nulls(row.saturating_sub(nulls.len()));
-                    nulls.append_non_null();
-                }
+                append_valid_nulls(nulls, rows)?;
             }
             // reason: only units, structs and fixed lists write validity without payloads.
             _ => unreachable!("validity column"),
+        }
+        Ok(())
+    }
+
+    /// Writes `times` valid rows without bytes for each of the `count` items `at` names.
+    fn empty(
+        &mut self,
+        node: NodeId,
+        times: usize,
+        at: At<'_>,
+        count: usize,
+    ) -> Result<(), MemoryError> {
+        let (rows, write) = match &at {
+            At::From(first) => (
+                core::slice::from_ref(first),
+                count.checked_mul(times).ok_or(MemoryError::Overflow)?,
+            ),
+            At::Each(rows) => (*rows, times),
+        };
+        for &row in rows {
+            let start = row.checked_mul(times).ok_or(MemoryError::Overflow)?;
+            match self.column(node, start)? {
+                Values::Boolean(values) => values.append_true(write)?,
+                Values::Struct(nulls) | Values::FixedList(nulls) => {
+                    reserve_nulls(nulls, write, NullGrowth::Keep)?;
+                    nulls.append_n_non_nulls(write);
+                }
+                Values::Binary(Binaries { values: _, offsets, nulls })
+                | Values::List { offsets, nulls } => append_empty_offsets(offsets, nulls, write)?,
+                // reason: every other column takes bytes of the input.
+                Values::UInt8(_)
+                | Values::UInt16(_)
+                | Values::UInt32(_)
+                | Values::UInt64(_)
+                | Values::Int8(_)
+                | Values::Int16(_)
+                | Values::Int32(_)
+                | Values::Int64(_)
+                | Values::Decimal(_)
+                | Values::Fixed(_)
+                | Values::Text(_) => unreachable!("empty column"),
+            }
         }
         Ok(())
     }
@@ -2206,9 +2521,9 @@ impl<'input> Run<'_, '_, 'input> {
             &Op::ModuleError { node, pallet, name, value } => {
                 self.module_error(node, pallet, name, value, inputs, at)
             }
-            Op::Unit { node } => self.valid(*node, at, inputs.len()),
+            Op::Unit { node } => self.valid(*node, at, inputs.len()).map_err(DecodeError::Memory),
             Op::Struct { node, members } => {
-                self.valid(*node, at, inputs.len())?;
+                self.valid(*node, at, inputs.len()).map_err(DecodeError::Memory)?;
                 for &member in members.iter() {
                     self.op(member, inputs, at, below)?;
                 }
@@ -2246,7 +2561,8 @@ impl<'input> Run<'_, '_, 'input> {
                 let choices = &mut lists.choices;
                 match &variant.tag {
                     Some(Tag { node, names }) => {
-                        let values = self.text_column(*node, at.row(0))?;
+                        let values =
+                            self.text_column(*node, at.row(0)).map_err(DecodeError::Memory)?;
                         each(inputs, at, Every, values, |column, input| {
                             let position = index(input, tags)?;
                             bytes::append(column, names.value(position))?;
@@ -2265,7 +2581,7 @@ impl<'input> Run<'_, '_, 'input> {
                         }
                     }
                 }
-                self.valid(variant.node, at, inputs.len())?;
+                self.valid(variant.node, at, inputs.len()).map_err(DecodeError::Memory)?;
                 if variant.flat {
                     self.chosen(variant, &mut lists, inputs, at, below)?;
                 } else {
@@ -2420,7 +2736,7 @@ impl<'input> Run<'_, '_, 'input> {
         count: usize,
     ) -> Result<(), DecodeError> {
         for run in keep.runs(count) {
-            self.valid(node, at.part(run.clone()), run.len())?;
+            self.valid(node, at.part(run.clone()), run.len()).map_err(DecodeError::Memory)?;
         }
         Ok(())
     }
@@ -2446,73 +2762,54 @@ impl<'input> Run<'_, '_, 'input> {
         counts: &[usize],
         first: usize,
         rows: &[usize],
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), MemoryError> {
         let count = counts.iter().sum();
         let at = if rows.is_empty() { At::From(first) } else { At::Each(rows) };
-        for &node in fixed.validity() {
-            self.valid(node, at, count)?;
+        for &(node, times) in fixed.empty() {
+            self.empty(node, times, at, count)?;
         }
         let program = self.program;
         let grouped = Grouped { inputs, counts, first, rows, size: fixed.byte_len() };
         for column in fixed.columns() {
-            match column.op().resolve(&program.ops) {
-                Op::Leaf { node, leaf } => {
-                    let values = self.column(*node, at.row(0))?;
-                    match (leaf, values) {
-                        (Leaf::Unsigned(Width::U8), Values::UInt8(values)) => {
-                            integers(values, &grouped, column, u8::from_le_bytes)
-                        }
-                        (Leaf::Unsigned(Width::U16), Values::UInt16(values)) => {
-                            integers(values, &grouped, column, u16::from_le_bytes)
-                        }
-                        (Leaf::Unsigned(Width::U32), Values::UInt32(values)) => {
-                            integers(values, &grouped, column, u32::from_le_bytes)
-                        }
-                        (Leaf::Unsigned(Width::U64), Values::UInt64(values)) => {
-                            integers(values, &grouped, column, u64::from_le_bytes)
-                        }
-                        (Leaf::Signed(Width::U8), Values::Int8(values)) => {
-                            integers(values, &grouped, column, i8::from_le_bytes)
-                        }
-                        (Leaf::Signed(Width::U16), Values::Int16(values)) => {
-                            integers(values, &grouped, column, i16::from_le_bytes)
-                        }
-                        (Leaf::Signed(Width::U32), Values::Int32(values)) => {
-                            integers(values, &grouped, column, i32::from_le_bytes)
-                        }
-                        (Leaf::Signed(Width::U64), Values::Int64(values)) => {
-                            integers(values, &grouped, column, i64::from_le_bytes)
-                        }
-                        (
-                            Leaf::Unsigned(Width::U128) | Leaf::Signed(Width::U128),
-                            Values::Decimal(values),
-                        ) => {
-                            decimals(values, &grouped, column, *leaf);
-                        }
-                        (Leaf::Wide, Values::Fixed(values)) => {
-                            wide_values(values, &grouped, column);
-                        }
-                        (Leaf::Bytes(Some(1..)), Values::Fixed(values)) => {
-                            fields(values, &grouped, column);
-                        }
-                        // reason: a fixed byte cut contains no compact, boolean or character validation.
-                        _ => unreachable!("fixed byte column"),
-                    }
+            // reason: list selected only flat fixed columns from the compiled table.
+            let Op::Leaf { node, leaf } = column.op().resolve(&program.ops) else {
+                unreachable!("flat fixed column");
+            };
+            let values = self.column(*node, at.row(0))?;
+            match (leaf, values) {
+                (Leaf::Unsigned(Width::U8), Values::UInt8(values)) => {
+                    integers(values, &grouped, column, u8::from_le_bytes)
                 }
-                Op::Unit { node: _ } => {}
-                // reason: list selected only flat fixed columns from the compiled table.
-                Op::Skip(_)
-                | Op::Null { node: _, skip: _ }
-                | Op::Struct { node: _, members: _ }
-                | Op::List(_)
-                | Op::Bits { node: _, format: _ }
-                | Op::Option { some: _, scratch: _ }
-                | Op::Variant(_)
-                | Op::Encoded(_)
-                | Op::ModuleError { node: _, pallet: _, name: _, value: _ } => {
-                    unreachable!("flat fixed column")
+                (Leaf::Unsigned(Width::U16), Values::UInt16(values)) => {
+                    integers(values, &grouped, column, u16::from_le_bytes)
                 }
-            }
+                (Leaf::Unsigned(Width::U32), Values::UInt32(values)) => {
+                    integers(values, &grouped, column, u32::from_le_bytes)
+                }
+                (Leaf::Unsigned(Width::U64), Values::UInt64(values)) => {
+                    integers(values, &grouped, column, u64::from_le_bytes)
+                }
+                (Leaf::Signed(Width::U8), Values::Int8(values)) => {
+                    integers(values, &grouped, column, i8::from_le_bytes)
+                }
+                (Leaf::Signed(Width::U16), Values::Int16(values)) => {
+                    integers(values, &grouped, column, i16::from_le_bytes)
+                }
+                (Leaf::Signed(Width::U32), Values::Int32(values)) => {
+                    integers(values, &grouped, column, i32::from_le_bytes)
+                }
+                (Leaf::Signed(Width::U64), Values::Int64(values)) => {
+                    integers(values, &grouped, column, i64::from_le_bytes)
+                }
+                (
+                    Leaf::Unsigned(Width::U128) | Leaf::Signed(Width::U128),
+                    Values::Decimal(values),
+                ) => decimals(values, &grouped, column, *leaf),
+                (Leaf::Wide, Values::Fixed(values)) => wide_values(values, &grouped, column),
+                (Leaf::Bytes(Some(1..)), Values::Fixed(values)) => fields(values, &grouped, column),
+                // reason: a fixed byte cut contains no compact, boolean or character validation.
+                _ => unreachable!("fixed byte column"),
+            }?;
         }
         Ok(())
     }
@@ -2556,15 +2853,20 @@ impl<'input> Run<'_, '_, 'input> {
         let first = match length {
             Some(0) | None => self.offsets(node, at, &lists.choices)?,
             Some(length @ 1..) => {
-                self.valid(node, at, inputs.len())?;
+                self.valid(node, at, inputs.len()).map_err(DecodeError::Memory)?;
                 let length = to_usize(length);
                 match at {
-                    At::From(first) => first * length,
+                    At::From(first) => admission::multiply(first, length)?,
                     At::Each(rows) => {
                         room(&mut lists.rows, items)
                             .map_err(|error| program.count_refusal(node, &lists.choices, error))?;
                         for &row in rows {
-                            lists.rows.extend(row * length..(row + 1) * length);
+                            let start = admission::multiply(row, length)?;
+                            let next = row
+                                .checked_add(1)
+                                .ok_or(DecodeError::Memory(MemoryError::Overflow))?;
+                            let end = admission::multiply(next, length)?;
+                            lists.rows.extend(start..end);
                         }
                         0
                     }
@@ -2577,12 +2879,13 @@ impl<'input> Run<'_, '_, 'input> {
             return Ok(());
         }
         let size = match cut {
-            Skip::Bytes { size: size @ 1.., exact: _ } => Some(fixed_len(size)),
-            Skip::Bytes { size: 0, exact: _ } | Skip::Walk(_) => None,
+            Skip::Bytes { size, exact: _ } => Some(fixed_len(size)),
+            Skip::Walk(_) => None,
         };
         let whole = size.is_some_and(|size| fits_whole(inputs, &lists.choices, size));
         if whole && let Some(fixed) = fixed {
-            self.fixed(fixed, inputs, &lists.choices, first, &lists.rows)?;
+            self.fixed(fixed, inputs, &lists.choices, first, &lists.rows)
+                .map_err(DecodeError::Memory)?;
             // reason: the choices hold one count for each input.
             for (input, &count) in inputs.iter_mut().zip(&lists.choices) {
                 *input = input
@@ -2596,8 +2899,9 @@ impl<'input> Run<'_, '_, 'input> {
         let list_at = if lists.rows.is_empty() { At::From(first) } else { At::Each(&lists.rows) };
         match size {
             Some(size) if whole => {
-                reserve_slots(&mut lists.cursors, items)
-                    .map_err(|error| program.count_refusal(node, &lists.choices, error))?;
+                reserve_slots(&mut lists.cursors, items).map_err(|error| {
+                    program.count_refusal(node, &lists.choices, DecodeError::Memory(error))
+                })?;
                 // reason: the choices hold one count for each input.
                 for (input, &count) in inputs.iter_mut().zip(&lists.choices) {
                     if count == 0 {
@@ -2651,7 +2955,7 @@ impl<'input> Run<'_, '_, 'input> {
         counts: &[usize],
     ) -> Result<usize, DecodeError> {
         let program = self.program;
-        let (offsets, nulls) = self.list_column(node, at.row(0))?;
+        let (offsets, nulls) = self.list_column(node, at.row(0)).map_err(DecodeError::Memory)?;
         let first = last_offset(offsets);
         match at {
             // Consecutive rows follow the column's last at once.
@@ -2670,7 +2974,7 @@ impl<'input> Run<'_, '_, 'input> {
                 for (position, (&row, &count)) in rows.iter().zip(counts).enumerate() {
                     let gap = row.saturating_sub(nulls.len());
                     if gap != 0 {
-                        pad_list(offsets, nulls, gap);
+                        pad_list(offsets, nulls, gap).map_err(DecodeError::Memory)?;
                     }
                     let start = last_offset(offsets);
                     extent(start, to_u64(count))
@@ -2713,11 +3017,12 @@ impl<'input> Run<'_, '_, 'input> {
         keep: K,
     ) -> Result<(), DecodeError> {
         let program = self.program;
-        let values = self.column(node, at.row(0))?;
+        let values = self.column(node, at.row(0)).map_err(DecodeError::Memory)?;
         match (leaf, values) {
             (Leaf::Bool, Values::Boolean(values)) => {
                 each(inputs, at, keep, values, |column, input| {
-                    column.append_value(bool::decode(input)?);
+                    column.values.append(bool::decode(input)?);
+                    column.nulls.append_non_null();
                     Ok(())
                 })
             }
@@ -2896,7 +3201,7 @@ impl<'input> Run<'_, '_, 'input> {
                         Some(size) => take(input, to_usize(size))?,
                         None => bytes::read(input)?,
                     };
-                    bytes::append(column, value)
+                    column.append_value(value)
                 })
             }
             (Leaf::Wide, Values::Fixed(values)) => {
@@ -2934,16 +3239,18 @@ impl<'input> Run<'_, '_, 'input> {
         let encoded = input.get(..end).ok_or(DecodeError::UnexpectedEnd)?;
         padding(encoded, bits.len(), format)?;
         let child = first_child(node.resolve(&self.program.nodes));
-        let start = last_offset(self.list_column(node, at)?.0);
+        let start = last_offset(self.list_column(node, at).map_err(DecodeError::Memory)?.0);
         extent(start, to_u64(bits.len()))?;
         let count = bits.len();
-        let Values::Boolean(values) = self.column(child, start)? else {
+        let Values::Boolean(values) = self.column(child, start).map_err(DecodeError::Memory)?
+        else {
             unreachable!("bit column")
         };
         for bit in bits {
-            values.append_value(bit?);
+            values.values.append(bit?);
+            values.nulls.append_non_null();
         }
-        let (offsets, nulls) = self.list_column(node, at)?;
+        let (offsets, nulls) = self.list_column(node, at).map_err(DecodeError::Memory)?;
         offsets.push(to_offset(start + count));
         nulls.append_non_null();
         *input = input.get(end..).expect("the encoding lies within its input");

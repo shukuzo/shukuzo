@@ -1,5 +1,6 @@
 //! Stateless node-side boundary server answering every `wire::Request` without pinning state.
 
+use core::ops::{ControlFlow, RangeInclusive};
 use core::pin::Pin;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
@@ -17,34 +18,37 @@ use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::core::server::{ConnectionId, MethodCallback, Methods};
 use jsonrpsee::types::{ErrorCode, Id, Params, ResponsePayload};
 use jsonrpsee::{Extensions, RpcModule};
-use parity_scale_codec::Encode as _;
+use parity_scale_codec::{Decode as _, Encode as _};
 use parking_lot::Mutex;
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use sc_consensus_manual_seal::EngineCommand;
 use sc_consensus_manual_seal::rpc::{ManualSeal, ManualSealApiServer as _};
-use sc_executor::error::WasmError;
 use sc_rpc::author::AuthorApiServer as _;
 use sc_rpc::system::{self, SystemApiServer as _};
 use sc_rpc_api::DenyUnsafe;
 use sc_service::config::RpcConfiguration;
 use sc_transaction_pool_api::error::IntoPoolError as _;
 use sc_utils::mpsc::TracingUnboundedSender;
-use shukuzo_core::block::Block;
+use shukuzo_core::block::{self, Block};
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::scale;
-use shukuzo_executor::PendingForm;
+use shukuzo_executor::{FormError, PendingForm};
 use shukuzo_store::frame::{self, FrameError, Frames, ReadGate, ReplyKind};
 use shukuzo_store::runtime::RecordedVersion;
-use shukuzo_store::{Store, StoreError, ethereum};
+use shukuzo_store::{BlockTrie, Store, StoreError, ethereum};
 use shukuzo_wasm_form::{FormFile, PeerWeight};
 use shukuzo_workers::shared_page::{ChainEventUpdate, SharedPageWriter};
-use sp_blockchain::{Backend as _, HeaderBackend as _};
+use sp_blockchain::{Backend as _, HeaderBackend as _, HeaderMetadata as _};
 use sp_core::H256;
 use sp_keystore::KeystorePtr;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::generic::BlockId;
+use sp_runtime::traits::BlakeTwo256;
 use sp_runtime::transaction_validity::TransactionSource;
-use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _};
+use sp_state_machine::{
+    Backend as _, DefaultError, IterArgs, StorageIterator as _, TrieBackendBuilder,
+    TrieBackendStorage,
+};
 use sp_storage::ChildInfo;
 use substrate_prometheus_endpoint::Registry;
 use substrate_prometheus_endpoint::prometheus::{Encoder as _, TextEncoder};
@@ -53,14 +57,16 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 use crate::boundary::wire::{
-    self, AuxGetRequest, BlockChangesCursor, BlockChangesReply, BlockChangesRequest,
-    BodyRawRequest, ChainEventKind, ChainEventRecord, ChainEventsReply, FlightEnding,
-    FlightExecReply, FlightExecRequest, FlightExit, HaveStateRequest, PoolRemoveRequest,
-    PoolStatusesReply, PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, PooledTransaction,
-    Request, ServiceCallReply, ServiceCallRequest, StateAvailability, StateCodeReply,
-    StateCodeRequest, StateHashRequest, StateNodeRequest, StatePageReply, StatePageRequest,
-    StorageChangesReply, StorageChangesRequest, TransitionKeysReply, TransitionKeysRequest,
-    WireBlockchainError, WireError, WirePoolError, WireRefusal,
+    self, AuxGetRequest, BlockChangesReply, BlockChangesRequest, BodyRawRequest, BranchReply,
+    BranchRequest, ChainEventKind, ChainEventRecord, ChainEventsReply, EthLogsReply,
+    EthLogsRequest, FlightEnding, FlightExecReply, FlightExecRequest, FlightExit, HaveStateRequest,
+    PoolRemoveRequest, PoolStatusesReply, PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest,
+    PooledTransaction, ReadAt, Request, RuntimeResponseRequest, ServiceCallReply,
+    ServiceCallRequest, StateAvailability, StateCodeReply, StateCodeRequest, StateHashRequest,
+    StateNodeRequest, StatePageReply, StatePageRequest, StateProofRequest, StateSizeReply,
+    StateSizeRequest, StorageChangesReply, StorageChangesRequest, StorageWrite,
+    TransitionKeysReply, TransitionKeysRequest, WireBlockchainError, WireError, WirePoolError,
+    WireRefusal,
 };
 use crate::boundary::{self, UnsafeGate};
 use crate::informant::Status;
@@ -71,6 +77,9 @@ use crate::service::keystore::Keys;
 /// Maximum serialized payload bytes packed into one paginated reply, leaving frame envelope room.
 const MAX_PAGE_PAYLOAD_BYTES: usize = boundary::FRAME_BYTES - 1024;
 
+/// Maximum Ethereum block bytes scanned in one `EthLogs` boundary step before yielding.
+const ETH_LOGS_SCAN_BYTES: usize = 4 << 20;
+
 /// Maximum chain lifecycle events retained in the node's bounded chain event log.
 const MAX_CHAIN_EVENTS: usize = 4 * boundary::PAGE;
 
@@ -79,6 +88,9 @@ const BOUNDARY_TOTAL_BYTES: usize = shukuzo_workers::budget::BOUNDARY_BYTES;
 
 /// Initial shared-budget slice reserved for a store-gated boundary call before escalating.
 const GATED_SLICE_INITIAL_BYTES: usize = 256 << 10;
+
+/// Initial shared-budget slice for a store-gated call that reads packed history files.
+const FILE_SLICE_INITIAL_BYTES: usize = shukuzo_store::file::READ_BYTES + MAX_PAGE_PAYLOAD_BYTES;
 
 /// Medium shared-budget slice reserved when a store-gated call exceeds `GATED_SLICE_INITIAL_BYTES`.
 const GATED_SLICE_MEDIUM_BYTES: usize = 4 << 20;
@@ -90,6 +102,8 @@ const MAX_FLIGHT_REQUEST_BYTES: usize = 1 << 10;
 pub struct AdmittedFlight {
     /// Selected finalized head `(number, hash)` sent in Reply 1.
     pub head: (u32, H256),
+    /// Node-assigned admission number sent in Reply 1.
+    pub admitted: u64,
     /// Framed statement `UnixStream` descriptor delivered via `SCM_RIGHTS` in Reply 1.
     pub worker: OwnedFd,
     /// Future resolving with Reply 2 (`FlightEnding`) when the worker terminates, or
@@ -104,7 +118,7 @@ pub struct AdmittedFlight {
 /// active future finish releasing any acquired worker slot before returning.
 pub type FlightAdmitter = Arc<
     dyn Fn(
-            Option<BlockId<Block>>,
+            FlightExecRequest,
             tokio::sync::oneshot::Receiver<()>,
         ) -> Pin<Box<dyn Future<Output = Result<AdmittedFlight, WireError>> + Send>>
         + Send
@@ -211,10 +225,14 @@ impl ChainEventLog {
     }
 }
 
-fn map_form_outcome(outcome: Result<FormFile, Arc<WasmError>>) -> Result<File, WireError> {
+fn map_form_outcome(outcome: Result<FormFile, FormError>) -> Result<File, WireError> {
     match outcome {
         Ok(form) => Ok(File::from(form)),
-        Err(error) => Err(WireError::InvalidForm(format!("{error}"))),
+        // reason: the SDK's client reports code it cannot run by the version it cannot read from it.
+        Err(FormError::Refused(error)) => {
+            Err(WireError::Blockchain(WireBlockchainError::VersionInvalid(format!("{error}"))))
+        }
+        Err(FormError::MissingForm(error)) => Err(WireError::InvalidForm(format!("{error}"))),
     }
 }
 
@@ -275,7 +293,7 @@ impl FormTracker {
         code_hash: &[u8; wire::CODE_HASH_BYTES],
         pending: PendingForm,
         page: Option<Arc<SharedPageWriter>>,
-    ) -> Option<Result<FormFile, Arc<WasmError>>> {
+    ) -> Option<Result<FormFile, FormError>> {
         let mut watched = self.watched.lock();
         match watched.entry(*code_hash) {
             Entry::Occupied(entry) => {
@@ -422,7 +440,7 @@ pub(crate) struct Services {
     pub chain_events: Arc<ChainEventLog>,
     /// Non-waiting runtime form tracker backing `StateForm`.
     pub forms: Arc<FormTracker>,
-    /// Operator-derived ceiling allowing or denying unsafe boundary operations.
+    /// Operator-derived ceiling allowing or denying unsafe service methods.
     pub unsafe_gate: UnsafeGate,
     /// Fair store read-pass gate shared across boundary connections.
     pub reads: ReadGate,
@@ -797,6 +815,8 @@ async fn serve_flight_connection(socket: UnixStream, flight: Option<&FlightAdmit
     }
     let Ok(mut stream) = tokio::net::UnixStream::from_std(socket) else { return };
     let mut reader = FlightReader::EMPTY;
+    // The last statement's socket, which the peer has received once it asks for the next.
+    let mut passed = None;
 
     // Bound: processes one FlightExec lease cycle per iteration until peer EOF or wire failure.
     loop {
@@ -812,6 +832,7 @@ async fn serve_flight_connection(socket: UnixStream, flight: Option<&FlightAdmit
                 return;
             }
         };
+        drop(passed.take());
         let Request::FlightExec(op) = request else {
             let error =
                 WireError::InvalidRequest(String::from("Flight lane serves FlightExec only"));
@@ -823,7 +844,7 @@ async fn serve_flight_connection(socket: UnixStream, flight: Option<&FlightAdmit
             }
             continue;
         };
-        if run_flight_lease(&op, &mut reader, &mut stream, flight).await.is_err() {
+        if run_flight_lease(&op, &mut reader, &mut stream, flight, &mut passed).await.is_err() {
             return;
         }
     }
@@ -834,13 +855,14 @@ async fn run_flight_lease(
     reader: &mut FlightReader,
     stream: &mut tokio::net::UnixStream,
     flight: Option<&FlightAdmitter>,
+    passed: &mut Option<OwnedFd>,
 ) -> Result<(), FrameError> {
     let Some(admitter) = flight else {
         let error = WireError::EmptyPublication;
         return frame::write_framed_async(stream, &error.encode(), ReplyKind::Error).await;
     };
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-    let mut admit = admitter(op.head, cancel_rx);
+    let mut admit = admitter(*op, cancel_rx);
     let admitted = tokio::select! {
         outcome = &mut admit => match outcome {
             Ok(admitted) => admitted,
@@ -863,7 +885,7 @@ async fn run_flight_lease(
         }
     };
 
-    let reply = FlightExecReply { head: admitted.head };
+    let reply = FlightExecReply { head: admitted.head, admitted: admitted.admitted };
     if let Err(error) = frame::write_framed_async(stream, &reply.encode(), ReplyKind::Reply).await {
         drop(admitted.worker);
         drop(cancel_tx);
@@ -872,15 +894,14 @@ async fn run_flight_lease(
         }
         return Err(error);
     }
-    if let Err(error) = frame::send_descriptor_async(stream, admitted.worker.as_fd()).await {
-        drop(admitted.worker);
+    let worker = passed.insert(admitted.worker);
+    if let Err(error) = frame::send_descriptor_async(stream, worker.as_fd()).await {
         drop(cancel_tx);
         match admitted.ending.await {
             Ok(_) | Err(_) => {}
         }
         return Err(error);
     }
-    drop(admitted.worker);
 
     let mut ending_fut = admitted.ending;
     let outcome = tokio::select! {
@@ -916,7 +937,7 @@ struct CallReply<'call> {
 
 #[derive(Clone, Copy)]
 enum SliceGate {
-    ReadGated,
+    ReadGated(usize),
     Direct,
 }
 
@@ -964,7 +985,11 @@ impl CallReply<'_> {
             return self.limit(op);
         }
         let reserved_headroom = self.charge.bytes().saturating_sub(self.decoded_bytes);
-        let tiers = [reserved_headroom, GATED_SLICE_MEDIUM_BYTES, boundary::CALL_BYTES];
+        let initial = match gate {
+            SliceGate::ReadGated(minimum) => reserved_headroom.max(minimum),
+            SliceGate::Direct => reserved_headroom,
+        };
+        let tiers = [initial, GATED_SLICE_MEDIUM_BYTES, boundary::CALL_BYTES];
         let mut tried = 0;
         for target in tiers {
             let slice = target.min(available);
@@ -979,7 +1004,7 @@ impl CallReply<'_> {
             let raw_budget = Budget::try_new(slice).expect("slice size is positive");
             let budget =
                 match gate {
-                    SliceGate::ReadGated => {
+                    SliceGate::ReadGated(_) => {
                         let active_socket = Arc::clone(self.socket);
                         Arc::new(self.frames.budget(raw_budget, move || {
                             shukuzo_store::import::waiting(&active_socket)
@@ -988,12 +1013,12 @@ impl CallReply<'_> {
                     SliceGate::Direct => Arc::new(raw_budget),
                 };
             let mut slice_charge = budget.charge(0).expect("zero charge always fits");
-            if matches!(gate, SliceGate::ReadGated) {
+            if matches!(gate, SliceGate::ReadGated(_)) {
                 self.frames.begin(&self.services.reads);
             }
             let outcome = work(&op, self.services, &mut slice_charge);
             if matches!(outcome, Err(WireError::Limit)) && slice < available {
-                if matches!(gate, SliceGate::ReadGated) {
+                if matches!(gate, SliceGate::ReadGated(_)) {
                     self.frames.pass().end();
                 }
                 continue;
@@ -1017,7 +1042,20 @@ impl CallReply<'_> {
         op: Op,
         work: F,
     ) -> Result<(), FrameError> {
-        self.sliced(op, SliceGate::ReadGated, |op, svc, budget| work(op, &svc.store, budget))
+        self.sliced(op, SliceGate::ReadGated(0), |op, svc, budget| work(op, &svc.store, budget))
+    }
+
+    fn file_gated<
+        Op: wire::Operation,
+        F: Fn(&Op, &Store, &mut Charge) -> Result<Op::Reply, WireError>,
+    >(
+        &mut self,
+        op: Op,
+        work: F,
+    ) -> Result<(), FrameError> {
+        self.sliced(op, SliceGate::ReadGated(FILE_SLICE_INITIAL_BYTES), |op, svc, budget| {
+            work(op, &svc.store, budget)
+        })
     }
 
     fn direct_read<
@@ -1046,6 +1084,14 @@ impl CallReply<'_> {
         };
         self.frames.reply(outcome.as_ref())
     }
+
+    /// Answers with the file of a runtime's compiled form.
+    fn form(&mut self, op: &wire::StateFormRequest) -> Result<(), FrameError> {
+        match self.services.forms.resolve(&self.services.store, &op.code_hash) {
+            Ok(file) => self.frames.reply_with_fd(Ok::<_, &WireError>(&()), Some(file.as_fd())),
+            Err(error) => self.frames.reply_with_fd(Err::<&(), _>(&error), None),
+        }
+    }
 }
 
 fn dispatch(
@@ -1057,38 +1103,38 @@ fn dispatch(
     decoded_bytes: usize,
     generation: u64,
 ) -> Result<(), FrameError> {
-    if let Err(denied) = services.unsafe_gate.check(&request) {
-        return frames.reply(Err::<&(), _>(&denied));
-    }
     let mut reply = CallReply { socket, frames, services, charge, decoded_bytes };
     match request {
         Request::StateCode(op) => reply.gated(op, handle_state_code),
-        Request::StateForm(op) => match services.forms.resolve(&services.store, &op.code_hash) {
-            Ok(file) => reply.frames.reply_with_fd(Ok::<_, &WireError>(&()), Some(file.as_fd())),
-            Err(error) => reply.frames.reply_with_fd(Err::<&(), _>(&error), None),
-        },
+        Request::StateForm(op) => reply.form(&op),
+        Request::RuntimeResponse(op) => reply.gated(op, handle_runtime_response),
         Request::StateGet(op) => reply.gated(op, |op, store, budget| {
             let keys = core::slice::from_ref(&op.key);
-            Ok(state_values(store, &op.block, op.child.as_deref(), keys, budget)?
-                .pop()
-                .unwrap_or(None))
+            let value = state_values(store, &op.block, op.child.as_deref(), keys, budget)?.pop();
+            read_at(store, &op.block, value.unwrap_or(None))
         }),
         Request::StateGetBatch(op) => reply.gated(op, handle_state_get_batch),
-        Request::StateHash(op) => reply.gated(op, |op, store, _| handle_state_hash(op, store)),
+        Request::StateHash(op) => reply.gated(op, handle_state_hash),
         Request::StatePage(op) => reply.gated(op, handle_state_page),
         Request::StateNode(op) => reply.gated(op, handle_state_node),
+        Request::StateProof(op) => reply.gated(op, handle_state_proof),
+        Request::StateSize(op) => reply.gated(op, handle_state_size),
+        Request::EthLogs(op) => reply.file_gated(op, handle_eth_logs),
         Request::HaveState(op) => reply.gated(op, |op, store, _| handle_have_state(op, store)),
-        Request::BlockChanges(op) => reply.gated(op, handle_block_changes),
-        Request::StorageChanges(op) => reply.gated(op, handle_storage_changes),
-        Request::TransitionKeys(op) => reply.gated(op, handle_transition_keys),
-        Request::Header(op) => reply
-            .gated(op, |op, store, _| store.header(op.block).map_err(map_blockchain_wire_error)),
+        Request::BlockChanges(op) => reply.file_gated(op, handle_block_changes),
+        Request::StorageChanges(op) => reply.file_gated(op, handle_storage_changes),
+        Request::TransitionKeys(op) => reply.file_gated(op, handle_transition_keys),
+        Request::Header(op) => reply.gated(op, |op, store, _| {
+            let header = store.header(op.block).map_err(map_blockchain_wire_error)?;
+            read_at(store, &op.block, header)
+        }),
         Request::BlockNumber(op) => {
             reply.gated(op, |op, store, _| store.number(op.hash).map_err(map_blockchain_wire_error))
         }
         Request::BlockHash(op) => {
             reply.gated(op, |op, store, _| store.hash(op.number).map_err(map_blockchain_wire_error))
         }
+        Request::Branch(op) => reply.gated(op, |op, store, _| handle_branch(op, store)),
         Request::BodyRaw(op) => reply.gated(op, handle_body_raw),
         Request::Justifications(op) => reply.gated(op, |op, store, _| {
             store.justifications(op.block).map_err(map_blockchain_wire_error)
@@ -1110,8 +1156,12 @@ fn dispatch(
         Request::PoolReady(op) => reply.direct_read(op, |op, svc, budget| {
             svc.pool.poll_ready(op.since_seq, budget).map_err(map_memory_error)
         }),
-        Request::PoolSnapshot(op) => reply.direct_read(op, |_, svc, budget| {
-            svc.pool.snapshot_reply(budget).map_err(map_memory_error)
+        Request::PoolSnapshot(op) => reply.direct(op, |_, svc, budget| {
+            svc.pool.snapshot_reply(|bytes| {
+                reserve_for_call(budget, bytes)?;
+                budget.shrink(budget.bytes().saturating_sub(bytes));
+                Ok(())
+            })
         }),
         Request::PoolRemove(op) => reply.direct(op, handle_pool_remove),
         Request::ServiceCall(op) => reply.direct(op, handle_service_call),
@@ -1154,10 +1204,11 @@ fn unknown_block(hash: &H256) -> WireError {
     )))
 }
 
-fn open_state(store: &Store, hash: &H256) -> Result<shukuzo_store::BlockTrie, WireError> {
-    store
+fn open_state(store: &Store, hash: &H256, charge: &Charge) -> Result<BlockTrie, WireError> {
+    let state = store
         .state_at(*hash, TrieCacheContext::Untrusted)
-        .map_err(|error| map_state_error(store, hash, error))
+        .map_err(|error| map_state_error(store, hash, error))?;
+    Ok(state.charged(charge.budget()))
 }
 
 fn has_block_header(store: &Store, hash: &H256) -> bool {
@@ -1234,21 +1285,35 @@ fn map_code_error(fault: StoreError) -> WireError {
     map_store_error(fault)
 }
 
+/// `value`, read at `block`, with the block's number where the block is finalized.
+fn read_at<T>(store: &Store, block: &H256, value: T) -> Result<ReadAt<T>, WireError> {
+    let finalized = store.finalized_number(block).map_err(map_store_error)?;
+    Ok(ReadAt { finalized, value })
+}
+
 fn handle_state_code(
     op: &StateCodeRequest,
     store: &Store,
     charge: &mut Charge,
-) -> Result<StateCodeReply, WireError> {
-    let trie = open_state(store, &op.block)?;
+) -> Result<ReadAt<StateCodeReply>, WireError> {
+    let trie = open_state(store, &op.block, charge)?;
     let root = *trie.root();
-    let selected = trie.execution_code().map_err(map_code_error)?;
+    let selected = trie.callable_code().map_err(map_code_error)?;
     let code = selected.code();
     let code_hash = code.hash();
     charge.grow(code.version().encoded_size()).map_err(map_memory_error)?;
     let version = RecordedVersion(code.version().clone());
     drop(selected);
     drop(trie);
-    Ok(StateCodeReply { root, code_hash, version })
+    read_at(store, &op.block, StateCodeReply { root, code_hash, version })
+}
+
+fn handle_runtime_response(
+    op: &RuntimeResponseRequest,
+    store: &Store,
+    charge: &mut Charge,
+) -> Result<Option<Vec<u8>>, WireError> {
+    store.runtime_response(&op.code_hash, op.call, charge).map_err(map_store_error)
 }
 
 fn map_value_error(store: &Store, block: &H256, error: StoreError) -> WireError {
@@ -1269,15 +1334,21 @@ fn handle_state_get_batch(
     op: &wire::StateGetBatchRequest,
     store: &Store,
     charge: &mut Charge,
-) -> Result<Vec<Option<Vec<u8>>>, WireError> {
-    if op.keys.len() > boundary::PAGE {
+) -> Result<ReadAt<Vec<Option<Vec<u8>>>>, WireError> {
+    check_batch(&op.keys)?;
+    let values = state_values(store, &op.block, op.child.as_deref(), &op.keys, charge)?;
+    read_at(store, &op.block, values)
+}
+
+fn check_batch(keys: &[Vec<u8>]) -> Result<(), WireError> {
+    if keys.len() > boundary::PAGE {
         return Err(WireError::InvalidRequest(format!(
             "state batch {} exceeds limit {}",
-            op.keys.len(),
+            keys.len(),
             boundary::PAGE
         )));
     }
-    state_values(store, &op.block, op.child.as_deref(), &op.keys, charge)
+    Ok(())
 }
 
 fn state_values(
@@ -1293,8 +1364,12 @@ fn state_values(
         .map_err(|error| map_value_error(store, block, error))
 }
 
-fn handle_state_hash(op: &StateHashRequest, store: &Store) -> Result<Option<H256>, WireError> {
-    let trie = open_state(store, &op.block)?;
+fn handle_state_hash(
+    op: &StateHashRequest,
+    store: &Store,
+    charge: &mut Charge,
+) -> Result<Option<H256>, WireError> {
+    let trie = open_state(store, &op.block, charge)?;
     let hash = match &op.child {
         None => trie.storage_hash(&op.key).map_err(map_store_error)?,
         Some(child_key) => {
@@ -1313,7 +1388,7 @@ fn handle_state_page(
 ) -> Result<StatePageReply, WireError> {
     let limit =
         usize::try_from(op.max_bytes).unwrap_or(MAX_PAGE_PAYLOAD_BYTES).min(MAX_PAGE_PAYLOAD_BYTES);
-    let trie = open_state(store, &op.block)?;
+    let trie = open_state(store, &op.block, charge)?;
     let child = op.child.as_deref().map(ChildInfo::new_default);
     let mut args = IterArgs::default();
     args.prefix = if op.prefix.is_empty() { None } else { Some(op.prefix.as_slice()) };
@@ -1366,12 +1441,175 @@ fn handle_state_node(
     if odd.is_some_and(|byte| byte & 15 != 0) {
         return Err(WireError::InvalidRequest(String::from("invalid trie prefix nibble")));
     }
-    let trie = open_state(store, &op.block)?;
+    let trie = open_state(store, &op.block, charge)?;
     let node = trie
         .read_node(None, &op.node_hash, &(bytes.as_slice(), *odd), charge)
         .map_err(map_store_error)?;
     drop(trie);
     Ok(node)
+}
+
+/// The trie nodes read for one proof, each read and charged once.
+struct ProofNodes<'read> {
+    trie: &'read BlockTrie,
+    held: Mutex<HeldNodes<'read>>,
+}
+
+struct HeldNodes<'read> {
+    nodes: BTreeMap<H256, Vec<u8>>,
+    charge: &'read mut Charge,
+    /// The trie reports a failed read as text alone.
+    failure: Option<StoreError>,
+}
+
+impl HeldNodes<'_> {
+    fn read(
+        &mut self,
+        trie: &BlockTrie,
+        hash: &H256,
+        prefix: &(&[u8], Option<u8>),
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Some(node) = self.nodes.get(hash) {
+            return Ok(Some(node.clone()));
+        }
+        shukuzo_store::import::check_batch(self.charge, self.nodes.len())?;
+        let held = self.charge.bytes();
+        let node = trie.read_node(None, hash, prefix, self.charge)?;
+        // The read also charged what it rebuilt the node from.
+        self.charge.shrink(self.charge.bytes() - held);
+        if let Some(node) = &node {
+            self.charge.grow(node.len())?;
+            // reason: the lookup above found no node of this hash.
+            let _ = self.nodes.insert(*hash, node.clone());
+        }
+        Ok(node)
+    }
+}
+
+impl TrieBackendStorage<BlakeTwo256> for ProofNodes<'_> {
+    fn get(
+        &self,
+        key: &H256,
+        prefix: (&[u8], Option<u8>),
+    ) -> Result<Option<Vec<u8>>, DefaultError> {
+        let mut held = self.held.lock();
+        match held.read(self.trie, key, &prefix) {
+            Ok(node) => Ok(node),
+            Err(error) => {
+                let text = format!("{error}");
+                held.failure = Some(error);
+                Err(text)
+            }
+        }
+    }
+}
+
+fn handle_state_proof(
+    op: &StateProofRequest,
+    store: &Store,
+    charge: &mut Charge,
+) -> Result<Vec<Vec<u8>>, WireError> {
+    check_batch(&op.keys)?;
+    let trie = open_state(store, &op.block, charge)?;
+    let child = op.child.as_deref().map(ChildInfo::new_default);
+    let held = Mutex::new(HeldNodes { nodes: BTreeMap::new(), charge, failure: None });
+    let nodes = ProofNodes { trie: &trie, held };
+    let state = TrieBackendBuilder::<_, BlakeTwo256>::new(&nodes, *trie.root()).build();
+    let mut read = Ok(());
+    for key in &op.keys {
+        read = match &child {
+            None => state.storage(key),
+            Some(child) => state.child_storage(child, key),
+        }
+        .map(drop);
+        if read.is_err() {
+            break;
+        }
+    }
+    drop(state);
+    let HeldNodes { nodes, charge: _, failure } = nodes.held.into_inner();
+    match (read, failure) {
+        (Ok(()), _) => Ok(nodes.into_values().collect()),
+        (Err(_), Some(error)) => Err(map_store_error(error)),
+        (Err(error), None) => {
+            Err(map_blockchain_wire_error(sp_blockchain::Error::Execution(Box::new(error))))
+        }
+    }
+}
+
+/// Counts the rows a page of `StatePage` could carry, so that a step holds its read as briefly.
+fn handle_state_size(
+    op: &StateSizeRequest,
+    store: &Store,
+    charge: &mut Charge,
+) -> Result<StateSizeReply, WireError> {
+    let trie = open_state(store, &op.block, charge)?;
+    let mut reply = StateSizeReply { bytes: 0, next: None };
+    let mut read: usize = 0;
+    let _ = trie
+        .visit_rows(None, &op.prefix, &op.start, charge, |key, value| {
+            let row = key.len() + value.len();
+            if read > 0 && read + row > MAX_PAGE_PAYLOAD_BYTES {
+                reply.next = Some(Vec::from(key));
+                return ControlFlow::Break(());
+            }
+            read += row;
+            reply.bytes += crate::cast::widen_usize_to_u64(value.len());
+            ControlFlow::Continue(())
+        })
+        .map_err(|error| map_value_error(store, &op.block, error))?;
+    Ok(reply)
+}
+
+/// Reads the logs blooms of a range in the versions of the one key that holds the Ethereum block.
+/// A block without a stored Ethereum block has no logs. A step ends once its reply fills a page
+/// or it has scanned `ETH_LOGS_SCAN_BYTES`.
+fn handle_eth_logs(
+    op: &EthLogsRequest,
+    store: &Store,
+    charge: &mut Charge,
+) -> Result<Option<EthLogsReply>, WireError> {
+    let last = finalized_hash(store, op.last)?;
+    let state = match open_state(store, &last, charge) {
+        Err(WireError::StateDiscarded { hash: _ }) => return Ok(None),
+        state => state?,
+    };
+    let blocks = op.first..=op.last;
+    let versions = match state.storage_changes(None, &block::ethereum::CURRENT_BLOCK, blocks) {
+        Ok(Some(versions)) => versions,
+        Ok(None) | Err(StoreError::MissingHistory { block: _ }) => return Ok(None),
+        Err(error) => return Err(map_store_error(error)),
+    };
+    let mut reply = EthLogsReply { blocks: Vec::new(), next: None };
+    let mut read: usize = 0;
+    for version in versions {
+        let (number, block) = version.map_err(map_store_error)?;
+        let Some(block) = block else { continue };
+        let admitted = match ::ethereum::Header::decode(&mut block.as_slice()) {
+            Ok(header) => {
+                !header.logs_bloom.0.iter().all(|&byte| byte == 0)
+                    && op.bloom.admits(&header.logs_bloom.0)
+            }
+            // The caller reads the block and reports it.
+            Err(_error) => true,
+        };
+        if admitted {
+            charge.grow(H256::len_bytes()).map_err(map_memory_error)?;
+            reply.blocks.push(finalized_hash(store, number)?);
+        }
+        read = read.saturating_add(block.len());
+        if reply.blocks.len().saturating_mul(H256::len_bytes()) >= MAX_PAGE_PAYLOAD_BYTES
+            || read >= ETH_LOGS_SCAN_BYTES
+        {
+            reply.next = number.checked_add(1).filter(|next| next <= &op.last);
+            break;
+        }
+    }
+    Ok(Some(reply))
+}
+
+fn finalized_hash(store: &Store, number: u32) -> Result<H256, WireError> {
+    store.expect_block_hash_from_id(&BlockId::Number(number)).map_err(map_blockchain_wire_error)
 }
 
 fn handle_have_state(op: &HaveStateRequest, store: &Store) -> Result<StateAvailability, WireError> {
@@ -1385,68 +1623,23 @@ fn handle_have_state(op: &HaveStateRequest, store: &Store) -> Result<StateAvaila
     }
 }
 
-fn append_block_change(
-    top: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    children: &mut wire::ChildChanges,
-    child: Option<&[u8]>,
-    key: &[u8],
-    value: Option<&[u8]>,
-) {
-    let entry = (Vec::from(key), value.map(Vec::from));
-    match child {
-        None => top.push(entry),
-        Some(child_key) => {
-            if let Some((_, entries)) =
-                children.last_mut().filter(|(existing, _)| existing.as_slice() == child_key)
-            {
-                entries.push(entry);
-            } else {
-                children.push((Vec::from(child_key), vec![entry]));
-            }
-        }
-    }
-}
-
 fn handle_block_changes(
     op: &BlockChangesRequest,
     store: &Store,
     charge: &mut Charge,
 ) -> Result<BlockChangesReply, WireError> {
-    let (child, after) = match &op.cursor {
-        None => (None, None),
-        Some(BlockChangesCursor::Top(after)) => (None, Some(after.as_slice())),
-        Some(BlockChangesCursor::Child { child, after }) => {
-            (Some(child.as_slice()), after.as_deref())
-        }
-    };
     let mut top = Vec::new();
-    let mut children = Vec::new();
     match store
         .block_changes(
             &op.block,
-            child,
-            after,
+            op.after.as_deref(),
             MAX_PAGE_PAYLOAD_BYTES,
             charge,
-            &mut |child_key, key, value| {
-                append_block_change(&mut top, &mut children, child_key, key, value);
-            },
+            &mut |key, value| top.push((Vec::from(key), value.map(Vec::from))),
         )
         .map_err(map_store_error)?
     {
-        Some(has_more) => {
-            let next = if has_more {
-                if let Some((child_key, entries)) = children.last() {
-                    let last_key = entries.last().map(|(key, _)| key.clone());
-                    Some(BlockChangesCursor::Child { child: child_key.clone(), after: last_key })
-                } else {
-                    top.last().map(|(key, _)| BlockChangesCursor::Top(key.clone()))
-                }
-            } else {
-                None
-            };
-            Ok(BlockChangesReply { top, children, next })
-        }
+        Some(has_more) => Ok(BlockChangesReply { top, has_more }),
         None => {
             if store.number(op.block).map_err(map_blockchain_wire_error)?.is_some() {
                 Err(WireError::StateDiscarded { hash: op.block })
@@ -1457,8 +1650,29 @@ fn handle_block_changes(
     }
 }
 
-fn empty_storage_changes() -> StorageChangesReply {
-    StorageChangesReply { entries: Vec::new(), has_more: false }
+/// The blocks of `to`'s lineage that `Store::hash` does not name: those from `to`, the last of
+/// `blocks`, down to the finalized chain, newest first.
+fn branch(store: &Store, to: &H256, blocks: RangeInclusive<u32>) -> Result<Vec<H256>, WireError> {
+    let mut branch = Vec::new();
+    let mut next = *to;
+    for _ in blocks {
+        if store.finalized_number(&next).map_err(map_store_error)?.is_some() {
+            break;
+        }
+        branch.push(next);
+        next = store.header_metadata(next).map_err(map_blockchain_wire_error)?.parent;
+    }
+    Ok(branch)
+}
+
+fn handle_branch(op: &BranchRequest, store: &Store) -> Result<BranchReply, WireError> {
+    let Some(to) = store.number(op.to).map_err(map_blockchain_wire_error)? else {
+        return Err(unknown_block(&op.to));
+    };
+    Ok(BranchReply {
+        branch: branch(store, &op.to, op.from..=to)?,
+        lowest: store.lowest_number().unwrap_or(0),
+    })
 }
 
 fn handle_storage_changes(
@@ -1469,33 +1683,37 @@ fn handle_storage_changes(
     let Some(to_num) = store.number(op.to).map_err(map_blockchain_wire_error)? else {
         return Err(unknown_block(&op.to));
     };
-    let Some(start) = op.cursor.unwrap_or(op.after_number).checked_add(1) else {
-        return Ok(Some(empty_storage_changes()));
-    };
-    if start > to_num {
-        return Ok(Some(empty_storage_changes()));
-    }
     let child = op.child.as_deref().map(ChildInfo::new_default);
-    let state = open_state(store, &op.to)?;
+    let state = open_state(store, &op.to, charge)?;
+    let blocks = op.first..=op.last;
     let Some(versions) =
-        state.storage_changes(child.as_ref(), &op.key, start..=to_num).map_err(map_store_error)?
+        state.storage_changes(child.as_ref(), &op.key, blocks).map_err(map_store_error)?
     else {
         return Ok(None);
     };
+    let branch = branch(store, &op.to, op.first..=to_num)?;
     let mut entries = Vec::new();
     let mut used: usize = 0;
     let mut has_more = false;
     for version in versions {
         let (number, value) = version.map_err(map_store_error)?;
-        let encoded_len = (number, &value).encoded_size();
+        let depth = usize::try_from(to_num - number).expect("a block number fits in usize");
+        let block = match branch.get(depth) {
+            Some(hash) => *hash,
+            None => store
+                .hash(number)
+                .map_err(map_blockchain_wire_error)?
+                .expect("the finalized chain holds every block with state"),
+        };
+        let write = StorageWrite { number, block, value };
+        let encoded_len = write.encoded_size();
         if !entries.is_empty() && used.saturating_add(encoded_len) > MAX_PAGE_PAYLOAD_BYTES {
             has_more = true;
             break;
         }
-        let mem_bytes =
-            size_of::<(u32, Option<Vec<u8>>)>() + value.as_ref().map(Vec::len).unwrap_or(0);
+        let mem_bytes = size_of::<StorageWrite>() + write.value.as_ref().map(Vec::len).unwrap_or(0);
         charge.grow(mem_bytes).map_err(map_memory_error)?;
-        entries.push((number, value));
+        entries.push(write);
         used = used.saturating_add(encoded_len);
     }
     drop(state);
@@ -1507,38 +1725,17 @@ fn handle_transition_keys(
     store: &Store,
     charge: &mut Charge,
 ) -> Result<Option<TransitionKeysReply>, WireError> {
-    let from_state = open_state(store, &op.from)?;
-    let to_state = open_state(store, &op.to)?;
+    let from_state = open_state(store, &op.from, charge)?;
+    let to_state = open_state(store, &op.to, charge)?;
     let Some(candidates) =
         to_state.transition_keys(&from_state, op.ancestor).map_err(map_store_error)?
     else {
         return Ok(None);
     };
     let child = op.child.as_deref().map(ChildInfo::new_default);
-    let mut keys: Vec<Vec<u8>> = Vec::new();
-    let mut used: usize = 0;
-    let mut has_more = false;
-    // Bound: stops when no candidate key remains or adding the next key would exceed the page cap.
-    while let Some(next) = candidates
-        .next(
-            child.as_ref(),
-            &op.prefix,
-            match keys.last() {
-                Some(last) => Some(last.as_slice()),
-                None => op.cursor.as_deref(),
-            },
-        )
-        .map_err(map_store_error)?
-    {
-        let encoded_len = next.encoded_size();
-        if !keys.is_empty() && used.saturating_add(encoded_len) > MAX_PAGE_PAYLOAD_BYTES {
-            has_more = true;
-            break;
-        }
-        charge.grow(size_of::<Vec<u8>>() + next.len()).map_err(map_memory_error)?;
-        keys.push(next);
-        used = used.saturating_add(encoded_len);
-    }
+    let (keys, has_more) = candidates
+        .page(child.as_ref(), &op.prefix, op.cursor.as_deref(), MAX_PAGE_PAYLOAD_BYTES, charge)
+        .map_err(map_store_error)?;
     drop(candidates);
     drop(to_state);
     drop(from_state);
@@ -1774,8 +1971,8 @@ mod tests {
     use core::num::NonZeroUsize;
     use core::time::Duration;
     use std::collections::HashMap;
-    use std::io::{Read as _, Write as _};
-    use std::os::fd::OwnedFd;
+    use std::io::Write as _;
+    use std::os::fd::{AsFd as _, OwnedFd};
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
 
@@ -1789,7 +1986,7 @@ mod tests {
     use sc_transaction_pool_api::TransactionPool as _;
     use shukuzo_core::block::Block;
     use shukuzo_core::memory::Budget;
-    use shukuzo_store::frame::ReadGate;
+    use shukuzo_store::frame::{self, ReadGate};
     use shukuzo_store::{Store, StoreError};
     use shukuzo_test_support::generated::development;
     use shukuzo_test_support::{history, runtime};
@@ -1803,20 +2000,22 @@ mod tests {
     use sp_state_machine::Backend as _;
     use sp_storage::{ChildInfo, StateVersion};
     use substrate_prometheus_endpoint::{Counter, Registry, U64};
+    use tokio::io::AsyncReadExt as _;
     use tokio::sync::watch;
 
+    use crate::boundary::flight::{FlightLanes, FlightLease};
     use crate::boundary::server::{
         AdmittedFlight, ChainEventLog, FlightAdmitter, FormTracker, Server, ServiceMethods,
-        Services, append_block_change, build_service_methods, unsafe_ceiling,
+        Services, StorageWrite, build_service_methods, spawn_flight_lane, unsafe_ceiling,
     };
     use crate::boundary::wire::{
-        self, AuxGetRequest, BlockChangesCursor, BlockChangesRequest, BlockHashRequest,
-        BlockImportRecord, BlockNumberRequest, ChainEventKind, ChainEventsRequest, FlightEnding,
-        FlightExecRequest, FlightExit, HaveStateRequest, HeaderRequest, MetricsGatherRequest,
-        PoolReadyRequest, PoolRemoveRequest, PoolSnapshotRequest, PoolStatusesRequest,
-        PoolSubmitRequest, ServiceCallReply, ServiceCallRequest, StateAvailability,
-        StateCodeRequest, StateGetBatchRequest, StatePageRequest, StorageChangesRequest,
-        TransitionKeysRequest, TxStatus, TxStatusOutcome, WireBlockOrigin, WireError, WireRefusal,
+        self, AuxGetRequest, BlockChangesRequest, BlockHashRequest, BlockImportRecord,
+        BlockNumberRequest, ChainEventKind, ChainEventsRequest, FlightEnding, FlightExit,
+        HaveStateRequest, HeaderRequest, MetricsGatherRequest, PoolReadyRequest, PoolRemoveRequest,
+        PoolSnapshotRequest, PoolStatusesRequest, PoolSubmitRequest, ServiceCallReply,
+        ServiceCallRequest, StateAvailability, StateCodeRequest, StateGetBatchRequest,
+        StatePageRequest, StateProofRequest, StorageChangesRequest, TransitionKeysRequest,
+        TxStatus, TxStatusOutcome, WireBlockOrigin, WireBlockchainError, WireError, WireRefusal,
         WireTransactionSource,
     };
     use crate::boundary::{
@@ -1882,7 +2081,7 @@ mod tests {
             &self,
             parent: H256,
             top: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-            children: wire::ChildChanges,
+            children: sp_state_machine::ChildStorageCollection,
             finalize: bool,
         ) -> (H256, H256) {
             let store = &self.partial.parts.backend;
@@ -1948,13 +2147,11 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     struct SharedPageProbe {
         writer: Arc<shukuzo_workers::shared_page::SharedPageWriter>,
         reader: Arc<shukuzo_workers::shared_page::SharedPageReader>,
     }
 
-    #[cfg(target_os = "linux")]
     impl SharedPageProbe {
         fn new(genesis: &[u8; 32], flags: u32) -> Self {
             let initial = shukuzo_workers::shared_page::Snapshot::initial(genesis, flags);
@@ -1963,35 +2160,6 @@ mod tests {
             );
             let reader = Arc::new(writer.reader().unwrap());
             Self { writer, reader }
-        }
-
-        fn writer(&self) -> Option<Arc<shukuzo_workers::shared_page::SharedPageWriter>> {
-            Some(Arc::clone(&self.writer))
-        }
-
-        fn snapshot(&self) -> shukuzo_workers::shared_page::Snapshot {
-            self.reader.snapshot()
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    struct SharedPageProbe {
-        reader: Arc<shukuzo_workers::shared_page::SharedPageReader>,
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    impl SharedPageProbe {
-        fn new(genesis: &[u8; 32], flags: u32) -> Self {
-            let initial = shukuzo_workers::shared_page::Snapshot::initial(genesis, flags);
-            Self {
-                reader: Arc::new(shukuzo_workers::shared_page::SharedPageReader::from_snapshot(
-                    &initial,
-                )),
-            }
-        }
-
-        fn writer(&self) -> Option<Arc<shukuzo_workers::shared_page::SharedPageWriter>> {
-            None
         }
 
         fn snapshot(&self) -> shukuzo_workers::shared_page::Snapshot {
@@ -2007,13 +2175,6 @@ mod tests {
             longevity: 64,
             propagate: true,
         })
-    }
-
-    fn assert_denied<T: core::fmt::Debug>(result: Result<T, BoundaryError>) {
-        assert!(
-            matches!(result, Err(BoundaryError::Remote(WireError::UnsafeDenied))),
-            "expected WireError::UnsafeDenied, got {result:?}"
-        );
     }
 
     fn noop_fatal() -> OnFatal {
@@ -2035,24 +2196,14 @@ mod tests {
             control_clients.push(client);
             control_servers.push(server);
         }
-        let mut flight_clients = Vec::with_capacity(counts.flight);
-        let mut flight_servers = Vec::with_capacity(counts.flight);
-        for _ in 0..counts.flight {
-            let (client, server) = UnixStream::pair().unwrap();
-            flight_clients.push(client);
-            flight_servers.push(server);
-        }
-        let pool =
-            BoundaryPool::try_new(fast_clients, control_clients, flight_clients, noop_fatal())
-                .unwrap();
+        let pool = BoundaryPool::try_new(fast_clients, control_clients, noop_fatal()).unwrap();
         let server =
-            Server::try_spawn_lanes(fast_servers, control_servers, flight_servers, services)
-                .unwrap();
+            Server::try_spawn_lanes(fast_servers, control_servers, Vec::new(), services).unwrap();
         (BoundaryClient::new(Arc::new(pool)), server)
     }
 
-    fn test_counts(flight: usize) -> LaneCounts {
-        LaneCounts::from_cpus(NonZeroUsize::new(2).unwrap(), flight)
+    fn test_counts() -> LaneCounts {
+        LaneCounts::from_cpus(NonZeroUsize::new(2).unwrap(), 0)
     }
 
     #[clippy::has_significant_drop]
@@ -2136,7 +2287,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn safe_gate_denies_unsafe_ops_and_permits_safe_pool_remove_and_manual_seal() {
+    async fn safe_gate_denies_unsafe_methods_and_permits_pool_remove_and_manual_seal() {
         let node = TestNode::new();
         let (system_tx, _system_rx) =
             sc_utils::mpsc::tracing_unbounded::<system::Request<Block>>("test-safe-gate", 16);
@@ -2164,18 +2315,12 @@ mod tests {
         services.methods = methods;
         let services = Arc::new(services);
         let genesis = services.store.chain().genesis().hash();
-        let (client, server) = connect(&services, test_counts(0));
+        let (client, server) = connect(&services, test_counts());
         drop(services);
 
         let unsafe_err = ErrorObjectOwned::from(sc_rpc_api::UnsafeRpcError);
         let denied = tokio::task::spawn_blocking(move || {
-            assert_denied(client.call(StorageChangesRequest {
-                child: None,
-                key: Vec::from(b"k"),
-                after_number: 0,
-                to: genesis,
-                cursor: None,
-            }));
+
             for (method, params) in [
                 ("system_peers", None),
                 ("system_unstable_networkState", None),
@@ -2233,7 +2378,7 @@ mod tests {
             );
 
             // Safe store reads remain permitted under UnsafeGate::Deny.
-            assert!(client.call(HeaderRequest { block: genesis }).unwrap().is_some());
+            assert!(client.call(HeaderRequest { block: genesis }).unwrap().value.is_some());
             assert!(matches!(
                 client.call(HaveStateRequest { block: genesis }).unwrap(),
                 StateAvailability::Available(_)
@@ -2257,9 +2402,7 @@ mod tests {
         let store = node.store();
         let genesis = store.chain().genesis().hash();
         let shared_page = SharedPageProbe::new(&genesis.0, 0);
-        if let Some(writer) = shared_page.writer() {
-            pool.attach_shared_page(writer);
-        }
+        pool.attach_shared_page(Arc::clone(&shared_page.writer));
 
         // Import a child of `base` with main + child storage mutations and an aux record.
         let top_changes = vec![
@@ -2282,7 +2425,7 @@ mod tests {
         let tiny_budget = Arc::new(Budget::try_new(8).unwrap());
         let mut tight_charge = tiny_budget.charge(0).unwrap();
         let memory_err = store
-            .block_changes(&block_hash, None, None, 4096, &mut tight_charge, &mut |_, _, _| {})
+            .block_changes(&block_hash, None, 4096, &mut tight_charge, &mut |_, _| {})
             .unwrap_err();
         assert!(matches!(memory_err.reservation(), StoreError::InsufficientMemory));
         let full_budget = Arc::new(Budget::try_new(1 << 20).unwrap());
@@ -2292,82 +2435,35 @@ mod tests {
                 .block_changes(
                     &H256::repeat_byte(0xEE),
                     None,
-                    None,
                     4096,
                     &mut full_charge,
-                    &mut |_, _, _| {},
+                    &mut |_, _| {},
                 )
                 .unwrap()
                 .is_none()
         );
-        // Force multi-page scan with 1-byte page cap (emits 1 entry per page across top & children).
-        let mut collected_top = Vec::new();
-        let mut collected_children: wire::ChildChanges = Vec::new();
-        let mut cursor: Option<BlockChangesCursor> = None;
-        let mut pages: usize = 0;
+        // A page of one byte holds one change.
+        let mut collected_top: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
         loop {
-            let (child, after) = match &cursor {
-                None => (None, None),
-                Some(BlockChangesCursor::Top(after)) => (None, Some(after.as_slice())),
-                Some(BlockChangesCursor::Child { child, after }) => {
-                    (Some(child.as_slice()), after.as_deref())
-                }
-            };
-            let mut page_top = Vec::new();
-            let mut page_children = Vec::new();
-            let page_has_more = store
+            let after = collected_top.last().map(|(key, _)| key.clone());
+            let has_more = store
                 .block_changes(
                     &block_hash,
-                    child,
-                    after,
+                    after.as_deref(),
                     1,
                     &mut full_charge,
-                    &mut |child_key, key, value| {
-                        append_block_change(
-                            &mut page_top,
-                            &mut page_children,
-                            child_key,
-                            key,
-                            value,
-                        );
-                    },
+                    &mut |key, value| collected_top.push((key.to_vec(), value.map(<[u8]>::to_vec))),
                 )
                 .unwrap()
                 .unwrap();
-            pages += 1;
-            let next = if page_has_more {
-                if let Some((child, entries)) = page_children.last() {
-                    Some(BlockChangesCursor::Child {
-                        child: child.clone(),
-                        after: entries.last().map(|(key, _)| key.clone()),
-                    })
-                } else {
-                    page_top.last().map(|(key, _)| BlockChangesCursor::Top(key.clone()))
-                }
-            } else {
-                None
-            };
-            collected_top.extend(page_top);
-            for (child, entries) in page_children {
-                if let Some((_, existing)) =
-                    collected_children.iter_mut().find(|(existing, _)| *existing == child)
-                {
-                    existing.extend(entries);
-                } else {
-                    collected_children.push((child, entries));
-                }
-            }
-            if next.is_none() {
+            if !has_more {
                 break;
             }
-            assert_ne!(cursor, next);
-            cursor = next;
         }
-        assert!(pages >= 5);
         for entry in &top_changes {
             assert!(collected_top.contains(entry));
         }
-        assert_eq!(collected_children, child_changes);
+        assert!(collected_top.is_sorted_by(|left, right| left.0 < right.0));
 
         // Populate bounded ChainEventLog (Import + Finalized with stale_heads).
         let chain_events = Arc::new(ChainEventLog::default());
@@ -2381,8 +2477,9 @@ mod tests {
                 origin: WireBlockOrigin::Own,
                 is_new_best: true,
                 is_major_syncing: false,
+                code_hash: None,
             }),
-            shared_page.writer().as_deref(),
+            Some(&shared_page.writer),
             event_meta,
         );
         let final_seq = chain_events.append_and_publish_event(
@@ -2391,7 +2488,7 @@ mod tests {
                 number: 2,
                 stale_heads: vec![stale_fork],
             },
-            shared_page.writer().as_deref(),
+            Some(&shared_page.writer),
             event_meta,
         );
         assert_eq!(import_seq, 1);
@@ -2416,7 +2513,7 @@ mod tests {
         let (status_tx, status) = watch::channel(None);
         drop(status_tx);
         let (_consensus_tx, consensus) = watch::channel(Arc::new(ConsensusMode::Aura));
-        let forms = Arc::new(FormTracker::new(shared_page.writer()));
+        let forms = Arc::new(FormTracker::new(Some(Arc::clone(&shared_page.writer))));
         let methods = Arc::new(
             build_service_methods(ServiceMethods {
                 client: Arc::clone(&node.partial.parts.client),
@@ -2438,13 +2535,15 @@ mod tests {
         services.methods = methods;
         services.registry = Some(registry);
         let services = Arc::new(services);
-        let (client, server) = connect(&services, test_counts(0));
+        let (client, server) = connect(&services, test_counts());
         drop(services);
 
         let pool_for_broadcast = Arc::clone(&pool);
         let store_for_check = Arc::clone(&store);
         tokio::task::spawn_blocking(move || {
-            let header = client.call(HeaderRequest { block: block_hash }).unwrap().unwrap();
+            let read = client.call(HeaderRequest { block: block_hash }).unwrap();
+            assert_eq!(read.finalized, None);
+            let header = read.value.unwrap();
             assert_eq!(header.number, 2);
             assert_eq!(client.call(BlockNumberRequest { hash: block_hash }).unwrap(), Some(2));
             assert_eq!(client.call(BlockHashRequest { number: 2 }).unwrap(), Some(block_hash));
@@ -2482,31 +2581,34 @@ mod tests {
             );
 
             let changes =
-                client.call(BlockChangesRequest { block: block_hash, cursor: None }).unwrap();
-            assert!(changes.next.is_none());
+                client.call(BlockChangesRequest { block: block_hash, after: None }).unwrap();
+            assert!(!changes.has_more);
             for entry in &top_changes {
                 assert!(changes.top.contains(entry));
             }
-            assert_eq!(changes.children, child_changes);
 
             let storage_changes = client
                 .call(StorageChangesRequest {
                     child: None,
                     key: Vec::from(b"k_alpha"),
-                    after_number: 1,
+                    first: 2,
+                    last: 2,
                     to: block_hash,
-                    cursor: None,
                 })
                 .unwrap()
                 .unwrap();
-            assert_eq!(storage_changes.entries, vec![(2, Some(Vec::from(b"v_alpha")))]);
+            let value = Some(Vec::from(b"v_alpha"));
+            assert_eq!(
+                storage_changes.entries,
+                [StorageWrite { number: 2, block: block_hash, value }]
+            );
             let storage_empty = client
                 .call(StorageChangesRequest {
                     child: None,
                     key: Vec::from(b"k_alpha"),
-                    after_number: 2,
+                    first: 1,
+                    last: 1,
                     to: block_hash,
-                    cursor: None,
                 })
                 .unwrap()
                 .unwrap();
@@ -2528,8 +2630,8 @@ mod tests {
                 vec![Vec::from(b"k_alpha"), Vec::from(b"k_beta"), Vec::from(b"k_gamma")]
             );
 
-            // StateCode (no FD) + non-waiting StateForm (FormPending -> Ok + FD, InvalidForm).
-            let code_reply = client.call(StateCodeRequest { block: block_hash }).unwrap();
+            // StateCode (no FD) + non-waiting StateForm (FormPending -> Ok + FD, refused code).
+            let code_reply = client.call(StateCodeRequest { block: block_hash }).unwrap().value;
             assert_eq!(code_reply.root, header.state_root);
 
             let form_fd = match client.state_form(&code_reply.code_hash) {
@@ -2545,6 +2647,16 @@ mod tests {
             };
             drop(form_fd);
 
+            // A code the store does not hold is answered at once.
+            for _ in 0..2 {
+                let unknown = client.state_form(&[7; wire::CODE_HASH_BYTES]).unwrap_err();
+                assert!(
+                    matches!(&unknown, BoundaryError::Remote(WireError::InvalidForm(reason)) if reason.contains("is not kept")),
+                    "{unknown:?}"
+                );
+            }
+            assert!(store_for_check.chain().executor().form(&[7; wire::CODE_HASH_BYTES]).is_none());
+
             let invalid_wasm = b"not-a-valid-wasm-module";
             let invalid_hash = sp_runtime::traits::BlakeTwo256::hash(invalid_wasm).0;
             let invalid_pending = store_for_check
@@ -2555,8 +2667,13 @@ mod tests {
             assert!(invalid_pending.wait(None).is_err());
             let invalid_err = client.state_form(&invalid_hash).unwrap_err();
             assert!(
-                matches!(invalid_err, BoundaryError::Remote(WireError::InvalidForm(_))),
-                "refused wasm must return WireError::InvalidForm, got {invalid_err:?}"
+                matches!(
+                    invalid_err,
+                    BoundaryError::Remote(WireError::Blockchain(
+                        WireBlockchainError::VersionInvalid(_)
+                    ))
+                ),
+                "refused wasm must be reported as the SDK reports it, got {invalid_err:?}"
             );
 
             // Per-tx watched status lifecycle: unwatched -> Missing; watched -> terminal cleanup -> Missing.
@@ -2564,7 +2681,7 @@ mod tests {
                 .call(PoolSubmitRequest {
                     at: base,
                     source: WireTransactionSource::External,
-                    extrinsic: development::extrinsic(9).encode(),
+                    extrinsic: development::extrinsic(9).encode().into(),
                     watch: false,
                 })
                 .unwrap();
@@ -2584,7 +2701,7 @@ mod tests {
                 .call(PoolSubmitRequest {
                     at: base,
                     source: WireTransactionSource::External,
-                    extrinsic: development::extrinsic(1).encode(),
+                    extrinsic: development::extrinsic(1).encode().into(),
                     watch: true,
                 })
                 .unwrap();
@@ -2683,14 +2800,14 @@ mod tests {
         // 1. Server generation 1 registers a watch, generation 2 starts BEFORE generation 1
         // finishes unwinding, AND a late submit arrives on generation 1's still-open socket:
         // generation 1's disconnect must clear both gen-1 watches without wiping gen-2's live watch.
-        let (client1, server1) = connect(&services, test_counts(0));
+        let (client1, server1) = connect(&services, test_counts());
         let xt1 = development::extrinsic(7).encode();
         let (tx1_hash, client1) = tokio::task::spawn_blocking(move || {
             let reply = client1
                 .call(PoolSubmitRequest {
                     at: base,
                     source: WireTransactionSource::External,
-                    extrinsic: xt1,
+                    extrinsic: xt1.into(),
                     watch: true,
                 })
                 .unwrap();
@@ -2706,7 +2823,7 @@ mod tests {
         .await
         .unwrap();
 
-        let (client2, server2) = connect(&services, test_counts(0));
+        let (client2, server2) = connect(&services, test_counts());
         let xt_late = development::extrinsic(9).encode();
         let (late_hash, late_start, client1) = tokio::task::spawn_blocking(move || {
             let _ = client1
@@ -2722,7 +2839,7 @@ mod tests {
                 .call(PoolSubmitRequest {
                     at: base,
                     source: WireTransactionSource::External,
-                    extrinsic: xt_late,
+                    extrinsic: xt_late.into(),
                     watch: true,
                 })
                 .unwrap();
@@ -2745,7 +2862,7 @@ mod tests {
                 .call(PoolSubmitRequest {
                     at: base,
                     source: WireTransactionSource::External,
-                    extrinsic: xt2,
+                    extrinsic: xt2.into(),
                     watch: true,
                 })
                 .unwrap();
@@ -2978,6 +3095,54 @@ mod tests {
         node.shutdown().await;
     }
 
+    async fn open(
+        lanes: &Arc<FlightLanes>,
+        block: Option<u32>,
+    ) -> Result<FlightLease, BoundaryError> {
+        let head = block.map(BlockId::Number);
+        lanes.open(&boundary::flight::Caller::New(None), head.as_ref()).await
+    }
+
+    /// Darwin empties a socket in flight that no process holds whenever another such socket closes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn statement_sockets_arrive_beside_others_in_flight() {
+        let admitter: FlightAdmitter = Arc::new(|_request, _cancel| {
+            Box::pin(async {
+                let (mut worker, statement) = UnixStream::pair().unwrap();
+                worker.write_all(b"rows").unwrap();
+                Ok(AdmittedFlight {
+                    head: (1, H256::zero()),
+                    admitted: 1,
+                    worker: OwnedFd::from(statement),
+                    ending: Box::pin(async {
+                        Ok(FlightEnding { exit: FlightExit::Exited(0), refusal: None })
+                    }),
+                })
+            })
+        });
+        let (flight, lane) = UnixStream::pair().unwrap();
+        let lane = spawn_flight_lane(lane, admitter);
+        let lanes = Arc::new(FlightLanes::try_new(vec![flight], None, noop_fatal()).unwrap());
+        let statements = tokio::spawn(async move {
+            for _ in 0..5_000 {
+                let FlightLease { mut worker, ending, .. } = open(&lanes, None).await.unwrap();
+                let mut rows = [0_u8; 4];
+                let _ = worker.read_exact(&mut rows).await.unwrap();
+                assert_eq!(ending.wait().await.unwrap().exit, FlightExit::Exited(0));
+            }
+        });
+        while !statements.is_finished() {
+            let (sender, receiver) = UnixStream::pair().unwrap();
+            frame::Frames::new(Arc::new(sender), |socket| socket)
+                .send_descriptor(receiver.as_fd())
+                .unwrap();
+            drop(receiver);
+            tokio::task::yield_now().await;
+        }
+        statements.await.unwrap();
+        lane.await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn async_flight_lane_handles_cancel_preemption_errors_and_reuse() {
         let node = TestNode::new();
@@ -2987,13 +3152,13 @@ mod tests {
         let active_cancelled = Arc::new(parking_lot::Mutex::new(false));
         let active_cancelled_flag = Arc::clone(&active_cancelled);
 
-        let (queued_tx, queued_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let admitter: FlightAdmitter = Arc::new(move |head, cancel_rx| {
+        let (queued_tx, mut queued_rx) = tokio::sync::mpsc::unbounded_channel();
+        let admitter: FlightAdmitter = Arc::new(move |request, cancel_rx| {
             let withdrawn_flag = Arc::clone(&withdrawn_flag);
             let active_cancelled_flag = Arc::clone(&active_cancelled_flag);
             let queued_tx = queued_tx.clone();
             Box::pin(async move {
-                match head {
+                match request.head {
                     None => Err(WireError::EmptyPublication),
                     Some(BlockId::Number(9)) => {
                         let _guard = WithdrawGuard(withdrawn_flag);
@@ -3015,6 +3180,7 @@ mod tests {
                         });
                         Ok(AdmittedFlight {
                             head: (10, base),
+                            admitted: 10,
                             worker: OwnedFd::from(worker_end),
                             ending,
                         })
@@ -3023,6 +3189,7 @@ mod tests {
                         let (_worker_peer, worker_end) = UnixStream::pair().unwrap();
                         Ok(AdmittedFlight {
                             head: (11, base),
+                            admitted: 11,
                             worker: OwnedFd::from(worker_end),
                             ending: Box::pin(async {
                                 Ok(FlightEnding {
@@ -3041,6 +3208,7 @@ mod tests {
                         let (_worker_peer, worker_end) = UnixStream::pair().unwrap();
                         Ok(AdmittedFlight {
                             head: (12, base),
+                            admitted: 12,
                             worker: OwnedFd::from(worker_end),
                             ending: Box::pin(async {
                                 Ok(FlightEnding { exit: FlightExit::Stopped, refusal: None })
@@ -3051,6 +3219,7 @@ mod tests {
                         let (_worker_peer, worker_end) = UnixStream::pair().unwrap();
                         Ok(AdmittedFlight {
                             head: (13, base),
+                            admitted: 13,
                             worker: OwnedFd::from(worker_end),
                             ending: Box::pin(async {
                                 Ok(FlightEnding { exit: FlightExit::Exited(0), refusal: None })
@@ -3061,82 +3230,47 @@ mod tests {
             })
         });
 
-        let mut services = base_services(&node, UnsafeGate::Allow);
-        services.flight = Some(admitter);
-        let services = Arc::new(services);
-        let (client, server) = connect(&services, test_counts(1));
-        drop(services);
+        let (flight, lane) = UnixStream::pair().unwrap();
+        let lane = spawn_flight_lane(lane, admitter);
+        let lanes = Arc::new(FlightLanes::try_new(vec![flight], None, noop_fatal()).unwrap());
 
-        tokio::task::spawn_blocking(move || {
-            // 1. EmptyPublication with no FD.
-            let empty = client
-                .open_flight(&FlightExecRequest { head: None })
-                .unwrap()
-                .admitted()
-                .unwrap_err();
-            assert!(matches!(empty, BoundaryError::Remote(WireError::EmptyPublication)));
+        let empty = open(&lanes, None).await.unwrap_err();
+        assert!(matches!(empty, BoundaryError::Remote(WireError::EmptyPublication)));
 
-            // 2. Cancel queued admission BEFORE Reply 1 -> withdraws pending admission + FlightCancelled.
-            let queued =
-                client.open_flight(&FlightExecRequest { head: Some(BlockId::Number(9)) }).unwrap();
-            let cancel_queued = queued.cancel_handle();
-            let canceller = std::thread::spawn(move || {
-                queued_rx.recv().expect("wait for admission future to start");
-                cancel_queued.cancel();
-            });
-            let cancelled = queued.admitted().unwrap_err();
-            canceller.join().unwrap();
-            assert!(matches!(cancelled, BoundaryError::Remote(WireError::FlightCancelled)));
-            assert!(*withdrawn.lock(), "pending Flight admission future must be dropped on cancel");
+        // A client that leaves withdraws its waiting admission before the lane serves again.
+        let queued = tokio::spawn({
+            let lanes = Arc::clone(&lanes);
+            async move { drop(open(&lanes, Some(9)).await) }
+        });
+        queued_rx.recv().await.unwrap();
+        queued.abort();
+        drop(open(&lanes, None).await.unwrap_err());
+        assert!(*withdrawn.lock(), "pending Flight admission future must be dropped on cancel");
 
-            // 3. Cancel active lease AFTER Reply 1 -> drops ending future (killing worker) + FlightCancelled.
-            let lease = client
-                .open_flight(&FlightExecRequest { head: Some(BlockId::Number(10)) })
-                .unwrap()
-                .admitted()
-                .unwrap();
-            assert_eq!(lease.head(), (10, base));
-            let mut bytes = [0_u8; 4];
-            let mut worker = lease.worker();
-            worker.read_exact(&mut bytes).unwrap();
-            assert_eq!(&bytes, b"rows");
-            let active_err = lease.cancel().unwrap_err();
-            assert!(matches!(active_err, BoundaryError::Remote(WireError::FlightCancelled)));
-            assert!(*active_cancelled.lock(), "active Flight ending future must drop on cancel");
+        // One that leaves with its worker ends it.
+        let FlightLease { head, admitted: _, place: _, mut worker, ending } =
+            open(&lanes, Some(10)).await.unwrap();
+        assert_eq!(head, (10, base));
+        let mut rows = [0_u8; 4];
+        let _ = worker.read_exact(&mut rows).await.unwrap();
+        assert_eq!(&rows, b"rows");
+        drop(ending);
+        drop(open(&lanes, None).await.unwrap_err());
+        assert!(*active_cancelled.lock(), "active Flight ending future must drop on cancel");
 
-            // 4. Supervisor preemption delivers FlightExit::Preempted + four-figure WireRefusal.
-            let preempted_lease = client
-                .open_flight(&FlightExecRequest { head: Some(BlockId::Number(11)) })
-                .unwrap()
-                .admitted()
-                .unwrap();
-            let preempted = preempted_lease.finish().unwrap();
-            assert_eq!(preempted.exit, FlightExit::Preempted);
-            assert_eq!(preempted.refusal.unwrap().needed, 16 << 20);
-
-            // 5. Closed zygote status channel reports FlightExit::Stopped with no refusal.
-            let stopped_lease = client
-                .open_flight(&FlightExecRequest { head: Some(BlockId::Number(12)) })
-                .unwrap()
-                .admitted()
-                .unwrap();
-            let stopped = stopped_lease.finish().unwrap();
-            assert_eq!(stopped, FlightEnding { exit: FlightExit::Stopped, refusal: None });
-
-            // 6. Subsequent statement reuses the exact same Flight socket cleanly.
-            let lease2 = client
-                .open_flight(&FlightExecRequest { head: Some(BlockId::Number(13)) })
-                .unwrap()
-                .admitted()
-                .unwrap();
-            assert_eq!(lease2.head(), (13, base));
-            let ending2 = lease2.finish().unwrap();
-            assert_eq!(ending2.exit, FlightExit::Exited(0));
-        })
-        .await
-        .unwrap();
-
-        server.join().await;
+        for (block, exit, needed) in [
+            (11, FlightExit::Preempted, Some(16 << 20)),
+            (12, FlightExit::Stopped, None),
+            (13, FlightExit::Exited(0), None),
+        ] {
+            let lease = open(&lanes, Some(block)).await.unwrap();
+            assert_eq!(lease.head, (block, base));
+            let ending = lease.ending.wait().await.unwrap();
+            assert_eq!(ending.exit, exit);
+            assert_eq!(ending.refusal.map(|refusal| refusal.needed), needed);
+        }
+        drop(lanes);
+        lane.await.unwrap();
         node.shutdown().await;
     }
 
@@ -3160,9 +3294,7 @@ mod tests {
             .unwrap();
         let worker_task = tokio::spawn(worker.run());
         let shared_page = SharedPageProbe::new(&base.0, 0);
-        if let Some(writer) = shared_page.writer() {
-            pool.attach_shared_page(writer);
-        }
+        pool.attach_shared_page(Arc::clone(&shared_page.writer));
 
         // Submit 32 watched transactions with increasing priority through an 8-slot pool:
         // the first 24 are evicted with terminal `Dropped`; only the top 8 stay pooled.
@@ -3236,9 +3368,7 @@ mod tests {
         assert_eq!(ready.entries.len(), 8);
         assert_eq!(ready.seq, 32);
         assert_eq!(ready.earliest_seq, 25);
-        if cfg!(target_os = "linux") {
-            assert_eq!(shared_page.snapshot().pool_seq, 32);
-        }
+        assert_eq!(shared_page.snapshot().pool_seq, 32);
 
         drop(pool);
         worker_task.await.unwrap().unwrap();
@@ -3252,7 +3382,7 @@ mod tests {
         let executor = store.chain().executor();
         let genesis = store.chain().genesis().hash();
         let probe = SharedPageProbe::new(&genesis.0, 0);
-        let forms = FormTracker::new(probe.writer());
+        let forms = FormTracker::new(Some(Arc::clone(&probe.writer)));
 
         let (entered_first_tx, entered_first_rx) = std::sync::mpsc::channel();
         let (release_first_tx, release_first_rx) = std::sync::mpsc::channel::<()>();
@@ -3312,7 +3442,6 @@ mod tests {
         }
         entered_last_rx.recv().unwrap();
 
-        #[cfg(target_os = "linux")]
         let seq_before_last = {
             let expected = u64::try_from(total - 1).unwrap();
             let seq = probe.snapshot().forms_seq;
@@ -3324,7 +3453,6 @@ mod tests {
         last_done_rx.recv().unwrap();
         assert!(pendings[total - 1].wait(None).is_err());
 
-        #[cfg(target_os = "linux")]
         assert!(
             probe.snapshot().forms_seq > seq_before_last,
             "66th pending form completion never advanced forms_seq past {seq_before_last}"
@@ -3359,7 +3487,7 @@ mod tests {
         let (block_hash, _) = node.import_block(genesis, top, children, false);
 
         let services = Arc::new(base_services(&node, UnsafeGate::Deny));
-        let (client, server) = connect(&services, test_counts(0));
+        let (client, server) = connect(&services, test_counts());
         let got_top = client
             .call(StateGetBatchRequest {
                 block: block_hash,
@@ -3367,7 +3495,7 @@ mod tests {
                 keys: vec![b"k1".to_vec(), b"absent".to_vec(), b"k2".to_vec()],
             })
             .unwrap();
-        assert_eq!(got_top, vec![Some(b"v1".to_vec()), None, Some(b"v2".to_vec())]);
+        assert_eq!(got_top.value, vec![Some(b"v1".to_vec()), None, Some(b"v2".to_vec())]);
 
         let got_child = client
             .call(StateGetBatchRequest {
@@ -3376,7 +3504,7 @@ mod tests {
                 keys: vec![b"ck1".to_vec(), b"ck2".to_vec()],
             })
             .unwrap();
-        assert_eq!(got_child, vec![Some(b"cv1".to_vec()), None]);
+        assert_eq!(got_child.value, vec![Some(b"cv1".to_vec()), None]);
 
         let unknown = client
             .call(StateGetBatchRequest {
@@ -3387,9 +3515,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             unknown,
-            BoundaryError::Remote(WireError::Blockchain(wire::WireBlockchainError::UnknownBlock(
-                _
-            )))
+            BoundaryError::Remote(WireError::Blockchain(WireBlockchainError::UnknownBlock(_)))
         ));
 
         let repeated_big = vec![b"big".to_vec(); (boundary::CALL_BYTES / (5 << 20)) + 2];
@@ -3460,7 +3586,6 @@ mod tests {
                 BoundaryPool::try_new(
                     fast,
                     ctrl,
-                    Vec::new(),
                     Arc::new(move |_error| {
                         let _ = seen.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
                     }),
@@ -3498,7 +3623,7 @@ mod tests {
         let worker_client = lanes.client.clone();
         let caller = std::thread::spawn(move || {
             let reply = worker_client.call(HeaderRequest { block: genesis }).unwrap();
-            done_tx.send(reply.is_some()).unwrap();
+            done_tx.send(reply.value.is_some()).unwrap();
         });
         let _ = done_rx.recv_timeout(Duration::from_millis(50)).unwrap_err();
         drop(held);
@@ -3570,7 +3695,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-        assert!(fast_done.is_some());
+        assert_eq!(fast_done.finalized, Some(0));
 
         let _ = release_tx.send(true);
         for handle in slow_threads {
@@ -3616,6 +3741,14 @@ mod tests {
         let hist_proof =
             sp_state_machine::prove_child_read(hist_trie, &child_info, [b"ck1".as_slice()])
                 .unwrap();
+        let proven = |block, key: &[u8]| {
+            let child = Some(child_key.clone());
+            let nodes = client
+                .call(StateProofRequest { block, child, keys: vec![key.to_vec(), key.to_vec()] })
+                .unwrap();
+            sp_state_machine::StorageProof::new(nodes)
+        };
+        assert_eq!(proven(hash1, b"ck1"), hist_proof);
         let checked_hist = sp_state_machine::read_child_proof_check::<
             sp_runtime::traits::BlakeTwo256,
             _,
@@ -3632,6 +3765,7 @@ mod tests {
         let head_proof =
             sp_state_machine::prove_child_read(head_trie, &child_info, [b"ck2".as_slice()])
                 .unwrap();
+        assert_eq!(proven(hash2, b"ck2"), head_proof);
         let checked_head = sp_state_machine::read_child_proof_check::<
             sp_runtime::traits::BlakeTwo256,
             _,
@@ -3706,7 +3840,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(limited, BoundaryError::Remote(WireError::Limit)));
         let header = lanes.client.call(HeaderRequest { block: genesis }).unwrap();
-        assert!(header.is_some());
+        assert!(header.value.is_some());
         assert_eq!(lanes.fatal_count(), 0);
 
         lanes.finish();
@@ -3842,7 +3976,7 @@ mod tests {
             .call(PoolSubmitRequest {
                 at: genesis,
                 source: WireTransactionSource::External,
-                extrinsic: development::extrinsic(1).encode(),
+                extrinsic: development::extrinsic(1).encode().into(),
                 watch: true,
             })
             .unwrap();
@@ -3851,7 +3985,8 @@ mod tests {
         // `PoolStatuses` must succeed using its already-reserved headroom, never failing `Limit`.
         let held = lanes
             .shared
-            .charge(shared_limit - boundary::server::GATED_SLICE_INITIAL_BYTES)
+            .charge_wait(shared_limit - boundary::server::GATED_SLICE_INITIAL_BYTES)
+            .await
             .unwrap();
         let polled =
             lanes.client.call(PoolStatusesRequest { watches: vec![(submitted.hash, 0)] }).unwrap();
@@ -3876,7 +4011,7 @@ mod tests {
             .call(PoolSubmitRequest {
                 at: genesis,
                 source: WireTransactionSource::External,
-                extrinsic: development::extrinsic(2).encode(),
+                extrinsic: development::extrinsic(2).encode().into(),
                 watch: false,
             })
             .unwrap();
@@ -3922,6 +4057,39 @@ mod tests {
         assert_eq!(fetched.len(), ESCALATING_AUX_BYTES);
         caller.join().unwrap();
 
+        // A history-file call reserves `FILE_SLICE_INITIAL_BYTES` before its first pass, so it
+        // waits when only `GATED_SLICE_INITIAL_BYTES` is free and finishes once that slice is
+        // available, without escalating to `GATED_SLICE_MEDIUM_BYTES`.
+        let mut held = lanes
+            .shared
+            .charge_wait(shared_limit - boundary::server::GATED_SLICE_INITIAL_BYTES)
+            .await
+            .unwrap();
+        let (diff_tx, diff_rx) = std::sync::mpsc::channel();
+        let diff_client = lanes.client.clone();
+        let diff_caller = std::thread::spawn(move || {
+            let reply = diff_client
+                .call(TransitionKeysRequest {
+                    from: genesis,
+                    to: genesis,
+                    ancestor: 0,
+                    child: None,
+                    prefix: Vec::new(),
+                    cursor: None,
+                })
+                .unwrap();
+            diff_tx.send(reply).unwrap();
+        });
+        let _ = diff_rx.recv_timeout(Duration::from_millis(50)).unwrap_err();
+        held.shrink(
+            boundary::server::FILE_SLICE_INITIAL_BYTES + 1024
+                - boundary::server::GATED_SLICE_INITIAL_BYTES,
+        );
+        let diff = diff_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        assert!(diff.keys.is_empty() && !diff.has_more);
+        diff_caller.join().unwrap();
+        drop(held);
+
         // A request whose decoded bytes exceed `2 * wire_len` must wait under contention instead
         // of failing immediately with `WireError::Limit`.
         let batch_op = StateGetBatchRequest {
@@ -3933,7 +4101,7 @@ mod tests {
         let initial = wire_len
             .saturating_mul(2)
             .clamp(boundary::server::GATED_SLICE_INITIAL_BYTES, boundary::CALL_BYTES);
-        let held = lanes.shared.charge(shared_limit - initial).unwrap();
+        let held = lanes.shared.charge_wait(shared_limit - initial).await.unwrap();
         let (batch_tx, batch_rx) = std::sync::mpsc::channel();
         let batch_client = lanes.client.clone();
         let batch_caller = std::thread::spawn(move || {
@@ -3942,7 +4110,7 @@ mod tests {
         let _ = batch_rx.recv_timeout(Duration::from_millis(50)).unwrap_err();
         drop(held);
         let values = batch_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
-        assert_eq!(values.len(), boundary::PAGE);
+        assert_eq!(values.value.len(), boundary::PAGE);
         batch_caller.join().unwrap();
 
         assert_eq!(lanes.fatal_count(), 0);

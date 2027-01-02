@@ -25,10 +25,13 @@ const TABLE_COLUMNS: &[&str] = &["table_catalog", "table_schema", "table_name"];
 const ROUTINE_COLUMNS: &[&str] = &["specific_name", "routine_name"];
 const PARAMETER_COLUMNS: &[&str] = &["specific_name"];
 
-pub(crate) fn requested(references: &[TableReference], catalog: &str) -> bool {
+pub(crate) fn requested(
+    references: &[TableReference],
+    catalogs: &Arc<dyn CatalogProviderList>,
+) -> bool {
     references.iter().any(|name| {
         name.schema() == Some("information_schema")
-            && name.catalog().is_none_or(|name| name == catalog)
+            && name.catalog().is_none_or(|name| catalogs.catalog(name).is_some())
     })
 }
 

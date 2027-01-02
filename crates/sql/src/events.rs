@@ -24,7 +24,7 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
     SortOrderPushdownResult,
 };
-use parity_scale_codec::{Compact, Decode as _};
+use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use shukuzo_core::decode::program::declared::{Binding, Report, Selection};
 use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::decode::program::{Program, ScannedMember, bytes};
@@ -39,14 +39,15 @@ use shukuzo_store::import::{Direction, Occurrence, Posting};
 use shukuzo_store::{StoreError, schema};
 
 use crate::block::set::BlockSet;
-use crate::boundary::Client;
+use crate::boundary::{Client, EventFilter};
 use crate::calls::{self, Selected};
+use crate::error::{self, Place as _};
 use crate::lookup::{self, Request};
 use crate::predicate::{self, Predicate};
 use crate::pruning::Pruning;
 use crate::session::control::StatementControl;
 use crate::tables::Statement;
-use crate::{block, error, history, status, storage, table};
+use crate::{block, history, status, storage, table};
 
 /// Maximum same-run blocks resolved in one batched `AsOf` pair lookup.
 const INDEXED_PAIR_BATCH_LEN: usize = 64;
@@ -100,6 +101,7 @@ pub(crate) struct Run {
     blocks: RangeInclusive<u32>,
     name: StorageName,
     selected: Selected,
+    topic_tag: Option<[u8; 2]>,
 }
 
 pub(crate) struct RecordScan {
@@ -286,26 +288,46 @@ impl Run {
 
     pub(crate) fn scan(&self, reader: &Reader) -> Result<RecordScan> {
         let storage = self.storage(reader.client())?;
-        RecordScan::try_new(storage, self.selected)
+        RecordScan::try_new(storage, self.selected.clone())
             .map_err(|failure| run_error(*self.blocks.start(), *self.blocks.end(), failure))
     }
 
     fn cursor(
         &self,
         prepared: &mut lookup::Prepared,
+        account: Option<&Arc<Request>>,
         control: Option<Arc<StatementControl>>,
-    ) -> Result<Option<lookup::GroupedCursor>> {
+    ) -> Result<Option<lookup::PostingCursor>> {
         let blocks = self.blocks.clone();
-        let member = match &self.selected {
-            Selected::Absent => {
-                prepared.skip(blocks, self.source())?;
-                return Ok(None);
-            }
-            Selected::Arm(tags) => Some(tags.as_slice()),
-            Selected::All => None,
+        if matches!(&self.selected, Selected::Absent) {
+            prepared.skip(blocks, self.source())?;
+            return Ok(None);
+        }
+        if prepared.occurrence() == Occurrence::Events {
+            let filter = match &self.selected {
+                Selected::All => None,
+                Selected::Arms(tags) => {
+                    Some(EventFilter::Intersect { event_entry: self.source(), tags: tags.clone() })
+                }
+                Selected::Broad { pallets, arms } => {
+                    Some(EventFilter::Broad { pallets: pallets.clone(), arms: arms.clone() })
+                }
+                Selected::Absent => unreachable!("absent run returned above"),
+            };
+            return prepared
+                .enter_events(blocks, self.source(), filter, self.topic_tag, control)
+                .map(Some);
+        }
+        let Selected::Arms(tags) = &self.selected else {
+            unreachable!("EventNames lookup always selects concrete arms");
         };
-        let cursor = prepared.enter(blocks, Some(self.source()), member, control)?;
-        Ok(Some(cursor.grouped()))
+        if let Some(member) = account {
+            return prepared
+                .enter_intersected(blocks, self.source(), tags, member, control)
+                .map(Some);
+        }
+        let members: Vec<Vec<u8>> = tags.iter().map(|tag| tag.as_slice().encode()).collect();
+        prepared.enter(blocks, Some(self.source()), &members, control).map(Some)
     }
 
     fn new(blocks: RangeInclusive<u32>, outcomes: Outcomes) -> Self {
@@ -314,7 +336,7 @@ impl Run {
             .expect("the event source is declared")
             .pop()
             .expect("the read requires one event entry");
-        Self { blocks, name, selected: Selected::All }
+        Self { blocks, name, selected: Selected::All, topic_tag: None }
     }
 
     fn storage(&self, client: &Client) -> Result<Resolved> {
@@ -374,13 +396,13 @@ pub(crate) fn fields(client: &Client, head: u32, arm: Option<&calls::Arm>) -> Re
     let blocks = head..=head;
     let sources = client
         .timeline(Kind::Sources, String::new(), String::new(), blocks.clone())
-        .map_err(|failure| failure.into_error().context("events"))?;
+        .map_err(|failure| failure.into_error().at("events"))?;
     let Some(source) = sources.last().and_then(|row| row.sources().0) else {
         return Ok(base_schema());
     };
     let rows = client
         .timeline(Kind::Storage, source.pallet.clone(), source.name.clone(), blocks)
-        .map_err(|failure| failure.into_error().context("events"))?;
+        .map_err(|failure| failure.into_error().at("events"))?;
     let Some(Ok(Some(definition))) =
         rows.last().map(shukuzo_store::code::declared::Row::definition)
     else {
@@ -453,20 +475,21 @@ pub(crate) fn indexed(
     statement: &Statement,
     entry: Entry,
     value: &ScalarValue,
-    blocks: RangeInclusive<u32>,
+    blocks: BlockSet,
     written: &str,
 ) -> Result<ViewTable> {
     if blocks.is_empty() {
-        let empty = fields(&statement.client, statement.client.open().head.number, None)?;
-        return Ok(ViewTable::new(table::empty(empty)?, None));
+        let fields = fields(&statement.client, statement.client.open().head.number, None)?;
+        return Ok(ViewTable::new(table::empty(block::time::fields(&fields))?, None));
     }
-    let reader = Reader::open(statement, blocks.clone(), &written)?;
+    let reader = Reader::open(statement, blocks.hull(), &written)?;
     let request = Request::new(statement, &entry, Occurrence::Events, value);
     let input = Input::try_new(statement, reader, None, RecordFields::Aligned)?;
     let schema = match &input.record {
         Some((selection, direct)) => schema_of(selection, *direct, None)?,
         None => base_schema(),
     };
+    let schema = block::time::fields(&schema);
     let mut entries = input.reader.entries();
     let _ = entries.insert(entry);
     let table = EventsTable {
@@ -474,7 +497,7 @@ pub(crate) fn indexed(
         output: None,
         mode: ScanMode::Indexed(Arc::new(request)),
         schema,
-        blocks: BlockSet::from(blocks),
+        blocks,
     };
     view(statement, table, entries)
 }
@@ -495,6 +518,7 @@ struct Compiled {
 struct Decoding {
     outer: Stored,
     output: Programs,
+    posted: Option<(Arc<Predicate>, Programs)>,
     predicate: Option<(Arc<Predicate>, Programs)>,
     errors: crate::errors::Errors,
 }
@@ -560,7 +584,7 @@ impl Input {
         if let Some(typed) = &self.typed {
             typed.check(block)?;
             run.selected = match typed.indices(block) {
-                Some(tags) => Selected::Arm(tags),
+                Some(tags) => Selected::Arms(vec![tags]),
                 None => Selected::Absent,
             };
         }
@@ -803,28 +827,43 @@ impl TableProvider for EventsTable {
         let order = crate::order::properties(&projected_schema, &["block", "event"]);
         let properties =
             Arc::new(block::time::order(order, &self.input.reader.client, &selected.hull())?);
-        let name = match self.mode {
-            ScanMode::Ordinary => calls::Name::parse(filters.iter()),
-            ScanMode::Indexed(_) => None,
+        let name =
+            if self.input.typed.is_none() { calls::Names::parse(filters.iter()) } else { None };
+        let residual = filters
+            .iter()
+            .flat_map(|filter| datafusion::logical_expr::utils::split_conjunction(filter))
+            .filter(|filter| {
+                !predicate::ranged(filter) && !name.as_ref().is_some_and(|arm| arm.answers(filter))
+            });
+        let mode = match &self.mode {
+            ScanMode::Indexed(request) => ScanMode::Indexed(Arc::clone(request)),
+            ScanMode::Ordinary
+                if self.input.typed.is_some()
+                    || name.as_ref().is_some_and(calls::Names::all_arms) =>
+            {
+                let reader = &self.input.reader;
+                ScanMode::Indexed(Request::member(&reader.client, Occurrence::EventNames))
+            }
+            ScanMode::Ordinary => ScanMode::Ordinary,
         };
-        let mode = if self.input.typed.is_some() || name.is_some() {
-            let reader = &self.input.reader;
-            ScanMode::Indexed(Request::member(&reader.client, Occurrence::EventNames))
-        } else {
-            self.mode.clone()
-        };
+        let (mut of_postings, mut of_events) = (Vec::new(), Vec::new());
+        for filter in residual {
+            let answered = matches!(mode, ScanMode::Indexed(_))
+                && filter.column_refs().iter().all(|column| posted(&column.name));
+            if answered { of_postings.push(filter) } else { of_events.push(filter) }
+        }
+        let account = self.input.typed.as_ref().and_then(|runs| runs.indexed(filters));
+        let client = &self.input.reader.client;
+        let account = account.map(|(entry, value)| {
+            Arc::new(Request::typed(client, entry, Occurrence::Events, value))
+        });
         Ok(Arc::new(EventsScan {
             input: Arc::clone(&self.input),
             mode,
+            account,
             output: Arc::new(Projection { schema: projected_schema, value: self.output.clone() }),
-            predicate: Predicate::compile(
-                state,
-                &self.schema,
-                filters.iter().filter(|filter| {
-                    !predicate::ranged(filter)
-                        && !name.as_ref().is_some_and(|arm| arm.answers(filter))
-                }),
-            )?,
+            posted: Predicate::compile(state, &self.schema, of_postings.into_iter())?,
+            predicate: Predicate::compile(state, &self.schema, of_events.into_iter())?,
             name,
             blocks: selected,
             pruning: Pruning::default(),
@@ -839,9 +878,13 @@ impl TableProvider for EventsTable {
 pub(crate) struct EventsScan {
     input: Arc<Input>,
     mode: ScanMode,
+    /// The account that every row passing the filters names, in a scan of one arm.
+    account: Option<Arc<Request>>,
     output: Arc<Projection>,
+    /// The filters that an event's posting answers, for a scan that reads postings.
+    posted: Option<Arc<Predicate>>,
     predicate: Option<Arc<Predicate>>,
-    name: Option<calls::Name>,
+    name: Option<calls::Names>,
     blocks: BlockSet,
     pruning: Pruning,
     direction: Direction,
@@ -883,7 +926,7 @@ impl ExecutionPlan for EventsScan {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        self.pruning.visit(self.predicate.as_deref(), f)
+        self.pruning.visit(self.filters(), f)
     }
 
     fn handle_child_pushdown_result(
@@ -895,7 +938,7 @@ impl ExecutionPlan for EventsScan {
         Ok(Pruning::pushdown(
             self.clone(),
             &child_pushdown_result,
-            |name| name == "block",
+            |name| matches!(name, "block" | "timestamp"),
             |scan| &mut scan.pruning,
         ))
     }
@@ -972,52 +1015,69 @@ impl ExecutionPlan for EventsScan {
     }
 }
 
-/// Whether an event's posting holds every column of `schema`.
-fn posted(schema: &SchemaRef) -> bool {
-    schema.fields().iter().all(|field| {
-        matches!(field.name().as_str(), "block" | "timestamp" | "event" | "pallet" | "name")
-    })
+/// Whether an event's posting holds the column `name`.
+fn posted(name: &str) -> bool {
+    matches!(name, "block" | "timestamp" | "event" | "pallet" | "name")
 }
 
 impl EventsScan {
     pub(crate) fn unfiltered_blocks(&self) -> Option<&BlockSet> {
-        if self.predicate.is_some()
-            || !self.pruning.is_empty()
-            || matches!(self.mode, ScanMode::Indexed(_))
-        {
+        let filtered = self.predicate.is_some() || self.name.is_some();
+        if filtered || !self.pruning.is_empty() || matches!(self.mode, ScanMode::Indexed(_)) {
             return None;
         }
         Some(&self.blocks)
     }
 
     pub(crate) fn describe(&self) -> Result<Option<String>> {
-        let Some(blocks) = self.pruning.describe(self.blocks.clone(), &self.output.schema)? else {
+        let client = &self.input.reader.client;
+        let Some(blocks) =
+            self.pruning.describe(client, self.blocks.clone(), &self.output.schema)?
+        else {
             return Ok(None);
         };
         let mut detail = format!("events {blocks}");
         if matches!(self.mode, ScanMode::Indexed(_)) {
             detail.push_str(", index key given");
         }
-        predicate::describe(&mut detail, self.direction, self.limit, self.predicate.as_deref())?;
+        let written = self
+            .filters()
+            .map(|predicate| predicate.written.clone())
+            .chain(self.name.as_ref().map(calls::Names::written));
+        predicate::describe_exprs(&mut detail, self.direction, self.limit, written)?;
         if self.index_only() {
             detail.push_str(", index only");
-        } else if self.predicate.is_none() && self.output.schema.fields().is_empty() {
+        } else if self.name.is_none()
+            && self.filters().next().is_none()
+            && self.output.schema.fields().is_empty()
+        {
             detail.push_str(", no column decoded");
         }
         Ok(Some(detail))
     }
 
+    fn filters(&self) -> impl Iterator<Item = &Predicate> {
+        self.posted.iter().chain(&self.predicate).map(Arc::as_ref)
+    }
+
     /// The scan of the blocks that the filters of its parents leave.
     fn pruned(mut self) -> Result<Self> {
-        self.blocks = self.pruning.blocks(self.blocks, &self.output.schema)?;
+        self.blocks =
+            self.pruning.blocks(&self.input.reader.client, self.blocks, &self.output.schema)?;
         Ok(self)
     }
 
     /// Whether every column read is one the index postings hold.
     fn index_only(&self) -> bool {
         matches!(self.mode, ScanMode::Indexed(_))
-            && posted(&self.output.schema)
-            && self.predicate.as_ref().is_none_or(|predicate| posted(&predicate.schema))
+            && self.output.schema.fields().iter().all(|field| posted(field.name()))
+            && self.predicate.is_none()
+    }
+
+    /// Whether the scan answers the number of its postings and nothing else.
+    fn counts(&self) -> bool {
+        let every_posting = self.posted.is_none() && self.limit.is_none();
+        self.index_only() && every_posting && self.output.schema.fields().is_empty()
     }
 
     fn execute_ordinary(
@@ -1042,11 +1102,13 @@ impl EventsScan {
         let scan = self.clone();
         let batch_rows =
             schema::batch_rows(&self.output.schema).min(table::batch_size(&context).get());
+        let batch_rows = NonZeroUsize::new(batch_rows).unwrap_or(NonZeroUsize::MIN);
         table::stream(Arc::clone(&self.output.schema), context, move || {
             let mut scan = scan.pruned()?;
             let mut state = IndexedCursor {
                 prepared: indexed.prepare(scan.blocks.clone(), scan.direction),
                 cursor: None,
+                postings: Vec::new().into_iter(),
                 batch_rows,
                 reply: Vec::new(),
                 compiled: None,
@@ -1058,46 +1120,86 @@ impl EventsScan {
     }
 
     fn indexed_rule(&self) -> error::declared::Rule {
-        if self.name.is_some() || self.input.typed.is_some() {
-            error::declared::Rule::Events
-        } else {
+        if matches!(&self.mode, ScanMode::Indexed(request) if request.is_account()) {
             error::declared::Rule::Account
+        } else {
+            error::declared::Rule::Events
         }
+    }
+
+    fn tracks_topics(&self) -> bool {
+        matches!(&self.mode, ScanMode::Indexed(request) if request.h160_bytes().is_some())
     }
 
     fn indexed_run(&self, block: u32, prepared: &lookup::Prepared) -> Result<Run> {
         let mut run = self.input.enter(block, self.indexed_rule())?;
-        if let Some(name) = &self.name {
-            let storage = run.storage(&self.input.reader.client)?;
-            let outer = storage.outer(OuterEnum::Event).map_err(at_block(block))?;
-            if !outer.has_pallets() {
-                return Err(run_error(
-                    *run.blocks.start(),
-                    *run.blocks.end(),
-                    StoreError::UnsupportedMetadata,
-                ));
-            }
-            run.selected = name.select(outer);
-        } else if self.input.typed.is_none()
-            && let Some((span, _)) =
-                self.input.reader.sources().find(|(range, _)| range.contains(&block))
-        {
-            let start = match self.input.first {
-                Some(boundary) => (*span.start()).max(boundary),
-                None => *span.start(),
-            };
-            let step = prepared.step_span(block)?;
-            if let Some(limit) = crate::preparation::overlap(start..=*span.end(), &step) {
-                run.blocks = self.extend_account_run(run.blocks, &limit);
-            }
+        if self.name.is_some() || self.tracks_topics() {
+            let (selected, topic_tag) = self.run_selection(&run, block)?;
+            run.selected = selected;
+            run.topic_tag = topic_tag;
+        }
+        if let Some(limit) = self.coalesce_limit(block, run.source(), prepared)? {
+            run.blocks = self.extend_run(run.blocks, &limit, &run.selected, run.topic_tag);
         }
         Ok(run)
     }
 
-    fn extend_account_run(
+    fn run_selection(&self, run: &Run, block: u32) -> Result<(Selected, Option<[u8; 2]>)> {
+        let storage = run.storage(&self.input.reader.client)?;
+        let outer = storage.outer(OuterEnum::Event).map_err(at_block(block))?;
+        if !outer.has_pallets() {
+            return Err(run_error(
+                *run.blocks.start(),
+                *run.blocks.end(),
+                StoreError::UnsupportedMetadata,
+            ));
+        }
+        let selected = match &self.name {
+            Some(name) => name.select(outer),
+            None => run.selected.clone(),
+        };
+        let topic_tag = if self.tracks_topics() {
+            outer.indices("EVM", "Log").filter(|tag| selected.matches(tag))
+        } else {
+            None
+        };
+        Ok((selected, topic_tag))
+    }
+
+    fn coalesce_limit(
+        &self,
+        block: u32,
+        source: Entry,
+        prepared: &lookup::Prepared,
+    ) -> Result<Option<RangeInclusive<u32>>> {
+        let Some((span, _)) = self.input.reader.sources().find(|(range, _)| range.contains(&block))
+        else {
+            return Ok(None);
+        };
+        let start = match self.input.first {
+            Some(boundary) => (*span.start()).max(boundary),
+            None => *span.start(),
+        };
+        let step = prepared.step_span(block, source)?;
+        let Some(mut limit) = crate::preparation::overlap(start..=*span.end(), &step) else {
+            return Ok(None);
+        };
+        if let Some(account) = &self.account {
+            let Some(account_span) = account.index_span(block)? else { return Ok(None) };
+            let Some(bounded) = crate::preparation::overlap(limit, &account_span) else {
+                return Ok(None);
+            };
+            limit = bounded;
+        }
+        Ok(Some(limit))
+    }
+
+    fn extend_run(
         &self,
         mut blocks: RangeInclusive<u32>,
         limit: &RangeInclusive<u32>,
+        selected: &Selected,
+        topic_tag: Option<[u8; 2]>,
     ) -> RangeInclusive<u32> {
         let mut cursor = match self.direction {
             Direction::Forward => blocks.end().checked_add(1),
@@ -1105,9 +1207,17 @@ impl EventsScan {
         };
         // Bound: each step advances by at least one block toward the end of `limit`.
         while let Some(next) = cursor.filter(|next| limit.contains(next)) {
-            let Ok(more) = self.input.reader.enter(next, error::declared::Rule::Account) else {
+            let Ok(mut more) = self.input.enter(next, self.indexed_rule()) else { break };
+            if self.name.is_some() || self.tracks_topics() {
+                let Ok((more_selected, more_topic_tag)) = self.run_selection(&more, next) else {
+                    break;
+                };
+                more.selected = more_selected;
+                more.topic_tag = more_topic_tag;
+            }
+            if more.selected != *selected || more.topic_tag != topic_tag {
                 break;
-            };
+            }
             blocks = match self.direction {
                 Direction::Forward => {
                     cursor = more.blocks.end().checked_add(1);
@@ -1150,26 +1260,59 @@ impl EventsScan {
             records.selected = name.select(&records.outer);
         }
         let output = self.output.compile(&self.input, &run, &records)?;
-        let predicate = if let Some(predicate) = &self.predicate {
-            let value = if let (Some(paths), Some(runs)) = (&predicate.paths, &self.input.typed) {
-                let borrowed: Vec<_> = paths.iter().map(Vec::as_slice).collect();
-                Some(Arc::new(
-                    runs.aligned().project(&borrowed).map_err(error::external("events"))?,
-                ))
-            } else {
-                None
-            };
-            let columns = Projection { schema: Arc::clone(&predicate.schema), value };
-            let programs = columns.compile(&self.input, &run, &records)?;
-            Some((Arc::clone(predicate), programs))
-        } else {
-            None
-        };
+        let posted = self.filter(self.posted.as_ref(), &run, &records)?;
+        let predicate = self.filter(self.predicate.as_ref(), &run, &records)?;
         let reader = &self.input.reader;
         let errors =
             crate::errors::Errors::new(&reader.client, crate::errors::ResolutionPoint::Execution);
-        let decoding = Decoding { outer: records.outer.clone(), output, predicate, errors };
+        let decoding = Decoding { outer: records.outer.clone(), output, posted, predicate, errors };
         Ok(Compiled { run, records, decoding })
+    }
+
+    /// The events that `postings` name in the values of `entry`.
+    fn stored<'input>(
+        &self,
+        entry: &Entry,
+        postings: &'input [Posting],
+        records: &'input RecordScan,
+        reply: &'input mut Vec<u8>,
+        control: Option<&StatementControl>,
+    ) -> Result<Candidates<'input>> {
+        let first = postings.first().expect("a posting is left").block;
+        let stored = history::as_of_blocks(
+            &self.input.reader.client,
+            entry,
+            lookup::groups(postings).map(|group| group.block),
+            Provenance::Reported,
+            reply,
+            control,
+        )
+        .map_err(|failure| failure.at(format!("events at block {first}")))?;
+        let mut rows = Candidates::default();
+        // reason: `as_of_blocks` returns one slot per submitted block in order.
+        for (group, row) in lookup::groups(postings).zip(&stored) {
+            let payload = row.map(|found| found.payload);
+            let events = records_from_row(records, group.block, payload, Some(group.rows))?;
+            rows.append(events, self.direction)?;
+        }
+        Ok(rows)
+    }
+
+    fn filter(
+        &self,
+        predicate: Option<&Arc<Predicate>>,
+        run: &Run,
+        records: &RecordScan,
+    ) -> Result<Option<(Arc<Predicate>, Programs)>> {
+        let Some(predicate) = predicate else { return Ok(None) };
+        let value = if let (Some(paths), Some(runs)) = (&predicate.paths, &self.input.typed) {
+            let borrowed: Vec<_> = paths.iter().map(Vec::as_slice).collect();
+            Some(Arc::new(runs.aligned().project(&borrowed).map_err(error::external("events"))?))
+        } else {
+            None
+        };
+        let columns = Projection { schema: Arc::clone(&predicate.schema), value };
+        Ok(Some((Arc::clone(predicate), columns.compile(&self.input, run, records)?)))
     }
 }
 
@@ -1465,18 +1608,13 @@ impl EventsStream {
             BlockSet::from(range)
         };
         let blocks = blocks.within(&current.run.blocks);
-        let (captured, covered) =
-            history::Capture::entered(&reader.client, &entry, &blocks, direction, "events")?;
+        // reason: the read of the next extent meets the refusal.
+        let (covered, _) = reader
+            .client
+            .kept_extent(entry.clone(), blocks.hull(), direction)
+            .map_err(error::remote("events"))?;
         let blocks = blocks.within(&covered);
         let span = blocks.hull();
-        reader
-            .client
-            .require_state_range(span.clone())
-            .map_err(|failure| failure.into_error().context("events"))?;
-        reader
-            .client
-            .require(captured.id, BTreeSet::from([entry.clone()]), span.clone())
-            .map_err(error::remote("events"))?;
         let _ = self.remaining.take(usize::MAX, &span, direction);
         let (first, last) = (*span.start(), *span.end());
         let mut values = VecDeque::new();
@@ -1494,8 +1632,9 @@ impl EventsStream {
                 Direction::Reverse => reverse_end = Some(last),
             }
         }
+        let client = Arc::clone(&reader.client);
         let writes =
-            history::key_writes(captured, entry, written, direction, self.control.clone())?;
+            history::KeyWrites::new(client, entry, written, direction, self.control.clone());
         Ok(Some(ActiveRun {
             values,
             span,
@@ -1526,7 +1665,7 @@ impl EventsStream {
             self.control.as_deref(),
         )
         .map_err(|failure| match blocks.clone().next() {
-            Some(first) => failure.context(format!("events at block {first}")),
+            Some(first) => failure.at(format!("events at block {first}")),
             None => failure,
         })?;
         let mut values = VecDeque::with_capacity(rows.len());
@@ -1595,15 +1734,14 @@ impl<'input> Candidates<'input> {
         Ok(())
     }
 
-    /// Appends the events of one block as its postings alone name them.
-    fn append_posted(
+    /// Appends the events that `postings` alone name.
+    fn append_posted<I: Iterator<Item = &'input Posting>>(
         &mut self,
         outer: &Stored,
-        block: u32,
-        postings: &'input [Posting],
-        direction: Direction,
+        postings: I,
     ) -> Result<()> {
-        for posting in lookup::ordered(postings, direction) {
+        for posting in postings {
+            let block = posting.block;
             let Ok([Some(pallet), Some(name)]) = outer.header(&posting.tags) else {
                 return Err(at_record(block, posting.index)(StoreError::UnsupportedEventShape));
             };
@@ -1622,6 +1760,21 @@ impl<'input> Candidates<'input> {
 }
 
 impl Decoding {
+    /// Keeps the postings that the filter over their own columns holds on.
+    fn retain(&mut self, client: &Client, postings: &mut Vec<Posting>) -> Result<()> {
+        let Some((predicate, programs)) = &self.posted else { return Ok(()) };
+        let mut events = Candidates::default();
+        events.append_posted(&self.outer, postings.iter())?;
+        let batch = programs.decode(
+            client,
+            &self.outer,
+            &predicate.schema,
+            &events.rows,
+            &mut self.errors,
+        )?;
+        predicate::retain(&predicate.expression, &batch, postings)
+    }
+
     fn batch(
         &mut self,
         scan: &EventsScan,
@@ -1638,7 +1791,7 @@ impl Decoding {
                 &candidates.rows,
                 &mut self.errors,
             )?;
-            predicate.retain(&batch, &mut candidates.rows)?;
+            predicate::retain(&predicate.expression, &batch, &mut candidates.rows)?;
             if candidates.rows.is_empty() {
                 return Ok(None);
             }
@@ -1737,7 +1890,9 @@ struct IndexedCursor {
     prepared: lookup::Prepared,
     /// The open run's postings and the entry they name events of.
     cursor: Option<(Entry, lookup::GroupedCursor)>,
-    batch_rows: usize,
+    /// The postings read of the compiled run whose events are still to read.
+    postings: std::vec::IntoIter<Posting>,
+    batch_rows: NonZeroUsize,
     reply: Vec<u8>,
     compiled: Option<Compiled>,
 }
@@ -1747,65 +1902,64 @@ fn next_indexed_batch(
     scan: &EventsScan,
     control: Option<&Arc<StatementControl>>,
 ) -> Result<Option<RecordBatch>> {
-    let index_only = scan.index_only();
-    let (groups, most) = match scan.limit {
-        limit if index_only => (usize::MAX, limit.unwrap_or(usize::MAX).min(state.batch_rows)),
-        Some(_) => (1, state.batch_rows),
-        None => (INDEXED_PAIR_BATCH_LEN, state.batch_rows),
-    };
-    // Bound: each pass opens the next run or consumes groups of its finite cursor.
+    // Bound: each pass opens the next run or consumes postings of its finite cursor.
     loop {
         let Some((entry, cursor)) = &mut state.cursor else {
             let Some(block) = state.prepared.block()? else { return Ok(None) };
             let run = scan.indexed_run(block, &state.prepared)?;
-            let cursor = run.cursor(&mut state.prepared, control.cloned())?;
-            state.cursor = cursor.map(|cursor| (run.source(), cursor));
+            let cursor =
+                run.cursor(&mut state.prepared, scan.account.as_ref(), control.cloned())?;
+            state.cursor =
+                cursor.map(|cursor| (run.source(), cursor.grouped(scan.limit, state.batch_rows)));
             continue;
         };
-        let Some(first) = cursor.next_block()? else {
-            state.cursor = None;
-            continue;
-        };
-        if state.compiled.as_ref().is_none_or(|compiled| !compiled.run.blocks.contains(&first)) {
-            state.compiled = None;
-            let run = scan.input.enter(first, scan.indexed_rule())?;
-            state.compiled = Some(scan.compile(run)?);
-        }
-        let compiled = state.compiled.as_mut().expect("compiled for matched block");
-        let mut items: Vec<(u32, Vec<Posting>)> = Vec::new();
-        let mut posted: usize = 0;
-        // Bound: takes at most `groups` groups or `most` rows of one run from the finite cursor.
-        while items.len() < groups
-            && posted < most
-            && cursor.next_block()?.is_some_and(|block| compiled.run.blocks.contains(&block))
-            && let Some(group) = cursor.next_group()?
-        {
-            posted += group.rows.len();
-            items.push((group.block, Vec::from(group.rows)));
-        }
-        let stored;
-        let mut rows = Candidates::default();
-        if index_only {
-            for (block, postings) in &items {
-                rows.append_posted(&compiled.records.outer, *block, postings, scan.direction)?;
+        if scan.counts() {
+            let count = usize::try_from(cursor.count()?)
+                .expect("a page of postings fits the address space");
+            if count == 0 {
+                state.cursor = None;
+                continue;
             }
+            return history::counted_batch(count, &scan.output.schema).map(Some);
+        }
+        if state.postings.as_slice().is_empty() {
+            let Some(first) = cursor.next_block()? else {
+                state.cursor = None;
+                continue;
+            };
+            if state.compiled.as_ref().is_none_or(|compiled| !compiled.run.blocks.contains(&first))
+            {
+                state.compiled = None;
+                let run = scan.input.enter(first, scan.indexed_rule())?;
+                state.compiled = Some(scan.compile(run)?);
+            }
+            let compiled = state.compiled.as_mut().expect("compiled for matched block");
+            let mut postings = cursor.page(&compiled.run.blocks)?;
+            postings.retain(|posting| compiled.records.selected.matches(&posting.tags));
+            compiled.decoding.retain(&scan.input.reader.client, &mut postings)?;
+            state.postings = postings.into_iter();
+            continue;
+        }
+        let compiled = state.compiled.as_mut().expect("compiled for the postings read");
+        let blocks = match scan.limit {
+            _ if scan.index_only() => usize::MAX,
+            Some(_) => 1,
+            None => INDEXED_PAIR_BATCH_LEN,
+        };
+        let held = lookup::groups(state.postings.as_slice()).take(blocks);
+        let count = held.map(|group| group.rows.len()).sum();
+        let postings: Vec<_> = state.postings.by_ref().take(count).collect();
+        let rows = if scan.index_only() {
+            let mut rows = Candidates::default();
+            rows.append_posted(
+                &compiled.records.outer,
+                lookup::ordered(&postings, scan.direction),
+            )?;
+            rows
         } else {
-            stored = history::as_of_blocks(
-                &scan.input.reader.client,
-                entry,
-                items.iter().map(|(block, _)| *block),
-                Provenance::Reported,
-                &mut state.reply,
-                control.map(AsRef::as_ref),
-            )
-            .map_err(|failure| failure.context(format!("events at block {first}")))?;
-            // reason: `as_of_blocks` returns one slot per submitted block in order.
-            for ((block, postings), row) in items.iter().zip(&stored) {
-                let payload = row.map(|found| found.payload);
-                let records = records_from_row(&compiled.records, *block, payload, Some(postings))?;
-                rows.append(records, scan.direction)?;
-            }
-        }
+            let control = control.map(AsRef::as_ref);
+            scan.stored(entry, &postings, &compiled.records, &mut state.reply, control)?
+        };
         if let Some(batch) = compiled.decoding.batch(scan, rows)? {
             return Ok(Some(batch));
         }

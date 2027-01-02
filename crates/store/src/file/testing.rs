@@ -196,7 +196,7 @@ pub(crate) fn native_at(
     directory.visit(&input, |region| {
         let key = region.key();
         let Some(kind) = catalogue_kind(key, &declared.range) else {
-            dictionary = Some(raw::paged::Keys::At(region.base()));
+            dictionary = region.dictionary().map(raw::paged::Keys::At);
             return Ok(());
         };
         catalogued += 1;

@@ -1250,6 +1250,12 @@ impl Database {
             Arc::new(TransactionGuard::untracked()),
             resolver.clone(),
         )?;
+        // On recovery after an unclean stop, verify the system tables before reading allocator state
+        if mem.needs_recovery() && !system_table_tree.verify_checksums()? {
+            return Err(StorageError::Corrupted(
+                "System tables are corrupted".to_string(),
+            ));
+        }
         let Some(allocator_state_table) = system_table_tree
             .get_table::<AllocatorStateKey, &[u8]>(ALLOCATOR_STATE_TABLE_NAME, TableType::Normal)
             .map_err(|e| e.into_storage_error_or_corrupted("Unexpected TableError"))?
@@ -1297,6 +1303,21 @@ impl Database {
             AllocationPolicy::Default,
         )
     }
+
+    /// Begins the first write transaction of a database that holds nothing: neither a user nor a
+    /// system table, and no live reader or savepoint. Any other database refuses it with
+    /// [`TransactionError::DatabaseNotEmpty`].
+    ///
+    /// Every page is the transaction's own, so it keeps no record of the pages it allocates and
+    /// its memory does not grow with what it writes. Without that record an abort cannot give
+    /// the pages back: the database then refuses further write transactions until it is reopened.
+    pub fn begin_scratch_write(&self) -> Result<WriteTransaction, TransactionError> {
+        begin_write_with_allocation_policy(
+            &self.transaction_tracker,
+            &self.mem,
+            AllocationPolicy::Scratch,
+        )
+    }
 }
 
 // The allocation policy is fixed for the lifetime of the transaction; every page allocation
@@ -1322,6 +1343,13 @@ fn begin_write_with_allocation_policy(
             "Allocator state was discarded by a failed integrity check or commit; reopen the database to repair it".to_string(),
         )
         .into());
+    }
+    if matches!(allocation_policy, AllocationPolicy::Scratch)
+        && (mem.get_data_root().is_some()
+            || mem.get_system_root().is_some()
+            || transaction_tracker.oldest_live_read_transaction().is_some())
+    {
+        return Err(TransactionError::DatabaseNotEmpty);
     }
     WriteTransaction::new(
         guard,
@@ -1616,8 +1644,8 @@ impl core::fmt::Debug for Database {
 mod test {
     use crate::backends::FileBackend;
     use crate::{
-        CommitError, Database, DatabaseError, Durability, ReadableTable, StorageBackend,
-        StorageError, TableDefinition, TransactionError,
+        CommitError, Database, DatabaseError, Durability, ReadableDatabase, ReadableTable,
+        ReadableTableMetadata, StorageBackend, StorageError, TableDefinition, TransactionError,
     };
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -1691,7 +1719,7 @@ mod test {
         let tmpfile = crate::create_tempfile();
         let (file, path) = tmpfile.into_parts();
 
-        let backend = FailingBackend::new(FileBackend::new(file).unwrap(), 20);
+        let backend = FailingBackend::new(FileBackend::new(file).unwrap(), 18);
         let db = Database::builder()
             .set_cache_size(12686)
             .set_page_size(8 * 1024)
@@ -2043,5 +2071,39 @@ mod test {
                 if err.kind() == ErrorKind::InvalidData => {}
             err => panic!("Unexpected error for empty file: {err}"),
         }
+    }
+
+    // Rows appended to a leaf whose last value is a large one share its page, and need leaves of
+    // their own once the large value is gone.
+    #[test]
+    fn retain_splits_the_branch_over_unpacked_rows() {
+        let tmpfile = crate::create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+        let table_definition: TableDefinition<u64, &[u8]> = TableDefinition::new("x");
+        let row = [1; 1000];
+
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(table_definition).unwrap();
+            for key in (0..5).chain([7]) {
+                table.insert(key, row.as_slice()).unwrap();
+            }
+            table.insert(6, vec![0; 1024 * 1024].as_slice()).unwrap();
+            table.remove(7).unwrap();
+            for key in 7..1000 {
+                table.insert(key, row.as_slice()).unwrap();
+            }
+            assert!(table.stats().unwrap().leaf_pages() < 10);
+            table.retain(|key, _| key > 2 && key != 6).unwrap();
+            assert!(table.stats().unwrap().branch_pages() > 1);
+        }
+        txn.commit().unwrap();
+        assert!(db.check_integrity().unwrap());
+
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_table(table_definition).unwrap();
+        let kept = table.iter().unwrap().map(|row| row.unwrap().0.value());
+        assert!(kept.eq((3..5).chain(7..1000)));
+        assert!((7..1000).all(|key| table.get(key).unwrap().is_some()));
     }
 }

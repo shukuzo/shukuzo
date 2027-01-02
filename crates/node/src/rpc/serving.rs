@@ -56,10 +56,11 @@ pub struct Endpoint<'startup> {
     pub tasks: &'startup TaskManager,
     pub methods: &'startup [&'static str],
     pub control_permits: usize,
-    pub serving: Arc<Semaphore>,
+    pub serving: Arc<rpc::concurrency::Pool>,
     pub runtime_slots: Arc<Semaphore>,
     pub chain_spec: Box<dyn ChainSpec>,
     pub config: server::ServingConfiguration,
+    pub call_memo_bytes: usize,
     pub id_provider: Option<Box<dyn SubscriptionIdProvider>>,
 }
 
@@ -81,12 +82,11 @@ impl Services {
         ));
         let executor = RemoteCallExecutor::try_new(Arc::clone(&backend), receive_form)?;
         let client = Arc::new(RemoteClient::new(backend, executor, Arc::clone(shared_page)));
-        let pool = Arc::new(RemotePool::new(boundary.clone(), Arc::clone(shared_page)));
+        let pool = Arc::new(RemotePool::new(memory, boundary.clone(), Arc::clone(shared_page)));
         let system = Arc::new(RemoteSystem::new(boundary.clone(), Arc::clone(shared_page)));
         Ok(Self { client, pool, system })
     }
 
-    #[cfg(target_os = "linux")]
     pub fn wakeup(
         &self,
         on_fatal: crate::boundary::OnFatal,
@@ -111,9 +111,9 @@ impl Services {
             runtime_slots,
             chain_spec,
             config,
+            call_memo_bytes,
             id_provider,
         } = endpoint;
-        let call_memo_bytes = config.call_memo_bytes();
         let remote = rpc::build(RemoteRpcParams {
             client: Arc::clone(&self.client),
             pool: Arc::clone(&self.pool),
@@ -129,6 +129,7 @@ impl Services {
             impl_version: config.impl_version,
             pruning: config.pruning,
             warp_sync_checkpoint_rpc: config.warp_sync_checkpoint_rpc,
+            query_storage_rpc: config.query_storage_rpc,
             max_subs_per_conn: config.rpc.max_subs_per_conn,
             clock,
             filter_seed: config.filter_seed,

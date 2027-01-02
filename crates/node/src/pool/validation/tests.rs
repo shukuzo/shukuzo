@@ -39,7 +39,7 @@ pub(crate) fn valid(
         })
         .sum::<usize>();
     let charge = budget
-        .charge(validation::COMPLETION_BYTES + bytes)
+        .charge(validation::VALID_BYTES + bytes)
         .map_err(|_| sc_transaction_pool_api::error::Error::ImmediatelyDropped)?;
     Ok(Arc::new(validation::Valid {
         transaction,
@@ -47,7 +47,7 @@ pub(crate) fn valid(
         at,
         source: TransactionSource::External,
         validity,
-        charge: Arc::new(parking_lot::Mutex::new(charge)),
+        charge: Arc::new(charge),
     }))
 }
 
@@ -68,10 +68,6 @@ impl Completed {
 impl Queue {
     pub(crate) fn calls(&self) -> usize {
         self.counts.counted(crate::probe::Site::ValidationCall)
-    }
-
-    pub(crate) fn workspace_used(&self) -> usize {
-        self.workspace.limit() - self.workspace.remaining()
     }
 
     pub(crate) fn available_jobs(&self) -> usize {
@@ -570,7 +566,6 @@ async fn failed_runtime_completions_can_retry_while_the_old_result_is_retained()
         );
         retained.push(completed);
     }
-    assert_eq!(queue.workspace_used(), 0);
     assert!(!Arc::ptr_eq(&retained[0].0, &retained[1].0));
     assert_eq!(queue.calls(), validation::WORKERS + 1);
     drop((retained, at, transaction, queue));
@@ -596,20 +591,17 @@ async fn dropping_the_waiter_keeps_running_validation_owned_until_completion() {
     assert!(bytes.remaining() < bytes.limit());
     assert_eq!(queue.jobs.available_permits(), validation::JOBS - 1);
     assert_eq!(queue.work.available_permits(), validation::WORKERS - 1);
-    assert!(queue.workspace.remaining() < queue.workspace.limit());
     resume.send(()).unwrap();
     shukuzo_test_utils::wait::eventually(
         "validation released its owners",
         shukuzo_test_utils::wait::ANSWER,
         || {
             format!(
-                "jobs {}/{}; workers {}/{}; workspace {}/{}; metadata {}/{}; {} validation references; {} transaction references; input bytes {}/{}",
+                "jobs {}/{}; workers {}/{}; metadata {}/{}; {} validation references; {} transaction references; input bytes {}/{}",
                 queue.jobs.available_permits(),
                 validation::JOBS,
                 queue.work.available_permits(),
                 validation::WORKERS,
-                queue.workspace.remaining(),
-                queue.workspace.limit(),
                 queue.metadata.remaining(),
                 queue.metadata.limit(),
                 held.strong_count(),
@@ -622,7 +614,6 @@ async fn dropping_the_waiter_keeps_running_validation_owned_until_completion() {
         async || {
             queue.jobs.available_permits() == validation::JOBS
                 && queue.work.available_permits() == validation::WORKERS
-                && queue.workspace.remaining() == queue.workspace.limit()
                 && queue.metadata.remaining() == queue.metadata.limit()
                 && held.upgrade().is_none()
                 && retained.upgrade().is_none()
@@ -632,7 +623,6 @@ async fn dropping_the_waiter_keeps_running_validation_owned_until_completion() {
     .await;
     assert_eq!(queue.calls(), 1);
     assert_eq!(queue.work.available_permits(), validation::WORKERS);
-    assert_eq!(queue.workspace.remaining(), queue.workspace.limit());
     assert_eq!(queue.metadata.remaining(), queue.metadata.limit());
     drop((at, queue));
     node.shutdown().await;
@@ -714,24 +704,22 @@ async fn validity_beyond_the_metadata_budget_is_an_operational_failure_and_relea
     );
     assert_eq!(
         queue.metadata.limit() - queue.metadata.remaining(),
-        held.bytes() + validation::COMPLETION_BYTES
+        held.bytes() + validation::COMPLETION_BYTES - validation::VALID_BYTES
     );
     drop((result, held));
     shukuzo_test_utils::wait::eventually(
-        "validation workspace released",
+        "validation metadata released",
         shukuzo_test_utils::wait::ANSWER,
         || {
             format!(
-                "{} of {} workspace bytes available",
-                queue.workspace.remaining(),
-                queue.workspace.limit()
+                "{} metadata bytes charged",
+                queue.metadata.limit() - queue.metadata.remaining()
             )
         },
         node.died(),
-        async || queue.workspace.remaining() == queue.workspace.limit(),
+        async || queue.metadata.remaining() == queue.metadata.limit(),
     )
     .await;
-    assert_eq!(queue.metadata.remaining(), queue.metadata.limit());
     drop((transaction, at, queue));
     node.shutdown().await;
 }
@@ -776,7 +764,7 @@ async fn validation_capacity_and_queue_shutdown_preserve_running_owners() {
     assert_eq!(queue.jobs.available_permits(), 0);
     assert_eq!(queue.work.available_permits(), 0);
     let (jobs, work) = (Arc::clone(&queue.jobs), Arc::clone(&queue.work));
-    let (metadata, workspace) = (Arc::clone(&queue.metadata), Arc::clone(&queue.workspace));
+    let metadata = Arc::clone(&queue.metadata);
     let calls = queue.counts.clone();
     drop(queue);
     for validation in pending.drain(validation::WORKERS..) {
@@ -806,7 +794,6 @@ async fn validation_capacity_and_queue_shutdown_preserve_running_owners() {
     )
     .await;
     assert_eq!(work.available_permits(), 0);
-    assert!(workspace.remaining() < workspace.limit());
     for resume in resumes {
         resume.send(()).unwrap();
     }
@@ -840,7 +827,6 @@ async fn validation_capacity_and_queue_shutdown_preserve_running_owners() {
     .await;
     assert_eq!(calls.counted(crate::probe::Site::ValidationCall), validation::WORKERS);
     assert_eq!(work.available_permits(), validation::WORKERS);
-    assert_eq!(workspace.remaining(), workspace.limit());
     drop(results);
     shukuzo_test_utils::wait::eventually(
         "completed validation facts released",
@@ -983,21 +969,17 @@ async fn submission_waits_for_a_validation_permit_instead_of_dropping() {
     node.shutdown().await;
 }
 
-fn thread_nice() -> i32 {
-    rustix::process::getpriority_process(None).unwrap()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn validation_threads_run_on_dedicated_workers_at_peers_weight() {
     let node = Node::new();
     let queue = node.queue();
     let at = node.at(node.runtime(Some(validity()), 3));
     let tx = transaction(development::extrinsic(37));
-    let caller = thread_nice();
+    let caller = shukuzo_platform::process::thread_nice().unwrap();
     let (observed_tx, observed_rx) = oneshot::channel();
     queue.counts.once(crate::probe::Site::Validating, move || {
         let name = String::from(std::thread::current().name().unwrap_or(""));
-        let _ = observed_tx.send((name, thread_nice()));
+        let _ = observed_tx.send((name, shukuzo_platform::process::thread_nice().unwrap()));
     });
     let pending = queue.validate(&tx, TransactionSource::External, Arc::clone(&at)).await.unwrap();
     let completed =
@@ -1009,10 +991,8 @@ async fn validation_threads_run_on_dedicated_workers_at_peers_weight() {
     let (name, nice) =
         tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, observed_rx).await.unwrap().unwrap();
     assert!(name.starts_with("shukuzo-val-"), "unexpected validation thread name: {name}");
-    if cfg!(target_os = "linux") {
-        assert_eq!(nice, (caller + 10).min(19));
-    }
-    assert_eq!(thread_nice(), caller);
+    assert_eq!(nice, (caller + 10).min(shukuzo_platform::process::MAX_NICE));
+    assert_eq!(shukuzo_platform::process::thread_nice().unwrap(), caller);
     drop((completed, tx, at, queue));
     node.shutdown().await;
 }

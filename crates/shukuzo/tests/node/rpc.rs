@@ -853,6 +853,18 @@ async fn status_metrics_preserve_sdk_descriptors_and_global_registrations() {
     }
 }
 
+async fn probe_method(node: &Node, method: &str, subscription: bool) -> Value {
+    if subscription {
+        return node.call(method, json!([])).await;
+    }
+    let query = json!({"jsonrpc":"2.0","id":1,"method":method,"params":[]}).to_string();
+    let (answer, _) = node
+        .wait("an in-memory method answers", node.rpc.handlers().rpc_query(&query))
+        .await
+        .unwrap();
+    serde_json::from_str(&answer).unwrap()
+}
+
 /// The node serves exactly the set an SDK node mounts through `gen_rpc_module` under the same
 /// sc-cli pruning flags, from which the store's pruning is parsed too, with `rpc_methods`,
 /// `substrate-frame-rpc-system`, `shukuzo_status`, and the Ethereum manifest's served methods
@@ -861,7 +873,8 @@ async fn status_metrics_preserve_sdk_descriptors_and_global_registrations() {
 /// first hard fork or a later one, nor under `--state-pruning N`, as an SDK node without archive
 /// state pruning leaves it out. Both payment queries and the Subtensor queries
 /// are served. Unsafe methods follow sc-cli's
-/// `--rpc-methods`, the replaced `state_queryStorage` refusing as the SDK's refuses and the
+/// `--rpc-methods`, the replaced `state_queryStorage` refusing as the SDK's refuses unless
+/// `--enable-query-storage-rpc` opens it, and the
 /// replaced `state_queryStorageAt` answering as the SDK's safe method answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
@@ -885,6 +898,7 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
         (genesis(), &["--sync=full"][..], false),
         (later, &["--sync=warp"][..], false),
         (genesis(), &["--sync=full", "--enable-warp-sync-checkpoint-rpc"][..], false),
+        (genesis(), &["--sync=full", "--enable-query-storage-rpc"][..], false),
         (genesis(), &["--sync=full", "--state-pruning=16"][..], false),
     ] {
         let directory = shukuzo_test_utils::directory::scratch();
@@ -942,18 +956,15 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
             let (listed, _) = node.rpc.handlers().rpc_query(&request.to_string()).await.unwrap();
             let listed: Value = serde_json::from_str(&listed).unwrap();
             assert_eq!(listed["result"]["methods"].as_array().unwrap().len(), served.len());
+            let handles = node.rpc.handlers().handle();
             for method in &served {
                 assert!(listed["result"]["methods"].as_array().unwrap().contains(&json!(method)));
-                let query = json!({"jsonrpc":"2.0","id":1,"method":method,"params":[]}).to_string();
-                let (answer, _) = node
-                    .wait("an in-memory method answers", node.rpc.handlers().rpc_query(&query))
-                    .await
-                    .unwrap();
-                assert_ne!(
-                    serde_json::from_str::<Value>(&answer).unwrap()["error"]["code"],
-                    -32601,
-                    "{method}"
+                let subscription = matches!(
+                    handles.method(method),
+                    Some(jsonrpsee::core::server::MethodCallback::Subscription(_))
                 );
+                let answer = probe_method(&node, method, subscription).await;
+                assert_ne!(answer["error"]["code"], -32601, "{method}");
             }
         }
         assert!(served.contains("payment_queryInfo"));
@@ -987,16 +998,18 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
         let params = json!([[], node.client.info().genesis_hash]);
         let request =
             json!({"jsonrpc": "2.0", "id": 1, "method": "state_queryStorage", "params": params});
-        let (refused_by_sdk, _) = node
+        let open = archive || flags.contains(&"--enable-query-storage-rpc");
+        let sdk_queries = node.sdk(flags, if open { DenyUnsafe::No } else { DenyUnsafe::Yes });
+        let (answered_by_sdk, _) = node
             .wait(
                 "the SDK JSON-RPC response",
-                sdk_methods.raw_json_request(&request.to_string(), 1),
+                sdk_queries.raw_json_request(&request.to_string(), 1),
             )
             .await
             .unwrap();
         assert_eq!(
             node.call("state_queryStorage", params.clone()).await,
-            serde_json::from_str::<Value>(&refused_by_sdk).unwrap(),
+            serde_json::from_str::<Value>(&answered_by_sdk).unwrap(),
         );
         let request =
             json!({"jsonrpc": "2.0", "id": 1, "method": "state_queryStorageAt", "params": params});
@@ -1010,7 +1023,7 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
         let answered = node.call("state_queryStorageAt", params).await;
         assert!(answered.get("result").is_some(), "{answered}");
         assert_eq!(answered, serde_json::from_str::<Value>(&answered_by_sdk).unwrap());
-        drop(sdk_methods);
+        drop((sdk_methods, sdk_queries));
         node.shutdown().await;
         if archive {
             let reopened = start(directory.path(), &genesis_document(), &["--sync=full"], None);
@@ -1035,6 +1048,7 @@ async fn query_storage_answers_as_the_sdk() {
     let sdk = node.sdk(&flags, DenyUnsafe::No);
     let (first, long, absent) = (b"first".as_slice(), [7; 40], b"absent".as_slice());
     let mut state = genesis_state();
+    let mut before = state.clone();
     let mut blocks = vec![generated::genesis()];
     let point = b"point".as_slice();
     let chain: [Writes<'_>; 8] = [
@@ -1049,9 +1063,16 @@ async fn query_storage_answers_as_the_sdk() {
     ];
     for changes in chain {
         let parent = blocks.last().unwrap().clone();
+        before = state.clone();
         blocks.push(node.import(&parent, &mut state, writes(None, changes), NewBlockState::Best));
     }
     let hash = |number: usize| blocks[number].hash();
+    let displaced = node.import(
+        &blocks[7],
+        &mut before,
+        writes(None, &[(first, Some(b"d"))]),
+        NewBlockState::Normal,
+    );
     node.client.finalize_block(hash(8), None, true).unwrap();
     let fork = node.import(
         &blocks[8],
@@ -1079,6 +1100,11 @@ async fn query_storage_answers_as_the_sdk() {
         json!([[], hash(5), unknown]),
         json!([[], hash(8), hash(5)]),
         json!([[], fork.hash(), best.hash()]),
+        json!([[key(first), key(&long)], hash(5), fork.hash()]),
+        json!([[key(first)], hash(8), fork.hash()]),
+        json!([[key(first)], fork.hash(), fork.hash()]),
+        json!([[key(first)], hash(5), displaced.hash()]),
+        json!([[], displaced.hash(), best.hash()]),
         json!([[key(first)], hash(8), hash(5)]),
         json!([[key(first)], fork.hash(), best.hash()]),
         json!([[key(first)], unknown, hash(8)]),
@@ -1454,9 +1480,19 @@ async fn closed_connections_stop_state_queries() {
     node.shutdown().await;
 }
 
-/// The events of the storage diff subscription `request` makes on `module`, through its done or
+enum DiffClient<'target> {
+    Sdk(&'target RpcModule<()>),
+    Ws(&'target jsonrpsee::core::client::Client),
+}
+
+enum DiffStream {
+    Sdk(tokio::sync::mpsc::Receiver<String>),
+    Ws(jsonrpsee::core::client::Subscription<Value>),
+}
+
+/// The events of the storage diff subscription `params` makes on `client`, through its done or
 /// error event, each notification's result alone, as its subscription id is the server's choice.
-async fn diff_events(node: &Node, module: &RpcModule<()>, request: &str) -> Vec<Value> {
+async fn diff_events(node: &Node, client: DiffClient<'_>, params: &Value) -> Vec<Value> {
     let last = core::cell::RefCell::new(Value::Null);
     let result = wait::value(
         "the storage diff subscription's done or error event",
@@ -1464,20 +1500,51 @@ async fn diff_events(node: &Node, module: &RpcModule<()>, request: &str) -> Vec<
         || format!("last event: {}", last.borrow()),
         node.ended.clone(),
         tokio::time::timeout(wait::ANSWER, async {
-            let (response, mut notifications) =
-                module.raw_json_request(request, 1024).await.unwrap();
-            // reason: an in-memory subscription's id is a number, a served one's a string.
-            let id = &serde_json::from_str::<Value>(&response).unwrap()["result"];
-            assert!(id.is_u64() || id.is_string(), "{response}");
+            let mut stream = match client {
+                DiffClient::Sdk(module) => {
+                    let request = json!(
+                        {"jsonrpc":"2.0","id":1,"method":"archive_v1_storageDiff","params":params}
+                    )
+                    .to_string();
+                    let (response, notifications) =
+                        module.raw_json_request(&request, 1024).await.unwrap();
+                    let id = &serde_json::from_str::<Value>(&response).unwrap()["result"];
+                    assert!(id.is_u64() || id.is_string(), "{response}");
+                    DiffStream::Sdk(notifications)
+                }
+                DiffClient::Ws(ws) => {
+                    let mut args = jsonrpsee::core::params::ArrayParams::new();
+                    for item in params.as_array().unwrap() {
+                        args.insert(item).unwrap();
+                    }
+                    DiffStream::Ws(
+                        ws.subscribe(
+                            "archive_v1_storageDiff",
+                            args,
+                            "archive_v1_storageDiff_stopStorageDiff",
+                        )
+                        .await
+                        .unwrap(),
+                    )
+                }
+            };
             let mut events = Vec::new();
+            // Bound: reads until the subscription emits its done or error event.
             loop {
-                let notification = notifications
-                    .recv()
-                    .await
-                    .expect("storage diff subscription ended before its done or error event");
-                let event =
-                    serde_json::from_str::<Value>(&notification).unwrap()["params"]["result"]
-                        .clone();
+                let event = match &mut stream {
+                    DiffStream::Sdk(notifications) => {
+                        let notification = notifications.recv().await.expect(
+                            "storage diff subscription ended before its done or error event",
+                        );
+                        serde_json::from_str::<Value>(&notification).unwrap()["params"]["result"]
+                            .clone()
+                    }
+                    DiffStream::Ws(notifications) => notifications
+                        .next()
+                        .await
+                        .expect("storage diff subscription ended before its done or error event")
+                        .unwrap(),
+                };
                 let done =
                     matches!(event["event"].as_str(), Some("storageDiffDone" | "storageDiffError"));
                 let _ = last.replace(event.clone());
@@ -1511,6 +1578,7 @@ async fn storage_diff_answers_as_the_sdk() {
     let flags = ["--sync=full", "--state-pruning=archive-canonical"];
     let node = start(directory.path(), &genesis_document(), &flags, None);
     let sdk = node.sdk(&flags, DenyUnsafe::No);
+    let ws = websocket(&node).await;
     let child = ChildInfo::new_default(b"c");
     let mut state = genesis_state();
     let genesis = generated::genesis();
@@ -1531,9 +1599,9 @@ async fn storage_diff_answers_as_the_sdk() {
     let b2 = node.import(&b1, &mut state, second, NewBlockState::Best);
     let b3 =
         node.import(&b2, &mut state, writes(None, &[(b"k1", Some(b"b"))]), NewBlockState::Best);
-    let noop = json!({"jsonrpc":"2.0","id":1,"method":"archive_v1_storageDiff","params":[b3.hash(),[],b2.hash()]}).to_string();
-    let expected = diff_events(&node, &sdk, &noop).await;
-    assert_eq!(diff_events(&node, &node.rpc.handlers().handle(), &noop).await, expected);
+    let noop = json!([b3.hash(), [], b2.hash()]);
+    let expected = diff_events(&node, DiffClient::Sdk(&sdk), &noop).await;
+    assert_eq!(diff_events(&node, DiffClient::Ws(&ws), &noop).await, expected);
     let fork = node.import(
         &b1,
         &mut at_b1.clone(),
@@ -1629,16 +1697,18 @@ async fn storage_diff_answers_as_the_sdk() {
             node.client.finalize_block(b5.hash(), None, true).unwrap();
         }
         for params in cases(fork_pruned) {
-            let request = json!({"jsonrpc": "2.0", "id": 1, "method": "archive_v1_storageDiff", "params": params})
-                .to_string();
-            let served = diff_events(&node, &node.rpc.handlers().handle(), &request).await;
-            assert_eq!(served, diff_events(&node, &sdk, &request).await, "{params}");
+            let served = diff_events(&node, DiffClient::Ws(&ws), &params).await;
+            assert_eq!(
+                served,
+                diff_events(&node, DiffClient::Sdk(&sdk), &params).await,
+                "{params}"
+            );
             if params == json!([b2.hash(), [], null]) {
                 assert_eq!(served.len(), 5, "{served:?}");
             }
         }
     }
-    drop(sdk);
+    drop((ws, sdk));
     node.shutdown().await;
 }
 
@@ -1794,6 +1864,112 @@ async fn metadata_answers_as_the_sdk() {
     let message = answer["error"]["message"].as_str().unwrap();
     assert!(message.contains("Metadata_metadata"), "{answer}");
     drop(sdk);
+    node.shutdown().await;
+}
+
+/// Every call that waits for the form of code the workers cannot run ends in the SDK client's
+/// refusal of that code, while its recorded version still answers, and its metadata once the
+/// finalized block's admission records it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_without_a_form_is_refused_as_the_sdk_refuses_it() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let node = start(directory.path(), &genesis_document(), &["--sync=full"], None);
+    let code = metadata_runtime(2, None, Some(named_metadata("Typed")));
+    let missing = wat::parse_str(
+        r#"(module (import "env" "ext_probe_missing_version_1" (func)) (memory (export "memory") 2) (global (export "__heap_base") i32 (i32.const 1024)))"#,
+    )
+    .unwrap();
+    let executor = sc_executor::WasmExecutor::<shukuzo_executor::HostFunctions>::builder().build();
+    let refused = sc_executor::RuntimeVersionOf::runtime_version(
+        &executor,
+        &mut sp_state_machine::BasicExternalities::default(),
+        &sp_core::traits::RuntimeCode {
+            code_fetcher: &sp_core::traits::WrappedRuntimeCode(missing.as_slice().into()),
+            hash: vec![0],
+            heap_pages: None,
+        },
+    )
+    .unwrap_err();
+    let expected = ErrorObjectOwned::from(sc_rpc_api::state::error::Error::Client(Box::new(
+        sp_blockchain::Error::VersionInvalid(format!("{refused}")),
+    )));
+    // reason: import refuses such code, so its form is refused under the identity of code that runs.
+    let form = node
+        .store
+        .chain()
+        .executor()
+        .worker_form(&BlakeTwo256::hash(&code).0, move || Ok(Arc::from(missing)))
+        .unwrap();
+    let block = node.import(
+        &generated::genesis(),
+        &mut genesis_state(),
+        writes(None, &[(well_known_keys::CODE, Some(&code))]),
+        NewBlockState::Best,
+    );
+    let calls = futures::future::join_all(
+        (0..4).map(|_| node.call("state_getMetadata", json!([block.hash()]))),
+    );
+    for answer in calls.await {
+        let error: ErrorObjectOwned = serde_json::from_value(answer["error"].clone()).unwrap();
+        assert_eq!(error, expected);
+    }
+    assert!(form.wait(None).is_err());
+    let version = node.call("state_getRuntimeVersion", json!([block.hash()])).await;
+    assert_eq!(version["result"]["specVersion"], 2, "{version}");
+    node.client.finalize_block(block.hash(), None, true).unwrap();
+    let metadata = node.call("state_getMetadata", json!([block.hash()])).await;
+    let recorded = format!("0x{}", hex::encode(named_metadata("Typed").encode()));
+    assert_eq!(metadata["result"], recorded, "{metadata}");
+    node.shutdown().await;
+}
+
+/// The workers' forms of the runtime a node starts with and of one a new block brings are compiled
+/// before any call asks for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_runtime_is_compiled_before_a_call_asks() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let document = genesis_document();
+    let (config, command) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
+    let cache = service::executor_cache_directory(&config.data_path);
+    let node = configured(config, command, &document);
+    let forms = || -> Vec<String> {
+        let engines = std::fs::read_dir(&cache).unwrap();
+        engines
+            .flat_map(|engine| std::fs::read_dir(engine.unwrap().path()).unwrap())
+            .map(|form| form.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    let compiled = async |code: &[u8]| {
+        let name = format!("{}-d", hex::encode(BlakeTwo256::hash(code)));
+        until(
+            "the form is compiled",
+            forms,
+            |forms| forms.iter().any(|form| form.starts_with(&name)),
+            node.ended.clone(),
+        )
+        .await;
+    };
+    let code = metadata_runtime(2, None, Some(named_metadata("Typed")));
+    compiled(&generated::code()).await;
+    let write = [(well_known_keys::CODE, Some(code.as_slice()))];
+    let (root, transaction) = genesis_state().storage_root(write.into_iter(), StateVersion::V1);
+    let mut params = sc_consensus::BlockImportParams::new(
+        sp_consensus::BlockOrigin::NetworkBroadcast,
+        history::child(&generated::genesis(), root),
+    );
+    params.body = Some(Vec::new());
+    params.state_action = sc_consensus::StateAction::ApplyChanges(
+        sc_consensus::StorageChanges::Changes(sp_state_machine::StorageChanges {
+            main_storage_changes: vec![(well_known_keys::CODE.to_vec(), Some(code.clone()))],
+            transaction,
+            transaction_storage_root: root,
+            ..Default::default()
+        }),
+    );
+    params.fork_choice = Some(sc_consensus::ForkChoiceStrategy::Custom(true));
+    let imported = (*node.client).import_block(params).await.unwrap();
+    assert!(matches!(imported, sc_consensus::ImportResult::Imported(_)), "{imported:?}");
+    compiled(&code).await;
     node.shutdown().await;
 }
 

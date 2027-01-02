@@ -21,7 +21,13 @@
 
 //! [Multicast DNS](https://en.wikipedia.org/wiki/Multicast_DNS) implementation.
 
-use crate::{transport::manager::TransportManagerHandle, DEFAULT_CHANNEL_SIZE};
+use crate::{
+    transport::{
+        common::reach,
+        manager::{address::AddressSource, TransportManagerHandle},
+    },
+    PeerId, DEFAULT_CHANNEL_SIZE,
+};
 
 use futures::Stream;
 use multiaddr::Multiaddr;
@@ -38,7 +44,6 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 
 use std::{
-    collections::HashSet,
     net,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -60,7 +65,7 @@ const SERVICE_NAME: &str = "_p2p._udp.local";
 /// Events emitted by mDNS.
 // #[derive(Debug, Clone)]
 pub enum MdnsEvent {
-    /// One or more addresses discovered.
+    /// One or more peers discovered, each as `/p2p/<peer>`. Their addresses are known to `Litep2p`.
     Discovered(Vec<Multiaddr>),
 }
 
@@ -101,7 +106,7 @@ pub(crate) struct Mdns {
     event_tx: Sender<MdnsEvent>,
 
     /// Handle to `TransportManager`.
-    _transport_handle: TransportManagerHandle,
+    transport_handle: TransportManagerHandle,
 
     // Username.
     username: String,
@@ -114,15 +119,12 @@ pub(crate) struct Mdns {
 
     /// Listen addresses.
     listen_addresses: Vec<Arc<str>>,
-
-    /// Discovered addresses.
-    discovered: HashSet<Multiaddr>,
 }
 
 impl Mdns {
     /// Create new [`Mdns`].
     pub(crate) fn new(
-        _transport_handle: TransportManagerHandle,
+        transport_handle: TransportManagerHandle,
         config: Config,
         listen_addresses: Vec<Multiaddr>,
     ) -> crate::Result<Self> {
@@ -135,17 +137,15 @@ impl Mdns {
         )?;
         socket.set_multicast_loop_v4(true)?;
         socket.set_multicast_ttl_v4(255)?;
-        socket.join_multicast_v4(&IPV4_MULTICAST_ADDRESS, &Ipv4Addr::UNSPECIFIED)?;
         socket.set_nonblocking(true)?;
 
         let mut query_interval = tokio::time::interval(config.query_interval);
         query_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         Ok(Self {
-            _transport_handle,
+            transport_handle,
             event_tx: config.tx,
             next_query_id: 1337u16,
-            discovered: HashSet::new(),
             query_interval,
             receive_buffer: vec![0u8; 4096],
             username: rand::thread_rng()
@@ -164,7 +164,7 @@ impl Mdns {
     /// Get next query ID.
     fn next_query_id(&mut self) -> u16 {
         let query_id = self.next_query_id;
-        self.next_query_id += 1;
+        self.next_query_id = query_id.wrapping_add(1);
 
         query_id
     }
@@ -172,6 +172,12 @@ impl Mdns {
     /// Send mDNS query on the network.
     async fn on_outbound_request(&mut self) -> crate::Result<()> {
         tracing::debug!(target: LOG_TARGET, "send outbound query");
+
+        // Joined here because a machine can start without a network or move to another one.
+        match self.socket.join_multicast_v4(IPV4_MULTICAST_ADDRESS, Ipv4Addr::UNSPECIFIED) {
+            Err(error) if error.kind() != std::io::ErrorKind::AddrInUse => return Err(error.into()),
+            _ => {}
+        }
 
         let mut packet = Packet::new_query(self.next_query_id());
 
@@ -279,6 +285,16 @@ impl Mdns {
             .collect()
     }
 
+    /// Add `address`, which is an IP address, to the known ones of its peer. Returns `/p2p/<peer>`
+    /// if it was taken.
+    fn add_known_address(&mut self, address: Multiaddr) -> Option<Multiaddr> {
+        reach::ip(&address)?;
+        let peer = PeerId::try_from_multiaddr(&address)?;
+        let address = std::iter::once(address);
+        let added = self.transport_handle.add_known_address(&peer, address, AddressSource::Mdns);
+        (added > 0).then(|| multiaddr::Protocol::P2p(peer.into()).into())
+    }
+
     /// Event loop for [`Mdns`].
     pub(crate) async fn start(mut self) {
         tracing::debug!(target: LOG_TARGET, "starting mdns event loop");
@@ -294,16 +310,18 @@ impl Mdns {
                 },
 
                 result = self.socket.recv_from(&mut self.receive_buffer) => match result {
+                    // RFC 6762, section 11: an answer from another network is not of this link.
+                    Ok((_, address)) if !reach::is_attached(address.ip()) => {}
                     Ok((nread, address)) => match Packet::parse(&self.receive_buffer[..nread]) {
                         Ok(packet) => match packet.has_flags(PacketFlag::RESPONSE) {
                             true => {
-                                let to_forward = self.on_inbound_response(packet).into_iter().filter_map(|address| {
-                                    self.discovered.insert(address.clone()).then_some(address)
-                                })
-                                .collect::<Vec<_>>();
+                                let addresses = self.on_inbound_response(packet).into_iter();
+                                let peers: Vec<_> = addresses
+                                    .filter_map(|address| self.add_known_address(address))
+                                    .collect();
 
-                                if !to_forward.is_empty() {
-                                    let _ = self.event_tx.send(MdnsEvent::Discovered(to_forward)).await;
+                                if !peers.is_empty() {
+                                    let _ = self.event_tx.send(MdnsEvent::Discovered(peers)).await;
                                 }
                             }
                             false => if let Some(response) = self.on_inbound_request(packet) {
@@ -336,11 +354,47 @@ mod tests {
     use super::*;
     use crate::{
         crypto::ed25519::Keypair,
-        transport::manager::{limits::ConnectionLimitsConfig, TransportManager},
+        transport::manager::{limits::ConnectionLimitsConfig, SupportedTransport, TransportManager},
         BandwidthSink,
     };
     use futures::StreamExt;
-    use multiaddr::Protocol;
+    use std::collections::HashSet;
+
+    #[tokio::test]
+    async fn queries_continue_past_the_last_id() {
+        let (config, _events) = Config::new(Duration::from_secs(5));
+        let (_manager, handle) = TransportManager::new(
+            Keypair::generate(),
+            HashSet::new(),
+            BandwidthSink::new(),
+            8usize,
+            ConnectionLimitsConfig::default(),
+        );
+        let mut mdns = Mdns::new(handle, config, Vec::new()).unwrap();
+        mdns.next_query_id = u16::MAX;
+
+        mdns.on_outbound_request().await.unwrap();
+        mdns.on_outbound_request().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn listen_addresses_are_ip_addresses() {
+        let (config, _events) = Config::new(Duration::from_secs(5));
+        let (_manager, handle) = TransportManager::new(
+            Keypair::generate(),
+            HashSet::from_iter([SupportedTransport::Tcp]),
+            BandwidthSink::new(),
+            8usize,
+            ConnectionLimitsConfig::default(),
+        );
+        let mut mdns = Mdns::new(handle, config, Vec::new()).unwrap();
+        let peer = PeerId::random();
+
+        for (host, taken) in [("ip4/127.0.0.1", true), ("dns4/localhost", false)] {
+            let address = format!("/{host}/tcp/30333/p2p/{peer}").parse().unwrap();
+            assert_eq!(mdns.add_known_address(address).is_some(), taken);
+        }
+    }
 
     #[tokio::test]
     async fn mdns_works() {
@@ -351,7 +405,7 @@ mod tests {
         let (config1, mut stream1) = Config::new(Duration::from_secs(5));
         let (_manager1, handle1) = TransportManager::new(
             Keypair::generate(),
-            HashSet::new(),
+            HashSet::from_iter([SupportedTransport::Tcp]),
             BandwidthSink::new(),
             8usize,
             ConnectionLimitsConfig::default(),
@@ -374,7 +428,7 @@ mod tests {
         let (config2, mut stream2) = Config::new(Duration::from_secs(5));
         let (_manager1, handle2) = TransportManager::new(
             Keypair::generate(),
-            HashSet::new(),
+            HashSet::from_iter([SupportedTransport::Tcp]),
             BandwidthSink::new(),
             8usize,
             ConnectionLimitsConfig::default(),
@@ -397,54 +451,20 @@ mod tests {
         tokio::spawn(mdns1.start());
         tokio::spawn(mdns2.start());
 
+        let peer1 = "/p2p/12D3KooWNP463TyS3vUpmekjjZ2dg7xy1WHNMM7MqfsMevMTaaaa".parse().unwrap();
+        let peer2 = "/p2p/12D3KooWNP463TyS3vUpmekjjZ2dg7xy1WHNMM7MqfsMevMTbbbb".parse().unwrap();
         let mut peer1_discovered = false;
         let mut peer2_discovered = false;
 
         while !peer1_discovered && !peer2_discovered {
             tokio::select! {
-                event = stream1.next() => match event.unwrap() {
-                    MdnsEvent::Discovered(addrs) => {
-                        if addrs.len() == 2 {
-                            let mut iter = addrs[0].iter();
-
-                            if !std::matches!(iter.next(), Some(Protocol::Ip4(_) | Protocol::Ip6(_))) {
-                                continue
-                            }
-
-                            match iter.next() {
-                                Some(Protocol::Tcp(port)) => {
-                                    if port != 9999 {
-                                        continue
-                                    }
-                                }
-                                _ => continue,
-                            }
-
-                            peer1_discovered = true;
-                        }
-                    }
-                },
-                event = stream2.next() => match event.unwrap() {
-                    MdnsEvent::Discovered(addrs) => {
-                        if addrs.len() == 2 {
-                            let mut iter = addrs[0].iter();
-
-                            if !std::matches!(iter.next(), Some(Protocol::Ip4(_) | Protocol::Ip6(_))) {
-                                continue
-                            }
-
-                            match iter.next() {
-                                Some(Protocol::Tcp(port)) => {
-                                    if port != 8888 {
-                                        continue
-                                    }
-                                }
-                                _ => continue,
-                            }
-
-                            peer2_discovered = true;
-                        }
-                    }
+                event = stream1.next() => {
+                    let MdnsEvent::Discovered(peers) = event.unwrap();
+                    peer2_discovered |= peers.contains(&peer2);
+                }
+                event = stream2.next() => {
+                    let MdnsEvent::Discovered(peers) = event.unwrap();
+                    peer1_discovered |= peers.contains(&peer1);
                 }
             }
         }

@@ -24,10 +24,10 @@ fn candidates(state: &BlockTrie, (previous, ancestor): (&BlockTrie, u32)) -> Vec
     let Some(keys) = state.transition_keys(previous, ancestor).unwrap() else {
         panic!("the store keeps the transition")
     };
-    let mut found = Vec::new();
-    while let Some(key) = keys.next(None, &[], found.last().map(Vec::as_slice)).unwrap() {
-        found.push(key);
-    }
+    let (found, more) = keys
+        .page(None, &[], None, usize::MAX, &mut shukuzo_core::memory::Charge::default())
+        .unwrap();
+    assert!(!more);
     found
 }
 

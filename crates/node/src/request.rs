@@ -11,7 +11,7 @@ use sc_network_common::sync::message::{
     BlockAttributes, BlockData, BlockRequest, Direction, FromBlock,
 };
 use sc_network_sync::block_relay_protocol::{BlockDownloader, BlockResponseError};
-use shukuzo_core::block::Block;
+use shukuzo_core::block::{Block, Header};
 use shukuzo_core::memory::Budget;
 use shukuzo_core::scale::{self, ScaleError};
 use shukuzo_store::execution::Requests;
@@ -70,18 +70,81 @@ pub(crate) fn punish<R: FnOnce(PeerId, ReputationChange), D: FnOnce(PeerId)>(
     }
 }
 
-/// The fastest of the `candidates`, peers with their response times, that is idle and has not
-/// failed this request; unmeasured peers go first.
-pub(crate) fn select_peer(
-    candidates: &crate::fetch::Latencies,
-    busy: &BTreeSet<PeerId>,
-    excluded: &BTreeSet<PeerId>,
+/// What a connected peer's last answer says of it, the least asked first: a new peer is tried
+/// once before those that served, and one whose last answer was empty or failed waits until no
+/// other has room.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Peer {
+    #[default]
+    Unasked,
+    /// Its last answer was accepted after `latency`; `allowed` requests may be in flight to it at
+    /// once, a number that no longer grows once it was `full`.
+    Served {
+        latency: Duration,
+        allowed: usize,
+        full: bool,
+    },
+    Failed,
+}
+
+impl Peer {
+    /// Its answer after `elapsed` was accepted.
+    pub(crate) fn accepted(&mut self, elapsed: Duration, timeout: Duration) {
+        let full = matches!(self, Self::Served { latency: _, allowed: _, full: true });
+        let held = self.allowed();
+        let allowed = if full { held } else { allowed(held, elapsed, timeout) };
+        *self = Self::Served { latency: elapsed, allowed, full };
+    }
+
+    /// It refused a request while `flying` others are in flight: they fill its queue. One more
+    /// would be refused again, and each refusal spends one of the few sends a request has.
+    pub(crate) fn full(&mut self, flying: usize) {
+        if let Self::Served { latency: _, allowed, full } = self {
+            *allowed = (*allowed).min(flying);
+            *full = true;
+        }
+    }
+
+    /// The requests that may be in flight to it at once.
+    pub(crate) fn allowed(self) -> usize {
+        match self {
+            Self::Unasked | Self::Failed => 1,
+            Self::Served { latency: _, allowed, full: _ } => allowed,
+        }
+    }
+
+    /// Its place in the order with one more request beside the `flying` ones: a peer that served
+    /// counts as its queue would answer the last of them.
+    fn beside(self, flying: usize) -> Self {
+        match self {
+            Self::Served { latency, allowed, full } => {
+                let due = u32::try_from(flying + 1).unwrap_or(u32::MAX);
+                Self::Served { latency: latency.saturating_mul(due), allowed, full }
+            }
+            Self::Unasked | Self::Failed => self,
+        }
+    }
+}
+
+/// The requests that may be in flight at once to a peer `allowed` so many, once its answer after
+/// `elapsed` was accepted: one more where that took less than an eighth of the protocol's
+/// `timeout`. The answers under way at that point raise it too, so its queue takes up to a
+/// quarter of the timeout, and a connection that becomes slower still answers in time.
+pub(crate) fn allowed(allowed: usize, elapsed: Duration, timeout: Duration) -> usize {
+    allowed + usize::from(elapsed < timeout / 8)
+}
+
+/// The peer of `connected` to ask first, of those `flying` gives the number of requests in flight
+/// for: among the peers that served, the one whose queue would answer soonest.
+pub(crate) fn select_peer<F: Fn(&PeerId, Peer) -> Option<usize>>(
+    connected: &crate::fetch::Connected,
+    flying: F,
 ) -> Option<PeerId> {
-    candidates
+    connected
         .iter()
-        .filter(|(peer, _)| !busy.contains(*peer) && !excluded.contains(*peer))
-        .min_by_key(|(peer, elapsed)| (*elapsed, *peer))
-        .map(|(peer, _)| *peer)
+        .filter_map(|(id, &peer)| flying(id, peer).map(|flying| (peer.beside(flying), *id)))
+        .min()
+        .map(|(_, id)| id)
 }
 
 // The received bytes, protobuf fields and extracted blocks each have the SDK response budget:
@@ -147,24 +210,29 @@ impl<K: Ord> Backoff<K> {
 /// One block decoded from a native block response under the response's shared memory budget.
 pub(crate) struct Decoded {
     pub hash: Option<sp_core::H256>,
-    pub header: Option<shukuzo_core::block::Header>,
+    pub header: Option<Header>,
     pub body: Vec<Vec<u8>>,
     pub justifications: Option<sp_runtime::Justifications>,
 }
 
-/// Descending headers linked to each other, with their sender. Their connection to a trusted
-/// child and their bodies' commitments remain the consuming `Ancestry::push` transition's work.
+/// Descending headers linked to each other, with their sender and its response time. Their
+/// connection to a trusted child and their bodies' commitments remain the consuming
+/// `Ancestry::push` transition's work.
 pub(crate) struct Linked {
     peer: PeerId,
+    elapsed: Duration,
     blocks: BlockBodies,
 }
 
-type BlockBodies = Vec<(shukuzo_core::block::Header, Vec<Vec<u8>>)>;
+type BlockBodies = Vec<(Header, Vec<Vec<u8>>)>;
 
 impl Linked {
-    pub(crate) fn try_new(peer: &PeerId, blocks: Vec<Decoded>) -> Result<Self, ReputationChange> {
-        let mut linked: Vec<(shukuzo_core::block::Header, Vec<Vec<u8>>)> =
-            Vec::with_capacity(blocks.len());
+    pub(crate) fn try_new(
+        peer: &PeerId,
+        elapsed: Duration,
+        blocks: Vec<Decoded>,
+    ) -> Result<Self, ReputationChange> {
+        let mut linked: Vec<(Header, Vec<Vec<u8>>)> = Vec::with_capacity(blocks.len());
         for block in blocks {
             let Some(header) = block.header else { return Err(rep::BAD_RESPONSE) };
             if let Some((child, _)) = linked.last()
@@ -175,11 +243,11 @@ impl Linked {
             }
             linked.push((header, block.body));
         }
-        Ok(Self { peer: *peer, blocks: linked })
+        Ok(Self { peer: *peer, elapsed, blocks: linked })
     }
 
-    pub(crate) fn into_blocks(self) -> (PeerId, BlockBodies) {
-        (self.peer, self.blocks)
+    pub(crate) fn into_blocks(self) -> (PeerId, Duration, BlockBodies) {
+        (self.peer, self.elapsed, self.blocks)
     }
 }
 
@@ -498,7 +566,37 @@ fn extract_blocks(
             justifications,
         });
     }
+    consecutive(request, &blocks)?;
     Ok(blocks)
+}
+
+/// The highest block number a peer is believed. Chain sync adds to the numbers peers give without
+/// checking the sum, and no chain comes near this one.
+pub(crate) const HIGHEST: u32 = u32::MAX / 2;
+
+/// Checks that the headers of `blocks` start at the block `request` is from and go on in its
+/// direction without a gap, none above `HIGHEST`.
+pub(crate) fn consecutive(
+    request: &BlockRequest<Block>,
+    blocks: &[BlockData<Block>],
+) -> Result<(), BlockResponseError> {
+    let mut last = None::<u32>;
+    for header in blocks.iter().filter_map(|block| block.header.as_ref()) {
+        let number = header.number;
+        let follows = match (last, &request.direction, &request.from) {
+            (None, _, FromBlock::Hash(hash)) => header.hash() == *hash,
+            (None, _, FromBlock::Number(first)) => number == *first,
+            (Some(last), Direction::Ascending, _) => last + 1 == number,
+            (Some(last), Direction::Descending, _) => last.checked_sub(1) == Some(number),
+        };
+        if !follows || number > HIGHEST {
+            return Err(BlockResponseError::ExtractionFailed(format!(
+                "block {number} is not the one asked for in its place"
+            )));
+        }
+        last = Some(number);
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -564,7 +662,8 @@ impl Downloader {
     /// is unknown or off the canonical chain retires once finality passes the head recorded at
     /// reservation.
     pub(crate) fn retire_finalized(&self) -> Result<(), shukuzo_store::StoreError> {
-        let Some((head, _)) = self.store.head() else { return Ok(()) };
+        let shukuzo_store::Window { start: _, bodies, head } = self.store.window();
+        let Some(head) = head else { return Ok(()) };
         self.counts.retire_blocks(|encoded, recorded| {
             let BlockKey { from, maximum, direction, fields, multiple: _ }: BlockKey<
                 FromBlock<sp_core::H256, u32>,
@@ -604,7 +703,8 @@ impl Downloader {
             }
             for number in low..=high {
                 let Some(hash) = self.store.hash(number)? else { return Ok(false) };
-                if fields.contains(BlockAttributes::BODY) && !self.store.has_body(&hash)? {
+                let required = fields.contains(BlockAttributes::BODY) && number >= bodies;
+                if required && !self.store.has_body(&hash)? {
                     return Ok(false);
                 }
             }

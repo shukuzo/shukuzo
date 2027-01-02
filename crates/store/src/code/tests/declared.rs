@@ -1,5 +1,6 @@
 //! The declaration history against the codes a store records.
 
+use core::assert_matches;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -567,7 +568,7 @@ fn forgetting(
 fn pruning_leaves_the_declarations_of_the_kept_codes() {
     let (narrow, wide) = (scale_info::meta_type::<u32>(), scale_info::meta_type::<u64>());
     let input = Input {
-        first: 0,
+        first: 1,
         codes: [
             runtime(1, "Old", &[("Changed", narrow), ("Kept", narrow), ("Removed", narrow)]),
             runtime(2, "Old", &[("Changed", wide), ("Kept", narrow)]),
@@ -581,6 +582,10 @@ fn pruning_leaves_the_declarations_of_the_kept_codes() {
     let pruned = rows(&store);
     assert!(pruned.len() < recorded.len(), "{} of {} rows", pruned.len(), recorded.len());
     assert!(revision(&store) > admitted);
+    let clock = store.read_view().clock().unwrap();
+    assert_eq!(clock.blocks(), 64..=200);
+    assert_matches!(clock.at(63), Err(StoreError::MissingTimeCode { first: 63, last: 63 }));
+    assert_matches!(clock.at(62), Err(StoreError::MissingHistory { block: 62 }));
     let forgotten = BlakeTwo256::hash(&codes[0]).0;
     for (key, value) in &pruned {
         let names = if key.1.is_empty() && key.0 == 0 {
@@ -602,7 +607,7 @@ fn pruning_leaves_the_declarations_of_the_kept_codes() {
 
 fn record_code(store: &Store, number: u32, blob: &[u8]) {
     let hash = BlakeTwo256::hash(blob).0;
-    let code = store.runtimes().code_with(&hash, || Ok(blob), || Ok(None)).unwrap();
+    let code = store.runtimes().code(&hash, || Ok(blob)).unwrap();
     let transaction = store.core().db.begin_write().unwrap();
 
     crate::code::history::record::<crate::code::history::CodeHash>(
@@ -1450,6 +1455,35 @@ fn missing_metadata_keeps_the_missing_source_state() {
     let (_directory, store, _) = tests::coded(Input::kept(8), |_| 0, &[], |_| None, 12, None, 1024);
     assert!(matches!(selected_metadata(&store, 8), Err(StoreError::MissingHistory { block: 8 })));
     selected_metadata(&store, 9).unwrap();
+}
+
+#[test]
+fn a_block_before_the_first_recorded_runtime_is_refused() {
+    let input = Input {
+        first: 0,
+        codes: [acting::<u32>(1), acting::<u32>(2)],
+        substitutes: serde_json::json!({}),
+    };
+    let (_directory, store, _) =
+        tests::coded(input, |state| usize::from(state >= 4), &[], |_| None, 8, None, 1024);
+    selected_metadata(&store, 4).unwrap();
+    for (from, refused) in [(4, 1..=4), (u32::MAX, 1..=8)] {
+        let write = store.core().db.begin_write().unwrap();
+        write
+            .open_table(declared::DECLARATIONS)
+            .unwrap()
+            .retain(|(_, (_, state)), _| state >= from)
+            .unwrap();
+        store.commit_flushed(write, store.core().facts()).unwrap();
+        for block in 1..=8 {
+            let read = selected_metadata(&store, block);
+            if refused.contains(&block) {
+                assert!(matches!(read, Err(StoreError::MissingRecord)), "{block}: {read:?}");
+            } else {
+                read.unwrap();
+            }
+        }
+    }
 }
 
 #[test]

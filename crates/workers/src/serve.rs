@@ -1,94 +1,55 @@
 //! Serving-child spawn/respawn supervisor and isolated child entry point.
 //!
-//! One serving process `S` holds every client listener and draws dynamic `RLIMIT_DATA` grants from
+//! One serving process `S` holds every client listener and draws dynamic memory grants from
 //! the shared `query_memory` pool with strict priority over SQL statement workers. If `S` exits
 //! (including `EXIT_ALLOCATION = 75`), the supervisor releases its reservation and respawns a fresh
 //! `S` over the same inherited TCP listeners while the node stays unaffected.
 
-#[cfg(target_os = "linux")]
 use core::mem;
-#[cfg(target_os = "linux")]
 use core::time::Duration;
 use std::fs::File;
-use std::io;
-#[cfg(target_os = "linux")]
-use std::io::Write;
-#[cfg(not(target_os = "linux"))]
-use std::io::Write as _;
-#[cfg(target_os = "linux")]
-use std::io::{Error, ErrorKind, IoSliceMut, Read as _};
+use std::io::{self, Error, ErrorKind, Read as _, Write};
 use std::net::TcpListener;
-use std::os::fd::OwnedFd;
-#[cfg(target_os = "linux")]
-use std::os::fd::{AsFd as _, BorrowedFd};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-#[cfg(target_os = "linux")]
-use std::path::Path;
-#[cfg(target_os = "linux")]
 use std::process::ExitStatus;
 use std::sync::Arc;
 
-#[cfg(target_os = "linux")]
-use rustix::net::{self, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
-#[cfg(target_os = "linux")]
 use rustix::process::{self, Pid};
 use shukuzo_wasm_form::{FormFile, PeerWeight};
-#[cfg(target_os = "linux")]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, Interest};
-#[cfg(target_os = "linux")]
 use tokio::process::Child;
-#[cfg(target_os = "linux")]
 use tokio::sync::watch;
 
-#[cfg(target_os = "linux")]
-use crate::control;
-#[cfg(target_os = "linux")]
 use crate::pool::{self, ServingPool, ServingReservation};
-#[cfg(target_os = "linux")]
 use crate::shared_page::SharedPageWriter;
-#[cfg(target_os = "linux")]
 use crate::zygote;
 
 /// Environment variable selecting the serving-child role on standard input before CLI parsing.
 pub const SOCKET: &str = "SHUKUZO_SERVE_FD";
 
-/// Maximum descriptors passed in one `SCM_RIGHTS` control message.
-#[cfg(target_os = "linux")]
-const FD_CHUNK: usize = 8;
-
-/// Ancillary buffer size for one chunk of `FD_CHUNK` descriptors.
-#[cfg(target_os = "linux")]
-const CMSG_SPACE: usize = rustix::cmsg_space!(ScmRights(FD_CHUNK));
-
 /// Number of little-endian `u32` words in the bootstrap header.
-#[cfg(target_os = "linux")]
 const HEADER_WORDS: usize = 8;
 
 /// Fixed bootstrap header length in bytes.
-#[cfg(target_os = "linux")]
 const HEADER_BYTES: usize = HEADER_WORDS * size_of::<u32>();
 
 /// Maximum descriptors accepted in any single inherited group.
-#[cfg(target_os = "linux")]
 const MAX_GROUP_FDS: usize = 1 << 20;
 
 /// Maximum opaque bootstrap payload size accepted by a serving child.
-#[cfg(target_os = "linux")]
 const MAX_PAYLOAD_BYTES: usize = 1 << 20;
 
 /// Flag indicating an optional Prometheus listener descriptor follows.
-#[cfg(target_os = "linux")]
 const FLAG_PROMETHEUS: u32 = 1 << 0;
 
 /// Flag indicating read-only shared page and wakeup descriptors follow.
-#[cfg(target_os = "linux")]
 const FLAG_SHARED_PAGE: u32 = 1 << 1;
 
 /// Readiness byte sent by the serving child once isolation and allocator hooks are installed.
 const READY_BYTE: u8 = 1;
 
 /// Minimum healthy uptime before resetting the respawn backoff to [`pool::MIN_BACKOFF`].
-#[cfg(target_os = "linux")]
 const STABLE_UPTIME: Duration = Duration::from_secs(5);
 
 /// Listeners, three-lane boundary counts, and static payload retained across respawns.
@@ -133,7 +94,7 @@ pub struct Inherited {
     pub control: Vec<UnixStream>,
     /// Serving-child ends of the Flight-lane boundary Unix sockets (empty when SQL is off).
     pub flight_sockets: Vec<UnixStream>,
-    /// Read-only shared page `memfd` and wakeup `eventfd` (`None` when omitted).
+    /// Read-only shared page and the wakeup pipe's reading end (`None` when omitted).
     pub shared_page: Option<(OwnedFd, OwnedFd)>,
     /// Opaque configuration payload passed by the node.
     pub payload: Vec<u8>,
@@ -177,7 +138,6 @@ pub struct Generation {
     pub pid: u32,
 }
 
-#[cfg(target_os = "linux")]
 struct GroupCounts {
     rpc: usize,
     flight_listeners: usize,
@@ -187,7 +147,6 @@ struct GroupCounts {
     payload: usize,
 }
 
-#[cfg(target_os = "linux")]
 impl GroupCounts {
     const fn valid(&self) -> bool {
         let listeners_ok = self.rpc <= MAX_GROUP_FDS && self.flight_listeners <= MAX_GROUP_FDS;
@@ -198,15 +157,13 @@ impl GroupCounts {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn send_fd_chunk(pipe: &tokio::net::UnixStream, rights: &[BorrowedFd<'_>]) -> io::Result<()> {
     let marker = [u8::try_from(rights.len()).map_err(Error::other)?];
-    control::send_bytes::<CMSG_SPACE, _>(pipe, &marker, rights)
+    shukuzo_platform::socket::send(pipe, &marker, rights)
 }
 
-#[cfg(target_os = "linux")]
 async fn send_fds(pipe: &tokio::net::UnixStream, rights: &[BorrowedFd<'_>]) -> io::Result<()> {
-    let (chunks, remainder) = rights.as_chunks::<FD_CHUNK>();
+    let (chunks, remainder) = rights.as_chunks::<{ shukuzo_platform::socket::RIGHTS }>();
     for chunk in chunks {
         pipe.async_io(Interest::WRITABLE, || send_fd_chunk(pipe, chunk)).await?;
     }
@@ -216,48 +173,28 @@ async fn send_fds(pipe: &tokio::net::UnixStream, rights: &[BorrowedFd<'_>]) -> i
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn receive_fds(pipe: &UnixStream, expected: usize) -> io::Result<Vec<OwnedFd>> {
     let mut descriptors = Vec::with_capacity(expected);
-    // Bound: each recvmsg yields one non-empty chunk until all `expected` descriptors arrive.
+    // Bound: each message yields a non-empty chunk until all `expected` descriptors arrive.
     while descriptors.len() < expected {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "rustix takes ancillary storage as MaybeUninit bytes"
-        )]
-        let mut space = [mem::MaybeUninit::uninit(); CMSG_SPACE];
-        let mut control = RecvAncillaryBuffer::new(&mut space);
-        let mut marker = [0_u8; 1];
-        let message = rustix::io::retry_on_intr(|| {
-            net::recvmsg(
-                pipe,
-                &mut [IoSliceMut::new(&mut marker)],
-                &mut control,
-                RecvFlags::CMSG_CLOEXEC,
-            )
-        })?;
-        let before = descriptors.len();
-        for ancillary in control.drain() {
-            let RecvAncillaryMessage::ScmRights(rights) = ancillary else { continue };
-            descriptors.extend(rights);
-        }
-        if message.flags.contains(ReturnFlags::CTRUNC) {
-            return Err(Error::other("truncated serving child descriptors"));
-        }
-        if message.bytes == 0 {
+        let mut marker = [0];
+        let (count, received) = shukuzo_platform::socket::receive(pipe, &mut marker)?;
+        if count == 0 {
             return Err(Error::from(ErrorKind::UnexpectedEof));
         }
-        let want = usize::from(marker[0]);
-        let received = descriptors.len() - before;
-        let valid_chunk = want > 0 && want <= FD_CHUNK && received == want;
-        if !valid_chunk || descriptors.len() > expected {
+        let before = descriptors.len();
+        descriptors.extend(received.into_iter().flatten());
+        let added = descriptors.len() - before;
+        if added == 0 || added != usize::from(marker[0]) {
             return Err(Error::from(ErrorKind::InvalidData));
         }
+    }
+    if descriptors.len() > expected {
+        return Err(Error::from(ErrorKind::InvalidData));
     }
     Ok(descriptors)
 }
 
-#[cfg(target_os = "linux")]
 fn encode_header(
     parent_pid: i32,
     flags: u32,
@@ -282,7 +219,6 @@ fn encode_header(
     Ok(header)
 }
 
-#[cfg(target_os = "linux")]
 struct BootstrapHeader {
     parent: Pid,
     has_prometheus: bool,
@@ -290,7 +226,6 @@ struct BootstrapHeader {
     counts: GroupCounts,
 }
 
-#[cfg(target_os = "linux")]
 fn decode_header(header: &[u8; HEADER_BYTES]) -> io::Result<BootstrapHeader> {
     let mut words = [0_u32; HEADER_WORDS];
     let (chunks, _) = header.as_chunks::<{ size_of::<u32>() }>();
@@ -320,7 +255,6 @@ fn decode_header(header: &[u8; HEADER_BYTES]) -> io::Result<BootstrapHeader> {
     })
 }
 
-#[cfg(target_os = "linux")]
 fn take_as<T: From<OwnedFd>>(
     iter: &mut std::vec::IntoIter<OwnedFd>,
     count: usize,
@@ -335,9 +269,8 @@ fn take_as<T: From<OwnedFd>>(
 /// Enter the serving child process before argument parsing or spawning any threads.
 ///
 /// Closes any leaked descriptors, receives inherited listeners, three-lane boundary sockets,
-/// shared page descriptors, and the grant channel over stdin, applies Linux isolation and
+/// shared page descriptors, and the grant channel over stdin, applies isolation and
 /// allocator hooks, and invokes `serve` with a [`Ready`] handle to signal once setup succeeds.
-#[cfg(target_os = "linux")]
 pub fn run<T, F: FnOnce(Inherited, Ready) -> T>(serve: F) -> io::Result<T> {
     let mut bootstrap = zygote::enter_child(c"shukuzo-serve")?;
 
@@ -377,8 +310,8 @@ pub fn run<T, F: FnOnce(Inherited, Ready) -> T>(serve: F) -> io::Result<T> {
 
     // Clients wait for this process, so it yields to the node and still outweighs the SQL workers.
     PeerWeight::below_caller().take()?;
-    let _ = zygote::install_isolation(grants)?;
-    zygote::harden_child(header.parent)?;
+    zygote::install_isolation(grants)?;
+    shukuzo_platform::process::harden_child(header.parent)?;
     let form_receiver: FormReceiver = Arc::new(|_code_hash, file| {
         // SAFETY: `Ready` is only constructed inside `serve::run` for a serving child whose
         // boundary sockets connect exclusively to the trusted node process, and the node sends
@@ -393,51 +326,40 @@ pub fn run<T, F: FnOnce(Inherited, Ready) -> T>(serve: F) -> io::Result<T> {
     ))
 }
 
-#[cfg(target_os = "linux")]
 fn socket_pairs(count: usize) -> io::Result<(Vec<UnixStream>, Vec<UnixStream>)> {
     let mut node = Vec::with_capacity(count);
     let mut child = Vec::with_capacity(count);
     for _ in 0..count {
-        let (left, right) = UnixStream::pair()?;
+        let (left, right) = shukuzo_platform::socket::pair()?;
         node.push(left);
         child.push(right);
     }
     Ok((node, child))
 }
 
-#[cfg(target_os = "linux")]
-fn open_shared_page(
-    writer: Option<&Arc<SharedPageWriter>>,
-) -> io::Result<Option<(OwnedFd, OwnedFd)>> {
-    writer.map(|page| page.open_readonly().map_err(Error::from)).transpose()
-}
-
-#[cfg(target_os = "linux")]
 struct PendingReady {
     bootstrap: tokio::net::UnixStream,
     boundary: BoundaryEnds,
+    /// The child's ends, kept until it has received them.
+    passed: BootstrapBundle,
 }
 
-#[cfg(target_os = "linux")]
 enum Readiness {
     Waiting(Box<PendingReady>),
     ClosedBeforeReady,
     Ready,
 }
 
-#[cfg(target_os = "linux")]
 enum DriveOutcome {
     Stopped,
     Exited(ExitStatus),
 }
 
-#[cfg(target_os = "linux")]
 enum GrantStep {
     Continue(bool),
     Done(DriveOutcome),
 }
 
-#[cfg(target_os = "linux")]
 async fn stop_child(child: &mut Child) {
     // reason: child may have already exited before kill arrives.
     drop(child.kill().await);
@@ -445,7 +367,6 @@ async fn stop_child(child: &mut Child) {
     drop(child.wait().await);
 }
 
-#[cfg(target_os = "linux")]
 async fn read_ready(startup: &mut Readiness) -> io::Result<Option<u8>> {
     let Readiness::Waiting(waiting) = startup else { return core::future::pending().await };
     let mut ack = [0_u8; 1];
@@ -453,7 +374,6 @@ async fn read_ready(startup: &mut Readiness) -> io::Result<Option<u8>> {
     if read == 0 { Ok(None) } else { Ok(Some(ack[0])) }
 }
 
-#[cfg(target_os = "linux")]
 fn monotonic_now() -> std::time::Instant {
     #[expect(
         clippy::disallowed_methods,
@@ -462,7 +382,6 @@ fn monotonic_now() -> std::time::Instant {
     std::time::Instant::now()
 }
 
-#[cfg(target_os = "linux")]
 fn elapsed_since(started: std::time::Instant) -> Duration {
     #[expect(
         clippy::disallowed_methods,
@@ -471,10 +390,9 @@ fn elapsed_since(started: std::time::Instant) -> Duration {
     started.elapsed()
 }
 
-#[cfg(target_os = "linux")]
 async fn handle_grant_message(
     child: &mut Child,
-    grants: &tokio::net::UnixStream,
+    grants: &mut tokio::net::UnixStream,
     hold: &ServingReservation,
     last_refused: &mut Option<usize>,
     stop: &mut watch::Receiver<bool>,
@@ -510,7 +428,6 @@ async fn handle_grant_message(
     Ok(GrantStep::Continue(pool::write_reply(grants, reply).await.is_ok()))
 }
 
-#[cfg(target_os = "linux")]
 fn finish_exit(status: ExitStatus, startup: &Readiness) -> io::Result<DriveOutcome> {
     match startup {
         Readiness::Ready => Ok(DriveOutcome::Exited(status)),
@@ -527,7 +444,6 @@ fn finish_exit(status: ExitStatus, startup: &Readiness) -> io::Result<DriveOutco
     }
 }
 
-#[cfg(target_os = "linux")]
 async fn handle_ready_event<F: FnMut(BoundaryEnds) -> io::Result<Fut>, Fut: Future<Output = ()>>(
     spawned: &mut Spawned,
     generation: u64,
@@ -541,8 +457,8 @@ async fn handle_ready_event<F: FnMut(BoundaryEnds) -> io::Result<Fut>, Fut: Futu
             else {
                 return Ok(None);
             };
-            let PendingReady { bootstrap, boundary } = *pending;
-            drop(bootstrap);
+            let PendingReady { bootstrap, boundary, passed } = *pending;
+            drop((bootstrap, passed));
             let join = match attach(boundary) {
                 Ok(join) => join,
                 Err(error) => {
@@ -569,7 +485,6 @@ async fn handle_ready_event<F: FnMut(BoundaryEnds) -> io::Result<Fut>, Fut: Futu
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Spawned {
     async fn drive<F: FnMut(BoundaryEnds) -> io::Result<Fut>, Fut: Future<Output = ()>>(
         &mut self,
@@ -620,7 +535,7 @@ impl Spawned {
                         grant_len = 0;
                         match handle_grant_message(
                             &mut self.child,
-                            &self.grants,
+                            &mut self.grants,
                             hold,
                             last_refused,
                             stop,
@@ -647,7 +562,6 @@ impl Spawned {
     }
 }
 
-#[cfg(target_os = "linux")]
 struct Spawned {
     child: Child,
     grants: tokio::net::UnixStream,
@@ -655,7 +569,6 @@ struct Spawned {
     pid: u32,
 }
 
-#[cfg(target_os = "linux")]
 struct BootstrapBundle {
     grants: UnixStream,
     shared_page: Option<(OwnedFd, OwnedFd)>,
@@ -664,7 +577,6 @@ struct BootstrapBundle {
     flight_sockets: Vec<UnixStream>,
 }
 
-#[cfg(target_os = "linux")]
 fn collect_rights<'fd>(config: &'fd Config, bundle: &'fd BootstrapBundle) -> Vec<BorrowedFd<'fd>> {
     let mut rights = Vec::with_capacity(
         1 + if bundle.shared_page.is_some() { 2 } else { 0 }
@@ -691,12 +603,11 @@ fn collect_rights<'fd>(config: &'fd Config, bundle: &'fd BootstrapBundle) -> Vec
     rights
 }
 
-#[cfg(target_os = "linux")]
 async fn send_bootstrap(
     bootstrap: &mut tokio::net::UnixStream,
     config: &Config,
     parent_pid: i32,
-    bundle: BootstrapBundle,
+    bundle: &BootstrapBundle,
 ) -> io::Result<()> {
     let mut flags: u32 = 0;
     if config.prometheus.is_some() {
@@ -718,14 +629,9 @@ async fn send_bootstrap(
     if !config.payload.is_empty() {
         bootstrap.write_all(&config.payload).await?;
     }
-    let rights = collect_rights(config, &bundle);
-    send_fds(bootstrap, &rights).await?;
-    drop(rights);
-    drop(bundle);
-    Ok(())
+    send_fds(bootstrap, &collect_rights(config, bundle)).await
 }
 
-#[cfg(target_os = "linux")]
 async fn spawn_generation(
     pool: &ServingPool,
     shared_page: Option<&Arc<SharedPageWriter>>,
@@ -735,7 +641,7 @@ async fn spawn_generation(
     let (fast_node, fast_child) = socket_pairs(config.fast_connections)?;
     let (control_node, control_child) = socket_pairs(config.control_connections)?;
     let (flight_node, flight_child) = socket_pairs(config.flight_connections)?;
-    let page_fds = open_shared_page(shared_page)?;
+    let page_fds = shared_page.map(|page| page.open_readonly()).transpose()?;
     let (bootstrap_node, bootstrap_child) = UnixStream::pair()?;
     bootstrap_node.set_nonblocking(true)?;
     let mut bootstrap = tokio::net::UnixStream::from_std(bootstrap_node)?;
@@ -743,14 +649,8 @@ async fn spawn_generation(
     grants_node.set_nonblocking(true)?;
     let grants = tokio::net::UnixStream::from_std(grants_node)?;
 
-    let mut child = pool::spawn_child(
-        Path::new("/proc/self/exe"),
-        pool.query_bytes(),
-        pool.stack_bytes(),
-        pool.budget_bytes(),
-        SOCKET,
-        bootstrap_child,
-    )?;
+    let mut child =
+        pool::child_command(pool.image(), pool.query_bytes(), SOCKET, bootstrap_child).spawn()?;
     let Some(pid) = child.id() else {
         stop_child(&mut child).await;
         return Err(Error::from(ErrorKind::UnexpectedEof));
@@ -763,7 +663,7 @@ async fn spawn_generation(
         control: control_child,
         flight_sockets: flight_child,
     };
-    if let Err(error) = send_bootstrap(&mut bootstrap, config, parent_pid, bundle).await {
+    if let Err(error) = send_bootstrap(&mut bootstrap, config, parent_pid, &bundle).await {
         // reason: terminate a child that failed before receiving bootstrap descriptors.
         drop(child.kill().await);
         let status = child.wait().await?;
@@ -772,11 +672,11 @@ async fn spawn_generation(
     let startup = Readiness::Waiting(Box::new(PendingReady {
         bootstrap,
         boundary: BoundaryEnds { fast: fast_node, control: control_node, flight: flight_node },
+        passed: bundle,
     }));
     Ok(Spawned { child, grants, startup, pid })
 }
 
-#[cfg(target_os = "linux")]
 struct GenerationEnd {
     pid: u32,
     grant: usize,
@@ -786,7 +686,6 @@ struct GenerationEnd {
     outcome: io::Result<DriveOutcome>,
 }
 
-#[cfg(target_os = "linux")]
 async fn run_generation<F: FnMut(BoundaryEnds) -> io::Result<Fut>, Fut: Future<Output = ()>>(
     pool: &ServingPool,
     shared_page: Option<&Arc<SharedPageWriter>>,
@@ -845,7 +744,6 @@ async fn run_generation<F: FnMut(BoundaryEnds) -> io::Result<Fut>, Fut: Future<O
     Some(GenerationEnd { pid, grant, refused: last_refused, uptime, ready, outcome })
 }
 
-#[cfg(target_os = "linux")]
 /// Spawn and supervise the serving child `S`, respawning it on the same inherited listeners
 /// whenever it exits until `stop` becomes `true`.
 ///
@@ -941,15 +839,11 @@ pub async fn supervise<
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
     use std::os::fd::AsFd as _;
-    #[cfg(target_os = "linux")]
     use std::os::unix::process::ExitStatusExt as _;
 
-    #[cfg(target_os = "linux")]
     use tokio::io::AsyncWriteExt as _;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn bootstrap_accepts_all_flight_lanes_on_a_large_host() {
         let counts = crate::serve::GroupCounts {
@@ -968,7 +862,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn send_fd_chunk_returns_broken_pipe_on_closed_peer() {
         let (sender, receiver) = tokio::net::UnixStream::pair().unwrap();
@@ -977,7 +870,6 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn finish_exit_recognizes_buffered_ready_byte() {
         let status = std::process::ExitStatus::from_raw(0);
@@ -990,6 +882,13 @@ mod tests {
                 fast: Vec::new(),
                 control: Vec::new(),
                 flight: Vec::new(),
+            },
+            passed: crate::serve::BootstrapBundle {
+                grants: std::os::unix::net::UnixStream::pair().unwrap().0,
+                shared_page: None,
+                fast: Vec::new(),
+                control: Vec::new(),
+                flight_sockets: Vec::new(),
             },
         }));
         assert!(matches!(

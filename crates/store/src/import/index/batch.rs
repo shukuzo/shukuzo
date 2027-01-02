@@ -39,6 +39,11 @@ pub(crate) const fn anchor(first: u32, block: u32) -> u32 {
     if first > aligned { first } else { aligned }
 }
 
+/// The last block of the group that `version` starts in.
+pub(crate) const fn last(version: u32) -> u32 {
+    version | MASK
+}
+
 /// The member and the versions meeting the requested blocks in this region.
 pub(crate) fn bounds(
     member: &[u8],

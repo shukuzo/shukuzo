@@ -120,8 +120,9 @@ async fn local_endpoint(first_request: Duration) -> (SocketAddr, JoinSet<()>) {
             listener,
             registry,
             boundary,
+            tests::input().unwrap(),
             first_request,
-            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            std::sync::Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
         )
         .await
         .unwrap();
@@ -511,13 +512,6 @@ impl crate::boundary::BoundaryTransport for Metrics {
         Err(crate::boundary::BoundaryError::Unsupported)
     }
 
-    fn open_flight(
-        &self,
-        _encoded_request: &[u8],
-    ) -> Result<Box<dyn crate::boundary::PendingFlightHandle>, crate::boundary::BoundaryError> {
-        Err(crate::boundary::BoundaryError::Unsupported)
-    }
-
     fn notify_fatal(&self, _error: &crate::boundary::BoundaryError) {}
 }
 
@@ -540,8 +534,9 @@ async fn serve_remote_appends_local_metrics_to_node_metrics() {
             listener,
             local_registry,
             boundary,
+            tests::input().unwrap(),
             crate::sockets::FIRST_REQUEST,
-            std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            std::sync::Arc::new(crate::rpc::concurrency::Pool::new(2, None)),
         )
         .await
         .unwrap();

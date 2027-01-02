@@ -44,7 +44,7 @@ pub(crate) fn undrained(
             Some(changes) => Arc::clone(changes),
             None => changes(above, &Writes::new()),
         };
-        held = held.commit(&parent, &hash, &changes, Head::default()).unwrap();
+        held = held.commit(&parent, &hash, &changes, crate::nodes::head::tests::empty()).unwrap();
         parent = hash;
     }
     held
@@ -151,7 +151,12 @@ impl Record {
         let hash = sp_core::hashing::blake2_256(&self.made.len().to_le_bytes());
         let at = block::Key { number: parent.number + 1, hash };
         let next = held
-            .commit(&H256(parent.hash), &H256(hash), &changes(at.number, writes), Head::default())
+            .commit(
+                &H256(parent.hash),
+                &H256(hash),
+                &changes(at.number, writes),
+                crate::nodes::head::tests::empty(),
+            )
             .unwrap();
         assert!(self.made.insert(at, (*parent, writes.clone())).is_none());
         (next, at)
@@ -386,7 +391,7 @@ fn commit_refuses_a_parent_it_does_not_extend() {
             &H256(parent.hash),
             &H256([9; 32]),
             &changes(number, &main(0, 1)),
-            Head::default(),
+            crate::nodes::head::tests::empty(),
         )
     };
     assert!(child(&kept, 3).is_some());

@@ -308,7 +308,7 @@ async fn coldkey_subnet_parameters_match_jsonrpsee() {
 
 #[tokio::test]
 async fn basket_account_parameters_match_jsonrpsee() {
-    let account = serde_json::to_string(&AccountId32::new([7; 32])).unwrap();
+    let holder = serde_json::to_string(&AccountId32::new([7; 32])).unwrap();
     let at = serde_json::to_string(&H256::repeat_byte(11)).unwrap();
     for (method, parameter) in [
         ("betaBasket_getValidatorBasket", "hotkey"),
@@ -319,15 +319,15 @@ async fn basket_account_parameters_match_jsonrpsee() {
             method,
             parameter,
             &[
-                format!("[{account}]"),
-                format!("[{account},null]"),
-                format!("[{account},{at},true]"),
-                format!(r#"{{"{parameter}":{account},"at":{at}}}"#),
-                format!(r#"{{"{parameter}":{account},"unknown":[]}}"#),
-                format!(r#"{{"{parameter}":{account},"{parameter}":{account}}}"#),
+                format!("[{holder}]"),
+                format!("[{holder},null]"),
+                format!("[{holder},{at},true]"),
+                format!(r#"{{"{parameter}":{holder},"at":{at}}}"#),
+                format!(r#"{{"{parameter}":{holder},"unknown":[]}}"#),
+                format!(r#"{{"{parameter}":{holder},"{parameter}":{holder}}}"#),
                 format!(r#"{{"{parameter}":false}}"#),
                 format!(r#"{{"{parameter}":"not-an-address"}}"#),
-                format!(r#"{{"{parameter}":{account},"at":false}}"#),
+                format!(r#"{{"{parameter}":{holder},"at":false}}"#),
                 "{}".into(),
                 "[]".into(),
             ],

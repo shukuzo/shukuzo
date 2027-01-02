@@ -16,7 +16,6 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_storage::well_known_keys;
 use sp_trie::{LayoutV1, Trie as _, TrieMut as _};
 
-use crate::history;
 use crate::history::tests::{self, Tree};
 use crate::session::Session;
 use crate::session::tests::Head;
@@ -63,8 +62,15 @@ async fn open_index_batches_keep_the_batch_size_and_restart_after_a_drop() {
     });
     let planning = tests::statement(&session);
     let value = ScalarValue::Binary(Some(vec![0; 32]));
-    let plan =
-        crate::index::table(&planning, index, &value, 4094..=4094).unwrap().logical_plan().clone();
+    let plan = crate::index::table(
+        &planning,
+        index,
+        &value,
+        crate::block::set::BlockSet::from(4094..=4094),
+    )
+    .unwrap()
+    .logical_plan()
+    .clone();
     let frame = || {
         DataFrame::new(
             datafusion::execution::session_state::SessionStateBuilder::new_from_existing(
@@ -153,7 +159,7 @@ async fn bounded_open_history_survives_append_and_closing() {
         &selected,
         Entry::Index(index),
         &ScalarValue::Binary(Some(vec![8; 32])),
-        4094..=4094,
+        crate::block::set::BlockSet::from(4094..=4094),
     )
     .unwrap();
     tests::runtimes::append(&store, &mut authority, &headers[2], &states[1], &states[2]);
@@ -502,18 +508,8 @@ async fn relations_match_sdk_trie_reads() {
         for (block, expected) in (4093..).zip(&trie_states) {
             let mut actual = BTreeMap::new();
             for entry in &entries {
-                let rows =
-                    history::point(&tests::statement(&session), entry.clone(), block, None, None)
-                        .unwrap();
-                let batches =
-                    DataFrame::new(session.state().clone(), rows).collect().await.unwrap();
-                for batch in batches {
-                    let values = batch.column(3).as_binary::<i32>();
-                    for row in 0..batch.num_rows() {
-                        assert!(values.is_valid(row), "point at {block}, closed {close}");
-                        let key = batch.column(0).as_binary::<i32>().value(row).to_vec();
-                        assert!(actual.insert(key, values.value(row).to_vec()).is_none());
-                    }
+                for (key, _, value) in tests::state_rows(&session, entry, block) {
+                    assert!(actual.insert(key, value).is_none());
                 }
             }
             assert_eq!(&actual, expected, "points at {block}, closed {close}");

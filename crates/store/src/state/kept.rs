@@ -11,14 +11,13 @@ use sp_storage::ChildInfo;
 use crate::StoreError;
 use crate::file::raw::StorageRow;
 use crate::file::{self, Kind};
-use crate::import::history::point::handout::Handout as _;
 use crate::import::history::point::{Catalogued, FlatPosition, Handed};
 use crate::state::held::{Branch, Cursor, Place, Trie};
 use crate::store::{Committed, Core, Stored};
 
 pub(crate) mod holding;
 
-pub(crate) use holding::{FiledBody, HistoryAnchor, Holding, MerkleSource};
+pub(crate) use holding::{Bodies, HistoryAnchor, Holding, MerkleSource};
 
 /// The catalogue, tables and selected transition sources one reader captured. A State owns
 /// this value for its lifetime; reads never replace it with a successor publication.
@@ -313,10 +312,7 @@ impl Inventory {
         budget: Option<&Arc<Budget>>,
     ) -> Result<Self, StoreError> {
         let pin = record.held(chain, &Kind::Chain(file::Chain::Merkle)).owned();
-        let (region, opening) = pin.region()?;
-        let bytes = pin.region_bytes(&region)?;
-        let workspace = crate::import::charge(budget, bytes)?;
-        let pages = pin.into_region(&region, opening, bytes)?;
+        let (pages, workspace) = pin.charged(budget)?;
         Ok(Self { pages, decoding: file::raw::paged::Decoding::default(), workspace })
     }
 
@@ -978,10 +974,7 @@ fn flat_value<T, F: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, Stor
 ) -> Result<T, StoreError> {
     let Target { child, key } = *target;
     let row = match child {
-        None => {
-            let view = &published.published.view;
-            crate::state::flat::live(view.head()?, view.values()?, &key)?
-        }
+        None => published.published.view.head()?.get(key)?.map(crate::state::flat::Kept::Head),
         Some(_) => {
             let mut selections = publication.selections.lock();
             let (selected, selection) = Selections::of(
@@ -994,10 +987,19 @@ fn flat_value<T, F: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, Stor
             selection.flat(published, selected, key, admit)?
         }
     };
-    let found = row.as_ref().and_then(crate::state::flat::Found::value);
-    receive(
-        found.map(|value| StorageBytes { hashed: value.hashed, bytes: Cow::Borrowed(value.bytes) }),
-    )
+    let value = match &row {
+        Some(row) => crate::import::history::point::flat_payload(
+            published,
+            child.map(ChildInfo::storage_key),
+            key,
+            row,
+            admit,
+        )?,
+        None => None,
+    };
+    let Some(value) = &value else { return receive(None) };
+    let StorageBytes { hashed, bytes } = value.get();
+    receive(Some(StorageBytes { hashed, bytes: Cow::Borrowed(bytes) }))
 }
 
 /// Whether the published indexes hold `target`'s entry at `block`.
@@ -1093,11 +1095,10 @@ impl Selections {
 /// A child trie table read by encoded key.
 type ChildTable<V> = redb::ReadOnlyTable<Stored<(&'static [u8], &'static [u8])>, V>;
 
-/// A child entry's flat tables, `values` and `graves` opened by the first read that needs them,
-/// and the encoded key of its last read: its prefixed child storage key and the key.
+/// A child entry's flat rows, `graves` opened by the first read that needs it, and the encoded key
+/// of its last read: its prefixed child storage key and the key.
 struct ChildFlat {
     head: ChildTable<crate::state::flat::Row<'static>>,
-    values: Option<ChildTable<&'static [u8]>>,
     graves: Option<ChildTable<crate::state::flat::History<'static>>>,
     encoded: Vec<u8>,
     /// The length of the encoded prefixed child storage key.
@@ -1175,13 +1176,9 @@ impl Selection {
                 let stem = encoded.len();
                 charge.reserve(&mut encoded, key_bytes)?;
                 let tables = crate::state::flat::CHILDREN;
-                charge.grow(
-                    tables.head.name().len()
-                        + tables.values.name().len()
-                        + tables.graves.name().len(),
-                )?;
+                charge.grow(tables.head.name().len() + tables.graves.name().len())?;
                 let head = child_table(published, tables.head)?;
-                Some(ChildFlat { head, values: None, graves: None, encoded, prefix: stem })
+                Some(ChildFlat { head, graves: None, encoded, prefix: stem })
             }
             Entry::Main(_) | Entry::Extrinsics | Entry::Index(_) => None,
         };
@@ -1200,28 +1197,23 @@ impl Selection {
         entry: &Entry,
         key: &[u8],
         admit: &mut Charge,
-    ) -> Result<Option<crate::state::flat::Found>, StoreError> {
+    ) -> Result<Option<crate::state::flat::Kept>, StoreError> {
         match &mut self.child {
             Some(child) => {
                 child.encoded.truncate(child.prefix);
                 self.charge.reserve(&mut child.encoded, key.len())?;
                 child.encoded.extend_from_slice(key);
                 let tables = crate::state::flat::CHILDREN;
-                let values = match child.values.take() {
-                    Some(values) => values,
-                    None => child_table(published, tables.values)?,
-                };
-                let values = child.values.insert(values);
                 let encoded = child.encoded.as_slice();
-                if let Some(found) = crate::state::flat::live(&child.head, values, &encoded)? {
-                    return Ok(Some(found));
+                if let Some(row) = child.head.get(encoded)? {
+                    return Ok(Some(crate::state::flat::Kept::Head(row)));
                 }
                 let graves = match child.graves.take() {
                     Some(graves) => graves,
                     None => child_table(published, tables.graves)?,
                 };
                 let graves = child.graves.insert(graves);
-                Ok(graves.get(encoded)?.map(crate::state::flat::Found::dead))
+                Ok(graves.get(encoded)?.map(crate::state::flat::Kept::Grave))
             }
             None => {
                 let point = crate::import::history::point::EntryKey { entry, key };
@@ -1283,10 +1275,9 @@ pub(crate) struct Opened {
     open: Option<Open>,
 }
 
-/// An opened file's region, its reader, the decoding that reader alone uses, and the charge for
-/// their workspace.
+/// An opened file's reader, the decoding that reader alone uses, and the charge for their
+/// workspace.
 struct Open {
-    region: Arc<crate::pin::CheckedRegion>,
     pages: file::raw::paged::Pages<'static>,
     decoding: file::raw::paged::Decoding,
     #[expect(dead_code, reason = "keeps the reader workspace charged until the file closes")]
@@ -1307,41 +1298,15 @@ impl Opened {
         core: &Core,
     ) -> Result<(&mut file::raw::paged::Pages<'static>, &mut file::raw::paged::Decoding), StoreError>
     {
-        // reason: an unconditional opening accepts every region.
-        Ok(self
-            .open_if(core, |_, _| Ok(true))?
-            .expect("an unconditional opening yields its reader"))
-    }
-
-    /// Constructs and charges an unopened reader only if `accept` accepts its region. The
-    /// predicate receives discovery counts, or an already-open reader's pending counts.
-    pub(crate) fn open_if<
-        F: FnOnce(&crate::pin::CheckedRegion, &mut file::raw::Reads) -> Result<bool, StoreError>,
-    >(
-        &mut self,
-        core: &Core,
-        accept: F,
-    ) -> Result<
-        Option<(&mut file::raw::paged::Pages<'static>, &mut file::raw::paged::Decoding)>,
-        StoreError,
-    > {
         let open = match &mut self.open {
-            Some(open) => {
-                if !accept(&open.region, open.pages.reads_mut())? {
-                    return Ok(None);
-                }
-                open
-            }
+            Some(open) => open,
             slot @ None => {
                 let chain = core.chain.genesis_hash();
                 let ((kind, _), kept) = self.file.row();
-                let (region, mut opening) = match self.file.region() {
+                let (region, opening) = match self.file.region() {
                     Some(region) => (Arc::clone(region), file::raw::Reads::default()),
                     None => self.file.find(&chain)?,
                 };
-                if !accept(&region, &mut opening)? {
-                    return Ok(None);
-                }
                 let pin = kept.held(&chain, kind).owned();
                 let bytes = pin.region_bytes(&region)?;
                 let Some(workspace) =
@@ -1352,10 +1317,10 @@ impl Opened {
                 let charge = crate::import::charge(self.budget.as_ref(), workspace)?;
                 let pages = pin.into_region(&region, opening, bytes)?;
                 let decoding = file::raw::paged::Decoding::default();
-                slot.insert(Open { region, pages, decoding, workspace: charge })
+                slot.insert(Open { pages, decoding, workspace: charge })
             }
         };
-        Ok(Some((&mut open.pages, &mut open.decoding)))
+        Ok((&mut open.pages, &mut open.decoding))
     }
 
     /// `file`, unopened, its reader's workspace charged to `budget` while open.
@@ -2422,12 +2387,12 @@ pub(crate) mod tests {
         let block = &headers[1];
         let mut captured = state(&store, block.number);
         captured.trie.backend_storage_mut().cache =
-            Arc::new(crate::nodes::SharedCache::new(0, crate::SeedableRandomState::fixed()));
+            Arc::new(crate::cache::Values::new(0, crate::SeedableRandomState::fixed()));
         let expected = state(&store, block.number).closest_merkle_value(&key(1)).unwrap();
         assert!(expected.is_some());
         crate::store::tests::drain(&store);
         assert!(store.core().published.load().published.drained() > block.number);
-        crate::nodes::tests::clear(store.nodes());
+        store.core().values.clear();
         assert_eq!(captured.closest_merkle_value(&key(1)).unwrap(), expected);
     }
 
@@ -3341,14 +3306,15 @@ pub(crate) mod tests {
                     prefixed.as_slice(),
                     key.as_slice(),
                 ));
-                let actual = selection
-                    .flat(&published, &entry, &key, &mut Charge::default())
-                    .unwrap()
-                    .unwrap();
+                let actual =
+                    selection.flat(&published, &entry, &key, &mut Charge::default()).unwrap();
+                let Some(crate::state::flat::Kept::Head(row)) = actual else {
+                    panic!("the key has a head row");
+                };
                 let encoded = &selection.child.as_ref().unwrap().encoded;
                 assert_eq!(*encoded, expected, "child={child_length} key={key_length}");
-                assert_eq!(actual.value(), Some(StorageBytes::inline(b"value".as_slice())));
-                assert_eq!(actual.history().block, 1);
+                assert_eq!(row.value().held, crate::state::flat::Held::Inline(b"value"));
+                assert_eq!(row.value().history.block, 1);
             }
         }
     }
@@ -3393,78 +3359,6 @@ pub(crate) mod tests {
         assert_eq!(budget.remaining(), remaining);
         drop(selection);
         assert_eq!(budget.remaining(), available);
-    }
-
-    #[test]
-    fn a_state_opens_no_reader_for_a_key_excluded_by_kept_fences() {
-        let segment = limits::SEGMENT_BLOCKS;
-        let keys: Vec<_> = (0..16_u8).map(|key| [[0x5E; 32].as_slice(), &[key]].concat()).collect();
-        let mut history = crate::store::drain::tests::History::new(segment, Vec::new());
-        for number in segment..2 * segment {
-            let writes = if number == segment + 1 {
-                keys.iter().map(|key| (key.clone(), Some(vec![key[32]; 8]))).collect()
-            } else {
-                Vec::new()
-            };
-            let _ = history.commit(writes, Vec::new());
-            crate::store::drain::tests::drain_frozen(&history.store);
-        }
-        history.store.close_all().unwrap();
-
-        let store = &history.store;
-        let block = limits::SEGMENT_BLOCKS + 8;
-        let warm = state(store, block);
-        assert_eq!(warm.storage(&keys[0]).unwrap(), Some(vec![0; 8]));
-        drop(warm);
-        let key = [[0x5E; 32].as_slice(), &[255]].concat();
-        let entry = Entry::Main(Entry::of(&key).into_owned());
-        let kind = Kind::Storage(file::Storage::Changes(entry.clone()));
-        let published = store.core().published.load_full();
-        let (_, kept) =
-            published.published.catalogue.iter().find(|((held, _), _)| *held == kind).unwrap();
-        let region = kept.held(&store.chain().genesis_hash(), &kind).region().unwrap().0;
-        assert!(region.excludes(&key), "the kept fences prove absence");
-        let expected = history
-            .states
-            .iter()
-            .find(|(header, _)| header.number == block)
-            .unwrap()
-            .1
-            .storage(&key)
-            .unwrap();
-        assert!(expected.is_none());
-        let fresh = state(store, block);
-        assert_eq!(fresh.storage(&key).unwrap(), expected);
-        let head = store.finalized(None).unwrap().unwrap();
-        let captured = store
-            .read_view()
-            .history(
-                &head,
-                &[crate::import::Requested {
-                    entries: std::collections::BTreeSet::from([entry.clone()]),
-                    blocks: block..=block,
-                }],
-                None,
-            )
-            .unwrap();
-        let (present, present_reads) = captured.point_row(
-            &entry,
-            block,
-            &keys[0],
-            crate::import::history::point::Provenance::Applied,
-            &mut Charge::default(),
-        );
-        assert!(present.unwrap().is_some());
-        assert_ne!(present_reads, []);
-        let (row, reads) = captured.point_row(
-            &entry,
-            block,
-            &key,
-            crate::import::history::point::Provenance::Applied,
-            &mut Charge::default(),
-        );
-        assert!(row.unwrap().is_none());
-        assert_eq!(reads, []);
     }
 
     /// Merkle values below the drained state inside an earlier small close match the values read

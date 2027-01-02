@@ -461,7 +461,7 @@ async fn direct_reads_answer_uncached_with_one_serving_permit() {
         let answer: Value = serde_json::from_slice(answer.body()).unwrap();
         assert_eq!(answer["result"], expected, "{rpc}: {answer}");
         assert_eq!(node.memo.executions(), index + 1);
-        assert_eq!(node.pool.available_permits(), 1);
+        assert_eq!(node.pool.calls().available_permits(), 1);
     }
     drop((server, methods));
 }
@@ -535,13 +535,13 @@ async fn submit_methods_answer_uncached_with_one_serving_permit() {
     let submitted = send("eth_sendRawTransaction", json!([raw_tx])).await;
     assert_eq!(submitted["result"], json!(tx_hash), "{submitted}");
     assert_eq!(node.memo.executions(), 1);
-    assert_eq!(node.pool.available_permits(), 1);
+    assert_eq!(node.pool.calls().available_permits(), 1);
 
     let pending = send("eth_pendingTransactions", json!([])).await;
     assert_eq!(pending["result"].as_array().unwrap().len(), 1, "{pending}");
     assert_eq!(pending["result"][0]["hash"], json!(tx_hash), "{pending}");
     assert_eq!(node.memo.executions(), 2);
-    assert_eq!(node.pool.available_permits(), 1);
+    assert_eq!(node.pool.calls().available_permits(), 1);
 
     // Advance best so `eth_getTransactionByHash` also takes a cold memo miss.
     let next = import(&node, code);
@@ -549,7 +549,7 @@ async fn submit_methods_answer_uncached_with_one_serving_permit() {
     let by_hash = send("eth_getTransactionByHash", json!([tx_hash])).await;
     assert_eq!(by_hash["result"]["hash"], json!(tx_hash), "{by_hash}");
     assert_eq!(node.memo.executions(), 3);
-    assert_eq!(node.pool.available_permits(), 1);
+    assert_eq!(node.pool.calls().available_permits(), 1);
 
     drop((server, methods));
 }

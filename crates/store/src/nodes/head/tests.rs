@@ -8,7 +8,12 @@ use sp_trie::{LayoutV0, LayoutV1, MemoryDB, TrieDBMutBuilder, TrieMut as _};
 use trie_db::triedbmut;
 
 use crate::StoreError;
-use crate::nodes::head::{Payload, Rows, Trie, Write};
+use crate::nodes::head::{Head, HeadTrie, Payload, Rows, Trie, Write};
+
+/// An empty head trie pair for tests that do not exercise trie state.
+pub(crate) fn empty() -> Head {
+    Head { main: Trie::empty(HeadTrie::Full), children: std::sync::Arc::default() }
+}
 
 /// xorshift64 test values.
 struct Random(u64);
@@ -191,9 +196,11 @@ fn updates_match_sdk_roots_old_values_and_reads() {
             let stored = form(built, &value);
             let _ = state.0.insert(key.clone(), (value, stored));
         }
+        let mode = if round % 2 == 0 { HeadTrie::Full } else { HeadTrie::Compact };
         let built_rows = state.0.iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone())));
-        let mut trie = Trie::build(built_rows).unwrap();
+        let mut trie = Trie::build(built_rows, mode).unwrap();
         assert_eq!(*trie.root(), root, "round {round}: built root");
+        assert_canonical_layout(&trie);
         for _ in 0..6 {
             let version = version(&mut random);
             let mut writes = Vec::new();
@@ -210,6 +217,7 @@ fn updates_match_sdk_roots_old_values_and_reads() {
             let Some(next) = block(&mut db, &mut root, &trie, &mut state, &writes, version) else {
                 break;
             };
+            assert_canonical_layout(&next);
             trie = next;
         }
     }
@@ -331,28 +339,34 @@ fn long_keys_branch_values_and_partials_match_sdk() {
             (beyond(&[0x02]), Some(vec![20; 40])),
         ],
     ];
-    for base in [StateVersion::V0, StateVersion::V1] {
-        for next in [StateVersion::V0, StateVersion::V1] {
-            let mut db = MemoryDB::<BlakeTwo256>::default();
-            let mut root = shukuzo_core::merkle::EMPTY_TRIE_ROOT;
-            let writes: Vec<_> =
-                rows.iter().map(|(key, value)| (key.clone(), Some(value.clone()))).collect();
-            let _ = sdk(&mut db, &mut root, &writes, base);
-            let mut state = Table::default();
-            for (key, value) in &rows {
-                let _ = state.0.insert(key.clone(), (value.clone(), form(base, value)));
-            }
-            let mut trie = Trie::build(
-                state.0.iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone()))),
-            )
-            .unwrap();
-            assert_eq!(*trie.root(), root, "built root under {base:?}");
+    for (base, next, mode) in [
+        (StateVersion::V0, StateVersion::V0, HeadTrie::Full),
+        (StateVersion::V0, StateVersion::V1, HeadTrie::Compact),
+        (StateVersion::V1, StateVersion::V0, HeadTrie::Full),
+        (StateVersion::V1, StateVersion::V1, HeadTrie::Compact),
+    ] {
+        let mut db = MemoryDB::<BlakeTwo256>::default();
+        let mut root = shukuzo_core::merkle::EMPTY_TRIE_ROOT;
+        let writes: Vec<_> =
+            rows.iter().map(|(key, value)| (key.clone(), Some(value.clone()))).collect();
+        let _ = sdk(&mut db, &mut root, &writes, base);
+        let mut state = Table::default();
+        for (key, value) in &rows {
+            let _ = state.0.insert(key.clone(), (value.clone(), form(base, value)));
+        }
+        let mut trie = Trie::build(
+            state.0.iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone()))),
+            mode,
+        )
+        .unwrap();
+        assert_eq!(*trie.root(), root, "built root under {base:?} ({mode:?})");
+        assert_canonical_layout(&trie);
 
-            for writes in &blocks {
-                let (writes, _) = crate::nodes::update::normalized(writes.clone(), Vec::new());
-                trie = block(&mut db, &mut root, &trie, &mut state, &writes, next)
-                    .unwrap_or_else(|| panic!("trie-db applies {writes:?}"));
-            }
+        for writes in &blocks {
+            let (writes, _) = crate::nodes::update::normalized(writes.clone(), Vec::new());
+            trie = block(&mut db, &mut root, &trie, &mut state, &writes, next)
+                .unwrap_or_else(|| panic!("trie-db applies {writes:?}"));
+            assert_canonical_layout(&trie);
         }
     }
 }
@@ -368,24 +382,29 @@ fn absent_removal_takes_the_value_below_as_trie_db_does() {
         (vec![0x10, 0x11, 0x00], Some(vec![3])),
         (vec![0x10, 0x11, 0x10], Some(vec![4])),
     ];
-    let mut db = MemoryDB::<BlakeTwo256>::default();
-    let mut root = shukuzo_core::merkle::EMPTY_TRIE_ROOT;
-    let _ = sdk(&mut db, &mut root, &rows, StateVersion::V1);
-    let mut state = Table::default();
-    for (key, value) in &rows {
-        let value = value.clone().unwrap();
-        let _ = state.0.insert(key.clone(), (value.clone(), form(StateVersion::V1, &value)));
+    for mode in [HeadTrie::Full, HeadTrie::Compact] {
+        let mut db = MemoryDB::<BlakeTwo256>::default();
+        let mut root = shukuzo_core::merkle::EMPTY_TRIE_ROOT;
+        let _ = sdk(&mut db, &mut root, &rows, StateVersion::V1);
+        let mut state = Table::default();
+        for (key, value) in &rows {
+            let value = value.clone().unwrap();
+            let _ = state.0.insert(key.clone(), (value.clone(), form(StateVersion::V1, &value)));
+        }
+        let trie = Trie::build(
+            state.0.iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone()))),
+            mode,
+        )
+        .unwrap();
+        let removal = vec![(vec![0x10], None)];
+        let expected = sdk(&mut db, &mut root, &removal, StateVersion::V1);
+        let (next, replaced) = trie.update(&[Write { key: &[0x10], value: None }], &state).unwrap();
+        assert_eq!(*next.root(), root);
+        assert_eq!(replaced.old, expected);
+        assert_eq!(replaced.old, vec![Some(Payload::Inline(Box::from([2_u8].as_slice())))]);
+        assert_eq!(replaced.taken, vec![(0, vec![0x10, 0x11])]);
+        assert_canonical_layout(&next);
     }
-    let trie =
-        Trie::build(state.0.iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone()))))
-            .unwrap();
-    let removal = vec![(vec![0x10], None)];
-    let expected = sdk(&mut db, &mut root, &removal, StateVersion::V1);
-    let (next, replaced) = trie.update(&[Write { key: &[0x10], value: None }], &state).unwrap();
-    assert_eq!(*next.root(), root);
-    assert_eq!(replaced.old, expected);
-    assert_eq!(replaced.old, vec![Some(Payload::Inline(Box::from([2_u8].as_slice())))]);
-    assert_eq!(replaced.taken, vec![(0, vec![0x10, 0x11])]);
 }
 
 /// Updates the deepest of keys that lie under `branches` branches, one below the other.
@@ -397,9 +416,11 @@ fn deepest_update(branches: usize) -> Result<(Trie, crate::nodes::head::Replaced
     for key in &keys {
         let _ = state.0.insert(key.clone(), (vec![1], form(StateVersion::V1, &[1])));
     }
-    let trie =
-        Trie::build(state.0.iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone()))))
-            .unwrap();
+    let trie = Trie::build(
+        state.0.iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone()))),
+        HeadTrie::Full,
+    )
+    .unwrap();
     let deepest = keys.last().expect("a key lies below every branch");
     trie.update(&[Write { key: deepest, value: Some(form(StateVersion::V1, &[2])) }], &state)
 }
@@ -410,4 +431,174 @@ fn update_refuses_a_key_below_more_branches_than_it_enters() {
     let (_, replaced) = deepest_update(most).unwrap();
     assert_eq!(replaced.old, vec![Some(form(StateVersion::V1, &[1]))]);
     assert!(matches!(deepest_update(most + 1), Err(StoreError::TrieTooDeep)));
+}
+
+/// A build that divides its rows makes the nodes a build of one run makes, for no rows, one run,
+/// rows that share a long prefix, and branches that hold a value where the rows divide.
+#[test]
+fn a_divided_build_makes_the_trie_of_one_run() {
+    let run = crate::nodes::head::RUN;
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    for (count, prefix) in [(0, 0), (1, 3), (run, 0), (run + 1, 0), (6 * run, 0), (6 * run, 33)] {
+        let mut rows = BTreeMap::new();
+        // Bound: each pass adds a row or replaces one, and keys of four bytes suffice for all.
+        while rows.len() < count {
+            let mut key = vec![0xA5; prefix];
+            for _ in 0..random.below(5) {
+                key.push(u8::try_from(random.below(256) & random.below(256)).unwrap());
+            }
+            let _ = rows.insert(key, form(StateVersion::V1, &[7; 40][..random.below(40) as usize]));
+        }
+        let copied = |(key, value): (&Vec<u8>, &Payload)| Ok((key.clone(), value.clone()));
+        let found = |from, to| Ok(rows.range((from, to)).map(Ok));
+        for mode in [HeadTrie::Full, HeadTrie::Compact] {
+            let divided = Trie::divided(found, |row| copied(row?), mode).unwrap();
+            let built = Trie::build(rows.iter().map(copied), mode).unwrap();
+            assert_eq!(divided.root(), built.root(), "{mode:?}: {count} rows under {prefix} bytes");
+            assert_canonical_layout(&divided);
+            assert_canonical_layout(&built);
+        }
+    }
+}
+
+fn check_canonical_layout(node: crate::nodes::head::NodeRef<'_>, mode: HeadTrie, is_root: bool) {
+    let limit = match mode {
+        HeadTrie::Full => 1,
+        HeadTrie::Compact => crate::nodes::head::COLLAPSE_ROWS,
+    };
+    let mut stack = vec![(node, is_root)];
+    // Bound: each inner branch queues its children once until the finite trie is visited.
+    while let Some((current, root)) = stack.pop() {
+        match current {
+            crate::nodes::head::NodeRef::Leaf(leaf) => {
+                if root {
+                    assert_eq!(leaf.rows, 1, "a root leaf holds one row");
+                } else {
+                    assert!((1..=limit).contains(&leaf.rows));
+                }
+            }
+            crate::nodes::head::NodeRef::Branch(branch) => {
+                if !root {
+                    assert!(
+                        branch.rows > u16::from(limit),
+                        "inner branch with {} rows violated {mode:?} limit {limit}",
+                        branch.rows
+                    );
+                }
+                for nibble in 0..16_u8 {
+                    if let Some(child) = branch.child(nibble) {
+                        stack.push((child, false));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Asserts that every leaf and inner branch satisfies `trie.mode()`'s canonical collapse bound.
+pub(crate) fn assert_canonical_layout(trie: &Trie) {
+    if let Some(top) = &trie.top {
+        check_canonical_layout(top.as_ref(), trie.mode(), true);
+    }
+}
+
+#[test]
+fn collapsed_subtrees_expand_recollapse_merge_and_match_sdk() {
+    let limit = usize::from(crate::nodes::head::COLLAPSE_ROWS);
+    let mut db = MemoryDB::<BlakeTwo256>::default();
+    let mut root = shukuzo_core::merkle::EMPTY_TRIE_ROOT;
+    let mut state = Table::default();
+    let mut initial = Vec::new();
+    for index in 0..limit {
+        initial.push((vec![0x00, u8::try_from(index).unwrap()], Some(vec![1; 8])));
+    }
+    for index in 0..=limit {
+        initial.push((vec![0x01, u8::try_from(index).unwrap()], Some(vec![2; 40])));
+    }
+    initial.push((vec![0x02, 0x00], Some(vec![3; 4])));
+    let (initial, _) = crate::nodes::update::normalized(initial, Vec::new());
+    let _ = sdk(&mut db, &mut root, &initial, StateVersion::V1);
+    for (key, value) in &initial {
+        let value = value.clone().unwrap();
+        let _ = state.0.insert(key.clone(), (value.clone(), form(StateVersion::V1, &value)));
+    }
+    let mut trie = Trie::build(
+        state.0.iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone()))),
+        HeadTrie::Compact,
+    )
+    .unwrap();
+    assert_eq!(*trie.root(), root);
+    assert_canonical_layout(&trie);
+    reads(&db, &root, &trie, &state, &[vec![0x00], vec![0x00, 0x00], vec![0x01], vec![0x02]]);
+
+    // Crossing 64 <-> 65 expands and re-collapses; burst inserts collapse their inner children.
+    let mut burst = vec![
+        (vec![0x00, u8::try_from(limit).unwrap()], Some(vec![4; 8])),
+        (vec![0x01, u8::try_from(limit).unwrap()], None),
+    ];
+    for index in 1..=(limit + 16) {
+        burst.push((vec![0x02, u8::try_from(index).unwrap()], Some(vec![5; 4])));
+        burst.push((vec![0x03, u8::try_from(index).unwrap()], Some(vec![6; 40])));
+    }
+    let (burst, _) = crate::nodes::update::normalized(burst, Vec::new());
+    trie = block(&mut db, &mut root, &trie, &mut state, &burst, StateVersion::V1).unwrap();
+    assert_canonical_layout(&trie);
+
+    // Every key inside collapsed prefix 0x01 reports `single == false` in `next_after`.
+    assert!(matches!(
+        trie.next_after(&[0x01, 0x00]),
+        Some(crate::nodes::head::NextKey::UnresolvedLeaf { single: false, successor: Some(_), .. })
+    ));
+
+    // Removing every other prefix merges the unmodified collapsed 0x01 subtree up to root.
+    let removals: Vec<_> = state
+        .0
+        .keys()
+        .filter(|key| key.first() != Some(&0x01))
+        .map(|key| (key.clone(), None))
+        .collect();
+    let (removals, _) = crate::nodes::update::normalized(removals, Vec::new());
+    trie = block(&mut db, &mut root, &trie, &mut state, &removals, StateVersion::V1).unwrap();
+    assert_canonical_layout(&trie);
+
+    // Shrinking down to 1 row leaves a single leaf matching the SDK.
+    let shrink: Vec<_> = state.0.keys().skip(1).map(|key| (key.clone(), None)).collect();
+    let (shrink, _) = crate::nodes::update::normalized(shrink, Vec::new());
+    trie = block(&mut db, &mut root, &trie, &mut state, &shrink, StateVersion::V1).unwrap();
+    assert_canonical_layout(&trie);
+    assert!(matches!(trie.top, Some(crate::nodes::head::Node::Leaf(leaf)) if leaf.rows == 1));
+}
+
+#[test]
+fn merging_an_expanded_sub_branch_to_root_recollapses_its_inner_children() {
+    let mut db = MemoryDB::<BlakeTwo256>::default();
+    let mut root = shukuzo_core::merkle::EMPTY_TRIE_ROOT;
+    let mut state = Table::default();
+    let keys = [
+        vec![0x00],
+        vec![0x10],
+        vec![0x11, 0x00],
+        vec![0x11, 0x01],
+        vec![0x11, 0x10],
+        vec![0x11, 0x11],
+    ];
+    let initial: Vec<_> = keys.into_iter().map(|key| (key, Some(vec![7; 8]))).collect();
+    let (initial, _) = crate::nodes::update::normalized(initial, Vec::new());
+    let _ = sdk(&mut db, &mut root, &initial, StateVersion::V1);
+    for (key, value) in &initial {
+        let value = value.clone().unwrap();
+        let _ = state.0.insert(key.clone(), (value.clone(), form(StateVersion::V1, &value)));
+    }
+    let trie = Trie::build(
+        state.0.iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone()))),
+        HeadTrie::Compact,
+    )
+    .unwrap();
+    assert_eq!(*trie.root(), root);
+    assert_canonical_layout(&trie);
+
+    let (deletes, _) =
+        crate::nodes::update::normalized(vec![(vec![0x00], None), (vec![0x10], None)], Vec::new());
+    let trie = block(&mut db, &mut root, &trie, &mut state, &deletes, StateVersion::V1).unwrap();
+    assert_canonical_layout(&trie);
 }

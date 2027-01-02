@@ -1,10 +1,10 @@
 //! Tests for the shared status page seqlock and wakeup descriptor.
-use std::os::fd::{AsFd as _, AsRawFd as _};
+use std::fs::File;
+use std::io::ErrorKind;
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 use std::thread;
 
-use rustix::event::{self, EventfdFlags};
-use rustix::fs::{self, MemfdFlags, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::mm::{self, MapFlags, ProtFlags};
 use shukuzo_workers::shared_page::{self, SharedPageReader, SharedPageWriter, Snapshot};
@@ -24,6 +24,16 @@ pub(crate) fn run() {
     round_trip_and_flags();
     concurrent_seqlock_consistency();
     readonly_descriptor_rejects_write_mapping();
+    wakeup_ends_with_the_writer();
+}
+
+fn wakeup_ends_with_the_writer() {
+    let writer = SharedPageWriter::try_new(&Snapshot::initial(&pattern_hash(1), 0)).unwrap();
+    let reader = writer.reader().unwrap();
+    writer.publish_form_ready();
+    drop(writer);
+    reader.drain_wakeup().unwrap();
+    assert_eq!(reader.drain_wakeup().unwrap_err().kind(), ErrorKind::UnexpectedEof);
 }
 
 fn round_trip_and_flags() {
@@ -115,9 +125,12 @@ fn round_trip_and_flags() {
         first_kept_state: Some(12),
     };
     writer.publish_store_state(&closed_gap);
-    let mut counter = [0_u8; 8];
-    assert_eq!(rustix::io::read(reader.wakeup_fd(), &mut counter).unwrap(), 8);
-    assert_ne!(counter, [0_u8; 8], "changed store state must wake readers");
+    let mut wakes = [0_u8; 8];
+    assert_eq!(
+        rustix::io::read(reader.wakeup_fd(), &mut wakes),
+        Ok(1),
+        "changed store state must wake readers"
+    );
     let after_gap_close = reader.snapshot();
     assert_eq!(after_gap_close.chain_seq, 1);
     assert_eq!(after_gap_close.block_gap(), None);
@@ -125,7 +138,7 @@ fn round_trip_and_flags() {
 
     // A duplicate publish_store_state must not emit a spurious wakeup.
     writer.publish_store_state(&closed_gap);
-    assert_eq!(rustix::io::read(reader.wakeup_fd(), &mut counter).unwrap_err(), Errno::AGAIN);
+    assert_eq!(rustix::io::read(reader.wakeup_fd(), &mut wakes).unwrap_err(), Errno::AGAIN);
 
     // A duplicate publish_sync must not bump sync_seq or emit a spurious wakeup.
     writer.publish_sync(shared_page::SyncUpdate {
@@ -134,7 +147,7 @@ fn round_trip_and_flags() {
         connected_peers: 12,
     });
     assert_eq!(reader.snapshot().sync_seq, 1);
-    assert_eq!(rustix::io::read(reader.wakeup_fd(), &mut counter).unwrap_err(), Errno::AGAIN);
+    assert_eq!(rustix::io::read(reader.wakeup_fd(), &mut wakes).unwrap_err(), Errno::AGAIN);
 
     writer.publish_chain_event(shared_page::ChainEventUpdate { seq: 2, is_babe: false });
     let synced = reader.snapshot();
@@ -151,7 +164,7 @@ fn round_trip_and_flags() {
     assert!(!synced.is_babe());
     // Drain clears wakeup; a subsequent publish re-arms it, and flag-clear transitions stick.
     reader.drain_wakeup().unwrap();
-    assert_eq!(rustix::io::read(reader.wakeup_fd(), &mut counter).unwrap_err(), Errno::AGAIN);
+    assert_eq!(rustix::io::read(reader.wakeup_fd(), &mut wakes).unwrap_err(), Errno::AGAIN);
     writer.publish_pool(&shared_page::PoolUpdate {
         seq: 8,
         status_seq: 12,
@@ -162,7 +175,7 @@ fn round_trip_and_flags() {
         future: 0,
         future_bytes: 0,
     });
-    assert_eq!(rustix::io::read(reader.wakeup_fd(), &mut counter).unwrap(), 8);
+    assert_eq!(rustix::io::read(reader.wakeup_fd(), &mut wakes), Ok(1));
     writer.publish_store_state(&shared_page::StoreStateUpdate {
         first_kept_state: None,
         has_finalized_state: false,
@@ -183,10 +196,10 @@ fn round_trip_and_flags() {
     assert_eq!(cleared.connected_peers, 0);
     assert_eq!(cleared.sync_seq, 2);
 
-    // An undersized memfd must be rejected with EINVAL.
-    let small = fs::memfd_create(c"shukuzo-small", MemfdFlags::CLOEXEC).unwrap();
-    let wakeup = event::eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap();
-    assert_eq!(SharedPageReader::try_from_fds(small.as_fd(), wakeup).unwrap_err(), Errno::INVAL);
+    let empty = File::open("/dev/null").unwrap();
+    let wakeup = OwnedFd::from(empty.try_clone().unwrap());
+    let refused = SharedPageReader::try_from_fds(empty.as_fd(), wakeup).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidInput);
 }
 fn concurrent_seqlock_consistency() {
     let genesis = pattern_hash(99);
@@ -244,7 +257,7 @@ fn readonly_descriptor_rejects_write_mapping() {
     let writer = SharedPageWriter::try_new(&Snapshot::initial(&pattern_hash(9), 0)).unwrap();
     let (page_fd, wakeup_fd) = writer.open_readonly().unwrap();
     drop(wakeup_fd);
-    // SAFETY: probing read-write mmap against an O_RDONLY + F_SEAL_FUTURE_WRITE memfd expects EACCES/EPERM.
+    // SAFETY: probing read-write mmap against a read-only descriptor expects EACCES/EPERM.
     let attempt = unsafe {
         mm::mmap(
             core::ptr::null_mut(),
@@ -256,26 +269,27 @@ fn readonly_descriptor_rejects_write_mapping() {
         )
     };
     assert!(matches!(attempt.unwrap_err(), Errno::ACCESS | Errno::PERM));
-
-    // Reopening via /proc/self/fd with O_RDWR and trying to write or mmap RW must also fail under F_SEAL_FUTURE_WRITE.
-    let proc_path = format!("/proc/self/fd/{}", page_fd.as_raw_fd());
-    match fs::open(proc_path.as_str(), OFlags::RDWR | OFlags::CLOEXEC, Mode::empty()) {
-        Err(error) => assert!(matches!(error, Errno::ACCESS | Errno::PERM)),
-        Ok(rw_fd) => {
-            let write_error = rustix::io::write(&rw_fd, &[0_u8; 8]).unwrap_err();
-            assert_eq!(write_error, Errno::PERM);
-            // SAFETY: probing read-write mmap against an F_SEAL_FUTURE_WRITE memfd expects EPERM.
-            let rw_mmap = unsafe {
-                mm::mmap(
-                    core::ptr::null_mut(),
-                    shared_page::PAGE_BYTES,
-                    ProtFlags::READ | ProtFlags::WRITE,
-                    MapFlags::SHARED,
-                    &rw_fd,
-                    0,
-                )
-            };
-            assert_eq!(rw_mmap.unwrap_err(), Errno::PERM);
+    #[cfg(target_os = "linux")]
+    {
+        let path = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&page_fd));
+        match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(reopened) => {
+                // SAFETY: probing read-write mmap against a sealed memfd expects EACCES/EPERM.
+                let reopened_map = unsafe {
+                    mm::mmap(
+                        core::ptr::null_mut(),
+                        shared_page::PAGE_BYTES,
+                        ProtFlags::READ | ProtFlags::WRITE,
+                        MapFlags::SHARED,
+                        &reopened,
+                        0,
+                    )
+                };
+                assert!(matches!(reopened_map.unwrap_err(), Errno::ACCESS | Errno::PERM));
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}");
+            }
         }
     }
 }

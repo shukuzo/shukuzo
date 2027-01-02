@@ -18,7 +18,7 @@ use sp_core::{Pair as _, ecdsa, ed25519, sr25519};
 use sp_state_machine::BasicExternalities;
 use sp_wasm_interface::{FunctionContext as _, HostFunctions as _};
 
-use crate::{CallError, Executor};
+use crate::{CallError, Executor, FormError};
 
 #[global_allocator]
 static ALLOCATOR: Counting<System> = Counting(System);
@@ -61,7 +61,7 @@ fn code<'a>(fetcher: &'a WrappedRuntimeCode<'a>) -> RuntimeCode<'a> {
 
 #[test]
 fn host_bounds_errors_allocate_only_their_message() {
-    let engine = wasmtime::Engine::default();
+    let engine = wasmtime::Engine::new(&crate::config()).unwrap();
     let module = wasmtime::Module::new(&engine, crate::PROBE).unwrap();
     let pre = crate::linker::<crate::FixedView>(&engine).unwrap().instantiate_pre(&module).unwrap();
     let mut store = crate::BoundStore::instantiate(
@@ -1074,7 +1074,7 @@ fn the_recorded_binary_matches_the_form() {
     binary.push(crate::form::FORM);
     assert_eq!(
         hex::encode(sp_crypto_hashing::blake2_256(&binary)),
-        "574afbf7fa344912aca9ddd592fd120cee720a39cc9b4ceb3b1e4cb2366dc5f9"
+        "977f7c548648d775d430ab3f274f61fa121b362485293a41d502f07b0922410d"
     );
 }
 
@@ -1124,7 +1124,7 @@ fn stopping_leaves_the_running_compile() {
     drop(executor);
     let Err(error) = queued.wait(None) else { panic!("compiled queued code") };
     assert!(
-        matches!(&*error, sc_executor::error::WasmError::Other(message) if message == "runtime compiler stopped")
+        matches!(&error, FormError::MissingForm(source) if format!("{source}").contains("runtime compiler stopped"))
     );
     release.send(()).unwrap();
     drop(first.wait(None).unwrap());
@@ -1146,16 +1146,15 @@ fn a_failed_install_can_be_requested_again() {
         .unwrap();
     let Err(error) = first.wait(None) else { panic!("installed through a file") };
     assert!(
-        matches!(&*error, sc_executor::error::WasmError::Other(message) if message.contains("cannot access compiled runtime"))
+        matches!(&error, FormError::MissingForm(source) if format!("{source}").contains("cannot access compiled runtime"))
     );
     std::fs::remove_file(cache).unwrap();
     let next = executor.worker_form(&hash, || Ok(Arc::from(tagged(3)))).unwrap();
     drop(next.wait(None).unwrap());
     let Err(old) = first.wait(None) else { panic!("the first result changed") };
-    assert!(Arc::ptr_eq(&error, &old));
+    assert_eq!(format!("{error}"), format!("{old}"));
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn worker_form_compiles_when_priority_change_fails() {
     let executor = Executor::try_new(2, NonZeroU32::MIN, NonZeroU32::MIN, None).unwrap();
@@ -1174,4 +1173,69 @@ fn worker_form_compiles_when_priority_change_fails() {
     })
     .join()
     .unwrap();
+}
+
+#[test]
+fn background_compiles_run_below_their_caller() {
+    let nice = || shukuzo_platform::process::thread_nice().unwrap();
+    let weight = shukuzo_wasm_form::PeerWeight::below_caller();
+    assert!(crate::form::pool(1, weight).unwrap().is_none());
+    let threads = crate::form::pool(3, weight).unwrap().unwrap();
+    let lowered = (nice() + 10).min(shukuzo_platform::process::MAX_NICE);
+    assert_eq!(threads.broadcast(|_| nice()), [lowered; 3]);
+}
+
+#[test]
+fn an_advanced_form_compiles_before_those_that_wait() {
+    let executor = Executor::try_new(2, NonZeroU32::MIN, NonZeroU32::MIN, None).unwrap();
+    let (loaded, order) = mpsc::channel();
+    let (release, wait) = mpsc::sync_channel(1);
+    let running = executor
+        .worker_form(&[0; 32], move || {
+            wait.recv_timeout(DEADLINE).unwrap();
+            Ok(Arc::from(tagged(0)))
+        })
+        .unwrap();
+    let forms = [1, 2, 3].map(|tag: u8| {
+        let loaded = loaded.clone();
+        executor
+            .worker_form(&[tag; 32], move || {
+                loaded.send(tag).unwrap();
+                Ok(Arc::from(tagged(u32::from(tag))))
+            })
+            .unwrap()
+    });
+    executor.advance(&forms[2]);
+    release.send(()).unwrap();
+    for form in forms.iter().chain([&running]) {
+        drop(form.wait(None).unwrap());
+    }
+    drop(loaded);
+    assert_eq!(order.iter().next(), Some(3));
+}
+
+#[test]
+fn compiler_panic_fails_in_flight_and_queued_forms() {
+    let executor = Executor::try_new(2, NonZeroU32::MIN, NonZeroU32::MIN, None).unwrap();
+    let (started, running) = mpsc::sync_channel(1);
+    let (release, wait) = mpsc::sync_channel(1);
+    let panicking = executor
+        .worker_form(&[9; 32], move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(DEADLINE).unwrap();
+            panic!("simulated compiler panic");
+        })
+        .unwrap();
+    running.recv_timeout(DEADLINE).unwrap();
+    let queued = executor.worker_form(&[10; 32], || Ok(Arc::from(tagged(10)))).unwrap();
+    release.send(()).unwrap();
+    for form in [panicking, queued] {
+        let Err(error) = form.wait(None) else { panic!("compiled after compiler panic") };
+        assert!(
+            matches!(&error, FormError::MissingForm(source) if format!("{source}").contains("runtime compiler stopped")),
+            "{error}"
+        );
+    }
+    let after = executor.worker_form(&[11; 32], || Ok(Arc::from(tagged(11))));
+    assert!(after.is_err());
 }

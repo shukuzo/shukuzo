@@ -177,7 +177,15 @@ Start the node, or pass `--connect http://HOST:PORT` with its JSON-RPC port.
 no node answers at 127.0.0.1:8815. Start the node, or name another with --connect.
 ```
 
-Confirm the node logged `Running Flight SQL server` and connect with `http://` (no TLS).
+Confirm the node logged `Running Flight SQL server` and connect with `http://`, because the port itself has no TLS.
+
+### No secure connection to a node behind a TLS proxy
+
+```text
+no secure connection to node.example.org: transport error: invalid peer certificate: …
+```
+
+The text after the address is the reason. `invalid peer certificate` means that your system does not trust the proxy's certificate, or that it is for another name or has expired.
 
 ### Duplicate column names in JSON or Parquet export
 
@@ -221,6 +229,16 @@ cannot synchronize PATH: …
 ```
 
 Free space and restart. The store opens at its last synced state.
+
+## Stopping by itself
+
+### A stop after 22 days
+
+```text
+panicked at 'attempt to add with overflow', vendor/litep2p/src/protocol/mdns.rs:167
+```
+
+Every 30 seconds a node looks for others on its local network and numbers each search. In versions up to 0.1.4, that number reaches its limit after 22 days without a restart, and the node exits. No data is affected. Start the node again and [upgrade](/docs/upgrading) to 0.1.5 or newer. Until then, `--no-mdns` turns this search off.
 
 ## Store integrity
 

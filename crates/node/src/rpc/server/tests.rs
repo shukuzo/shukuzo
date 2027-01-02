@@ -15,9 +15,11 @@ use sc_rpc_server::RpcEndpoint;
 use serde_json::{Value, json};
 use shukuzo_test_utils::wait;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::Semaphore;
 
 use super::*;
 use crate::rpc::server::connection::{Connection, Open, Output};
+use crate::rpc::server::input::{Buffer, Receipt};
 use crate::sockets;
 
 const WS_BUFFER_SLOTS: usize = 3;
@@ -93,13 +95,24 @@ pub(crate) fn input() -> Result<Arc<Budget>, StoreError> {
     root_budget(Serving::of(NonZero::<usize>::MIN, DEFAULT_QUERY_MEMORY).budget_bytes())
 }
 
+/// A root that requests may fill.
+pub(crate) fn budgets(root: Arc<Budget>) -> Budgets {
+    Budgets { root, inputs: Arc::new(Budget::try_new(usize::MAX).unwrap()) }
+}
+
+pub(crate) async fn receipt(root: &Arc<Budget>, bytes: usize) -> Arc<Receipt> {
+    let mut read = Buffer::default();
+    read.admit(&budgets(Arc::clone(root)), bytes, &Default::default()).await.unwrap();
+    read.workspace(bytes)
+}
+
 fn start(
     bound: Bound,
     registry: Option<&Registry>,
     runtime: &tokio::runtime::Handle,
     module: RpcModule<()>,
     entries: Entries,
-    serving: Arc<Semaphore>,
+    serving: Arc<Pool>,
     first_request: Duration,
 ) -> Result<(Server, Arc<Methods>), BoxError> {
     let (server, _failed) = prepare_serving(
@@ -142,7 +155,7 @@ async fn input_completion_larger_than_the_root_is_refused_at_startup() {
         &runtime,
         RpcModule::new(()),
         Vec::new(),
-        Arc::new(Semaphore::new(1)),
+        Arc::new(Pool::new(1, None)),
         sockets::FIRST_REQUEST,
     );
     let error = match result {
@@ -206,8 +219,8 @@ async fn a_thousand_partial_requests_per_transport_share_input_without_waiting()
         &tokio::runtime::Handle::current(),
         RpcModule::new(()),
         Vec::new(),
-        Arc::new(Semaphore::new(2)),
-        sockets::FIRST_REQUEST,
+        Arc::new(Pool::new(2, None)),
+        shukuzo_test_utils::process::PROGRESS,
     )
     .unwrap();
     let address = server.listen_addrs()[0];
@@ -275,7 +288,7 @@ async fn native_http_and_websocket_answers_match_sdk_bytes() {
             &runtime,
             module,
             entries,
-            Arc::new(Semaphore::new(4)),
+            Arc::new(Pool::new(4, None)),
             sockets::FIRST_REQUEST,
         )
         .unwrap();
@@ -307,9 +320,9 @@ async fn native_http_and_websocket_answers_match_sdk_bytes() {
                 let mut answers = Vec::new();
                 for ((server, _), (sender, receiver)) in servers.iter().zip(&mut sockets) {
                     let address = server.listen_addrs()[0];
-                    let http = tokio::time::timeout(Duration::from_secs(3), http(
+                    let http = http(
                         address, http::Method::POST, "/", &address.to_string(), Bytes::from(request.clone()),
-                    )).await.unwrap();
+                    ).await;
                     sender.send(request.clone()).await.unwrap();
                     let expected = if http.body().is_empty() {
                         assert_eq!(
@@ -322,7 +335,7 @@ async fn native_http_and_websocket_answers_match_sdk_bytes() {
                     } else {
                         http.body().as_ref()
                     };
-                    let received = tokio::time::timeout(Duration::from_secs(3), receiver.receive()).await.unwrap().unwrap();
+                    let received = wait::completed("the WebSocket answers", receiver.receive()).await.unwrap();
                     let ReceivedMessage::Text(websocket) = received else { panic!("one text response") };
                     assert_eq!(expected, websocket.as_bytes());
                     answers.push(http.into_body());
@@ -335,7 +348,7 @@ async fn native_http_and_websocket_answers_match_sdk_bytes() {
     for (server, methods) in servers {
         let stopped = server.handle().clone();
         drop((server, methods));
-        tokio::time::timeout(Duration::from_secs(3), stopped.stopped()).await.unwrap();
+        wait::completed("the server stops", stopped.stopped()).await;
     }
 }
 
@@ -437,7 +450,7 @@ async fn a_request_queued_before_start_gets_its_answer() {
         &tokio::runtime::Handle::current(),
         module,
         Vec::new(),
-        Arc::new(Semaphore::new(1)),
+        Arc::new(Pool::new(1, None)),
         sockets::FIRST_REQUEST,
     )
     .unwrap();
@@ -475,7 +488,7 @@ async fn sockets_hold_the_connection_limit_from_accept() {
             &tokio::runtime::Handle::current(),
             module,
             Vec::new(),
-            Arc::new(Semaphore::new(4)),
+            Arc::new(Pool::new(4, None)),
             deadline,
         )
         .unwrap();
@@ -618,7 +631,7 @@ async fn websocket_upgrades_follow_the_origin_list() {
         &tokio::runtime::Handle::current(),
         module,
         Vec::new(),
-        Arc::new(Semaphore::new(4)),
+        Arc::new(Pool::new(4, None)),
         sockets::FIRST_REQUEST,
     )
     .unwrap();
@@ -675,7 +688,7 @@ async fn notifications_beyond_the_response_size_end_the_session() {
         &tokio::runtime::Handle::current(),
         module,
         Vec::new(),
-        Arc::new(Semaphore::new(4)),
+        Arc::new(Pool::new(4, None)),
         sockets::FIRST_REQUEST,
     )
     .unwrap();
@@ -719,7 +732,7 @@ async fn unknown_method_names_share_one_metric_label() {
         &tokio::runtime::Handle::current(),
         module,
         Vec::new(),
-        Arc::new(Semaphore::new(4)),
+        Arc::new(Pool::new(4, None)),
         sockets::FIRST_REQUEST,
     )
     .unwrap();
@@ -774,15 +787,8 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
             )
             .unwrap();
         let initial = shukuzo_workers::shared_page::Snapshot::initial(&[0; 32], 0);
-        #[cfg(target_os = "linux")]
-        let (_writer, shared_page) = {
-            let writer = shukuzo_workers::shared_page::SharedPageWriter::try_new(&initial).unwrap();
-            let reader = Arc::new(writer.reader().unwrap());
-            (writer, reader)
-        };
-        #[cfg(not(target_os = "linux"))]
-        let shared_page =
-            Arc::new(shukuzo_workers::shared_page::SharedPageReader::from_snapshot(&initial));
+        let writer = shukuzo_workers::shared_page::SharedPageWriter::try_new(&initial).unwrap();
+        let shared_page = Arc::new(writer.reader().unwrap());
         crate::rpc::discovery(&mut module, core::iter::empty(), shared_page).unwrap();
         module
     };
@@ -804,7 +810,7 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
         &tokio::runtime::Handle::current(),
         module(),
         Vec::new(),
-        Arc::new(Semaphore::new(4)),
+        Arc::new(Pool::new(4, None)),
         sockets::FIRST_REQUEST,
     )
     .unwrap();
@@ -936,7 +942,7 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
         &tokio::runtime::Handle::current(),
         module(),
         Vec::new(),
-        Arc::new(Semaphore::new(4)),
+        Arc::new(Pool::new(4, None)),
         sockets::FIRST_REQUEST,
     )
     .unwrap();
@@ -1010,7 +1016,7 @@ fn shutdown_drops_methods_before_listeners_start() {
         runtime.handle(),
         module,
         Vec::new(),
-        Arc::new(Semaphore::new(4)),
+        Arc::new(Pool::new(4, None)),
         sockets::FIRST_REQUEST,
     )
     .unwrap();
@@ -1059,7 +1065,7 @@ async fn ws_calls_beyond_the_buffer_wait_for_a_slot() {
         &tokio::runtime::Handle::current(),
         module,
         Vec::new(),
-        Arc::new(Semaphore::new(4)),
+        Arc::new(Pool::new(4, None)),
         sockets::FIRST_REQUEST,
     )
     .unwrap();
@@ -1122,7 +1128,7 @@ async fn blocking_permit_survives_http_disconnect() {
         })
         .unwrap();
     let _ = module.register_method("fast", |_, _, _| "ran").unwrap();
-    let pool = Arc::new(Semaphore::new(1));
+    let pool = Arc::new(Pool::new(1, None));
     let (server, _methods) = start(
         bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
@@ -1140,27 +1146,26 @@ async fn blocking_permit_survives_http_disconnect() {
     written(&mut socket, format!("POST / HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
     wait::completed("the RPC method has entered", ready.recv()).await.unwrap();
     drop(socket);
-    assert_eq!(pool.available_permits(), 0);
+    assert_eq!(pool.calls().available_permits(), 0);
     let host = address.to_string();
-    let mut waiting = Box::pin(http(
+    let accepted = http(
         address,
         http::Method::POST,
         "/",
         &host,
         Bytes::from_static(br#"{"jsonrpc":"2.0","id":2,"method":"fast"}"#),
-    ));
-    assert!(futures::poll!(waiting.as_mut()).is_pending());
-    assert_eq!(pool.available_permits(), 0);
+    )
+    .await;
+    assert_eq!(serde_json::from_slice::<Value>(accepted.body()).unwrap()["result"], "ran");
+    assert_eq!(pool.calls().available_permits(), 0);
     release.send(()).unwrap();
-    let accepted = waiting.await;
     let finished = wait::completed(
         "the disconnected RPC call returns its permit",
-        Arc::clone(&pool).acquire_owned(),
+        Arc::clone(pool.calls()).acquire_owned(),
     )
     .await
     .unwrap();
     drop(finished);
-    assert_eq!(serde_json::from_slice::<Value>(accepted.body()).unwrap()["result"], "ran");
     let stopped = server.handle().clone();
     drop(server);
     wait::completed("the RPC server stops", stopped.stopped()).await;
@@ -1172,7 +1177,7 @@ async fn blocking_permit_survives_http_disconnect() {
 /// call ends, the pool holds every permit again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executions_holding_every_permit_delay_no_point_read() {
-    let config = RpcConfiguration { max_connections: 64, ..configuration() };
+    let config = configuration();
     let (started, mut ready) = mpsc::channel(POINT_PARALLELISM);
     let (release, held) = std::sync::mpsc::sync_channel(POINT_PARALLELISM);
     let held = Arc::new(Mutex::new(held));
@@ -1194,12 +1199,12 @@ async fn executions_holding_every_permit_delay_no_point_read() {
         .unwrap();
     let points = Arc::new(AtomicUsize::new(0));
     let read = Arc::clone(&points);
-    let point = call::tests::point_entry(move |_, buffer: &mut Vec<u8>, _| {
+    let point = call::tests::point_entry(move |_, buffer: &mut Vec<u8>| {
         let _ = read.fetch_add(1, Ordering::Relaxed);
         buffer.extend_from_slice(br#""point""#);
         Ok(())
     });
-    let pool = Arc::new(Semaphore::new(POINT_PARALLELISM));
+    let pool = Arc::new(Pool::new(POINT_PARALLELISM, None));
     let registry = Registry::new();
     let (server, _methods) = start(
         bind(&config, NonZero::<usize>::MIN).unwrap(),
@@ -1221,7 +1226,7 @@ async fn executions_holding_every_permit_delay_no_point_read() {
         wait::completed("the RPC method has entered", ready.recv()).await.unwrap();
         executions.push(socket);
     }
-    assert_eq!(pool.available_permits(), 0);
+    assert_eq!(pool.calls().available_permits(), 0);
     let host = address.to_string();
     let ask = |request: &'static [u8]| {
         http(address, http::Method::POST, "/", &host, Bytes::from_static(request))
@@ -1277,7 +1282,7 @@ async fn executions_holding_every_permit_delay_no_point_read() {
     assert_eq!(ran.load(Ordering::Relaxed), 1);
     let every = wait::completed(
         "every execution returns its RPC permit",
-        Arc::clone(&pool).acquire_many_owned(POINT_PARALLELISM as u32),
+        Arc::clone(pool.calls()).acquire_many_owned(POINT_PARALLELISM as u32),
     )
     .await
     .unwrap();
@@ -1290,7 +1295,7 @@ async fn executions_holding_every_permit_delay_no_point_read() {
 
 #[tokio::test]
 async fn executions_holding_every_permit_delay_no_sync_or_status_call() {
-    let config = RpcConfiguration { max_connections: 64, ..configuration() };
+    let config = configuration();
     let (started, mut ready) = mpsc::channel(POINT_PARALLELISM);
     let (release, held) = std::sync::mpsc::sync_channel(POINT_PARALLELISM);
     let held = Arc::new(Mutex::new(held));
@@ -1310,7 +1315,7 @@ async fn executions_holding_every_permit_delay_no_sync_or_status_call() {
         )
         .unwrap();
     let module = crate::rpc::answer::pool_exempt(module, &["system_health"]);
-    let pool = Arc::new(Semaphore::new(POINT_PARALLELISM));
+    let pool = Arc::new(Pool::new(POINT_PARALLELISM, None));
     let (server, _methods) = start(
         bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
@@ -1339,7 +1344,7 @@ async fn executions_holding_every_permit_delay_no_sync_or_status_call() {
         wait::completed("the RPC method has entered", ready.recv()).await.unwrap();
         executions.push(socket);
     }
-    assert_eq!(pool.available_permits(), 0);
+    assert_eq!(pool.calls().available_permits(), 0);
     let host = address.to_string();
     let name = http(
         address,
@@ -1366,7 +1371,7 @@ async fn executions_holding_every_permit_delay_no_sync_or_status_call() {
     }
     let every = wait::completed(
         "every execution returns its RPC permit",
-        Arc::clone(&pool).acquire_many_owned(POINT_PARALLELISM as u32),
+        Arc::clone(pool.calls()).acquire_many_owned(POINT_PARALLELISM as u32),
     )
     .await
     .unwrap();
@@ -1491,7 +1496,8 @@ pub(crate) fn endpoint(config: &RpcConfiguration, listen_addr: SocketAddr) -> Rp
 pub(crate) fn configuration() -> RpcConfiguration {
     RpcConfiguration {
         addr: None,
-        max_connections: 4,
+        // A closed connection keeps its place until the server has seen its client's end.
+        max_connections: 64,
         cors: None,
         methods: sc_rpc_server::RpcMethods::Safe,
         max_request_size: 1,
@@ -1554,7 +1560,7 @@ async fn ws_slow_calls_of_one_write_run_in_parallel() {
         &tokio::runtime::Handle::current(),
         crate::rpc::answer::pool_exempt(module, &["state_call"]),
         Vec::new(),
-        Arc::new(Semaphore::new(WS_PARALLELISM)),
+        Arc::new(Pool::new(WS_PARALLELISM, None)),
         sockets::FIRST_REQUEST,
     )
     .unwrap();
@@ -1642,7 +1648,7 @@ async fn head_answers_carry_no_body() {
         &tokio::runtime::Handle::current(),
         module,
         Vec::new(),
-        Arc::new(Semaphore::new(4)),
+        Arc::new(Pool::new(4, None)),
         sockets::FIRST_REQUEST,
     )
     .unwrap();
@@ -1684,14 +1690,13 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
     let methods = Arc::new(Methods::from(RpcModule::new(())));
     let root = input().unwrap();
     let shared = Arc::new(Shared {
-        pool: Arc::new(Semaphore::new(4)),
-        budget: root,
+        pool: Arc::new(Pool::new(4, None)),
+        width: 4,
+        budget: budgets(root),
         eth_filters: Arc::new(
             Budget::try_new(crate::rpc::eth::filters::FILTER_BUDGET_BYTES).unwrap(),
         ),
         sockets: Arc::new(sockets::Sockets::new(4, sockets::FIRST_REQUEST)),
-        subscriptions: Arc::new(Semaphore::new(64)),
-        max_global_subscriptions: 64,
         pool_exempt: Arc::default(),
         ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(ID_LENGTH)),
         node: tokio::runtime::Handle::current(),
@@ -1720,7 +1725,7 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
         let (stream, peer) = listener.accept().await.unwrap();
         // This test starts below HTTP's upgrade, which normally supplies the input
         // completion credit from which the session transfers its control storage.
-        let mut read = input::Buffer::default();
+        let mut read = Buffer::default();
         read.admit(
             &shared.budget,
             input::completion(endpoint.input_limit()),
@@ -1803,7 +1808,7 @@ async fn start_serving_adopts_inherited_listeners_without_store() {
         &tokio::runtime::Handle::current(),
         crate::rpc::RemoteRpc::from_parts(module, Vec::new()),
         None,
-        Arc::new(Semaphore::new(2)),
+        Arc::new(Pool::new(2, None)),
         sockets::FIRST_REQUEST,
     )
     .unwrap()
@@ -1846,8 +1851,10 @@ fn bootstrap_configuration_round_trips_operator_flags() {
         chain_properties: br#"{"tokenDecimals":9,"tokenSymbol":"TAO"}"#.to_vec(),
         pruning: shukuzo_store::pruning::Pruning::default(),
         warp_sync_checkpoint_rpc: true,
+        query_storage_rpc: true,
         service_methods: vec![String::from("shukuzo_status"), String::from("system_syncState")],
         offchain_runtime_slots: NonZeroU32::new(8).unwrap(),
+        block_time: Some(Duration::from_secs(12)),
         query_memory: 1 << 30,
         filter_seed: [7, 19],
         hasher_seed: 99,
@@ -1902,20 +1909,38 @@ async fn root_budget_scales_with_query_memory_and_admits_stock_response_limit() 
         listener.set_nonblocking(true).unwrap();
         let bound = try_from_listeners(&stock_limit, vec![listener], NonZero::<usize>::MIN)
             .unwrap()
-            .with_budget(budget);
+            .with_budget(budget, input_budget(&stock_limit, plan.input_bytes()).unwrap());
         let (server, _failed) = prepare_serving(
             bound,
             None,
             &tokio::runtime::Handle::current(),
             crate::rpc::RemoteRpc::from_parts(RpcModule::new(()), Vec::new()),
             None,
-            Arc::new(Semaphore::new(2)),
+            Arc::new(Pool::new(2, None)),
             sockets::FIRST_REQUEST,
         )
         .unwrap()
         .start();
         drop(server);
     }
+}
+
+#[test]
+fn slow_requests_leave_room_for_the_largest_answer() {
+    let plan = Serving::of(NonZero::new(4).unwrap(), 1 << 30);
+    let root = root_budget(plan.budget_bytes() - plan.call_memo - plan.read_cache).unwrap();
+    let inputs = root_budget(plan.input_bytes()).unwrap();
+    let large = inputs.limit() - budget::SMALL_RESERVE_BYTES;
+    let small = core::iter::repeat_n(SMALL_CREDIT_BYTES, inputs.limit() / SMALL_CREDIT_BYTES);
+    let held: Vec<_> = core::iter::once(large)
+        .chain(small)
+        .map_while(|bytes| Some((inputs.charge(bytes).ok()?, root.charge(bytes).unwrap())))
+        .collect();
+    assert!(inputs.remaining() < SMALL_CREDIT_BYTES);
+    let beside = crate::rpc::answer::SMALL_BYTES + call::SUBSCRIPTION_BYTES;
+    let _beside = root.charge(beside).unwrap();
+    let _answer = root.charge(112 << 20).unwrap();
+    drop(held);
 }
 
 #[tokio::test]
@@ -1940,14 +1965,14 @@ async fn large_answers_do_not_starve_system_health_and_health_endpoint() {
     listener.set_nonblocking(true).unwrap();
     let bound = try_from_listeners(&config, vec![listener], NonZero::<usize>::MIN)
         .unwrap()
-        .with_budget(Arc::clone(&root));
+        .with_budget(Arc::clone(&root), input_budget(&config, root.limit()).unwrap());
     let (server, _failed) = prepare_serving(
         bound,
         None,
         &tokio::runtime::Handle::current(),
         crate::rpc::RemoteRpc::from_parts(module, Vec::new()),
         None,
-        Arc::new(Semaphore::new(4)),
+        Arc::new(Pool::new(4, None)),
         sockets::FIRST_REQUEST,
     )
     .unwrap()
@@ -2039,14 +2064,14 @@ async fn exhausted_eth_filter_budget_does_not_starve_rpc_input_or_health() {
     listener.set_nonblocking(true).unwrap();
     let bound = try_from_listeners(&configuration(), vec![listener], NonZero::<usize>::MIN)
         .unwrap()
-        .with_budget(Arc::clone(&root));
+        .with_budget(Arc::clone(&root), input_budget(&configuration(), root.limit()).unwrap());
     let (server, _failed) = prepare_serving(
         bound,
         None,
         &tokio::runtime::Handle::current(),
         crate::rpc::RemoteRpc::from_parts(module, Vec::new()),
         None,
-        Arc::new(Semaphore::new(2)),
+        Arc::new(Pool::new(2, None)),
         sockets::FIRST_REQUEST,
     )
     .unwrap()
@@ -2099,7 +2124,7 @@ async fn shared_sockets_and_idle_enforce_connection_limit_across_listeners() {
     let bound =
         try_from_listeners(&config, vec![first_listener, second_listener], NonZero::<usize>::MIN)
             .unwrap()
-            .with_budget(Arc::clone(&root))
+            .with_budget(Arc::clone(&root), input_budget(&config, root.limit()).unwrap())
             .with_sockets(Arc::clone(&sockets));
     let (server, _failed) = prepare_serving(
         bound,
@@ -2107,7 +2132,7 @@ async fn shared_sockets_and_idle_enforce_connection_limit_across_listeners() {
         &tokio::runtime::Handle::current(),
         crate::rpc::RemoteRpc::from_parts(module, Vec::new()),
         None,
-        Arc::new(Semaphore::new(2)),
+        Arc::new(Pool::new(2, None)),
         sockets::FIRST_REQUEST,
     )
     .unwrap()
@@ -2165,82 +2190,6 @@ async fn shared_sockets_and_idle_enforce_connection_limit_across_listeners() {
     drop(server);
 }
 
-#[tokio::test]
-async fn stalled_notification_admission_closes_websocket_connection() {
-    let mut module = RpcModule::new(());
-    let _ = module
-        .register_subscription(
-            "eth_subscribe",
-            "eth_subscription",
-            "eth_unsubscribe",
-            async |_params, pending, _context, ext| {
-                let gate = ext.get::<Arc<NotificationGate>>().cloned().unwrap();
-                let Ok(sink) = pending.accept().await else {
-                    return jsonrpsee::core::server::SubscriptionCloseResponse::None;
-                };
-                // Hold the ledger past 256 KiB without draining, then fail a bounded admission.
-                let first =
-                    call::tests::try_admit(&gate, PER_CONN_NOTIFICATION_BYTES + 1024).unwrap();
-                let outcome = gate.admit(1024, Duration::from_millis(50)).await;
-                if matches!(outcome, AdmitOutcome::TimedOut) {
-                    gate.fail_connection();
-                }
-                drop(first);
-                sink.closed().await;
-                jsonrpsee::core::server::SubscriptionCloseResponse::None
-            },
-        )
-        .unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let root = root_budget(256 << 20).unwrap();
-    let bound = try_from_listeners(&configuration(), vec![listener], NonZero::<usize>::MIN)
-        .unwrap()
-        .with_budget(Arc::clone(&root));
-    let (server, _failed) = prepare_serving(
-        bound,
-        None,
-        &tokio::runtime::Handle::current(),
-        crate::rpc::RemoteRpc::from_parts(module, Vec::new()),
-        None,
-        Arc::new(Semaphore::new(2)),
-        sockets::FIRST_REQUEST,
-    )
-    .unwrap()
-    .start();
-    let address = server.listen_addrs()[0];
-    let mut socket =
-        wait::completed("the RPC socket connects", TcpStream::connect(address)).await.unwrap();
-    written(&mut socket, WS_UPGRADE.replace("{host}", &address.to_string()).as_bytes()).await;
-    let mut received = Vec::new();
-    let head = upgraded(&mut socket, &mut received).await;
-    assert!(received.starts_with(b"HTTP/1.1 101 "));
-    let _ = received.drain(..head);
-    let body = br#"{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":[]}"#;
-    let mut frame = vec![0x81, 0x80 | u8::try_from(body.len()).unwrap(), 0, 0, 0, 0];
-    frame.extend_from_slice(body);
-    written(&mut socket, &frame).await;
-    // Once the stalled notification times out and calls `fail_connection()`, the server closes the
-    // WebSocket connection instead of leaving the client with a silently dead subscription.
-    let closed = wait::completed("stalled WebSocket closes after subscribe reply", async {
-        let mut buffer = [0_u8; 512];
-        // Bound: terminates on EOF or transport error when the server closes the socket.
-        loop {
-            match socket.read(&mut buffer).await {
-                Ok(0) | Err(_) => break true,
-                Ok(read) => received.extend_from_slice(&buffer[..read]),
-            }
-        }
-    })
-    .await;
-    assert!(closed);
-    assert!(
-        String::from_utf8_lossy(&received).contains(r#""result":"#),
-        "subscribe reply should arrive before the stalled connection closes"
-    );
-    drop((socket, server));
-}
-
 #[test]
 fn filter_budget_caps_refuses_and_releases_against_root() {
     let root = root_budget(64 << 20).unwrap();
@@ -2269,4 +2218,38 @@ fn the_request_bound_saturates_at_u32() {
     let address = SocketAddr::from(([127, 0, 0, 1], 0));
     let endpoint = Endpoint::try_new(&config, &address).unwrap();
     assert_eq!(u32::try_from(endpoint.max_body), Ok(u32::MAX));
+}
+
+#[test]
+fn cors_matches_exact_and_wildcard_port_origins() {
+    let _ = Cors::try_new(Some(&[String::from("https://bad\r\n.example")])).unwrap_err();
+    let listed = Cors::try_new(Some(&[
+        String::from("http://localhost:*"),
+        String::from("https://polkadot.js.org"),
+    ]))
+    .unwrap();
+    for (origin, expected) in [
+        ("http://localhost:5173", Some("http://localhost:5173")),
+        ("http://localhost", Some("http://localhost")),
+        ("https://polkadot.js.org", Some("https://polkadot.js.org")),
+        ("http://localhost:0", None),
+        ("http://localhost:99999", None),
+        ("http://localhost:+5173", None),
+        ("http://localhost.evil.example:5173", None),
+        ("https://localhost:5173", None),
+        ("https://polkadot.js.org:8443", None),
+    ] {
+        let value = http::HeaderValue::from_static(origin);
+        assert_eq!(
+            listed.allow(Some(&value)),
+            expected.map(http::HeaderValue::from_static),
+            "{origin}"
+        );
+    }
+    assert_eq!(listed.allow(None), None);
+    assert_eq!(
+        Cors::Any.allow(Some(&http::HeaderValue::from_static("https://any.example"))),
+        Some(http::HeaderValue::from_static("*"))
+    );
+    assert_eq!(Cors::Any.allow(None), None);
 }

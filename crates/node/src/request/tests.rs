@@ -311,6 +311,56 @@ fn admitted_block_responses_match_the_sdk_decoder() {
     }
 }
 
+fn numbered(numbers: &[u32]) -> sc_network_sync::BlockResponse {
+    let mut header = shukuzo_test_support::generated::genesis();
+    let blocks = numbers.iter().map(|number| {
+        header.number = *number;
+        sc_network_sync::BlockData {
+            hash: header.hash().encode(),
+            header: header.encode(),
+            ..Default::default()
+        }
+    });
+    sc_network_sync::BlockResponse { blocks: blocks.collect() }
+}
+
+#[test]
+fn a_response_starts_at_the_block_asked_for() {
+    let mut request = request();
+    assert_eq!(request::extract_blocks(&request, numbered(&[10])).unwrap().len(), 1);
+    assert_matches!(request::extract_blocks(&request, numbered(&[9])), Err(_));
+    let block = request::extract_blocks(&request, numbered(&[10])).unwrap().remove(0);
+    request.from = FromBlock::Hash(block.hash);
+    assert_eq!(request::extract_blocks(&request, numbered(&[10, 9])).unwrap().len(), 2);
+    assert_matches!(
+        request::extract_blocks(&request, numbered(&[9, 8])),
+        Err(BlockResponseError::ExtractionFailed(_))
+    );
+}
+
+#[test]
+fn a_response_numbers_its_blocks_without_a_gap() {
+    let mut request = request();
+    let highest = request::HIGHEST;
+    for (direction, from, whole, others) in [
+        (Direction::Descending, 10, [10, 9, 8], [[10, 9, 7], [10, 10, 9], [10, 11, 12]]),
+        (Direction::Ascending, 10, [10, 11, 12], [[10, 11, 13], [10, 10, 11], [10, 9, 8]]),
+        (Direction::Ascending, highest - 2, [highest - 2, highest - 1, highest], [[0; 3]; 3]),
+    ] {
+        request.direction = direction;
+        request.from = FromBlock::Number(from);
+        assert_eq!(request::extract_blocks(&request, numbered(&whole)).unwrap().len(), 3);
+        for other in others {
+            assert_matches!(
+                request::extract_blocks(&request, numbered(&other)),
+                Err(BlockResponseError::ExtractionFailed(_))
+            );
+        }
+    }
+    request.from = FromBlock::Number(highest + 1);
+    assert_matches!(request::extract_blocks(&request, numbered(&[highest + 1])), Err(_));
+}
+
 #[test]
 fn block_justifications_consume_their_entire_encoding() {
     let justifications = vec![(*b"FRNK", vec![1_u8, 2])].encode();
@@ -353,14 +403,16 @@ fn scale_allocations_share_one_response_budget() {
     header.extend(sp_runtime::DigestItem::RuntimeEnvironmentUpdated.encode().repeat(items));
     let block = sc_network_sync::BlockData { hash: vec![0; 32], header, ..Default::default() };
     let response = sc_network_sync::BlockResponse { blocks: vec![block.clone()] };
+    let mut request = request();
+    request.from = FromBlock::Number(0);
     let peak = shukuzo_test_utils::allocations::peak(0);
-    let _ = request::extract_blocks(&request(), response).unwrap();
+    let _ = request::extract_blocks(&request, response).unwrap();
     let one = peak.bytes();
     drop(peak);
     assert!(one > request::RESPONSE_MEMORY / 2);
     let response = sc_network_sync::BlockResponse { blocks: vec![block.clone(), block] };
     let peak = shukuzo_test_utils::allocations::peak(0);
-    assert_matches!(request::extract_blocks(&request(), response), Err(_));
+    assert_matches!(request::extract_blocks(&request, response), Err(_));
     let permitted = peak.bytes();
     drop(peak);
     assert!(permitted > one, "the second block reaches its allocation boundary");

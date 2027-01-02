@@ -61,7 +61,10 @@ pub(crate) fn open(chain: Request) -> (Scratch, Arc<Store>) {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             effects: shukuzo_store::sync::issue,
-            budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
+            budgets: shukuzo_store::Budgets {
+                cache_bytes: 8 << 20,
+                ..shukuzo_store::Budgets::DEFAULT
+            },
         },
         None,
         &shukuzo_store::testing::RANDOMNESS,

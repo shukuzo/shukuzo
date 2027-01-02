@@ -694,19 +694,9 @@ async fn a_pending_transaction_poll_filters_the_waiting_extrinsics_of_a_block_in
     let best = read::import(&node, runtime::checking(&exports(6, 2, &[]), &calls)).hash();
     node.maintain_best(best).await;
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-    let mut filters = crate::rpc::eth::filters::module(
-        node.calls(),
-        Arc::clone(&simulation.pool),
-        Arc::new(tasks.spawn_handle()),
-        crate::rpc::eth::filters::Owner {
-            maximum: 4,
-            budget: crate::rpc::server::tests::input().unwrap(),
-        },
-        crate::rpc::tests::clock,
-        [7, 19],
-    )
-    .unwrap();
+    let mut filters = node.filters(&tasks);
     let _ = filters.extensions_mut().insert(tests::response_limit());
+    let _ = filters.extensions_mut().insert(tests::whole_response());
     let id = tests::result(&filters, "eth_newPendingTransactionFilter", json!([])).await;
     let mut promoted = simulation.pool.subscribe_ready();
     let expected_count = waiting.len();
@@ -723,6 +713,51 @@ async fn a_pending_transaction_poll_filters_the_waiting_extrinsics_of_a_block_in
     }
     let hashes: Vec<_> = found.iter().map(ethereum::TransactionV3::hash).collect();
     assert_eq!(tests::result(&filters, "eth_getFilterChanges", json!([id])).await, json!(hashes));
+    assert_eq!(node.memo.executions(), 1);
+}
+
+#[tokio::test]
+async fn pending_filter_stops_before_filtering_later_blocks_once_the_limit_is_exceeded() {
+    let node = tests::native();
+    let simulation = node.simulation();
+    let first_tx = development::extrinsic(1);
+    let second_tx = development::extrinsic(2);
+    let found = tests::block::raw::typed(1).transactions;
+    let calls = |tx: &OpaqueExtrinsic, tag: u8| {
+        vec![
+            ("EthereumRuntimeRPCApi_extrinsic_filter", vec![tx].encode(), found.encode()),
+            (
+                "TaggedTransactionQueue_validate_transaction",
+                (TransactionSource::Local, tx).encode(),
+                TransactionValidity::Ok(ValidTransaction {
+                    provides: vec![vec![tag]],
+                    ..ValidTransaction::default()
+                })
+                .encode(),
+            ),
+        ]
+    };
+    let first_block =
+        read::import(&node, runtime::checking(&exports(6, 2, &[]), &calls(&first_tx, 1))).hash();
+    node.maintain_best(first_block).await;
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let mut filters = node.filters(&tasks);
+    let _ = filters
+        .extensions_mut()
+        .insert(crate::rpc::answer::tests::response(128, &jsonrpsee::types::Id::Number(1)));
+    let id = tests::result(&filters, "eth_newPendingTransactionFilter", json!([])).await;
+    let mut promoted = simulation.pool.subscribe_ready();
+    submit(&simulation, first_block, first_tx).await;
+    let _ = shukuzo_test_utils::wait::completed("first promotion", promoted.recv()).await.unwrap();
+
+    let second_block =
+        read::import(&node, runtime::checking(&exports(6, 2, &[]), &calls(&second_tx, 2))).hash();
+    node.maintain_best(second_block).await;
+    submit(&simulation, second_block, second_tx).await;
+    let _ = shukuzo_test_utils::wait::completed("second promotion", promoted.recv()).await.unwrap();
+
+    let answer = tests::response(&filters, "eth_getFilterChanges", json!([id])).await;
+    assert_eq!(answer["error"]["code"], jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE);
     assert_eq!(node.memo.executions(), 1);
 }
 
@@ -746,7 +781,7 @@ async fn pending_transaction_subscribers_share_one_filter_execution() {
     ];
     let best = read::import(&node, runtime::checking(&exports(6, 2, &[]), &calls)).hash();
     node.maintain_best(best).await;
-    let module = crate::rpc::eth::subscriptions::module(
+    let mut module = crate::rpc::eth::subscriptions::module(
         node.calls(),
         Arc::clone(&simulation.pool),
         Arc::clone(&node.remote.system),
@@ -757,6 +792,7 @@ async fn pending_transaction_subscribers_share_one_filter_execution() {
         crate::rpc::tests::clock,
     )
     .unwrap();
+    crate::rpc::server::outlet::tests::serve(&mut module, "eth_subscribe");
     let mut subscribers = Vec::new();
     for _ in 0..128 {
         subscribers

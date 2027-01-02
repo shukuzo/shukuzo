@@ -39,7 +39,7 @@ fn block_ordered(
     BlockRows::new(
         crate::file::raw::paged::tests::open(file, descriptor),
         descriptor.domain.blocks(),
-        prefix.map(<[u8]>::to_vec),
+        prefix.map(|prefix| [prefix.to_vec()].into()),
         direction,
     )
 }
@@ -264,10 +264,10 @@ fn damaged_pages_refuse_through_the_reader() {
             let walked = pages.walk(&mut decoding, at, 2)?;
             next = walked.next;
             if walked.chosen().is_some() {
-                rows.push(pages.walked_row::<Row>(
+                rows.push(crate::file::raw::paged::tests::walked_row(
+                    &mut pages,
                     &mut decoding,
                     &walked,
-                    crate::file::raw::paged::tests::BUDGET,
                 )?);
             }
         }
@@ -464,16 +464,16 @@ fn one_block_reads_decode_only_the_pages_holding_it() {
                 let mut rows = BlockRows::new(
                     crate::file::raw::paged::tests::open(&file, &descriptor),
                     block..=block,
-                    prefix,
+                    prefix.map(|prefix| [prefix].into()),
                     reverse,
                 );
-                assert_eq!(rows.block().unwrap(), Some(block));
+                assert!(rows.next_bytes(&|| false).unwrap().is_some());
                 let mut found = Vec::new();
                 while let Some(page) = rows.read(crate::file::raw::paged::tests::BUDGET).unwrap() {
                     found.extend(page);
                 }
                 assert_eq!(found, expected, "block {block}, reverse {reverse:?}");
-                assert_eq!(rows.block().unwrap(), None);
+                assert_eq!(rows.next_bytes(&|| false).unwrap(), None);
                 assert_eq!(
                     rows.reads().unit_decodes,
                     holding as u64,

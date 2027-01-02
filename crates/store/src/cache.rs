@@ -13,35 +13,28 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 
 use crate::cast;
 
-/// The shard count across the value and native frame caches. Map locks never cover file I/O or
+/// The shard count of the value cache and the native frame cache. Map locks never cover file I/O or
 /// decompression, and `Cache` and `Values` enforce a shared global byte budget with clock-hand
 /// eviction so oversized entries such as large `PageIndex` sections or `:code` blobs stay resident
 /// beside small entries without exceeding their total byte budgets.
 pub(crate) const CACHE_SHARDS: usize = 32;
-
-/// The value cache receives one sixteenth of the budget: 16 MiB of the node's 256 MiB, which a
-/// replay of historical runtime calls found to hold all but 1,757 of 2.39 million repeated reads.
-const VALUE_SHARE: u64 = 16;
 
 /// The cache budget's shares, one for each of its owners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Shares {
     /// redb's page cache.
     pub redb: u64,
-    /// The decoded trie nodes.
-    pub nodes: u64,
     /// The native file sections.
     pub native: u64,
-    /// The value cache.
+    /// The storage values and rebuilt trie nodes.
     pub values: u64,
 }
 
-/// Unmeasured defaults besides the value share; the remainder keeps even zero and tiny budgets
-/// exact.
+/// Half for redb and a quarter for each of the others; the remainder keeps even zero and tiny
+/// budgets exact.
 pub(crate) fn split(bytes: u64) -> Shares {
-    let values = bytes / VALUE_SHARE;
-    let rest = bytes - values;
-    Shares { redb: rest / 2, nodes: rest / 4, native: rest - rest / 2 - rest / 4, values }
+    let (redb, native) = (bytes / 2, bytes / 4);
+    Shares { redb, native, values: bytes - redb - native }
 }
 
 /// The heap bytes an entry's key or value owns beyond its slot in the table, which `on_grow`
@@ -350,7 +343,7 @@ pub(crate) struct ShardBytes<T> {
 }
 
 impl<T> ShardBytes<T> {
-    pub(crate) fn payload(&self) -> u64 {
+    fn payload(&self) -> u64 {
         self.payload
     }
 
@@ -378,7 +371,7 @@ impl<T> ShardBytes<T> {
     }
 
     fn reconcile(&mut self, memory_usage: usize, actual_payload: u64, actual_leased: u64) {
-        let actual_table = 3 * cast::widen_usize_to_u64(memory_usage);
+        let actual_table = cast::widen_usize_to_u64(memory_usage);
         let old_total = self.payload - self.leased + self.table + self.reserved;
         let new_total = actual_payload - actual_leased + actual_table;
         self.budget.adjust_fixed(self.table + actual_leased, actual_table + self.leased);
@@ -455,21 +448,18 @@ impl<K: PoolKey, V: Resident> schnellru::Limiter<K, V> for ShardBytes<K::State> 
 
     fn on_grow(&mut self, new_memory_usage: usize) -> bool {
         // schnellru grows with old and new tables plus one u32 remapping slot per old bucket.
-        // Three new allocations bound that peak, including table allocation after eviction.
-        let Some(new_table) = cast::widen_usize_to_u64(new_memory_usage).checked_mul(3) else {
-            return false;
-        };
-        if self.table != 0 && self.budget.table_cap.is_some_and(|cap| new_table > cap) {
+        // Three new allocations bound that peak, and the insertion returns all but the new table.
+        let new_table = cast::widen_usize_to_u64(new_memory_usage);
+        let Some(peak) = new_table.checked_mul(3) else { return false };
+        if self.table != 0 && self.budget.table_cap.is_some_and(|cap| peak > cap) {
             return false;
         }
-        if new_table > self.table {
-            let delta = new_table - self.table;
-            if !self.take_budget(delta) {
-                return false;
-            }
-            self.budget.adjust_fixed(self.table, new_table);
-            self.table = new_table;
+        if !self.take_budget(peak - self.table) {
+            return false;
         }
+        self.budget.adjust_fixed(self.table, new_table);
+        self.reserved += peak - new_table;
+        self.table = new_table;
         true
     }
 }
@@ -531,15 +521,11 @@ impl PoolKey for u64 {
     type State = Option<[u8; BLOCK_BYTES]>;
 }
 
-pub(crate) type Shard<K, V, S> = Mutex<Map<K, V, S>>;
+type Shard<K, V, S> = Mutex<Map<K, V, S>>;
 
 /// Byte-bounded LRU shards. Eviction holds only one shard lock at a time.
-#[expect(
-    clippy::field_scoped_visibility_modifiers,
-    reason = "historical node reads charge the caller under the shard lock"
-)]
 pub struct SharedPool<K: PoolKey, V: Resident, S> {
-    pub(crate) nodes: Vec<Shard<K, V, S>>,
+    nodes: Vec<Shard<K, V, S>>,
     first_table: u64,
     budget: Arc<SharedBudget>,
 }
@@ -618,10 +604,12 @@ impl<K: PoolKey, V: Resident, S: core::hash::BuildHasher + Clone> SharedPool<K, 
 
     /// Removes an entry, returning its byte charge to the pool.
     pub fn remove(&self, index: usize, key: &K) {
-        if let Some(shard) = self.nodes.get(index) {
-            let _operation_guard = self.budget.operation();
-            let _ = shard.lock().remove(key);
-        }
+        shukuzo_allocator::balance_exclude(|| {
+            if let Some(shard) = self.nodes.get(index) {
+                let _operation_guard = self.budget.operation();
+                let _ = shard.lock().remove(key);
+            }
+        });
     }
 
     /// Replaces a cached value, removing the old entry even if the new one cannot fit.
@@ -651,31 +639,33 @@ impl<K: PoolKey, V: Resident, S: core::hash::BuildHasher + Clone> SharedPool<K, 
         mut prepare: F,
         make: G,
     ) {
-        let Some(shard) = self.nodes.get(index) else { return };
-        let _operation_guard = self.budget.operation();
-        let mut reserved: u64 = 0;
-        for attempt in 0..=2_u8 {
-            let mut state = shard.lock();
-            let Some((bytes, input)) = prepare(&mut state) else {
+        shukuzo_allocator::balance_exclude(|| {
+            let Some(shard) = self.nodes.get(index) else { return };
+            let _operation_guard = self.budget.operation();
+            let mut reserved: u64 = 0;
+            for attempt in 0..=2_u8 {
+                let mut state = shard.lock();
+                let Some((bytes, input)) = prepare(&mut state) else {
+                    self.budget.release(reserved);
+                    return;
+                };
+                let mut needed = cast::widen_usize_to_u64(bytes);
+                if state.limiter().table == 0 {
+                    needed = needed.saturating_add(self.first_table);
+                }
+                if self.budget.try_reserve(needed.saturating_sub(reserved)) {
+                    let (key, value) = make(input);
+                    let _ = insert_reserved(&mut state, reserved.max(needed), key, value);
+                    return;
+                }
                 self.budget.release(reserved);
-                return;
-            };
-            let mut needed = cast::widen_usize_to_u64(bytes);
-            if state.limiter().table == 0 {
-                needed = needed.saturating_add(self.first_table);
+                drop(state);
+                if attempt == 2 || !self.evict_for(needed) {
+                    return;
+                }
+                reserved = needed;
             }
-            if self.budget.try_reserve(needed.saturating_sub(reserved)) {
-                let (key, value) = make(input);
-                let _ = insert_reserved(&mut state, reserved.max(needed), key, value);
-                return;
-            }
-            self.budget.release(reserved);
-            drop(state);
-            if attempt == 2 || !self.evict_for(needed) {
-                return;
-            }
-            reserved = needed;
-        }
+        });
     }
 
     fn with_account(
@@ -711,6 +701,10 @@ impl<K: PoolKey, V: Resident, S: core::hash::BuildHasher + Clone> SharedPool<K, 
     }
 
     fn evict_for(&self, needed: u64) -> bool {
+        shukuzo_allocator::balance_exclude(|| self.evict_shards(needed))
+    }
+
+    fn evict_shards(&self, needed: u64) -> bool {
         if !self.budget.attainable(needed) {
             return false;
         }
@@ -844,6 +838,8 @@ const CHILD: u8 = 1;
 const PRESENT: u8 = 2;
 const HASHED: u8 = 4;
 const HEAD: u8 = 8;
+/// A rebuilt trie node, whose entry is this tag, its hash and its bytes.
+const NODE: u8 = 16;
 const OUTCOME_MASK: u8 = PRESENT | HASHED;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -948,7 +944,7 @@ fn matches(entry: &[u8], expected: &EntryKey<'_>) -> bool {
         None => 0,
         Some(_) => CHILD,
     };
-    if tag & (HEAD | CHILD) != expected_flags {
+    if tag & (HEAD | CHILD | NODE) != expected_flags {
         return false;
     }
     let rest = match expected.scope {
@@ -981,6 +977,14 @@ fn matches(entry: &[u8], expected: &EntryKey<'_>) -> bool {
     let Some((length, rest)) = rest.split_first_chunk::<LENGTH_BYTES>() else { return false };
     let Some((key, _)) = rest.split_at_checked(stored(*length)) else { return false };
     key == expected.target.key
+}
+
+/// The node `entry` holds, if it is the one `hash` names.
+#[inline]
+fn node_of<'entry>(entry: &'entry [u8], hash: &H256) -> Option<&'entry [u8]> {
+    let (&tag, rest) = entry.split_first()?;
+    let (stored, node) = rest.split_at_checked(H256::len_bytes())?;
+    if tag == NODE && stored == hash.as_bytes() { Some(node) } else { None }
 }
 
 /// The outcome of `entry` whose key already matched `expected`.
@@ -1057,7 +1061,9 @@ struct PendingWrite {
 /// Storage values shared by every State of the store. Entries at the current best head carry no
 /// block hash and move forward across imported blocks via `advance`, updating keys written by each
 /// block in place and clearing on re-organisations; reads at other blocks use block-scoped entries
-/// in the same bounded shards. Guards span no I/O and nothing escapes them.
+/// in the same bounded shards. So do the trie nodes rebuilt from a historical state's rows, without
+/// which a proof walking down from a root would rebuild each subtree again; the head's nodes are
+/// its tries' in memory and never enter. Guards span no I/O and nothing escapes them.
 pub(crate) struct Values {
     pool: SharedPool<u64, Box<[u8]>, BuildHasherDefault<Computed>>,
     select: crate::SeedableRandomState,
@@ -1141,6 +1147,35 @@ impl Values {
             },
             |(hash, entry)| (hash, entry.encode(outcome)),
         );
+    }
+
+    /// Lends the rebuilt trie node that `hash` names to `receive`, which stays free of I/O and
+    /// cache re-entry: `None` on a miss.
+    pub(crate) fn with_node<T, F: FnOnce(&[u8]) -> T>(&self, hash: &H256, receive: F) -> Option<T> {
+        let key = self.select.hash_one(hash);
+        let mut shard = self.shard_by_hash(key)?.lock();
+        let entry = shard.get_by_hash(key, |_, entry| node_of(entry, hash).is_some())?;
+        node_of(entry, hash).map(receive)
+    }
+
+    /// Caches a rebuilt trie node under its hash unless already resident or oversized.
+    pub(crate) fn insert_node(&self, hash: &H256, node: &[u8]) {
+        let key = self.select.hash_one(hash);
+        self.pool.admit(
+            Self::shard_index(key),
+            |entries| {
+                if entries.get_by_hash(key, |_, entry| node_of(entry, hash).is_some()).is_some() {
+                    return None;
+                }
+                Some((1 + H256::len_bytes() + node.len(), ()))
+            },
+            |()| (key, [&[NODE][..], hash.as_bytes(), node].concat().into_boxed_slice()),
+        );
+    }
+
+    /// The bytes the shards' eviction counts.
+    pub(crate) fn payload(&self) -> u64 {
+        self.pool.payload()
     }
 
     /// Advances the cached head from `parent` to `next` using `next`'s canonical `changes`.
@@ -1302,11 +1337,12 @@ fn apply_write(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use hash_db::HashDB as _;
+    use std::collections::BTreeMap;
 
     use crate::cache::{
-        Arc, BLOCK_BYTES, BlakeTwo256, Cache, EntryKey, Frame, KeyIdentity, Role, Scope,
-        SharedBudget, Shares, StorageBytes, ValueShard, Values, matches, outcome_after, split,
+        Arc, BLOCK_BYTES, BlakeTwo256, Cache, EntryKey, Frame, H256, KeyIdentity, Role, Scope,
+        SharedBudget, Shares, StorageBytes, ValueShard, Values, matches, node_of, outcome_after,
+        split,
     };
 
     type FrameShard = crate::cache::Shard<
@@ -1314,18 +1350,6 @@ pub(crate) mod tests {
         Frame,
         core::hash::BuildHasherDefault<std::hash::DefaultHasher>,
     >;
-
-    impl Frame {
-        /// The decoded bytes and parsed facts the frame holds, without shared-allocation
-        /// overhead.
-        pub(crate) fn len(&self) -> usize {
-            match self {
-                Self::Payload { bytes, runs } => bytes.len() + Self::runs_len(runs.as_ref()),
-                Self::ArrayIndex(arrays) => arrays.memory_usage(),
-                Self::Dictionary(dictionary) => size_of_val(&**dictionary) + dictionary.sizeof(),
-            }
-        }
-    }
 
     impl Cache {
         pub(crate) fn clear(&self) {
@@ -1375,6 +1399,23 @@ pub(crate) mod tests {
             self.with(block, child, key, &mut |outcome| outcome.map(StorageBytes::into_owned))
         }
 
+        /// The rebuilt trie node that `hash` names.
+        pub(crate) fn node(&self, hash: &H256) -> Option<Vec<u8>> {
+            self.with_node(hash, <[u8]>::to_vec)
+        }
+
+        /// Every rebuilt trie node held.
+        pub(crate) fn nodes(&self) -> BTreeMap<H256, Vec<u8>> {
+            let mut nodes = BTreeMap::new();
+            for shard in &self.pool.nodes {
+                nodes.extend(shard.lock().iter().filter_map(|(_, entry)| {
+                    let hash = H256::from_slice(entry.get(1..=H256::len_bytes())?);
+                    Some((hash, node_of(entry, &hash)?.to_vec()))
+                }));
+            }
+            nodes
+        }
+
         /// Empties every shard, so the next reads reach their sources.
         pub(crate) fn clear(&self) {
             for shard in &self.pool.nodes {
@@ -1406,17 +1447,17 @@ pub(crate) mod tests {
 
     #[test]
     fn capped_single_shard_reuses_its_table_and_forgets_oversized_replacements() {
-        let pool = crate::cache::SharedPool::<sp_core::H256, Vec<u8>, _>::with_hasher(
+        let pool = crate::cache::SharedPool::<H256, Vec<u8>, _>::with_hasher(
             64 << 10,
             1,
             Some(0),
             core::hash::BuildHasherDefault::<std::hash::DefaultHasher>::new(),
         );
         for byte in 0..64 {
-            pool.replace(0, &sp_core::H256::repeat_byte(byte), &vec![byte]);
+            pool.replace(0, &H256::repeat_byte(byte), &vec![byte]);
         }
-        let last = sp_core::H256::repeat_byte(63);
-        assert_eq!(pool.lookup(0, &sp_core::H256::zero()), None);
+        let last = H256::repeat_byte(63);
+        assert_eq!(pool.lookup(0, &H256::zero()), None);
         assert_eq!(pool.lookup(0, &last), Some(vec![63]));
         pool.replace(0, &last, &vec![0; 64 << 10]);
         assert_eq!(pool.lookup(0, &last), None);
@@ -1472,33 +1513,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn one_budget_bounds_native_and_node_owners() {
+    fn one_budget_bounds_its_owners() {
         for bytes in [0, 1, 2, 3, 63, 4096, 1 << 20] {
-            let Shares { redb, nodes, native, values } = split(bytes);
-            assert_eq!(redb + nodes + native + values, bytes);
-            let nodes = crate::nodes::SharedCache::new(nodes, crate::SeedableRandomState::fixed());
+            let Shares { redb, native, values } = split(bytes);
+            assert_eq!(redb + native + values, bytes);
             let cache = Cache::new(native);
             let values = Values::new(values, crate::SeedableRandomState::fixed());
             let file = crate::File::import(&mut b"identity".as_slice()).unwrap();
             for number in 0_u32..1000 {
                 let value = number.to_le_bytes().repeat(64);
                 cache.insert(&file, Role::Payload, 0, value.len() as u32, number, &value);
-                let mut incoming = sp_trie::MemoryDB::<BlakeTwo256>::default();
-                let _ = incoming.insert(hash_db::EMPTY_PREFIX, &value);
-                nodes.consolidate(incoming, &shukuzo_core::memory::Charge::default()).unwrap();
+                values.insert_node(&H256::from_low_u64_be(u64::from(number)), &value);
                 let block = [0; 32];
                 values.insert(&block, None, &value[..4], Some(&StorageBytes::inline(&value)));
-                assert!(
-                    redb + crate::nodes::tests::allocated(&nodes)
-                        + cache.allocated()
-                        + values.allocated()
-                        <= bytes
-                );
+                assert!(redb + cache.allocated() + values.allocated() <= bytes);
             }
         }
         for bytes in [u64::MAX, u64::MAX - 1] {
-            let Shares { redb, nodes, native, values } = split(bytes);
-            assert_eq!(redb + nodes + native + values, bytes);
+            let Shares { redb, native, values } = split(bytes);
+            assert_eq!(redb + native + values, bytes);
         }
     }
 
@@ -1589,6 +1622,7 @@ pub(crate) mod tests {
                 limiter.payload,
                 shard.iter().map(|(_, entry)| entry.len() as u64).sum::<u64>()
             );
+            assert_eq!(limiter.table, shard.memory_usage() as u64);
             total_used += limiter.payload + limiter.table;
         }
         assert_eq!(

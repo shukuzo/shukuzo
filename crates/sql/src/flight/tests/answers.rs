@@ -10,8 +10,8 @@ use arrow_flight::decode::{DecodedPayload, FlightDataDecoder};
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
 use arrow_flight::sql::{
     Any, CommandGetCatalogs, CommandGetCrossReference, CommandGetExportedKeys,
-    CommandGetImportedKeys, CommandGetPrimaryKeys, CommandGetXdbcTypeInfo, ProstMessageExt as _,
-    XdbcDataType,
+    CommandGetImportedKeys, CommandGetPrimaryKeys, CommandGetSqlInfo, CommandGetXdbcTypeInfo,
+    ProstMessageExt as _, SqlInfo, XdbcDataType,
 };
 use datafusion::catalog::{
     CatalogProvider as _, CatalogProviderList, MemTable, MemoryCatalogProvider,
@@ -83,6 +83,20 @@ async fn type_info_orders_the_sql_families_and_filters_by_code() {
     let data_type = Some(i32::from(XdbcDataType::XdbcVarchar));
     let text = discovery(&store, CommandGetXdbcTypeInfo { data_type }.as_any()).await;
     assert_eq!(text, all.slice(7, 2));
+}
+
+#[tokio::test]
+async fn sql_info_names_the_quote_and_the_escape() {
+    let (_scratch, store) = history::tests::genesis_store(1);
+    let info = [(SqlInfo::SqlIdentifierQuoteChar, "\""), (SqlInfo::SqlSearchStringEscape, "\\")];
+    let command =
+        CommandGetSqlInfo { info: info.map(|(name, _)| i32::from(name).cast_unsigned()).to_vec() };
+    let result = discovery(&store, command.as_any()).await;
+    let values = result.column(1).as_union();
+    let texts: Vec<_> = (0..result.num_rows())
+        .map(|row| values.value(row).as_string::<i32>().value(0).to_owned())
+        .collect();
+    assert_eq!(texts, info.map(|(_, text)| text));
 }
 
 #[tokio::test]
@@ -253,7 +267,7 @@ async fn coerced_functions_emit_offsets_in_plans_flight_and_exports(store: &Arc<
         "ltrim(NULL)",
         "rtrim(NULL)",
         "initcap(NULL)",
-        r#""substr"(NULL, 1)"#,
+        "substr(NULL, 1)",
         "split_part(NULL, '.', 1)",
         "string_to_array(NULL, ',')",
     ] {
@@ -267,6 +281,11 @@ async fn coerced_functions_emit_offsets_in_plans_flight_and_exports(store: &Arc<
         }
     }
 
+    let sql = "SELECT substr('Balances', 2, 3), substring('Balances' FROM 4), position('l' IN 'Balances')";
+    let batch = check_function(&head, sql).await;
+    assert_eq!(batch.column(0).as_string::<i32>().value(0), "ala");
+    assert_eq!(batch.column(1).as_string::<i32>().value(0), "ances");
+    assert_eq!(batch.column(2).as_primitive::<Int32Type>().value(0), 3);
     let sql = "DESCRIBE SELECT left(pallet, block) FROM calls";
     let description = check_function(&head, sql).await;
     assert_eq!(description.column(1).as_string::<i32>().value(0), "Utf8");
@@ -548,9 +567,7 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys(store: &
            AND (block = {low} OR block = {high})
            AND address."Id" = '5Ew3RCEpTDnigdxpJ5uqiKMSFUNKY9ic8Dk1QMCio1YVHfNT'"#
     );
-    let indexed = format!(
-        r#"extrinsics blocks {low}, {high} (2 blocks), index key given, where address."Id" = Utf8("5Ew3RCEpTDnigdxpJ5uqiKMSFUNKY9ic8Dk1QMCio1YVHfNT")"#
-    );
+    let indexed = format!("extrinsics blocks {low}, {high} (2 blocks), index key given");
     explain(store, &sql, &[("reads", &indexed), ("holds", "nothing")]).await;
 
     let sql = format!(
@@ -755,7 +772,10 @@ async fn flight_counts_the_headers_and_their_requested_bytes() {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 effects: shukuzo_store::sync::testing::observed,
-                budgets: shukuzo_store::Budgets { cache_bytes: 0 },
+                budgets: shukuzo_store::Budgets {
+                    cache_bytes: 0,
+                    ..shukuzo_store::Budgets::DEFAULT
+                },
             },
             None,
             &shukuzo_store::testing::RANDOMNESS,

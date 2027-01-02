@@ -7,13 +7,14 @@ use std::sync::Arc;
 
 use jsonrpsee::RpcModule;
 use jsonrpsee::core::server::Methods;
+use rustix::net::sockopt;
 use sc_service::config::RpcBatchRequestConfig;
 use serde_json::{Value, json};
 use shukuzo_core::memory::Budget;
 use shukuzo_test_utils::wait;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 
 use crate::rpc::server::connection::{self, Chunk, Connection, Open, Output};
 use crate::rpc::server::input::Buffer;
@@ -83,12 +84,11 @@ pub(crate) fn shared_with(sockets: Arc<Sockets>) -> Arc<Shared> {
             .expect("positive filter cap"),
     );
     Arc::new(Shared {
-        pool: Arc::new(Semaphore::new(4)),
-        budget: root,
+        pool: Arc::new(crate::rpc::concurrency::Pool::new(4, None)),
+        width: 4,
+        budget: crate::rpc::server::tests::budgets(root),
         eth_filters,
         sockets,
-        subscriptions: Arc::new(Semaphore::new(64)),
-        max_global_subscriptions: 64,
         pool_exempt: Arc::default(),
         ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(crate::rpc::server::ID_LENGTH)),
         node: tokio::runtime::Handle::current(),
@@ -277,7 +277,7 @@ async fn http_admission_drains_earlier_output() {
     let (mut connection, _owner) = connection(stream, peer, sockets::FIRST_REQUEST);
     Arc::get_mut(&mut connection.endpoint).unwrap().max_response = ADMISSION_MAXIMUM;
     let shared = Arc::get_mut(&mut connection.shared).unwrap();
-    shared.budget = Arc::clone(&root);
+    shared.budget = crate::rpc::server::tests::budgets(Arc::clone(&root));
     connection.methods = Arc::new(Methods::from(module));
     shared.entries = Arc::new(vec![("page", page)]);
     let mut pipeline = Vec::new();
@@ -320,7 +320,7 @@ async fn pipelined_input_preserves_disconnect_cancellation() {
         let _owner = owner;
         core::future::pending::<()>().await;
     };
-    let root = crate::rpc::server::tests::input().unwrap();
+    let root = crate::rpc::server::tests::budgets(crate::rpc::server::tests::input().unwrap());
     let mut queued = Buffer::default();
     let mut output = Output::default();
     let mut waiting = Box::pin(connection::in_flight(
@@ -361,7 +361,7 @@ async fn pipelined_input_preserves_stop_cancellation() {
         let _owner = owner;
         core::future::pending::<()>().await;
     };
-    let root = crate::rpc::server::tests::input().unwrap();
+    let root = crate::rpc::server::tests::budgets(crate::rpc::server::tests::input().unwrap());
     let mut queued = Buffer::default();
     let mut output = Output::default();
     let mut waiting = Box::pin(connection::in_flight(
@@ -398,7 +398,7 @@ async fn pipelined_input_keeps_the_completed_call_and_bytes() {
     let (_stop, mut stopped) = watch::channel(false);
     let (answer, ready) = tokio::sync::oneshot::channel();
     let call = async move { ready.await.unwrap() };
-    let root = crate::rpc::server::tests::input().unwrap();
+    let root = crate::rpc::server::tests::budgets(crate::rpc::server::tests::input().unwrap());
     let mut queued = Buffer::default();
     let mut output = Output::default();
     let mut waiting = Box::pin(connection::in_flight(
@@ -440,7 +440,7 @@ async fn pipelined_input_overflow_cancels_before_allocating_past_its_limit() {
             core::future::pending::<()>().await;
         };
         let input = vec![b'x'; maximum + 1];
-        let root = crate::rpc::server::tests::input().unwrap();
+        let root = crate::rpc::server::tests::budgets(crate::rpc::server::tests::input().unwrap());
         let mut queued = Buffer::default();
         let mut output = Output::default();
         let waiting = connection::in_flight(
@@ -614,39 +614,35 @@ async fn pipelined_health_proxy_preserves_disconnect_cancellation() {
 
 /// A loopback connection whose server send buffer and client receive buffer are set, which turns
 /// off the kernel's autotuning: macOS grows a buffer it sizes itself once the writer meets
-/// `WouldBlock`. Returns the client, the server's stream and peer, and the bytes both buffers hold.
+/// `WouldBlock`. Returns the client, the server's stream and peer, and the bytes both buffers hold
+/// once connected, when macOS has raised them to a few segments.
 pub(crate) async fn fixed_buffers() -> (TcpStream, TcpStream, SocketAddr, usize) {
     let listener = TcpSocket::new_v4().unwrap();
     listener.set_send_buffer_size(1024).unwrap();
-    let send = listener.send_buffer_size().unwrap() as usize;
     listener.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
     let listener = listener.listen(1).unwrap();
     let client = TcpSocket::new_v4().unwrap();
     client.set_recv_buffer_size(1024).unwrap();
-    let receive = client.recv_buffer_size().unwrap() as usize;
     let client = client.connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
+    let send = sockopt::socket_send_buffer_size(&stream).unwrap();
+    let receive = sockopt::socket_recv_buffer_size(&client).unwrap();
     (client, stream, peer, send + receive)
 }
 
 #[tokio::test(start_paused = true)]
 async fn stalled_http_output_releases_its_connection() {
-    let (client, stream, peer, _) = fixed_buffers().await;
+    let (client, stream, peer, held) = fixed_buffers().await;
     let (mut connection, owner) = connection(stream, peer, sockets::FIRST_REQUEST);
     let shared = Arc::clone(&connection.shared);
     let open = Arc::clone(&owner.open);
     assert!(shared.sockets.admit().is_none());
     connection.socket.requested();
-    connection.stream.writable().await.unwrap();
-    let filler = vec![0; connection::WRITE_BYTES];
-    let full = loop {
-        if let Err(error) = connection.stream.try_write(&filler) {
-            break error;
-        }
-    };
-    assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
-    connection.output.push(Chunk::Bytes(filler));
-    let written = tokio::time::timeout(sockets::KEEPALIVE_TIMEOUT * 2, connection.flushed())
+    connection.output.push(Chunk::Bytes(vec![0; 6 * held]));
+    // What the buffers take may go out at the slowest pace allowed.
+    let pace = u32::try_from(held / connection::MIN_DRAIN_BYTES_PER_SEC).unwrap();
+    let bound = sockets::KEEPALIVE_TIMEOUT * 2 + Duration::from_secs(1) * pace;
+    let written = tokio::time::timeout(bound, connection.flushed())
         .await
         .expect("a client withholding reads kept the HTTP flush alive");
     assert!(!written);
@@ -667,25 +663,23 @@ async fn stalled_http_output_releases_its_connection() {
 async fn slow_http_output_is_written_whole() {
     let (mut client, stream, peer, held) = fixed_buffers().await;
     let (mut connection, _owner) = connection(stream, peer, sockets::FIRST_REQUEST);
-    let total = 6 * held;
-    connection.output.push(Chunk::Bytes(vec![7; total]));
+    connection.output.push(Chunk::Bytes(vec![7; 5 * held]));
     connection.socket.requested();
+    // reason: beside a blocking task the paused clock moves in `advance` alone. It would otherwise
+    // jump to the flush's deadline while bytes are under way between the sockets.
+    let (_running, ended) = tokio::sync::oneshot::channel::<()>();
+    let _task = tokio::task::spawn_blocking(move || ended.blocking_recv());
     let started = tokio::time::Instant::now();
     let reading = async {
-        let mut received = Vec::new();
         let mut buffer = vec![0; held];
-        while received.len() < total {
-            if started.elapsed() <= sockets::KEEPALIVE_TIMEOUT {
-                tokio::time::sleep(sockets::KEEPALIVE_TIMEOUT / 4).await;
-            }
-            let read = client.read(&mut buffer).await.unwrap();
-            received.extend_from_slice(buffer.get(..read).unwrap());
+        for _ in 0..5 {
+            tokio::time::advance(sockets::KEEPALIVE_TIMEOUT / 4).await;
+            let _ = client.read_exact(&mut buffer).await.unwrap();
+            assert!(buffer.iter().all(|byte| *byte == 7));
         }
-        received
     };
-    let (written, received) = tokio::join!(connection.flushed(), reading);
-    assert!(written);
-    assert_eq!(received, vec![7; total]);
+    let writing = async { assert!(connection.flushed().await) };
+    let ((), ()) = tokio::join!(writing, reading);
     assert!(started.elapsed() > sockets::KEEPALIVE_TIMEOUT);
 }
 
@@ -735,4 +729,90 @@ async fn request_target_length_refuses_only_beyond_the_limit_with_http_414() {
         );
         connection.output.bytes().clear();
     }
+}
+
+/// Fills `connection.output` until `Sent` charges `budget` by more than `at_least`, returning the
+/// bytes written to the kernel.
+async fn fill_send_charge(
+    connection: &mut Connection,
+    budget: &Arc<Budget>,
+    total: usize,
+    at_least: usize,
+) -> usize {
+    let chunk = vec![0_u8; crate::listener::SOCKET_BUFFER_BYTES];
+    let mut wrote = 0;
+    for _ in 0..20 {
+        while total - budget.remaining() <= at_least {
+            connection.output.push(Chunk::Bytes(chunk.clone()));
+            let pending = connection.output.pending();
+            connection.output.write(&connection.stream).unwrap();
+            let sent = pending - connection.output.pending();
+            wrote += sent;
+            if sent == 0 {
+                break;
+            }
+        }
+        if total - budget.remaining() > at_least {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    connection.output.abandon();
+    assert!(
+        total - budget.remaining() > at_least,
+        "expected a send-buffer charge above {at_least}"
+    );
+    wrote
+}
+
+#[tokio::test]
+async fn http_in_flight_and_admitted_settle_acknowledged_send_charges() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (stream, peer) = listener.accept().await.unwrap();
+    sockopt::set_socket_send_buffer_size(&stream, 1 << 20).unwrap();
+    let (mut connection, _owner) = connection(stream, peer, sockets::FIRST_REQUEST);
+    let root = Arc::clone(&connection.shared.budget.root);
+    let start_remaining = root.remaining();
+    connection.output = Output::new(&root);
+
+    // 1. An acknowledged send charge settles while a deferred call runs in `in_flight`.
+    let wrote = fill_send_charge(&mut connection, &root, start_remaining, 0).await;
+    let mut received = vec![0_u8; wrote];
+    let _ = client.read_exact(&mut received).await.unwrap();
+    let settle_in_flight = async {
+        while root.remaining() < start_remaining {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        connection::in_flight(
+            &connection.stream,
+            &mut connection.stop,
+            connection.endpoint.input_limit(),
+            &connection.shared.budget,
+            settle_in_flight,
+            &mut connection.read,
+            &mut connection.output,
+        ),
+    )
+    .await
+    .expect("in_flight must settle acknowledged send charges");
+    assert!(matches!(outcome, connection::InFlight::Answered(())));
+    assert_eq!(root.remaining(), start_remaining);
+
+    // 2. `admitted` settles an acknowledged send charge instead of deadlocking on `budget.root`.
+    let allowance = ADMISSION_MAXIMUM + 1;
+    let wrote = fill_send_charge(&mut connection, &root, start_remaining, allowance).await;
+    let large_free = root.remaining().saturating_sub(shukuzo_workers::budget::SMALL_RESERVE_BYTES);
+    let _hold = root.charge(large_free).unwrap();
+    let mut received = vec![0_u8; wrote];
+    let _ = client.read_exact(&mut received).await.unwrap();
+    let mut admitting = core::pin::pin!(connection.admitted(allowance));
+    assert!(futures::poll!(admitting.as_mut()).is_pending());
+    let admitted = tokio::time::timeout(Duration::from_secs(3), admitting)
+        .await
+        .expect("admitted must settle acknowledged send charges on root");
+    assert!(admitted);
 }

@@ -5,7 +5,6 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
-use rustix::net::{self, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use shukuzo_core::memory::{Budget, MemoryError};
 use shukuzo_store::{Store, testing};
@@ -274,14 +273,14 @@ fn malformed_state_bodies_end_the_connection() {
             prefix: tests::root(),
         }),
     ] {
-        let bytes = boundary::WorkerFrame::Request(request).encode();
+        let bytes = request.encode();
         let truncated = [1, bytes.len() / 2, bytes.len() - 1, bytes.len() + 1].map(|length| {
             let mut body = bytes.clone();
             body.resize(length, 255);
             body
         });
         let mut option = bytes;
-        option[6] = 2; // reason: every state request starts with a u32 and an option.
+        option[5] = 2; // reason: every state request starts with a u32 and an option.
         for body in truncated.into_iter().chain([option]) {
             let (mut socket, server) = tests::socket_pair(tests::publication(store.read_view()));
             let _client = Client::connect(socket.try_clone().unwrap()).unwrap().unwrap();
@@ -305,9 +304,13 @@ fn capture_and_passes_refuse_growth_before_filling_the_call() {
                 if bytes > limit { Err(MemoryError::Exhausted) } else { Ok(()) }
             })
             .unwrap();
-            let mut node =
-                Node::try_new(tests::publication(store.read_view()), budget, Arc::default())
-                    .unwrap();
+            let mut node = Node::try_new(
+                tests::publication(store.read_view()),
+                tests::forms(),
+                budget,
+                Arc::default(),
+            )
+            .unwrap();
             let baseline = node.budget.remaining();
             let mut charge = node.budget.charge(0).unwrap();
             let open = StateOpen { block: 4092, have: None };
@@ -383,8 +386,13 @@ fn streaming_a_large_row_returns_the_permit_for_every_write() {
         &pair.0
     });
     let pass = frames.pass();
-    let mut node =
-        Node::try_new(publication, Budget::try_new(boundary::CALL_BYTES).unwrap(), pass).unwrap();
+    let mut node = Node::try_new(
+        publication,
+        tests::forms(),
+        Budget::try_new(boundary::CALL_BYTES).unwrap(),
+        pass,
+    )
+    .unwrap();
     let mut charge = node.budget.charge(0).unwrap();
     let handle =
         node.state_open(StateOpen { block: tests::LAST, have: None }, &mut charge).unwrap().handle;
@@ -412,8 +420,13 @@ fn streaming_a_large_row_returns_the_permit_for_every_write() {
 fn a_cancelled_rebuild_stops_between_frames() {
     let (_directory, store) = with_child(1024);
     let budget = Budget::try_new(boundary::CALL_BYTES).unwrap();
-    let mut node =
-        Node::try_new(tests::publication(store.read_view()), budget, Arc::default()).unwrap();
+    let mut node = Node::try_new(
+        tests::publication(store.read_view()),
+        tests::forms(),
+        budget,
+        Arc::default(),
+    )
+    .unwrap();
     let open = StateOpen { block: 4092, have: None };
     let mut charge = node.budget.charge(0).unwrap();
     let opened = node.state_open(open, &mut charge).unwrap();
@@ -446,24 +459,11 @@ fn a_truncated_form_transfer_is_refused() {
     let sender = Arc::new(sender);
     let mut frames = Frames::new(sender.clone(), |socket| socket);
     boundary::send_reply(&mut frames, &Ok(&opened)).unwrap();
-    let rights = [opened.form.as_ref().unwrap().as_fd(); 8];
-    #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
-    let mut space = [core::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(8))];
-    let mut control = SendAncillaryBuffer::new(&mut space);
-    assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
-    assert_eq!(
-        net::sendmsg(
-            sender.as_ref(),
-            &[std::io::IoSlice::new(&[0])],
-            &mut control,
-            SendFlags::empty()
-        )
-        .unwrap(),
-        1
-    );
+    let rights = [opened.form.as_ref().unwrap().as_fd(); 3 * shukuzo_platform::socket::RIGHTS];
+    shukuzo_platform::socket::send(&*sender, &[0], &rights).unwrap();
     let request = StateOpen { block: tests::FIRST, have: None };
     assert!(matches!(
         boundary::open_state(&mut Wire::new(socket), request),
-        Err(Failure::Malformed)
+        Err(Failure::Status { code: _, message: _ })
     ));
 }

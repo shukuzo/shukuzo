@@ -4,7 +4,6 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
-#[cfg(target_os = "linux")]
 use futures::StreamExt as _;
 use jsonrpsee::RpcModule;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _};
@@ -70,8 +69,9 @@ async fn response(module: &RpcModule<()>, method: &str, params: Value) -> Value 
 }
 
 async fn raw_response(module: &RpcModule<()>, request: &str) -> Value {
+    let answer = module.raw_json_request(request, 1);
     let (response, _) =
-        tokio::time::timeout(ANSWER, module.raw_json_request(request, 1)).await.unwrap().unwrap();
+        shukuzo_test_utils::wait::completed("the module answers", answer).await.unwrap();
     let response: Value = serde_json::from_str(&response).unwrap();
     assert_eq!(response["jsonrpc"], "2.0");
     assert_eq!(response["id"], 1);
@@ -108,7 +108,7 @@ fn stateless() -> RpcModule<()> {
 pub(crate) struct Native {
     module: RpcModule<()>,
     memo: Arc<crate::rpc::memo::Memo>,
-    pub pool: Arc<tokio::sync::Semaphore>,
+    pub pool: Arc<crate::rpc::concurrency::Pool>,
     client: Arc<crate::service::Client>,
     store: Arc<shukuzo_store::Store>,
     pub remote: RemoteFixture,
@@ -139,6 +139,24 @@ impl Native {
         )
     }
 
+    /// The filter methods over this node's calls and pool.
+    pub(crate) fn filters(&self, tasks: &sc_service::TaskManager) -> RpcModule<()> {
+        let (mut filters, logs) = crate::rpc::eth::filters::module(
+            self.calls(),
+            Arc::clone(&self.remote.pool),
+            Arc::new(tasks.spawn_handle()),
+            crate::rpc::eth::filters::Owner {
+                maximum: 4,
+                budget: crate::rpc::server::tests::input().unwrap(),
+            },
+            crate::rpc::tests::clock,
+            [7, 19],
+        )
+        .unwrap();
+        filters.merge(crate::rpc::answer::tests::serving([logs])).unwrap();
+        filters
+    }
+
     pub(crate) async fn maintain_best(&self, hash: sp_core::H256) {
         sc_transaction_pool_api::MaintainedTransactionPool::maintain(
             &*self.remote.local_pool,
@@ -162,7 +180,7 @@ pub(crate) fn native() -> Native {
         crate::boundary::UnsafeGate::Allow,
     );
     remote.publish_sync(false, false, 0);
-    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let pool = Arc::new(crate::rpc::concurrency::Pool::new(1, None));
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         1 << 20,
         Arc::clone(&pool),
@@ -176,13 +194,9 @@ pub(crate) fn native() -> Native {
         Arc::clone(&pool),
         crate::rpc::server::tests::input().unwrap(),
     );
-    let mut module = module(
-        &simulation,
-        Arc::clone(&remote.system),
-        "Shukuzo/1".into(),
-        crate::rpc::tests::clock,
-    )
-    .unwrap();
+    let mut module = module(&simulation, Arc::clone(&remote.system), "Shukuzo/1".into()).unwrap();
+    let logs = crate::rpc::eth::logs::entry(calls.clone(), crate::rpc::tests::clock);
+    module.merge(crate::rpc::answer::tests::serving([logs])).unwrap();
     crate::rpc::replace(
         &mut module,
         crate::rpc::eth::submit::module(calls, Arc::clone(&simulation.pool)).unwrap(),
@@ -193,6 +207,7 @@ pub(crate) fn native() -> Native {
         budget: crate::rpc::server::tests::input().unwrap(),
     });
     let _ = module.extensions_mut().insert(response_limit());
+    let _ = module.extensions_mut().insert(whole_response());
     Native {
         module: connected(module, &simulation),
         memo,
@@ -203,6 +218,11 @@ pub(crate) fn native() -> Native {
         system_requests: Some(system_requests),
         directory,
     }
+}
+
+fn whole_response() -> crate::rpc::answer::Response {
+    let maximum = crate::cast::widen_u32_to_usize(jsonrpsee::core::TEN_MB_SIZE_BYTES);
+    crate::rpc::answer::tests::response(maximum, &jsonrpsee::types::Id::Null)
 }
 
 fn response_limit() -> crate::rpc::answer::ResponseLimit {
@@ -398,7 +418,6 @@ async fn sha3_is_keccak_of_the_supplied_bytes() {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn syncing_uses_native_major_sync_and_preserves_status_errors() {
     let mut native = native();
@@ -466,14 +485,10 @@ async fn block_number_is_the_native_best_quantity() {
     let info = native.client.info();
     assert_eq!(info.best_number, 2);
     assert_eq!(info.finalized_number, 1);
-    #[cfg(target_os = "linux")]
-    {
-        assert_eq!(result(&native.module, "eth_blockNumber", json!([])).await, "0x2");
-        assert_eq!(result(&native.module, "eth_blockNumber", json!({})).await, "0x2");
-    }
+    assert_eq!(result(&native.module, "eth_blockNumber", json!([])).await, "0x2");
+    assert_eq!(result(&native.module, "eth_blockNumber", json!({})).await, "0x2");
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn peer_count_is_hexadecimal_native_sync_peers() {
     let native = native();
@@ -494,7 +509,6 @@ async fn peer_count_is_hexadecimal_native_sync_peers() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn listening_uses_the_networks_current_listening_addresses() {
     let node = native();

@@ -10,7 +10,7 @@ use shukuzo_store::code;
 use shukuzo_store::code::declared::{Definition, Held, Kind, References, Runtime, Storage, Unread};
 
 use crate::boundary::Client;
-use crate::error;
+use crate::error::{self, Place as _};
 
 /// One change of a storage name, before binding the executing runtime's outers.
 pub(crate) struct Declaration {
@@ -68,11 +68,8 @@ impl Rows<Held> {
 
     /// First block executed under the code selected at this state.
     pub(crate) fn first_block(state: u32) -> u32 {
-        *code::typing([(state..=state, ())], &(0..=u32::MAX))
-            .next()
-            .expect("an execution selection types a block")
-            .blocks
-            .start()
+        // reason: state zero types genesis too.
+        if state == 0 { 0 } else { state + 1 }
     }
 
     /// The rows of the `kind` name `pallet`.`member` as the runtimes typing the blocks through
@@ -222,19 +219,22 @@ impl Declared {
         name: &TableReference,
         block: u32,
     ) -> Result<(Vec<Arc<Declaration>>, Arc<Declaration>)> {
-        let Some(own) = self.at(name, block)? else {
-            let Some(pallet) = name.schema() else {
-                return Err(error::declared::absent(name, block, None, core::iter::empty()));
-            };
-            let through = 0..=self.session_head;
-            let held = Rows::changes(&self.client, Kind::Storage, pallet, name.table(), &through)?;
-            let spans = held
-                .typed(&through)
-                .filter(|(_, _, row)| matches!(row.definition(), Ok(Some(_))))
-                .map(|(_, span, _)| span);
-            return Err(error::declared::absent(name, block, None, spans));
-        };
+        let Some(own) = self.at(name, block)? else { return Err(self.absent(name, block)?) };
         Ok((self.declarations().cloned().collect(), own))
+    }
+
+    /// The refusal of a block whose runtime does not declare `name`.
+    pub(crate) fn absent(&self, name: &TableReference, block: u32) -> Result<DataFusionError> {
+        let Some(pallet) = name.schema() else {
+            return Ok(error::declared::absent(name, block, None, core::iter::empty()));
+        };
+        let through = 0..=self.session_head;
+        let held = Rows::changes(&self.client, Kind::Storage, pallet, name.table(), &through)?;
+        let spans = held
+            .typed(&through)
+            .filter(|(_, _, row)| matches!(row.definition(), Ok(Some(_))))
+            .map(|(_, span, _)| span);
+        Ok(error::declared::absent(name, block, None, spans))
     }
 
     pub(crate) fn declarations(&self) -> impl Iterator<Item = &Arc<Declaration>> {
@@ -313,7 +313,7 @@ impl Declared {
         for (position, (first, row)) in self.rows.0.iter().enumerate().take(index).rev() {
             let declared = match row {
                 Row::Unread(reason) => {
-                    return Err(self.unread(name, *first, Some(reason))?.context(context));
+                    return Err(self.unread(name, *first, Some(reason))?.at(context));
                 }
                 Row::Untyped => return Err(missing_owner(name, *first)),
                 Row::Typed { declared: Some(declared), retained: _ }
@@ -332,7 +332,7 @@ impl Declared {
                 if matches!(runtime, Runtime::Missing) {
                     return Err(missing_owner(name, *blocks.start()));
                 }
-                return Err(self.unread(name, *gap.end(), None)?.context(context));
+                return Err(self.unread(name, *gap.end(), None)?.at(context));
             }
             return Ok(Arc::clone(declared));
         }
@@ -357,6 +357,9 @@ pub(crate) fn load_outers(
     operation: &'static str,
 ) -> Result<(RangeInclusive<u32>, [Outer; 2])> {
     let needed = References::required(trees, definitions);
+    if !needed.calls && !needed.events {
+        return Ok((0..=u32::MAX, [None, None]));
+    }
     client.outers_at(state, needed).map_err(error::remote(operation))
 }
 

@@ -2,25 +2,28 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
-#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::thread;
 
-use futures::StreamExt as _;
-use parity_scale_codec::{Decode as _, Encode as _};
+use futures::{FutureExt as _, StreamExt as _};
+use jsonrpsee::types::{ErrorObjectOwned, Id};
+use parity_scale_codec::{Decode as _, Encode};
 use parking_lot::Mutex;
 use sc_client_api::backend::{Backend as _, StorageProvider as _, TrieCacheContext};
 use sc_client_api::{
     BlockBackend as _, BlockchainEvents as _, CallExecutor as _, HeaderBackend as _,
     ProofProvider as _,
 };
+use sc_rpc_api::DenyUnsafe;
 use sc_transaction_pool_api::{InPoolTransaction as _, TransactionPool as _, TransactionStatus};
+use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_core::memory::Budget;
 use shukuzo_store::SeedableRandomState;
 use shukuzo_store::frame::FrameError;
+use shukuzo_test_utils::wait;
 use shukuzo_workers::shared_page::{self, SharedPageReader, Snapshot};
 use sp_blockchain::HeaderMetadata as _;
 use sp_consensus::BlockOrigin;
@@ -35,29 +38,33 @@ use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _, TrieBackendStorage as _};
 use sp_storage::{ChildInfo, StorageKey};
 use sp_trie::{KeySpacedDBMut, LayoutV1, PrefixedMemoryDB, TrieDBMutBuilder, TrieMut as _};
+use substrate_prometheus_endpoint::Registry;
 
 use crate::boundary::wire::{
-    BlockChangesCursor, BlockChangesReply, PoolReadyReply, PoolSnapshotReply, PoolStatusesReply,
-    PoolSubmitReply, PooledTransaction, ReadyPromotion, Request, StateAvailability, StateCodeReply,
-    StatePageReply, TxStatus, TxStatusOutcome, TxStatusRecord, WireError,
+    BlockChangesReply, BlockImportRecord, BranchReply, ChainEventKind, ChainEventRecord,
+    ChainEventsReply, PoolReadyReply, PoolSnapshotReply, PoolStatusesReply, PoolSubmitReply,
+    PooledTransaction, ReadAt, ReadyPromotion, Request, StateAvailability, StateCodeReply,
+    StatePageReply, StorageChangesReply, StorageWrite, TxStatus, TxStatusOutcome, TxStatusRecord,
+    WireBlockOrigin, WireError,
 };
-#[cfg(target_os = "linux")]
-use crate::boundary::wire::{
-    BlockImportRecord, ChainEventKind, ChainEventRecord, ChainEventsReply, WireBlockOrigin,
-};
-use crate::boundary::{
-    BoundaryClient, BoundaryError, BoundaryTransport, CallLane, PendingFlightHandle,
-};
-use crate::rpc::answer::ResponseLimit;
+use crate::boundary::{BoundaryClient, BoundaryError, BoundaryTransport, CallLane};
+use crate::rpc::answer::{self, ResponseLimit};
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie, RemoteTrieDb};
-#[cfg(target_os = "linux")]
-use crate::rpc::remote::client::{ChainTracker, WatcherPoll};
-use crate::rpc::remote::client::{HeadRole, ImportSync, RemoteClient};
+use crate::rpc::remote::client::{ChainTracker, HeadRole, ImportSync, RemoteClient, WatcherPoll};
 use crate::rpc::remote::executor::RemoteCallExecutor;
-#[cfg(target_os = "linux")]
-use crate::rpc::remote::services::RemoteSystem;
-use crate::rpc::remote::services::{self, RemotePool};
-use crate::rpc::{Changes, RpcError};
+use crate::rpc::remote::services::{self, RemotePool, RemoteSystem};
+use crate::rpc::server::call::Shape;
+use crate::rpc::server::metrics::Metrics;
+use crate::rpc::{Changes, QueryStorage, RpcError, Stored};
+
+fn read_at<T: Encode>(finalized: Option<u32>, value: T) -> Vec<u8> {
+    ReadAt { finalized, value }.encode()
+}
+
+/// The node's reply to a read at a block above the finalized head.
+pub(crate) fn unfinalized<T: Encode>(value: T) -> Vec<u8> {
+    read_at(None, value)
+}
 
 struct FnTransport<F>(F);
 
@@ -81,13 +88,6 @@ impl<F: Fn(Request, CallLane) -> Result<(Vec<u8>, Option<OwnedFd>), BoundaryErro
         let (bytes, fd) = (self.0)(request, lane)?;
         let passed = fd.ok_or(BoundaryError::Frame(FrameError::Malformed))?;
         Ok((bytes, passed))
-    }
-
-    fn open_flight(
-        &self,
-        _encoded_request: &[u8],
-    ) -> Result<Box<dyn PendingFlightHandle>, BoundaryError> {
-        Err(BoundaryError::Unsupported)
     }
 
     fn notify_fatal(&self, _error: &BoundaryError) {}
@@ -114,15 +114,8 @@ where
 }
 
 pub(crate) fn make_reader(snapshot: &Snapshot) -> Arc<SharedPageReader> {
-    #[cfg(target_os = "linux")]
-    {
-        let writer = shared_page::SharedPageWriter::try_new(snapshot).unwrap();
-        Arc::new(writer.reader().unwrap())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Arc::new(SharedPageReader::from_snapshot(snapshot))
-    }
+    let writer = shared_page::SharedPageWriter::try_new(snapshot).unwrap();
+    Arc::new(writer.reader().unwrap())
 }
 
 #[test]
@@ -144,14 +137,13 @@ fn remote_backend_pin_block_state_at_and_header_metadata_lru() {
         Request::HaveState(_) => Ok(StateAvailability::Missing.encode()),
         Request::Header(_) => {
             *header_counter.lock() += 1;
-            Ok(Some(Header {
+            Ok(unfinalized(Some(Header {
                 parent_hash: H256::zero(),
                 number: 5,
                 state_root: root,
                 extrinsics_root: H256::zero(),
                 digest: Digest::default(),
-            })
-            .encode())
+            })))
         }
         other => panic!("unexpected request: {other:?}"),
     });
@@ -204,11 +196,7 @@ fn remote_pool_per_tx_statuses_ready_revision_cache_and_report_invalid() {
     let removed_tx = PooledTransaction {
         hash: first_tx,
         extrinsic: extrinsic_bytes.clone(),
-        priority: 42,
-        longevity: 10,
-        requires: Vec::new(),
-        provides: vec![vec![1]],
-        propagate: true,
+        first_provides: Some(vec![1]),
     };
     let removed_reply = removed_tx.clone();
     let snapshot_calls = Arc::new(AtomicUsize::new(0));
@@ -350,7 +338,7 @@ fn remote_pool_per_tx_statuses_ready_revision_cache_and_report_invalid() {
     snap.ready_revision = 9;
     snap.pool_maintained_number = 4;
     snap.pool_maintained_hash = block_at.0;
-    let pool = RemotePool::new(BoundaryClient::new(transport), make_reader(&snap));
+    let pool = RemotePool::new(&memory(), BoundaryClient::new(transport), make_reader(&snap));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
     // Reject InBlock before touching transport.
@@ -379,8 +367,8 @@ fn remote_pool_per_tx_statuses_ready_revision_cache_and_report_invalid() {
 
     // PoolSnapshot is cached strictly by ready_revision; ready_at(old_block) returns immediately
     // because pool_maintained already matches best_hash.
-    let inventory = pool.inventory().unwrap().unwrap();
-    assert_eq!((inventory.at, inventory.transactions.len()), (block_at, 1));
+    let inventory = pool.inventory().unwrap();
+    assert_eq!((inventory.at, inventory.ready.len()), (Some(block_at), 1));
     let ready_iter =
         runtime.block_on(pool.ready_at_with_timeout(block_at, Duration::from_millis(50)));
     assert_eq!(ready_iter.count(), 1);
@@ -442,7 +430,7 @@ fn remote_pool_per_tx_statuses_ready_revision_cache_and_report_invalid() {
     .collect();
     let removed = pool.report_invalid(Some(block_at), reports);
     assert_eq!(removed.len(), 1);
-    assert_eq!((*removed[0].hash(), *removed[0].priority()), (first_tx, 42));
+    assert_eq!((*removed[0].hash(), removed[0].provides()), (first_tx, [vec![1]].as_slice()));
 }
 
 #[test]
@@ -564,7 +552,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
         }
         Request::StateGet(_) => {
             assert_eq!(lane, CallLane::Fast);
-            Ok((Some(b"val".to_vec()).encode(), None))
+            Ok((unfinalized(Some(b"val".to_vec())), None))
         }
         Request::StateHash(_) => {
             assert_eq!(lane, CallLane::Fast);
@@ -573,23 +561,21 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
         Request::BlockChanges(changes_request) => {
             let page = block_changes_counter.fetch_add(1, Ordering::SeqCst);
             if page.is_multiple_of(2) {
-                assert!(changes_request.cursor.is_none());
+                assert!(changes_request.after.is_none());
                 Ok((
                     BlockChangesReply {
                         top: vec![(b"a".to_vec(), Some(b"1".to_vec()))],
-                        children: Vec::new(),
-                        next: Some(BlockChangesCursor::Top(b"a".to_vec())),
+                        has_more: true,
                     }
                     .encode(),
                     None,
                 ))
             } else {
-                assert_eq!(changes_request.cursor, Some(BlockChangesCursor::Top(b"a".to_vec())));
+                assert_eq!(changes_request.after, Some(b"a".to_vec()));
                 Ok((
                     BlockChangesReply {
                         top: vec![(b"b".to_vec(), Some(b"2".to_vec()))],
-                        children: Vec::new(),
-                        next: None,
+                        has_more: false,
                     }
                     .encode(),
                     None,
@@ -607,7 +593,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
                 head_hash
             };
             Ok((
-                StateCodeReply {
+                unfinalized(StateCodeReply {
                     root: H256::zero(),
                     code_hash,
                     version: shukuzo_store::runtime::RecordedVersion(sp_version::RuntimeVersion {
@@ -620,8 +606,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
                         transaction_version: 1,
                         system_version: 1,
                     }),
-                }
-                .encode(),
+                }),
                 None,
             ))
         }
@@ -734,8 +719,8 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
     // notify_block_import pages all BlockChanges for live side forks AND new-best blocks (matching stock),
     // while skipping MajorSync imports.
     let mut heads = client.import_notification_stream();
-    let mut every_heads = client.every_import_notification_stream();
-    let mut storage_stream = client.storage_changes_notification_stream(None, None).unwrap();
+    let (_, mut best_heads) = client.subscribe_best_heads();
+    let mut storage_changes = client.subscribe_storage_wildcard();
     let header = Header {
         parent_hash: H256::zero(),
         number: 1,
@@ -745,7 +730,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
     };
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
-    // MajorSync import skips BlockChanges and delivers only to every_import_notification_stream.
+    // MajorSync import skips BlockChanges and announces only the best head.
     client
         .notify_block_import(
             header.clone(),
@@ -753,10 +738,13 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
             HeadRole::NewBest,
             None,
             ImportSync::MajorSync,
+            None,
         )
         .unwrap();
     assert_eq!(block_changes_pages.load(Ordering::SeqCst), 0);
-    assert_eq!(runtime.block_on(every_heads.next()).unwrap().header.number, 1);
+    assert_eq!(best_heads.try_recv().unwrap(), (1, header.hash()));
+    let changes =
+        format!(r#"{{"block":"{:?}","changes":[["0x61","0x31"],["0x62","0x32"]]}}"#, header.hash());
 
     // Live side fork DOES pull paged BlockChanges and emit storage notifications (matching stock).
     client
@@ -766,11 +754,11 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
             HeadRole::Fork,
             None,
             ImportSync::Live,
+            None,
         )
         .unwrap();
     assert_eq!(block_changes_pages.load(Ordering::SeqCst), 2);
-    let fork_storage = runtime.block_on(storage_stream.next()).unwrap();
-    assert_eq!(fork_storage.changes.iter().count(), 2);
+    assert_eq!(storage_changes.try_recv().unwrap().as_raw().get(), changes);
     assert_eq!(runtime.block_on(heads.next()).unwrap().header.number, 1);
 
     // Live new-best block pulls paged BlockChanges before broadcasting head.
@@ -781,11 +769,11 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
             HeadRole::NewBest,
             None,
             ImportSync::Live,
+            None,
         )
         .unwrap();
     assert_eq!(block_changes_pages.load(Ordering::SeqCst), 4);
-    let best_storage = runtime.block_on(storage_stream.next()).unwrap();
-    assert_eq!(best_storage.changes.iter().count(), 2);
+    assert_eq!(storage_changes.try_recv().unwrap().as_raw().get(), changes);
     assert_eq!(runtime.block_on(heads.next()).unwrap().header.number, 1);
 }
 
@@ -876,7 +864,7 @@ fn build_client_bundle(
         RemoteCallExecutor::new(Arc::clone(&backend), worker, receive_form, extensions);
     let client =
         Arc::new(RemoteClient::new(Arc::clone(&backend), remote_executor, Arc::clone(&reader)));
-    let pool = Arc::new(RemotePool::new(boundary, reader));
+    let pool = Arc::new(RemotePool::new(&memory(), boundary, reader));
     (backend, client, pool)
 }
 
@@ -940,7 +928,7 @@ fn remote_trie_adaptive_ladder_merkle_proofs_and_discarded_state() {
             } else {
                 None
             };
-            Ok(value.encode())
+            Ok(unfinalized(value))
         }
         Request::StatePage(page) => {
             // reason: test counter incremented by scripted transport.
@@ -980,7 +968,7 @@ fn remote_trie_adaptive_ladder_merkle_proofs_and_discarded_state() {
     worker.replace(&head_hash, head_form).unwrap();
     let worker = Arc::new(worker);
     let reader = make_reader(&Snapshot::initial(&H256::zero().0, 0));
-    let (backend, client, _pool) = build_client_bundle(
+    let (backend, _client, _pool) = build_client_bundle(
         transport,
         reader,
         worker,
@@ -1007,29 +995,9 @@ fn remote_trie_adaptive_ladder_merkle_proofs_and_discarded_state() {
     // reason: next_storage_key retained the fetched value, so storage(&key_beta) made 0 extra StateGets.
     assert_eq!(state_gets.load(Ordering::Relaxed), 1);
 
-    // Merkle values and read proofs verify against the committed root.
+    // Merkle values come from the nodes of the committed root.
     assert!(trie.closest_merkle_value(&key_alpha).unwrap().is_some());
     assert!(trie.child_closest_merkle_value(&child, b"ck").unwrap().is_some());
-    let main_proof =
-        client.read_proof(live_block, &mut [key_alpha.as_slice()].into_iter()).unwrap();
-    let proved_main =
-        sp_state_machine::read_proof_check::<BlakeTwo256, _>(root, main_proof, [&key_alpha])
-            .unwrap();
-    assert_eq!(
-        proved_main.get(key_alpha.as_slice()).unwrap().as_deref(),
-        Some(b"v_alpha".as_slice())
-    );
-
-    let child_proof =
-        client.read_child_proof(live_block, &child, &mut [b"ck".as_slice()].into_iter()).unwrap();
-    let proved_child = sp_state_machine::read_child_proof_check::<BlakeTwo256, _>(
-        root,
-        child_proof,
-        &child,
-        [b"ck"],
-    )
-    .unwrap();
-    assert_eq!(proved_child.get(b"ck".as_slice()).unwrap().as_deref(), Some(b"cv".as_slice()));
 
     // Mid-walk StateDiscarded preserves stock's "State already discarded for ..." error.
     let pruned_trie = RemoteTrie::new(backend.boundary().clone(), &pruned_block, &root);
@@ -1073,7 +1041,7 @@ fn remote_call_executor_runs_wasm_proofs_upgrades_and_parallel_calls() {
             Request::StateCode(code) => {
                 let hash = if code.block == upgraded_block { v2_hash } else { v1_hash };
                 Ok((
-                    StateCodeReply { code_hash: hash, version: version.clone(), root }.encode(),
+                    unfinalized(StateCodeReply { code_hash: hash, version: version.clone(), root }),
                     None,
                 ))
             }
@@ -1102,7 +1070,7 @@ fn remote_call_executor_runs_wasm_proofs_upgrades_and_parallel_calls() {
                 // reason: releasing active count on StateGet completion.
                 let _ = active_seen.fetch_sub(1, Ordering::SeqCst);
                 let value = (get.key.as_slice() == b"k").then(|| b"hello".to_vec());
-                Ok((value.encode(), None))
+                Ok((unfinalized(value), None))
             }
             Request::StateNode(node) => {
                 let prefix = (node.prefix.0.as_slice(), node.prefix.1);
@@ -1168,11 +1136,13 @@ fn remote_call_executor_runs_wasm_proofs_upgrades_and_parallel_calls() {
     parallel_mode.store(true, Ordering::Release);
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(PARALLEL_CALLERS);
-        for _ in 0..PARALLEL_CALLERS {
+        // Readers of one block's value share its request, so each caller reads its own block.
+        for block in 1..=PARALLEL_CALLERS {
             let shared_client = Arc::clone(&client);
+            let block = H256::from_low_u64_be(block.try_into().unwrap());
             handles.push(scope.spawn(move || {
                 sc_client_api::ExecutorProvider::executor(&*shared_client)
-                    .call(head_block, "read_k", &[], CallContext::Offchain)
+                    .call(block, "read_k", &[], CallContext::Offchain)
                     .unwrap()
             }));
         }
@@ -1184,7 +1154,6 @@ fn remote_call_executor_runs_wasm_proofs_upgrades_and_parallel_calls() {
     assert_eq!(peak_instances.load(Ordering::SeqCst), PARALLEL_CALLERS);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     let header_zero = build_header(H256::zero(), 0, H256::zero());
@@ -1231,6 +1200,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
                                 origin: WireBlockOrigin::NetworkBroadcast,
                                 is_new_best: true,
                                 is_major_syncing: false,
+                                code_hash: None,
                             }),
                         },
                         ChainEventRecord {
@@ -1242,6 +1212,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
                                 origin: WireBlockOrigin::NetworkBroadcast,
                                 is_new_best: true,
                                 is_major_syncing: false,
+                                code_hash: None,
                             }),
                         },
                         ChainEventRecord {
@@ -1267,6 +1238,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
                             origin: WireBlockOrigin::NetworkBroadcast,
                             is_new_best: true,
                             is_major_syncing: false,
+                            code_hash: None,
                         }),
                     }],
                     has_more: false,
@@ -1294,15 +1266,14 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
             Ok(reply.encode())
         }
         Request::Header(header_request) => {
-            Ok(headers_for_server.get(&header_request.block).cloned().encode())
+            Ok(unfinalized(headers_for_server.get(&header_request.block).cloned()))
         }
         Request::BlockChanges(_) => {
             // reason: counting BlockChanges pulls in test transport.
             let _ = changes_calls_seen.fetch_add(1, Ordering::Relaxed);
             Ok(BlockChangesReply {
                 top: vec![(b"k".to_vec(), Some(b"v".to_vec()))],
-                children: Vec::new(),
-                next: None,
+                has_more: false,
             }
             .encode())
         }
@@ -1350,15 +1321,24 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     // Subscribe to import, finality, and storage notifications; advance all active domains.
     let mut imports = client.import_notification_stream();
     let mut finalities = client.finality_notification_stream();
-    let mut storage_stream = client.storage_changes_notification_stream(None, None).unwrap();
+    let mut storage_changes = client.subscribe_storage_wildcard();
     let mut snap_active = snap_unsubscribed;
     snap_active.chain_seq = 4;
     snap_active.pool_seq = 1;
     snap_active.status_seq = 1;
     snap_active.forms_seq = 2;
-    client
-        .dispatch_snapshot(&mut tracker, &snap_active, &pool, &system, WatcherPoll::OnChange)
-        .unwrap();
+    // A read of the first header that left before its block was committed answers nothing.
+    let early = backend.read_cache().pending().headers.coalesce_sync(hash_one, |_| {
+        client.dispatch_snapshot(
+            &mut tracker,
+            &snap_active,
+            &pool,
+            &system,
+            WatcherPoll::OnChange,
+        )?;
+        Ok(None)
+    });
+    assert!(early.unwrap().is_none());
     // reason: verifying PoolReady ran once.
     assert_eq!(pool_ready_calls.load(Ordering::Relaxed), 1);
     // reason: verifying BlockChanges pulled for both live imported blocks.
@@ -1377,8 +1357,10 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     assert_eq!(finalized.hash, hash_two);
     assert_eq!(finalized.stale_heads.as_ref(), &[stale_head]);
     assert_eq!(finalized.tree_route.as_ref(), &[hash_fork]);
-    assert_eq!(runtime.block_on(storage_stream.next()).unwrap().block, hash_one);
-    assert_eq!(runtime.block_on(storage_stream.next()).unwrap().block, hash_two);
+    for block in [hash_one, hash_two] {
+        let changes = format!(r#"{{"block":"{block:?}","changes":[["0x6b","0x76"]]}}"#);
+        assert_eq!(storage_changes.try_recv().unwrap().as_raw().get(), changes);
+    }
 
     // Missing header closes active subscriptions with lag semantics instead of silently skipping.
     let mut snap_missing = snap_active;
@@ -1389,7 +1371,10 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
         .unwrap();
     assert!(runtime.block_on(imports.next()).is_none());
     assert!(runtime.block_on(finalities.next()).is_none());
-    assert!(runtime.block_on(storage_stream.next()).is_none());
+    assert_eq!(
+        storage_changes.try_recv().unwrap_err(),
+        tokio::sync::broadcast::error::TryRecvError::Closed
+    );
 
     // Finalizing a retracted fork closes subscriptions with lag semantics instead of silently falling back.
     let mut retracted_finalities = client.finality_notification_stream();
@@ -1402,19 +1387,21 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
 
     // Lag (since_chain_seq + 1 < earliest_seq) closes all active chain and storage streams cleanly.
     let mut lag_imports = client.import_notification_stream();
-    let mut lag_storage = client.storage_changes_notification_stream(None, None).unwrap();
+    let mut lag_storage = client.subscribe_storage_wildcard();
     let mut snap_lagged = snap_retracted;
     snap_lagged.chain_seq = 100;
     client
         .dispatch_snapshot(&mut tracker, &snap_lagged, &pool, &system, WatcherPoll::OnChange)
         .unwrap();
     assert!(runtime.block_on(lag_imports.next()).is_none());
-    assert!(runtime.block_on(lag_storage.next()).is_none());
+    assert_eq!(
+        lag_storage.try_recv().unwrap_err(),
+        tokio::sync::broadcast::error::TryRecvError::Closed
+    );
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn remote_client_dedicated_wakeup_thread_handles_eventfd_watcher_and_fatal() {
+fn remote_client_dedicated_wakeup_thread_handles_wakeups_watcher_and_fatal() {
     let cache_dir = shukuzo_test_utils::directory::scratch();
     let one = core::num::NonZeroU32::MIN;
     let compiler =
@@ -1439,8 +1426,11 @@ fn remote_client_dedicated_wakeup_thread_handles_eventfd_watcher_and_fatal() {
 
     let transport = scripted_with_fd(move |request, _lane| match request {
         Request::StateCode(_) => Ok((
-            StateCodeReply { code_hash: v2_hash, version: version.clone(), root: H256::zero() }
-                .encode(),
+            unfinalized(StateCodeReply {
+                code_hash: v2_hash,
+                version: version.clone(),
+                root: H256::zero(),
+            }),
             None,
         )),
         Request::StateForm(_) => {
@@ -1535,7 +1525,7 @@ fn remote_client_dedicated_wakeup_thread_handles_eventfd_watcher_and_fatal() {
     assert!(!*sync_watch.borrow_and_update());
 
     // Even when a single-worker Tokio runtime blocks synchronously in FormPending, the dedicated
-    // wakeup OS thread drains eventfd and calls notify_forms_ready without deadlocking.
+    // wakeup OS thread drains the pipe and calls notify_forms_ready without deadlocking.
     let client_for_call = Arc::clone(&client);
     let resolver = single_worker.spawn(async move {
         sc_client_api::ExecutorProvider::executor(&*client_for_call)
@@ -1556,7 +1546,7 @@ fn remote_client_dedicated_wakeup_thread_handles_eventfd_watcher_and_fatal() {
     writer.publish_form_ready();
     assert_eq!(single_worker.block_on(resolver).unwrap(), 2);
 
-    // Registering a watcher wakes the dedicated wakeup thread immediately without an eventfd pulse.
+    // Registering a watcher wakes the dedicated wakeup thread immediately without a published change.
     let extrinsic = OpaqueExtrinsic::from_bytes(&[1_u8, 2_u8, 3_u8].as_slice().encode()).unwrap();
     let mut status_stream = single_worker
         .block_on(pool.submit_and_watch(
@@ -1626,7 +1616,6 @@ fn remote_trie_cache_is_lazy_and_node_cache_is_bounded() {
     assert_eq!(calls.load(Ordering::SeqCst), 32);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn serving_read_cache_enforces_pruning_and_reorg_safety() {
     let genesis = H256::repeat_byte(0x01);
@@ -1662,27 +1651,31 @@ fn serving_read_cache_enforces_pruning_and_reorg_safety() {
         Request::Header(params) => {
             let _ = header_seen.fetch_add(1, Ordering::SeqCst);
             let number = if params.block == finalized_5 || params.block == fork_5 { 5 } else { 6 };
-            Ok(Some(Header {
-                parent_hash: genesis,
-                number,
-                state_root: H256::zero(),
-                extrinsics_root: H256::zero(),
-                digest: Digest::default(),
-            })
-            .encode())
+            Ok(read_at(
+                (params.block == finalized_5).then_some(5),
+                Some(Header {
+                    parent_hash: genesis,
+                    number,
+                    state_root: H256::zero(),
+                    extrinsics_root: H256::zero(),
+                    digest: Digest::default(),
+                }),
+            ))
         }
-        Request::StateGet(_) => {
+        Request::StateGet(params) => {
             let _ = storage_seen.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(b"value".to_vec()).encode())
+            Ok(read_at((params.block == finalized_5).then_some(5), Some(b"value".to_vec())))
         }
-        Request::StateCode(_) => {
+        Request::StateCode(params) => {
             let _ = code_seen.fetch_add(1, Ordering::SeqCst);
-            Ok(StateCodeReply {
-                root: H256::zero(),
-                code_hash: [0x33; 32],
-                version: version_reply.clone(),
-            }
-            .encode())
+            Ok(read_at(
+                (params.block == finalized_5).then_some(5),
+                StateCodeReply {
+                    root: H256::zero(),
+                    code_hash: [0x33; 32],
+                    version: version_reply.clone(),
+                },
+            ))
         }
         other => panic!("unexpected request: {other:?}"),
     });
@@ -1776,12 +1769,37 @@ fn serving_read_cache_enforces_pruning_and_reorg_safety() {
     assert_eq!(hash_calls.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn state_at_an_old_finalized_block_is_read_once() {
+    let old = H256::repeat_byte(3);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let transport = scripted(move |request, _| {
+        let _ = seen.fetch_add(1, Ordering::SeqCst);
+        match request {
+            Request::StateGet(_) => Ok(read_at(Some(3), Some(b"value".to_vec()))),
+            other => panic!("unexpected request: {other:?}"),
+        }
+    });
+    let kept = shared_page::HAS_FINALIZED_STATE | shared_page::HAS_STATE_FLOOR;
+    let mut snap = Snapshot::initial(&[1; 32], kept);
+    snap.finalized_number = 5;
+    snap.finalized_hash = [5; 32];
+    let backend = RemoteBackend::new(BoundaryClient::new(transport), make_reader(&snap));
+
+    let trie = backend.trie(&old, &H256::zero());
+    for _ in 0..2 {
+        assert_eq!(backend.storage_sync(&old, None, b"k").unwrap().unwrap().as_ref(), b"value");
+        assert_eq!(trie.storage(b"k").unwrap().unwrap(), b"value");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
 type Signal = Arc<(Mutex<bool>, parking_lot::Condvar)>;
 
 struct Reads {
     backend: Arc<RemoteBackend>,
     calls: Arc<AtomicUsize>,
-    entered: Signal,
     release: Signal,
     ok_block: H256,
     err_block: H256,
@@ -1790,10 +1808,8 @@ struct Reads {
 
 fn reads() -> Reads {
     let calls = Arc::new(AtomicUsize::new(0));
-    let entered = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
     let release = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
     let seen = Arc::clone(&calls);
-    let entered_tx = Arc::clone(&entered);
     let release_rx = Arc::clone(&release);
 
     let ok_block = H256::repeat_byte(0x11);
@@ -1805,17 +1821,12 @@ fn reads() -> Reads {
             Request::StateGet(params) => {
                 let _ = seen.fetch_add(1, Ordering::SeqCst);
                 if params.block == ok_block {
-                    {
-                        let mut started = entered_tx.0.lock();
-                        *started = true;
-                        let _ = entered_tx.1.notify_all();
-                    }
                     let mut go = release_rx.0.lock();
                     // Bound: released by the test once all concurrent waiters are subscribed.
                     while !*go {
                         release_rx.1.wait(&mut go);
                     }
-                    Ok((Some(b"coalesced".to_vec()).encode(), None))
+                    Ok((unfinalized(Some(b"coalesced".to_vec())), None))
                 } else if params.block == err_block {
                     Err(BoundaryError::Remote(WireError::StateDiscarded { hash: err_block }))
                 } else {
@@ -1829,42 +1840,12 @@ fn reads() -> Reads {
     let snap = Snapshot::initial(&[0xAA; 32], 0);
     let backend = Arc::new(RemoteBackend::new(BoundaryClient::new(transport), make_reader(&snap)));
 
-    Reads { backend, calls, entered, release, ok_block, err_block, panic_block }
+    Reads { backend, calls, release, ok_block, err_block, panic_block }
 }
 
 #[test]
-fn single_flight_coalesces_misses_and_wakes_waiters_on_panic_and_error() {
-    let Reads { backend, calls, entered, release, ok_block, err_block, panic_block } = reads();
-    // 8 concurrent sync misses on ok_block coalesce into 1 IPC.
-    let barrier = Arc::new(std::sync::Barrier::new(8));
-    let mut handles = Vec::new();
-    for _ in 0..8_usize {
-        let backend = Arc::clone(&backend);
-        let gate = Arc::clone(&barrier);
-        handles.push(thread::spawn(move || {
-            let _ = gate.wait();
-            backend.storage_sync(&ok_block, None, b"k").unwrap().unwrap()
-        }));
-    }
-    {
-        let mut started = entered.0.lock();
-        // Bound: exits as soon as the single-flight leader invokes the transport.
-        while !*started {
-            entered.1.wait(&mut started);
-        }
-    }
-    let (_wait_tx, wait_rx) = std::sync::mpsc::channel::<()>();
-    let _ = wait_rx.recv_timeout(Duration::from_millis(20));
-    {
-        let mut go = release.0.lock();
-        *go = true;
-        let _ = release.1.notify_all();
-    }
-    for handle in handles {
-        assert_eq!(handle.join().unwrap().as_ref(), b"coalesced");
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-
+fn single_flight_wakes_blocking_waiters_on_panic_and_error() {
+    let Reads { backend, err_block, panic_block, .. } = reads();
     // Concurrent misses on err_block propagate the error cleanly to every waiter.
     let err_barrier = Arc::new(std::sync::Barrier::new(4));
     let mut err_handles = Vec::new();
@@ -1902,40 +1883,25 @@ fn single_flight_coalesces_misses_and_wakes_waiters_on_panic_and_error() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn async_single_flight_coalesces_misses_and_wakes_waiters_on_panic_and_error() {
-    let Reads { backend, calls, entered, release, ok_block, err_block, panic_block } = reads();
-    let mut tasks = Vec::new();
+    let Reads { backend, calls, release, ok_block, err_block, panic_block } = reads();
+    let mut readers = Vec::new();
     for _ in 0..8_usize {
-        let backend = Arc::clone(&backend);
-        tasks.push(tokio::spawn(async move {
-            backend
-                .storage_async(
-                    crate::rpc::tests::point_permits().await,
-                    &ok_block,
-                    None,
-                    b"k".to_vec(),
-                )
-                .await
-                .unwrap()
-                .unwrap()
-        }));
+        let mut reader = Box::pin(backend.storage_async(
+            crate::rpc::tests::point_permits().await,
+            &ok_block,
+            None,
+            b"k".to_vec(),
+        ));
+        assert!(futures::poll!(&mut reader).is_pending());
+        readers.push(reader);
     }
-    tokio::task::spawn_blocking(move || {
-        let mut started = entered.0.lock();
-        // Bound: exits once the single-flight leader starts the transport call.
-        while !*started {
-            entered.1.wait(&mut started);
-        }
-    })
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
     {
         let mut go = release.0.lock();
         *go = true;
         let _ = release.1.notify_all();
     }
-    for task in tasks {
-        assert_eq!(task.await.unwrap().as_ref(), b"coalesced");
+    for reader in readers {
+        assert_eq!(reader.await.unwrap().unwrap().as_ref(), b"coalesced");
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
@@ -1955,7 +1921,11 @@ async fn async_single_flight_coalesces_misses_and_wakes_waiters_on_panic_and_err
         }));
     }
     for task in err_tasks {
-        let error = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_blockchain_error();
         assert!(format!("{error}").contains("State already discarded"));
     }
 
@@ -1986,7 +1956,7 @@ async fn deferred_storage_reuses_absence_cached_during_admission() {
     let transport = scripted(move |request, _| {
         assert!(matches!(request, Request::StateGet(_)));
         let _ = seen.fetch_add(1, Ordering::SeqCst);
-        Ok(None::<Vec<u8>>.encode())
+        Ok(unfinalized(None::<Vec<u8>>))
     });
     let snap = Snapshot::initial(&[0xAA; 32], 0);
     let block = H256(snap.best_hash);
@@ -2043,7 +2013,7 @@ fn storage_batch_uses_one_ipc_populates_cache_and_splits_on_limit() {
                     Some(key)
                 })
                 .collect();
-            Ok(output.encode())
+            Ok(unfinalized(output))
         }
         other => panic!("unexpected request: {other:?}"),
     });
@@ -2059,10 +2029,11 @@ fn storage_batch_uses_one_ipc_populates_cache_and_splits_on_limit() {
     assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
     assert_eq!(first[7].as_deref(), Some(&[7_u8, 0xFF][..]));
 
-    // Second batch for the same 100 keys hits cache with 0 IPCs.
+    // Second batch for the same 100 keys hits cache with 0 IPCs, and still observes cancellation.
     let second = backend.storage_batch_sync(&block, None, &keys, &|| false).unwrap().unwrap();
     assert_eq!(second, first);
     assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
+    assert!(backend.storage_batch_sync(&block, None, &keys, &|| true).unwrap().is_none());
 
     // Mixed hit + miss fetches ONLY the 2 cold keys in ONE IPC.
     let mut mixed = keys.clone();
@@ -2090,19 +2061,26 @@ fn storage_batch_uses_one_ipc_populates_cache_and_splits_on_limit() {
     }
 }
 
+/// A process budget that no test fills.
+pub(crate) fn memory() -> Arc<Budget> {
+    Arc::new(Budget::try_new(1 << 30).unwrap())
+}
+
 impl RemoteClient {
     pub(crate) fn point_client() -> Arc<Self> {
         Self::point_client_with_pool().0
     }
 
     pub(crate) fn point_client_with_pool() -> (Arc<Self>, Arc<RemotePool>) {
-        Self::point_client_within(&Arc::new(Budget::try_new(1 << 30).unwrap()))
+        Self::point_client_within(&memory())
     }
 
     /// A client whose process budget is `memory`.
     pub(crate) fn point_client_within(memory: &Arc<Budget>) -> (Arc<Self>, Arc<RemotePool>) {
         let transport = scripted(|request, _| match request {
-            Request::Header(_) => Ok(Some(build_header(H256::zero(), 0, H256::zero())).encode()),
+            Request::Header(_) => {
+                Ok(unfinalized(Some(build_header(H256::zero(), 0, H256::zero()))))
+            }
             other => panic!("unexpected point request: {other:?}"),
         });
         let reader = make_reader(&Snapshot::initial(&[1; 32], 0));
@@ -2118,7 +2096,7 @@ impl RemoteClient {
             RemoteCallExecutor::try_new(Arc::clone(&backend), Arc::new(|_, _| panic!("unused")))
                 .unwrap();
         let client = Arc::new(Self::new(backend, executor, Arc::clone(&reader)));
-        (client, Arc::new(RemotePool::new(boundary, reader)))
+        (client, Arc::new(RemotePool::new(memory, boundary, reader)))
     }
 }
 
@@ -2131,7 +2109,7 @@ fn block_reads_short_circuits_on_missing_header() {
     let transport = scripted(move |request, _lane| match request {
         Request::Header(params) if params.block == missing => {
             let _ = header_seen.fetch_add(1, Ordering::SeqCst);
-            Ok(None::<Header>.encode())
+            Ok(unfinalized(None::<Header>))
         }
         other => panic!("unexpected follow-up IPC after missing header: {other:?}"),
     });
@@ -2148,23 +2126,204 @@ fn block_reads_short_circuits_on_missing_header() {
     assert_eq!(header_calls.load(Ordering::SeqCst), 1);
 }
 
-#[test]
-fn storage_query_counts_the_json_it_answers() {
-    let hashes = [H256::repeat_byte(1), H256::repeat_byte(2)];
+/// A caller refused unsafe methods gets what the change rows answer, and the SDK's refusal where
+/// only a read of every block is left. No request reads two files' blocks.
+#[tokio::test]
+async fn an_open_storage_query_still_refuses_the_walk() {
+    let files = shukuzo_store::chain::DEFAULT_BLOCKS_PER_FILE.get();
+    let root = build_header(H256::zero(), files - 3, H256::zero());
+    let first = build_header(root.hash(), files - 2, H256::zero());
+    let middle = build_header(first.hash(), files - 1, H256::zero());
+    let last = build_header(middle.hash(), files, H256::zero());
+    let covered = StorageKey(vec![1]);
+    let branch = vec![last.hash(), middle.hash(), first.hash()];
+    let headers = [root, first.clone(), middle, last.clone()];
+    let change = StorageWrite { number: files, block: last.hash(), value: Some(vec![0xCD]) };
+    let transport = scripted(move |request, _| match request {
+        Request::Header(params) => {
+            Ok(unfinalized(headers.iter().find(|header| header.hash() == params.block).cloned()))
+        }
+        Request::Branch(_) => Ok(BranchReply { branch: branch.clone(), lowest: 0 }.encode()),
+        Request::StateGet(_) => Ok(unfinalized(Some(vec![0xAB_u8]))),
+        Request::StateGetBatch(params) => {
+            Ok(unfinalized(params.keys.into_iter().map(Some).collect::<Vec<_>>()))
+        }
+        Request::StorageChanges(params) if params.key == covered.0 => {
+            assert_eq!(params.first / files, params.last / files);
+            let read = params.first..=params.last;
+            let entries = if read.contains(&files) { vec![change.clone()] } else { Vec::new() };
+            Ok(Some(StorageChangesReply { entries, has_more: false }).encode())
+        }
+        Request::StorageChanges(_) => Ok(None::<StorageChangesReply>.encode()),
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let reader = make_reader(&Snapshot::initial(&[0xAA; 32], 0));
+    let backend = Arc::new(RemoteBackend::new(BoundaryClient::new(transport), Arc::clone(&reader)));
+    let executor =
+        RemoteCallExecutor::try_new(Arc::clone(&backend), Arc::new(|_, _| panic!("unused")))
+            .unwrap();
+    let client = Arc::new(RemoteClient::new(backend, executor, reader));
+    let ask = async |open, deny, key: u8| {
+        let storage = QueryStorage {
+            client: Arc::clone(&client),
+            hasher: SeedableRandomState::fixed(),
+            open,
+        };
+        let mut module = answer::tests::serving(storage.entries());
+        let _ = module.extensions_mut().insert(answer::tests::response(4096, &Id::Number(1)));
+        let _ = module.extensions_mut().insert(deny);
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "state_queryStorage",
+            "params": [[StorageKey(vec![key])], first.hash(), last.hash()],
+        });
+        let (answer, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+        let answer = serde_json::from_str::<Value>(&answer).unwrap();
+        answer.get("result").or_else(|| answer.get("error")).unwrap().clone()
+    };
+    let changes = json!([
+        {"block": first.hash(), "changes": [["0x01", "0xab"]]},
+        {"block": last.hash(), "changes": [["0x01", "0xcd"]]},
+    ]);
+    let refusal =
+        ErrorObjectOwned::from(sc_rpc_api::state::Error::from(sc_rpc_api::UnsafeRpcError));
+    let refusal = serde_json::to_value(refusal).unwrap();
+    assert_eq!(ask(true, DenyUnsafe::Yes, 1).await, changes);
+    assert_eq!(ask(true, DenyUnsafe::Yes, 2).await, refusal);
+    assert_eq!(ask(false, DenyUnsafe::Yes, 1).await, refusal);
+    assert_eq!(
+        ask(true, DenyUnsafe::No, 2).await,
+        json!([{"block": first.hash(), "changes": [["0x02", "0x02"]]}])
+    );
+}
+
+const MAX_BATCH_BYTES: usize = 4096;
+
+/// A batch asks the node for its entries at the same time and answers them in their order.
+#[tokio::test]
+async fn a_batch_reads_its_entries_together() {
+    let arrived = Arc::new((Mutex::new(0_usize), parking_lot::Condvar::new()));
+    let reads = Arc::clone(&arrived);
+    let transport = Arc::new(FnTransport(move |request, _| {
+        let Request::StateGet(params) = request else { panic!("unexpected request: {request:?}") };
+        let mut count = reads.0.lock();
+        *count += 1;
+        let _ = reads.1.notify_all();
+        let waited = reads.1.wait_while_for(&mut count, |count| *count < 3, wait::ANSWER);
+        assert!(!waited.timed_out(), "a read waits for the answers before it");
+        Ok((unfinalized(Some(params.key)), None))
+    }));
+    let reader = make_reader(&Snapshot::initial(&[0xAA; 32], 0));
+    let backend = Arc::new(RemoteBackend::new(BoundaryClient::new(transport), Arc::clone(&reader)));
+    let executor =
+        RemoteCallExecutor::try_new(Arc::clone(&backend), Arc::new(|_, _| panic!("unused")))
+            .unwrap();
+    let client = Arc::new(RemoteClient::new(backend, executor, reader));
+    let mut calls = crate::rpc::server::call::tests::calls(
+        jsonrpsee::RpcModule::new(()),
+        crate::rpc::point::entries(client),
+        MAX_BATCH_BYTES,
+    );
+    calls.width = 3;
+    calls.connection = crate::rpc::concurrency::Connection::new(
+        Arc::new(crate::rpc::concurrency::Pool::new(3, None)),
+        3,
+    );
+    let body = br#"[{"jsonrpc":"2.0","id":1,"method":"state_getStorage","params":["0x01"]},
+        {"jsonrpc":"2.0","id":2,"method":"state_getStorage","params":["0x02"]},
+        {"jsonrpc":"2.0","id":3,"method":"state_getStorage","params":["0x03"]},1]"#;
+    let answer = calls.answer(Shape::Batch, body, None, None).await.unwrap().into_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&answer).unwrap(),
+        json!([
+            {"jsonrpc": "2.0", "id": 1, "result": "0x01"},
+            {"jsonrpc": "2.0", "id": 2, "result": "0x02"},
+            {"jsonrpc": "2.0", "id": 3, "result": "0x03"},
+            {"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "Invalid request"}},
+        ])
+    );
+    drop(answer);
+    assert_eq!(calls.answers.remaining(), calls.answers.limit());
+
+    // Behind a read that is not back, cached values take no room before their turn.
+    let get = |key: &str| json!({"jsonrpc": "2.0", "id": 1, "method": "state_getStorage", "params": [key]});
+    let large = get(&format!("0x{}", "ab".repeat(MAX_BATCH_BYTES / 4)));
+    let warm = calls.answer(Shape::Single, large.to_string().as_bytes(), None, None).await;
+    assert!(warm.unwrap().into_bytes().len() > MAX_BATCH_BYTES / 2);
+    let registry = Registry::new();
+    let metrics = Metrics::try_new(&registry, ["state_getStorage"].into_iter()).unwrap();
+    calls.metrics = Some(Arc::new(metrics));
+    let body = json!([get("0x04"), large, large, large]).to_string();
+    let mut answer = Box::pin(calls.answer(Shape::Batch, body.as_bytes(), None, None));
+    let held = arrived.0.lock();
+    assert!(answer.as_mut().now_or_never().is_none());
+    drop(held);
+    let used = calls.answers.limit() - calls.answers.remaining();
+    assert_eq!(used, answer::SMALL_BYTES);
+    // An answer too long ends the batch, and what it never reached was never a call.
+    let answer = answer.await.unwrap().into_bytes();
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(
+        answer["error"]["code"],
+        ErrorObjectOwned::from(RpcError::ExceededBatch { maximum: MAX_BATCH_BYTES }).code()
+    );
+    let counted = |name| {
+        let families = registry.gather();
+        let family = families.iter().find(|family| family.get_name() == name).unwrap();
+        family.get_metric().iter().map(|metric| metric.get_counter().get_value()).sum::<f64>()
+    };
+    assert_eq!(counted("substrate_rpc_calls_started"), 3.0);
+    assert_eq!(counted("substrate_rpc_calls_finished"), 3.0);
+}
+
+#[tokio::test]
+async fn storage_query_counts_the_json_it_answers() {
     let changes = [
         (0, StorageKey(vec![0xAB; 3]), Some(bytes::Bytes::from(vec![0xCD; 5]))),
         (0, StorageKey(Vec::new()), None),
         (1, StorageKey(vec![0xAB; 3]), Some(bytes::Bytes::new())),
     ];
-    let record = |maximum| {
-        let mut recorded = Changes::new(ResponseLimit::new(maximum, 0));
-        for (offset, key, value) in &changes {
-            recorded.record(&hashes, *offset, key, value.clone())?;
+    let record = |maximum, ext: &jsonrpsee::Extensions, owned| {
+        let mut recorded =
+            Changes::new(ResponseLimit::new(maximum, 0), answer::Allocation::held(ext, 0)?);
+        for (number, key, value) in &changes {
+            let value =
+                if owned { Stored::Owned(value.clone()) } else { Stored::Held(value.clone()) };
+            recorded.record(*number, &H256::from_low_u64_be(1), key, value)?;
         }
-        Ok::<_, RpcError>(serde_json::to_string(&recorded.into_sets()).unwrap())
+        recorded.settle(ext)?;
+        let charged = recorded.room.bytes();
+        Ok::<_, RpcError>((
+            serde_json::to_string(&recorded.sets.values().collect::<Vec<_>>()).unwrap(),
+            charged,
+        ))
     };
-    let answer = record(usize::MAX).unwrap();
-    assert_eq!(record(answer.len()).unwrap(), answer);
-    let refused = record(answer.len() - 1).unwrap_err();
+    let mut generous = jsonrpsee::Extensions::new();
+    let _ = generous.insert(answer::tests::response(1 << 20, &Id::Null));
+    let (answer, owned_bytes) = record(usize::MAX, &generous, true).unwrap();
+    let (held_answer, held_bytes) = record(usize::MAX, &generous, false).unwrap();
+    assert_eq!(held_answer, answer);
+    assert_eq!(owned_bytes - held_bytes, 5);
+    assert_eq!(record(answer.len(), &generous, true).unwrap().0, answer);
+    let refused = record(answer.len() - 1, &generous, true).unwrap_err();
     assert!(matches!(refused, RpcError::Exceeded { maximum } if maximum == answer.len() - 1));
+
+    let root = Arc::new(Budget::try_new(answer::SMALL_BYTES + 256).unwrap());
+    let connection = crate::rpc::concurrency::Connection::new(
+        Arc::new(crate::rpc::concurrency::Pool::new(1, None)),
+        1,
+    );
+    let request = answer::Request::admitted(4096, 0, connection, &root).await.unwrap();
+    let mut tight = jsonrpsee::Extensions::new();
+    let _ = tight.insert(request.response(&Id::Null).unwrap());
+    let mut big = Changes::of(&tight).unwrap();
+    big.record(
+        0,
+        &H256::from_low_u64_be(1),
+        &StorageKey(vec![0xAB; 4]),
+        Stored::Owned(Some(bytes::Bytes::from(vec![0xCD; 1024]))),
+    )
+    .unwrap();
+    assert!(matches!(big.settle(&tight), Err(RpcError::Busy)));
+    drop((big, request, tight));
+    assert_eq!(root.remaining(), root.limit());
 }

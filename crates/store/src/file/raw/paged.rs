@@ -24,7 +24,7 @@ use std::sync::Arc;
 use parity_scale_codec::{Decode, Encode};
 pub(crate) use write::{Compression, Copying, Merging, Sample, Sink, Source, write};
 
-use crate::cache::{Cache, Frame, Role};
+use crate::cache::{Cache, Frame, Resident as _, Role};
 use crate::file::Domain;
 use crate::file::raw::{self, PayloadKind, Reads, Workspace, add};
 use crate::{StoreError, cast};
@@ -303,19 +303,10 @@ impl Descriptor {
         add(self.held_workspace()?, self.decoding_workspace()?)
     }
 
-    /// What a reader filling rows holds between reads: the `PageIndex`, `ArrayIndex` and decoder
-    /// dictionary, shared with the store cache, a decoded page and its runs' headers, a long
-    /// header, which a reader assembles from its pages, and with arrays, an entry's arrays, the
-    /// `ArrayIndex` offsets, the last array page of each segment holding one, and a missed array
-    /// page or an array's assembled value beside them.
+    /// What a reader filling rows holds from its open on: the `PageIndex`, `ArrayIndex` and
+    /// decoder dictionary, shared with the store cache, and with arrays, an entry's arrays and
+    /// the `ArrayIndex` offsets. The pages it keeps are [`Pages::kept_bytes`].
     pub(crate) fn held_workspace(&self) -> Result<u64, StoreError> {
-        let page = cast::widen_usize_to_u64(PAGE);
-        let runs = raw::shared_bytes(
-            self.counts
-                .runs
-                .min(page / RUN_BYTES)
-                .saturating_mul(cast::widen_usize_to_u64(size_of::<Header>())),
-        )?;
         let arrays = match self.counts.arrays {
             0 => 0,
             _ => add(
@@ -323,36 +314,48 @@ impl Descriptor {
                     raw::shared_bytes(self.sections[ARRAY_INDEX].0)?,
                     self.counts.array_pages.saturating_mul(8),
                 )?,
-                add(
-                    (self.counts.array_pages.min(u64::from(segments(self.domain))) + 1)
-                        .saturating_mul(cast::widen_usize_to_u64(ARRAY_PAGE)),
-                    u64::from(segments(self.domain)).saturating_mul(cast::widen_usize_to_u64(
-                        size_of::<Array>() + size_of::<Option<(usize, Arc<[u8]>)>>(),
-                    )),
-                )?,
+                u64::from(segments(self.domain)).saturating_mul(cast::widen_usize_to_u64(
+                    size_of::<Array>() + size_of::<Option<(usize, Arc<[u8]>)>>(),
+                )),
             )?,
         };
-        add(
-            add(prepared_bytes(self.dictionary.0), raw::shared_bytes(self.sections[INDEX].0)?)?,
-            add(add(add(page, runs)?, arrays)?, assembled(self.maxima.header))?,
-        )
+        add(add(prepared_bytes(self.dictionary.0), self.index_workspace()?)?, arrays)
     }
 
-    /// What a reader takes only while it opens or decodes a missed page, which one [`Decoding`]
-    /// lent to its readers in turn serves once for all of them: the Keys dictionary's bytes,
+    /// The `PageIndex`, shared with the store cache.
+    pub(crate) fn index_workspace(&self) -> Result<u64, StoreError> {
+        raw::shared_bytes(self.sections[INDEX].0)
+    }
+
+    /// The most a reader takes to open and to decode the pages it keeps, which a merge admits
+    /// once for all the readers one [`Decoding`] is lent to in turn: the Keys dictionary's bytes,
     /// while its decoder dictionary is prepared, the decompression context, a missed page's
-    /// stored and decoded bytes, and with arrays a missed array page's.
+    /// stored and decoded bytes and its runs' headers, a long header, which a reader assembles
+    /// from its pages, and with arrays a missed array page's, the last array page of each segment
+    /// holding one and an array's assembled value beside them.
     fn decoding_workspace(&self) -> Result<u64, StoreError> {
+        let page = cast::widen_usize_to_u64(PAGE);
+        let runs = raw::shared_bytes(
+            self.counts
+                .runs
+                .min(page / RUN_BYTES)
+                .saturating_mul(cast::widen_usize_to_u64(size_of::<Header>())),
+        )?;
+        let array_page = cast::widen_usize_to_u64(ARRAY_PAGE);
         let arrays = match self.counts.arrays {
             0 => 0,
-            _ => raw::frame_bytes(cast::widen_usize_to_u64(ARRAY_PAGE))?,
+            _ => add(
+                raw::frame_bytes(array_page)?,
+                (self.counts.array_pages.min(u64::from(segments(self.domain))) + 1)
+                    .saturating_mul(array_page),
+            )?,
         };
         add(
+            add(raw::shared_bytes(self.dictionary.0)?, raw::frame_bytes(page)?)?,
             add(
-                raw::shared_bytes(self.dictionary.0)?,
-                raw::frame_bytes(cast::widen_usize_to_u64(PAGE))?,
+                add(cast::widen_usize_to_u64(raw::DECODE_BYTES), arrays)?,
+                add(add(page, runs)?, assembled(self.maxima.header))?,
             )?,
-            add(cast::widen_usize_to_u64(raw::DECODE_BYTES), arrays)?,
         )
     }
 
@@ -406,14 +409,6 @@ pub(crate) struct Bounds {
     pub first: Box<[u8]>,
     /// The region's last key.
     pub last: Box<[u8]>,
-}
-
-impl Bounds {
-    /// Whether the bounds place `key` on no page: before the first page's fence or past the
-    /// region's last key.
-    pub(crate) fn excludes(&self, key: &[u8]) -> bool {
-        key < &*self.first || key > &*self.last
-    }
 }
 
 /// A region's `PageIndex`, read from its checked bytes: fixed-width rows, the fences, then the
@@ -770,6 +765,13 @@ impl WalkedBytes {
     /// The same positioned value on every read.
     pub(crate) fn value(&self) -> shukuzo_core::merkle::StorageBytes<&[u8]> {
         shukuzo_core::merkle::StorageBytes { hashed: self.hashed, bytes: self.bytes.bytes() }
+    }
+
+    /// Gives an assembled value's buffer back to `spare` for the next.
+    pub(crate) fn recycle(self, spare: &mut Vec<u8>) {
+        if let Held::Owned(bytes) = self.bytes {
+            *spare = bytes;
+        }
     }
 
     /// Hands the assembled bytes to an owned caller, copying only a borrowed payload.
@@ -1528,6 +1530,8 @@ pub(crate) struct Pages<'file> {
     /// The array page decoded last in each segment, by segment once one is read. A walk in key
     /// order reaches a segment's arrays in slot order, so it decodes each array page once.
     last_array: Vec<Option<(usize, Arc<[u8]>)>>,
+    /// The most `last` and `last_array` held, which this reader keeps beside what its open holds.
+    kept: usize,
     reads: Reads,
 }
 
@@ -1558,14 +1562,14 @@ enum Coding {
 }
 
 /// Bytes of a file a reader checks against their CRC32C.
-#[derive(Clone, Copy)]
-struct Section {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Section {
     /// Where the bytes start in the file.
-    at: u64,
+    pub at: u64,
     /// How many bytes there are.
-    length: u64,
+    pub length: u64,
     /// Their CRC32C.
-    crc: u32,
+    pub crc: u32,
 }
 
 /// What a region's open holds its workspace against and counts its reads in.
@@ -1599,7 +1603,7 @@ fn section<F: FnOnce(Arc<[u8]>) -> Result<Frame, StoreError>>(
         if role == Role::Dictionary {
             charge.hold(shared)?;
         }
-        let bytes = raw::read_shared(file.file()?, at, size)?;
+        let bytes = raw::read_shared(&*file.file()?, at, size)?;
         reads.span_requests += 1;
         reads.requested_bytes += length;
         if raw::checksum(&bytes) != crc {
@@ -1617,8 +1621,8 @@ fn section_of(descriptor: &Descriptor, base: u64, section: usize) -> Result<Sect
 
 /// Where a region's reader takes its file's Keys dictionary from.
 pub(crate) enum Keys {
-    /// The file's Keys dictionary section, which starts at this offset.
-    At(u64),
+    /// The file's Keys dictionary region.
+    At(Section),
     /// The dictionary a reader of another of the file's regions prepared, from a section of
     /// `bound` length and CRC32C.
     Prepared { bound: (u64, u32), prepared: Arc<zstd::zstd_safe::DDict<'static>> },
@@ -1653,12 +1657,12 @@ impl<'file> Pages<'file> {
     }
 
     /// The reader of `region`, a descriptor the checked directory of `identity`'s file holds,
-    /// whose file's Keys dictionary starts at `dictionary` when the region binds one.
+    /// whose file's Keys dictionary is `dictionary` when the region binds one.
     pub(crate) fn open_region(
         file: crate::file::Input<'file>,
         identity: &crate::File,
         region: &crate::pin::CheckedRegion,
-        dictionary: Option<u64>,
+        dictionary: Option<&Section>,
         budget: usize,
         cache: Arc<Cache>,
         checked: Arc<parking_lot::Mutex<crate::pin::Checked>>,
@@ -1667,11 +1671,31 @@ impl<'file> Pages<'file> {
             file,
             region.region().base(),
             region.region().descriptor()?.clone(),
-            dictionary.map(Keys::At),
+            dictionary.copied().map(Keys::At),
             budget,
             Some(Cached { file: *identity, cache, checked }),
             Some(region),
         )
+    }
+
+    /// Has `region`, a region of `identity`'s file, keep its key bounds, read from its `PageIndex`
+    /// alone, and returns the reads that took.
+    pub(crate) fn learn_bounds(
+        file: &crate::file::Input<'_>,
+        identity: &crate::File,
+        region: &crate::pin::CheckedRegion,
+        cache: Arc<Cache>,
+        checked: Arc<parking_lot::Mutex<crate::pin::Checked>>,
+    ) -> Result<Reads, StoreError> {
+        let cached = Cached { file: *identity, cache, checked };
+        let (base, descriptor) = (region.region().base(), region.region().descriptor()?);
+        let budget = region.region().index_bytes()?;
+        let (mut charge, mut reads) = (Workspace::bounded(budget), Reads::default());
+        let reading = Reading { charge: &mut charge, reads: &mut reads };
+        match Self::read_index(file, base, descriptor, reading, Some(&cached), Some(region)) {
+            Ok(_) => Ok(reads),
+            Err(error) => Err(local_error(Some(&cached), error)),
+        }
     }
 
     /// The read counters of this reader.
@@ -1736,6 +1760,11 @@ impl<'file> Pages<'file> {
             Bound::Included(key) => key > self.index.last(),
             Bound::Excluded(key) => key >= self.index.last(),
         }
+    }
+
+    /// The most this reader kept beside what its open holds.
+    pub(crate) fn kept_bytes(&self) -> usize {
+        self.kept
     }
 
     /// The read counters of this reader, for a caller that takes or adds to them.
@@ -1942,6 +1971,7 @@ impl<'file> Pages<'file> {
                 decoding,
                 cast::widen_u32_to_usize(at.page),
                 cast::widen_u32_to_usize(at.run),
+                &[],
             )?;
             let Some(mut loaded) = found else { return Err(StoreError::MalformedPage) };
             let chosen = pages.pick(decoding, &mut loaded, block)?;
@@ -1949,23 +1979,6 @@ impl<'file> Pages<'file> {
             let next = loaded.next;
             Ok(Walked { loaded, chosen, next })
         })
-    }
-
-    /// The row of the run `walked` reached, its chosen version's native payload written once
-    /// into the row's own buffer within `allowance`.
-    pub(crate) fn walked_row<R: raw::StorageRow>(
-        &mut self,
-        decoding: &mut Decoding,
-        walked: &Walked,
-        allowance: usize,
-    ) -> Result<R, StoreError> {
-        // reason: a walked run's row is asked only for a run that chose a version.
-        let (version, block, payload) = walked.chosen.expect("a walked run's version");
-        let row = R::filled(walked.key(), block, payload, allowance, |output| {
-            self.native_into(decoding, &walked.loaded, version, output)
-        })?;
-        self.reads.logical_decodes += 1;
-        Ok(row)
     }
 
     /// The version at this position, sharing one decoded page where it contains the value.
@@ -2060,7 +2073,17 @@ impl<'file> Pages<'file> {
     pub(crate) fn release_workspace(mut self) -> Self {
         self.last = None;
         self.last_array = Vec::new();
+        self.kept = 0;
         self
+    }
+
+    /// Raises [`Pages::kept_bytes`] to the page read last and the last array page of each segment.
+    fn keep(&mut self) {
+        let last = self.last.as_ref().map(|(_, frame)| frame.bytes()).unwrap_or(0);
+        // reason: a run read by its long header keeps it beside a page of its value.
+        let value = if self.descriptor.maxima.header == 0 { 0 } else { crate::cache::shared(PAGE) };
+        let arrays = self.last_array.iter().flatten().count() * crate::cache::shared(ARRAY_PAGE);
+        self.kept = self.kept.max(last + value + arrays);
     }
 
     fn checked<T, F: FnOnce(&mut Self) -> Result<T, StoreError>>(
@@ -2068,6 +2091,40 @@ impl<'file> Pages<'file> {
         read: F,
     ) -> Result<T, StoreError> {
         read(self).map_err(|error| self.error(error))
+    }
+
+    /// The `PageIndex` of the region at `base` that `descriptor` declares, keeping the region's
+    /// bounds on `kept`, the checked region its file's identity keeps.
+    fn read_index(
+        file: &crate::file::Input<'_>,
+        base: u64,
+        descriptor: &Descriptor,
+        reading: Reading<'_>,
+        cached: Option<&Cached>,
+        kept: Option<&crate::pin::CheckedRegion>,
+    ) -> Result<PageIndex, StoreError> {
+        let index = if descriptor.counts.rows == 0 {
+            PageIndex { first: descriptor.domain.first, count: 0, bytes: Arc::from([]) }
+        } else {
+            // An open takes a cached `PageIndex` as checked, so it costs the same for every region
+            // however many pages it has.
+            let section = section(
+                file,
+                cached,
+                &section_of(descriptor, base, INDEX)?,
+                Role::PageIndex,
+                reading,
+                |bytes| {
+                    let bytes = PageIndex::check(bytes, descriptor)?.bytes;
+                    Ok(Frame::Payload { bytes, runs: None })
+                },
+            )?;
+            PageIndex::checked(section.payload().0, descriptor)?
+        };
+        if let Some(kept) = kept {
+            let _ = kept.bounds().get_or_init(|| index.bounds());
+        }
+        Ok(index)
     }
 
     /// What opening the region at `base` that `descriptor` declares reads, keeping the region's
@@ -2088,29 +2145,10 @@ impl<'file> Pages<'file> {
         if pages != 0 {
             charge.hold(raw::host_len(raw::shared_bytes(pages.saturating_mul(8))?)?)?;
         }
+        let reading = Reading { charge: &mut charge, reads: &mut reads };
+        let index = Self::read_index(file, base, descriptor, reading, cached, kept)?;
         if descriptor.counts.rows == 0 {
-            let index =
-                PageIndex { first: descriptor.domain.first, count: 0, bytes: Arc::from([]) };
-            if let Some(kept) = kept {
-                let _ = kept.bounds().get_or_init(|| index.bounds());
-            }
             return Ok(Opened { index, arrays: None, dictionary: None, reads });
-        }
-        // An open takes a cached `PageIndex` as checked, so it costs the same for every region
-        // however many pages it has.
-        let index = section(
-            file,
-            cached,
-            &section_of(descriptor, base, INDEX)?,
-            Role::PageIndex,
-            Reading { charge: &mut charge, reads: &mut reads },
-            |bytes| {
-                Ok(Frame::Payload { bytes: PageIndex::check(bytes, descriptor)?.bytes, runs: None })
-            },
-        )?;
-        let index = PageIndex::checked(index.payload().0, descriptor)?;
-        if let Some(kept) = kept {
-            let _ = kept.bounds().get_or_init(|| index.bounds());
         }
         let arrays = match descriptor.counts.array_pages {
             0 => None,
@@ -2131,11 +2169,11 @@ impl<'file> Pages<'file> {
         };
         let dictionary = match (descriptor.dictionary, dictionary) {
             ((0, _), None) => None,
-            ((length @ 1.., crc), Some(Keys::At(at))) => {
+            (binding, Some(Keys::At(region))) if binding == (region.length, region.crc) => {
                 let Frame::Dictionary(prepared) = section(
                     file,
                     cached,
-                    &Section { at, length, crc },
+                    &region,
                     Role::Dictionary,
                     Reading { charge: &mut charge, reads: &mut reads },
                     |bytes| Ok(Frame::Dictionary(Arc::new(prepare(&bytes)?))),
@@ -2148,7 +2186,7 @@ impl<'file> Pages<'file> {
             (binding, Some(Keys::Prepared { bound, prepared })) if binding == bound => {
                 Some(prepared)
             }
-            (_, None | Some(Keys::Prepared { bound: _, prepared: _ })) | ((0, _), Some(_)) => {
+            (_, None | Some(Keys::At(_) | Keys::Prepared { bound: _, prepared: _ })) => {
                 return Err(StoreError::MalformedPage);
             }
         };
@@ -2181,6 +2219,7 @@ impl<'file> Pages<'file> {
                     budget,
                     last: None,
                     last_array: Vec::new(),
+                    kept: 0,
                     reads: opened.reads,
                 };
                 Ok(pages)
@@ -2417,6 +2456,7 @@ impl<'file> Pages<'file> {
             }
         };
         self.last = Some((page, frame.clone()));
+        self.keep();
         Ok(frame)
     }
 
@@ -2465,6 +2505,7 @@ impl<'file> Pages<'file> {
         let last =
             self.last_array.get_mut(segment).expect("an array page's segment is the region's");
         *last = Some((page, Arc::clone(&bytes)));
+        self.keep();
         Ok(bytes)
     }
 
@@ -2516,7 +2557,8 @@ impl<'file> Pages<'file> {
                 return Err(StoreError::RecordMismatch);
             }
         }
-        self.checked(|pages| pages.load(decoding, page, run))?.ok_or(StoreError::RecordMismatch)
+        self.checked(|pages| pages.load(decoding, page, run, &[]))?
+            .ok_or(StoreError::RecordMismatch)
     }
 
     /// The ordinal after the last entry starting on fenced page `page`: the next fenced page's
@@ -2613,13 +2655,14 @@ impl<'file> Pages<'file> {
         })
     }
 
-    /// Run `run` of the fenced page `page`, its arrays unresolved; `None` past a Runs page's
-    /// table.
+    /// The first run at or after run `run` of the fenced page `page` whose key is not before
+    /// `from`, its arrays unresolved; `None` past the page's runs.
     fn load(
         &mut self,
         decoding: &mut Decoding,
         page: usize,
         run: usize,
+        from: &[u8],
     ) -> Result<Option<Loaded>, StoreError> {
         match self.index.part(page) {
             Part::Runs => {
@@ -2627,9 +2670,18 @@ impl<'file> Pages<'file> {
                 // checked when it was decoded, which kept its runs' headers.
                 let (bytes, runs) = self.page(decoding, page)?.payload();
                 let runs = runs.expect("a Runs page's headers");
-                Ok(self.load_run(page, run, bytes, &runs))
+                let left = runs.get(run..).unwrap_or(&[]);
+                // reason: a walk's next run is most often the one it seeks.
+                let passed = match left.first() {
+                    Some(next) if next.key_in(&bytes) < from => {
+                        left.partition_point(|header| header.key_in(&bytes) < from)
+                    }
+                    _ => 0,
+                };
+                Ok(self.load_run(page, run + passed, bytes, &runs))
             }
-            Part::Header => self.load_long(decoding, page).map(Some),
+            Part::Header if run == 0 => self.load_long(decoding, page).map(Some),
+            Part::Header => Ok(None),
             Part::More | Part::Values => {
                 unreachable!("walks and key index places reach only fenced pages")
             }
@@ -2700,7 +2752,7 @@ impl<'file> Pages<'file> {
         match self.index.part(page) {
             Part::Header => {
                 // reason: a Header page holds one run.
-                let loaded = self.load(decoding, page, 0)?.expect("a header page's run");
+                let loaded = self.load(decoding, page, 0, &[])?.expect("a header page's run");
                 Ok(if loaded.key() == key { Some(loaded) } else { None })
             }
             Part::Runs => {
@@ -3629,6 +3681,7 @@ impl<'file> RunCursor<'_, 'file> {
             &mut self.decoding,
             cast::widen_u32_to_usize(at.page),
             cast::widen_u32_to_usize(at.run),
+            &[],
         ) {
             Ok(Some(loaded)) => loaded,
             Ok(None) => return Err(self.pages.error(StoreError::MalformedPage)),

@@ -1,4 +1,5 @@
 use core::num::NonZeroUsize;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -7,13 +8,14 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use datafusion::common::{DataFusionError, Result};
+use datafusion::physical_expr::PhysicalExpr;
 use frame_decode::storage::StorageHasher;
 use shukuzo_core::decode::program::declared::{Binding, Selection};
 use shukuzo_core::decode::program::walk::Stored;
-use shukuzo_core::decode::program::{Decoder, Program, bytes};
+use shukuzo_core::decode::program::{Program, bytes};
 use shukuzo_core::extrinsic::table::DeclaredBody;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_core::storage::KeyBatch;
 use shukuzo_store::file::Version;
@@ -22,9 +24,17 @@ use shukuzo_store::{StoreError, code, schema};
 
 use crate::boundary::Client;
 use crate::history::{Declared, Typed};
-use crate::{calls, error, table};
+use crate::{calls, error, predicate, table};
 
 pub(crate) type Batches = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
+
+/// A filter, and the columns it reads, decoded before the rest of a row.
+pub(crate) struct Condition {
+    expression: Arc<dyn PhysicalExpr>,
+    columns: DeclaredStorage,
+}
+
+const _: () = assert!(size_of::<Condition>() <= 512, "a recipe holds at most two conditions");
 
 /// What the decoders of one input's rows share.
 pub(crate) struct Decoding<'shape> {
@@ -45,7 +55,7 @@ pub(crate) enum Recipe {
         declaration: Arc<crate::storage::Declaration>,
         removed: bool,
         projection: DeclaredStorage,
-        condition: Option<Box<DeclaredStorage>>,
+        conditions: Vec<Condition>,
     },
     Body {
         blocks: core::ops::RangeInclusive<u32>,
@@ -57,7 +67,7 @@ impl Recipe {
     fn covers(&self, typed: &Typed, block: u32) -> bool {
         match (self, &typed.declared) {
             (
-                Self::Storage { blocks, declaration, removed, projection: _, condition: _ },
+                Self::Storage { blocks, declaration, removed, projection: _, conditions: _ },
                 Declared::Storage(source),
             ) => {
                 blocks.contains(&block)
@@ -73,7 +83,7 @@ impl Recipe {
                     declaration: _,
                     removed: _,
                     projection: _,
-                    condition: _,
+                    conditions: _,
                 },
                 Declared::Bodies { source: _, calls: _ },
             )
@@ -119,7 +129,8 @@ impl Recipe {
                     ss58: decoding.scan.source.ss58,
                     value_literal: decoding.scan.value_literal.as_deref(),
                 };
-                let condition = if let Some(predicate) = predicate {
+                let mut conditions = Vec::new();
+                if let Some(predicate) = predicate {
                     let filter = StorageOptions {
                         aligned: typed.aligned.as_deref(),
                         value_paths: predicate.paths.as_deref(),
@@ -127,14 +138,20 @@ impl Recipe {
                         ss58: decoding.scan.source.ss58,
                         value_literal: None,
                     };
-                    Some(Box::new(compile_storage(entry, outer, &predicate.schema, &filter)?))
-                } else {
-                    None
-                };
+                    conditions.push(Condition {
+                        expression: Arc::clone(&predicate.expression),
+                        columns: compile_storage(entry, outer, &predicate.schema, &filter)?,
+                    });
+                }
                 let target = &decoding.scan.source.schema;
+                let filter = decoding.scan.pruning.reading("value", target)?;
+                if let Some((fields, expression)) = filter {
+                    let columns = compile_storage(entry, outer, &fields, &options)?;
+                    conditions.push(Condition { expression, columns });
+                }
                 let projection = compile_storage(entry, outer, target, &options)?;
                 let declaration = Arc::clone(storage);
-                Ok(Self::Storage { blocks, declaration, removed, projection, condition })
+                Ok(Self::Storage { blocks, declaration, removed, projection, conditions })
             }
             Declared::Bodies { source, calls } => {
                 let body = source.open(block)?;
@@ -472,18 +489,13 @@ impl DeclaredStorage {
         &self,
         rows: &[Version<'_>],
         entry: &Entry,
-        condition: Option<&Self>,
+        conditions: &[Condition],
         decoding: &mut Decoding<'_>,
         output: &mut Vec<RecordBatch>,
     ) -> Result<()> {
-        let prefix = crate::history::entry_prefix(entry);
-        if rows.iter().any(|row| !row.key.starts_with(prefix)) {
-            return Err(error::external("history")(StoreError::UnexpectedKey));
-        }
-        let step = self
-            .limit
-            .min(decoding.batch_size.get())
-            .min(condition.map(|filter| filter.limit).unwrap_or(usize::MAX));
+        let prefix = entry.prefix();
+        let limits = conditions.iter().map(|condition| condition.columns.limit);
+        let step = limits.fold(self.limit.min(decoding.batch_size.get()), usize::min);
         // The runtime's encoder is the only writer and gives one encoding per value of a type;
         // `value_equals` is built under the declared type the rows decode with, or absent.
         let matched: Vec<_>;
@@ -509,27 +521,21 @@ impl DeclaredStorage {
                 })
             });
             let slice = rows.get(at..end).expect("chunk bounds lie within storage versions");
-            let mut filtered;
-            let slice = if let Some(condition) = condition {
-                let predicate =
-                    decoding.scan.predicate.as_ref().expect("a condition has a predicate");
-                let batch = condition.decode_chunk(
-                    slice,
+            let mut kept = Cow::Borrowed(slice);
+            for Condition { expression, columns } in conditions {
+                let batch = columns.decode_chunk(
+                    &kept,
                     prefix,
                     decoding.errors.as_deref_mut(),
                     decoding.point_block,
                     client,
                 )?;
-                filtered = Vec::from(slice);
-                predicate.retain(&batch, &mut filtered)?;
-                filtered.as_slice()
-            } else {
-                slice
-            };
+                predicate::retain(expression, &batch, kept.to_mut())?;
+            }
             at = end;
-            if !slice.is_empty() {
+            if !kept.is_empty() {
                 let batch = self.decode_chunk(
-                    slice,
+                    &kept,
                     prefix,
                     decoding.errors.as_deref_mut(),
                     decoding.point_block,
@@ -549,20 +555,24 @@ impl DeclaredStorage {
         point_block: Option<u32>,
         client: &Client,
     ) -> Result<RecordBatch> {
-        let mut value = self.value.as_ref().map(|program| program.decoder(slice.len()));
-        let mut suffixes = Vec::with_capacity(slice.len());
-        let mut blocks = Vec::with_capacity(slice.len());
-        for row in slice {
-            Self::decode_row(row, &mut value, errors.as_deref_mut(), point_block)?;
-            suffixes.push(
-                row.key.get(prefix.len()..).expect("each row starts with the checked entry prefix"),
-            );
-            blocks.push(row.block);
-        }
-        let decoded_value =
-            value.map(Decoder::finish).transpose().map_err(error::external("history"))?;
-        let keys = self.decode_keys(&suffixes, &blocks, errors, point_block)?;
-        let columns = self.assemble_columns(&keys, &blocks, decoded_value.as_ref(), client)?;
+        let decoded_value = match &self.value {
+            Some(program) => {
+                Some(Self::decode_values(program, slice, errors.as_deref_mut(), point_block)?)
+            }
+            None => None,
+        };
+        let blocks: Vec<_> = slice.iter().map(|row| row.block).collect();
+        let keys = if self.key_mask.contains(&true) {
+            let suffixes = slice.iter().map(|row| row.key.strip_prefix(prefix));
+            let suffixes: Option<Vec<_>> = suffixes.collect();
+            let suffixes = suffixes.ok_or(StoreError::UnexpectedKey);
+            let suffixes = suffixes.map_err(error::external("history"))?;
+            Some(self.decode_keys(&suffixes, &blocks, errors, point_block)?)
+        } else {
+            None
+        };
+        let columns =
+            self.assemble_columns(keys.as_ref(), &blocks, decoded_value.as_ref(), client)?;
         Ok(RecordBatch::try_new_with_options(
             Arc::clone(&self.fields),
             columns,
@@ -570,27 +580,39 @@ impl DeclaredStorage {
         )?)
     }
 
-    fn decode_row<'input>(
-        row: &Version<'input>,
-        value: &mut Option<Decoder<'_, 'input>>,
-        errors: Option<&mut crate::errors::Errors>,
+    /// The values of `rows`, those of a run decoded together: a run holds a value in every row or
+    /// in none, and resolves its errors at one block.
+    fn decode_values(
+        program: &Program,
+        rows: &[Version<'_>],
+        mut errors: Option<&mut crate::errors::Errors>,
         point_block: Option<u32>,
-    ) -> Result<()> {
-        let Some(mut decoder) = value.take() else { return Ok(()) };
-        let Some(StorageBytes { hashed: _, bytes }) = row.value else {
-            decoder.append_null();
-            *value = Some(decoder);
-            return Ok(());
-        };
-        let error_block = point_block.unwrap_or(row.block);
-        let resolver = errors.map(|errors| (error_block, errors.as_resolver()));
-        let (next, rest) =
-            decoder.append_with(bytes, resolver).map_err(error::external("history"))?;
-        if !rest.is_empty() {
-            return Err(error::external("history")(StoreError::UnexpectedBytes));
+    ) -> Result<ArrayRef> {
+        let mut decoder = program.decoder(rows.len());
+        let whole = point_block.is_some() || !program.uses_errors();
+        let runs = rows.chunk_by(|row, next| {
+            row.value.is_some() == next.value.is_some() && (whole || row.block == next.block)
+        });
+        let mut inputs = Vec::with_capacity(rows.len());
+        for run in runs {
+            inputs.clear();
+            inputs.extend(run.iter().filter_map(|row| row.value).map(|value| value.bytes));
+            let [first, ..] = run else { unreachable!("a run holds a row") };
+            if first.value.is_none() {
+                for _ in run {
+                    decoder.append_null();
+                }
+                continue;
+            }
+            let block = point_block.unwrap_or(first.block);
+            let resolver = errors.as_deref_mut().map(|errors| (block, errors.as_resolver()));
+            decoder =
+                decoder.extend_with(&mut inputs, resolver).map_err(error::external("history"))?;
+            if inputs.iter().any(|rest| !rest.is_empty()) {
+                return Err(error::external("history")(StoreError::UnexpectedBytes));
+            }
         }
-        *value = Some(next);
-        Ok(())
+        decoder.finish().map_err(error::external("history"))
     }
 
     fn decode_keys(
@@ -626,7 +648,7 @@ impl DeclaredStorage {
 
     fn assemble_columns(
         &self,
-        keys: &KeyBatch,
+        keys: Option<&KeyBatch>,
         blocks: &[u32],
         decoded_value: Option<&ArrayRef>,
         client: &Client,
@@ -635,7 +657,8 @@ impl DeclaredStorage {
         for (position, &slot) in self.columns.iter().enumerate() {
             let col: ArrayRef = match slot {
                 StorageColumn::Key(index) => {
-                    Arc::clone(keys.column(index).expect("a selected key has a column"))
+                    let column = keys.and_then(|keys| keys.column(index));
+                    Arc::clone(column.expect("a selected key has a column"))
                 }
                 StorageColumn::Block => Arc::new(UInt32Array::from(Vec::from(blocks))),
                 StorageColumn::Timestamp => timestamps(client, blocks)?,
@@ -782,7 +805,7 @@ impl DeclaredBodyProjection {
                     *remaining,
                 )?;
                 selected = Vec::from(slice);
-                predicate.retain(&batch, &mut selected)?;
+                predicate::retain(&predicate.expression, &batch, &mut selected)?;
                 selected.as_slice()
             } else {
                 slice
@@ -1027,17 +1050,22 @@ fn decode(
         let mut recipe = decoding.recipe(typed, first.block)?;
         let count = match recipe.as_ref() {
             Recipe::Body { blocks, projection: _ }
-            | Recipe::Storage { blocks, declaration: _, removed: _, projection: _, condition: _ } => {
-                rest.iter()
-                    .take_while(|row| blocks.contains(&decoding.point_block.unwrap_or(row.block)))
-                    .count()
-            }
+            | Recipe::Storage {
+                blocks,
+                declaration: _,
+                removed: _,
+                projection: _,
+                conditions: _,
+            } => rest
+                .iter()
+                .take_while(|row| blocks.contains(&decoding.point_block.unwrap_or(row.block)))
+                .count(),
         };
         let (group, after) =
             rest.split_at_checked(count).expect("the run lies within the versions");
         match recipe.as_mut() {
-            Recipe::Storage { blocks: _, declaration: _, removed: _, projection, condition } => {
-                projection.decode_versions(group, entry, condition.as_deref(), decoding, output)?
+            Recipe::Storage { blocks: _, declaration: _, removed: _, projection, conditions } => {
+                projection.decode_versions(group, entry, conditions, decoding, output)?
             }
             Recipe::Body { blocks: _, projection } => {
                 projection.decode_versions(group, decoding, &mut remaining, output)?
@@ -1122,7 +1150,7 @@ fn imported(
             shukuzo_store::import::count(entry, rows, mode).map_err(error::external("history"))?;
         return push_counted(count, decoding, output);
     }
-    let prefix = crate::history::entry_prefix(entry);
+    let prefix = entry.prefix();
     if rows.iter().any(|row| !row.key.starts_with(prefix)) {
         return Err(error::external("history")(StoreError::UnexpectedKey));
     }
@@ -1131,7 +1159,7 @@ fn imported(
     let rows = if let Some(predicate) = predicate {
         let batch = raw_batch(rows, prefix, &predicate.schema, client)?;
         selected = Vec::from(rows);
-        predicate.retain(&batch, &mut selected)?;
+        predicate::retain(&predicate.expression, &batch, &mut selected)?;
         selected.as_slice()
     } else {
         rows
@@ -1206,7 +1234,7 @@ pub(crate) fn counted(count: usize, fields: SchemaRef, batch_size: NonZeroUsize)
     )
 }
 
-fn counted_batch(count: usize, fields: &SchemaRef) -> Result<RecordBatch> {
+pub(crate) fn counted_batch(count: usize, fields: &SchemaRef) -> Result<RecordBatch> {
     RecordBatch::try_new_with_options(
         Arc::clone(fields),
         Vec::new(),

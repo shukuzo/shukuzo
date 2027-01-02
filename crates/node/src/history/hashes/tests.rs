@@ -3,6 +3,7 @@
 
 use core::num::NonZeroU32;
 use core::time::Duration;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -11,8 +12,11 @@ use futures::StreamExt as _;
 use futures::channel::oneshot;
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
+use sc_network::request_responses::OutboundFailure;
 use sc_network::{PeerId, ProtocolName, ReputationChange, RequestFailure};
-use sc_network_common::sync::message::{BlockData, BlockRequest, Direction, FromBlock};
+use sc_network_common::sync::message::{
+    BlockAttributes, BlockData, BlockRequest, Direction, FromBlock,
+};
 use sc_network_sync::SyncEvent;
 use sc_network_sync::block_relay_protocol::{BlockDownloader, BlockResponseError};
 use shukuzo_core::block::{Block, Header};
@@ -21,9 +25,10 @@ use shukuzo_test_support::generated;
 use tokio::sync::watch;
 
 use crate::backfill::Handlers;
+use crate::fetch::{Answer, Connected, Delivery, Fetch, Reply, Target};
 use crate::history::Peers;
-use crate::history::hashes::Hashes;
-use crate::request::rep;
+use crate::history::hashes::{Hashes, Run};
+use crate::request::{Peer, rep};
 use crate::warp::WarpError;
 
 /// The generated chain's last block.
@@ -37,6 +42,20 @@ fn headers() -> Vec<Header> {
         headers.push(shukuzo_test_support::history::child(parent, parent.state_root));
     }
     headers
+}
+
+/// The block response that carries `headers` alone.
+fn encoded(headers: &[Header]) -> Vec<u8> {
+    prost_sdk::Message::encode_to_vec(&sc_network_sync::BlockResponse {
+        blocks: headers
+            .iter()
+            .map(|header| sc_network_sync::BlockData {
+                hash: header.hash().0.to_vec(),
+                header: header.encode(),
+                ..Default::default()
+            })
+            .collect(),
+    })
 }
 
 /// Serves the chain's headers newest first; `forger` changes each response's first header.
@@ -72,17 +91,7 @@ impl BlockDownloader<Block> for Serving {
         if who == self.forger {
             headers[0].state_root = sp_core::H256::repeat_byte(1);
         }
-        let response = sc_network_sync::BlockResponse {
-            blocks: headers
-                .into_iter()
-                .map(|header| sc_network_sync::BlockData {
-                    hash: header.hash().0.to_vec(),
-                    header: header.encode(),
-                    ..Default::default()
-                })
-                .collect(),
-        };
-        Ok(Ok((prost_sdk::Message::encode_to_vec(&response), self.protocol.clone())))
+        Ok(Ok((encoded(&headers), self.protocol.clone())))
     }
 
     fn block_response_into_blocks(
@@ -99,6 +108,19 @@ impl BlockDownloader<Block> for Serving {
 async fn with_peers<T: AsyncFnOnce(&mut Peers<'_>)>(
     directory: &Path,
     headers: &[Header],
+    test: T,
+) -> Vec<(PeerId, ReputationChange)> {
+    let (honest, forger) = (PeerId::random(), PeerId::random());
+    let serving = Serving { headers: headers.to_vec(), forger, protocol: "/blocks/1".into() };
+    asking(directory, Arc::new(serving), [forger, honest], test).await
+}
+
+/// Runs `test` with the peers a fetch over a store at `directory` asks through `serving`, the two
+/// `connected` in their order, and gives the reports made of them.
+pub(crate) async fn asking<T: AsyncFnOnce(&mut Peers<'_>)>(
+    directory: &Path,
+    serving: Arc<dyn BlockDownloader<Block>>,
+    connected: [PeerId; 2],
     test: T,
 ) -> Vec<(PeerId, ReputationChange)> {
     let (chain, _) = Request::try_new(
@@ -121,10 +143,8 @@ async fn with_peers<T: AsyncFnOnce(&mut Peers<'_>)>(
         )
         .unwrap(),
     );
-    let (honest, forger) = (PeerId::random(), PeerId::random());
-    let serving = Serving { headers: headers.to_vec(), forger, protocol: "/blocks/1".into() };
-    let downloader = crate::request::Downloader::new(Arc::new(serving), store, requests);
-    let connected = [forger, honest].map(SyncEvent::PeerConnected);
+    let downloader = crate::request::Downloader::new(serving, store, requests);
+    let connected = connected.map(SyncEvent::PeerConnected);
     let reports = Mutex::new(Vec::new());
     let report = |peer: PeerId, change: ReputationChange| reports.lock().push((peer, change));
     let disconnect = |_: PeerId| {};
@@ -132,7 +152,7 @@ async fn with_peers<T: AsyncFnOnce(&mut Peers<'_>)>(
     let mut peers = Peers {
         downloader: &downloader,
         events: Box::pin(futures::stream::iter(connected).chain(futures::stream::pending())),
-        connected: crate::fetch::Latencies::new(),
+        connected: Connected::new(),
         blocks_per_request: 64,
         timeout: Duration::from_secs(60),
         ahead: 64,
@@ -243,4 +263,86 @@ fn hash_files_refuse_missing_or_wrong_trailer() {
             "{bad:?}"
         );
     }
+}
+
+/// A peer whose headers were accepted quickly is asked for more at once, and for fewer when it
+/// refuses one of them, without a penalty. A late nearest window is asked of a second peer, and
+/// the first peer's own answer to it then changes nothing.
+#[tokio::test]
+async fn header_requests_in_flight_follow_a_peers_answers() {
+    let scratch = shukuzo_test_utils::directory::scratch();
+    let headers = headers();
+    let reports = with_peers(scratch.path(), &headers, async |peers| {
+        let mut known = [PeerId::random(), PeerId::random()];
+        known.sort();
+        let [fast, slow] = known;
+        let connected = Connected::from([(fast, Peer::Unasked), (slow, Peer::Unasked)]);
+        let mut fetch =
+            Fetch::<Run>::new(Direction::Descending, 1, Duration::from_secs(20), connected);
+        let step = async |fetch: &mut Fetch<Run>, next| {
+            let fields = BlockAttributes::HEADER;
+            fetch.step(Some(next), 3, |_| 0, peers.downloader, fields).await.unwrap();
+            let asked = fetch.windows.iter().rev();
+            asked
+                .filter_map(|(number, window)| match &window.state {
+                    Delivery::Requested(peers) if !peers.is_empty() => {
+                        Some((*number, Vec::from_iter(peers.iter().copied())))
+                    }
+                    Delivery::Requested(_) | Delivery::Held(_) => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let answer = |fetch: &mut Fetch<Run>, number: u32, peer, response: Option<Reply>| {
+            let header = &headers[number as usize];
+            let served = || Ok(Ok((encoded(core::slice::from_ref(header)), "/blocks/1".into())));
+            let response = response.unwrap_or_else(served);
+            let elapsed = Duration::from_secs(1);
+            let answer = Answer { target: Target::Window(number), peer, response, elapsed };
+            crate::history::hashes::answered(fetch, answer, peers);
+        };
+        let accept = |fetch: &mut Fetch<Run>, number, elapsed| {
+            let (_, _, run) = fetch.take_held(number).unwrap();
+            fetch.accepted(&run.peer, elapsed);
+        };
+        let refused = || Some(Ok(Err(RequestFailure::Refused)));
+
+        assert_eq!(step(&mut fetch, 10).await, [(10, vec![fast]), (9, vec![slow])]);
+        answer(&mut fetch, 10, fast, None);
+        accept(&mut fetch, 10, Duration::from_secs(1));
+        let both = [(9, vec![slow]), (8, vec![fast]), (7, vec![fast])];
+        assert_eq!(step(&mut fetch, 9).await, both);
+        answer(&mut fetch, 7, fast, refused());
+        assert_eq!(fetch.connected[&fast].allowed(), 1);
+        assert!(!fetch.holds.pending());
+        assert_eq!(step(&mut fetch, 9).await, both[..2]);
+
+        for number in [8, 7, 6] {
+            answer(&mut fetch, number, fast, None);
+            let next = (number - 1, vec![fast]);
+            assert_eq!(step(&mut fetch, 9).await, [(9, vec![slow]), next]);
+        }
+        answer(&mut fetch, 5, fast, None);
+        assert_eq!(step(&mut fetch, 9).await, [(9, vec![fast, slow])], "9 is late");
+        let late = Answer {
+            target: Target::Window(9),
+            peer: slow,
+            response: Ok(Err(RequestFailure::Network(OutboundFailure::Timeout))),
+            elapsed: Duration::from_secs(20),
+        };
+        answer(&mut fetch, 9, fast, None);
+        assert_eq!(fetch.windows[&9].asked, BTreeSet::from([fast]), "slow's answer is dropped");
+        crate::history::hashes::answered(&mut fetch, late, peers);
+        assert_eq!(fetch.connected[&slow], Peer::Unasked);
+
+        accept(&mut fetch, 9, Duration::from_millis(2500));
+        assert_eq!(fetch.connected[&fast].allowed(), 1, "an eighth of the timeout is not quick");
+        assert_eq!(step(&mut fetch, 8).await, [(4, vec![slow]), (3, vec![fast])]);
+        answer(&mut fetch, 4, slow, Some(Ok(Ok((Vec::new(), "/blocks/1".into())))));
+        assert_eq!(fetch.connected[&slow], Peer::Failed);
+        answer(&mut fetch, 3, fast, refused());
+        assert_eq!(fetch.connected[&fast], Peer::Failed, "a refusal with no other in flight");
+    })
+    .await;
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].1, rep::REFUSED);
 }

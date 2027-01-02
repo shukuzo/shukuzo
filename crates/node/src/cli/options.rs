@@ -63,6 +63,8 @@ const fn refused(name: &'static str, takes: Takes, answer: &'static str) -> Deci
 /// start. The guide's option reference states what the node does for each. The names are the
 /// pinned SDK's and Subtensor's own, recorded in `vectors/sdk/`.
 pub const DECIDED: &[Decided] = &[
+    accepted("allow-private-ip", Takes::Flag),
+    accepted("allow-private-ipv4", Takes::Flag),
     accepted("database", Takes::Value),
     accepted("db", Takes::Value),
     accepted("db-cache", Takes::Value),
@@ -106,6 +108,8 @@ pub const DECIDED: &[Decided] = &[
     accepted("max-past-logs", Takes::Value),
     accepted("max-runtime-instances", Takes::Value),
     accepted("network-backend", Takes::Value),
+    accepted("no-private-ip", Takes::Flag),
+    accepted("no-private-ipv4", Takes::Flag),
     accepted("no-telemetry", Takes::Flag),
     accepted("node-key-type", Takes::Value),
     accepted("out-peers", Takes::Value),
@@ -158,7 +162,7 @@ Commands:
   help         Print this help or a command's
 
 Options:
-      --chain <CHAIN>             finney, dev, local, or a chain spec file [default: finney]
+      --chain <CHAIN>             finney, test_finney, dev, local, or a chain spec file [default: finney]
   -d, --base-path <PATH>          The data directory [default: the platform's data directory
                                   for shukuzo]
       --dev                       Use dev, Alice, forced authoring and a temporary base by default
@@ -190,6 +194,8 @@ Options:
                                   Maximum subscriptions per JSON-RPC connection [default: 10000]
       --enable-warp-sync-checkpoint-rpc
                                   Export GRANDPA recovery checkpoints over JSON-RPC
+      --enable-query-storage-rpc  Answer state_queryStorage for every caller where the node has the
+                                  range's storage changes
       --rpc-cors <ORIGINS>        Allowed browser origins, comma-separated, or all [default:
                                   localhost origins locally, any with --dev or --rpc-external]
       --rpc-rate-limit <COUNT>    JSON-RPC calls per minute per connection
@@ -212,8 +218,6 @@ Options:
       --bootnodes <ADDR>...       Peers to start from, beside the chain spec's
       --reserved-nodes <ADDR>...  Peers to stay connected to
       --reserved-only             Connect to reserved peers alone
-      --allow-private-ip          Allow connections to private IP addresses
-      --no-private-ip             Forbid connections to private IP addresses
       --node-key-file <FILE>      The peer key file, created when absent [default:
                                   network/secret_ed25519 in the chain's data directory]
       --node-key <KEY>            The peer key, 32 bytes of hex
@@ -286,7 +290,7 @@ Options:
       --to <BLOCK>         The last block whose changes an interval proof covers
       --entry <ENTRY>      A Pallet.Entry, 0x-prefixed child key or type path; repeat for more
   -d, --base-path <PATH>   The stopped store's data directory
-      --chain <CHAIN>      finney, dev, local, or a chain spec file [default: finney]
+      --chain <CHAIN>      finney, test_finney, dev, local, or a chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
                            Log filter directives, as RUST_LOG takes them
       --disable-log-color  Write log lines without terminal colour
@@ -299,7 +303,7 @@ Verify a state proof.
 Usage: shukuzo verify [OPTIONS] <PROOF>
 
 Options:
-      --chain <CHAIN>      finney, dev, local, or a chain spec file [default: finney]
+      --chain <CHAIN>      finney, test_finney, dev, local, or a chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
                            Log filter directives, as RUST_LOG takes them
       --disable-log-color  Write log lines without terminal colour
@@ -326,7 +330,7 @@ Usage: shukuzo check-store [OPTIONS]
 
 Options:
   -d, --base-path <PATH>   The stopped store's data directory
-      --chain <CHAIN>      finney, dev, local, or a chain spec file [default: finney]
+      --chain <CHAIN>      finney, test_finney, dev, local, or a chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
                            Log filter directives, as RUST_LOG takes them
       --disable-log-color  Write log lines without terminal colour
@@ -772,6 +776,7 @@ struct Root {
     rpc_max_connections: Option<NonZeroU32>,
     rpc_max_subscriptions_per_connection: Option<NonZeroU32>,
     warp_sync_checkpoint_rpc: Option<()>,
+    query_storage_rpc: Option<()>,
     cors: Option<Cors>,
     rate_limit: Option<NonZeroU32>,
     rate_limit_whitelisted_ips: Vec<IpNetwork>,
@@ -787,8 +792,6 @@ struct Root {
     bootnodes: Vec<MultiaddrWithPeerId>,
     reserved: Vec<MultiaddrWithPeerId>,
     reserved_only: Option<()>,
-    allow_private_ip: Option<()>,
-    no_private_ip: Option<()>,
     node_key_file: Option<PathBuf>,
     node_key: Option<String>,
     keystore_path: Option<PathBuf>,
@@ -818,12 +821,11 @@ impl Root {
             "tmp" => &mut self.tmp,
             "rpc-external" | "unsafe-rpc-external" => &mut self.rpc_external,
             "enable-warp-sync-checkpoint-rpc" => &mut self.warp_sync_checkpoint_rpc,
+            "enable-query-storage-rpc" => &mut self.query_storage_rpc,
             "rpc-rate-limit-trust-proxy-headers" => &mut self.rate_limit_trust_proxy_headers,
             "prometheus-external" => &mut self.prometheus_external,
             "no-prometheus" => &mut self.no_prometheus,
             "reserved-only" => &mut self.reserved_only,
-            "allow-private-ip" | "allow-private-ipv4" => &mut self.allow_private_ip,
-            "no-private-ip" | "no-private-ipv4" => &mut self.no_private_ip,
             _ => return None,
         })
     }
@@ -1039,24 +1041,9 @@ impl Root {
         })
     }
 
-    fn private_ip(&self, reader: &Reader<'_>) -> Result<Option<bool>, UsageError> {
-        Ok(match (self.allow_private_ip, self.no_private_ip) {
-            (Some(()), Some(())) => {
-                return Err(reader.misuse(Misuse::Conflict {
-                    first: "--allow-private-ip",
-                    second: "--no-private-ip",
-                }));
-            }
-            (Some(()), None) => Some(true),
-            (None, Some(())) => Some(false),
-            (None, None) if self.dev.is_some() => Some(true),
-            (None, None) => None,
-        })
-    }
-
     /// The service command these options state.
     fn run(self, reader: &Reader<'_>) -> Result<Run, UsageError> {
-        let (ports, private_ip) = (self.ports(reader)?, self.private_ip(reader)?);
+        let ports = self.ports(reader)?;
         let dev = self.dev.is_some();
         let dev_key = if dev && self.key.is_none() { Some("Alice") } else { self.key };
         let base = match (self.base, self.tmp) {
@@ -1086,6 +1073,7 @@ impl Root {
                 .map(NonZeroU32::get)
                 .unwrap_or(Run::DEFAULT.rpc_max_subscriptions_per_connection),
             warp_sync_checkpoint_rpc: self.warp_sync_checkpoint_rpc,
+            query_storage_rpc: self.query_storage_rpc,
             cors: if dev && self.cors.is_none() { Some(Cors::All) } else { self.cors },
             rate_limit: RateLimit {
                 calls_per_minute: self.rate_limit,
@@ -1103,7 +1091,6 @@ impl Root {
             node_key,
             keystore: Keystore { path: self.keystore_path, password },
             sync: self.sync,
-            private_ip,
             validator: self.validator.is_some(),
             dev_key,
             grandpa: if self.no_grandpa.is_some() { Grandpa::Disabled } else { Grandpa::Enabled },
@@ -1194,6 +1181,7 @@ const fn exposed(given: Option<()>) -> Interfaces {
 fn chain(value: &OsStr) -> Chain {
     match value.to_str() {
         Some("finney") => Chain::Finney,
+        Some("test_finney") => Chain::TestFinney,
         Some("dev") => Chain::Dev,
         Some("local") => Chain::Local,
         _ => Chain::File(PathBuf::from(value)),
@@ -1370,7 +1358,7 @@ impl Subcommand {
                 let value = reader.value(&option, inline)?;
                 let Some(uri) =
                     value.to_str().and_then(|text| url::Url::parse(text).ok()).filter(|uri| {
-                        uri.scheme() == "http"
+                        matches!(uri.scheme(), "http" | "https")
                             && uri.username().is_empty()
                             && uri.password().is_none()
                     })

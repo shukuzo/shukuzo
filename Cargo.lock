@@ -1953,21 +1953,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "critical-section"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
-
-[[package]]
-name = "crossbeam-channel"
-version = "0.5.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82b8f8f868b36967f9606790d1903570de9ceaf870a7bf9fbbd3016d636a2cb2"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-deque"
 version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2817,15 +2802,6 @@ dependencies = [
  "regex",
  "sqlparser",
  "stacker",
-]
-
-[[package]]
-name = "debugid"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bef552e6f588e446098f6ba40d89ac146c8c7b64aade83c051ee00bb5d2bc18d"
-dependencies = [
- "uuid",
 ]
 
 [[package]]
@@ -3836,20 +3812,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fxprof-processed-profile"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25234f20a3ec0a962a61770cfe39ecf03cb529a6e474ad8cff025ed497eda557"
-dependencies = [
- "bitflags 2.13.2",
- "debugid",
- "rustc-hash 2.1.1",
- "serde",
- "serde_derive",
- "serde_json",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4182,30 +4144,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hickory-proto"
-version = "0.25.2"
-source = "git+https://github.com/RaoFoundation/subtensor.git?rev=c105acbefb108ef76170fcffeedd01a676ae2b40#c105acbefb108ef76170fcffeedd01a676ae2b40"
-dependencies = [
- "async-trait",
- "cfg-if",
- "data-encoding",
- "enum-as-inner",
- "futures-channel",
- "futures-io",
- "futures-util",
- "idna",
- "ipnet",
- "once_cell",
- "rand 0.9.4",
- "ring 0.17.14",
- "thiserror 2.0.17",
- "tinyvec",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
 name = "hickory-resolver"
 version = "0.24.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4213,7 +4151,7 @@ checksum = "cbb117a1ca520e111743ab2f6688eddee69db4e0ea242545a604dce8a66fd22e"
 dependencies = [
  "cfg-if",
  "futures-util",
- "hickory-proto 0.24.4",
+ "hickory-proto",
  "ipconfig",
  "lru-cache",
  "once_cell",
@@ -4222,27 +4160,6 @@ dependencies = [
  "resolv-conf",
  "smallvec",
  "thiserror 1.0.69",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "hickory-resolver"
-version = "0.25.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc62a9a99b0bfb44d2ab95a7208ac952d31060efc16241c87eaf36406fecf87a"
-dependencies = [
- "cfg-if",
- "futures-util",
- "hickory-proto 0.25.2",
- "ipconfig",
- "moka",
- "once_cell",
- "parking_lot 0.12.5",
- "rand 0.9.4",
- "resolv-conf",
- "smallvec",
- "thiserror 2.0.17",
  "tokio",
  "tracing",
 ]
@@ -4866,26 +4783,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a5f13b858c8d314ee3e8f639011f7ccefe71f97f96e50151fb991f267928e2c"
 
 [[package]]
-name = "ittapi"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b996fe614c41395cdaedf3cf408a9534851090959d90d54a535f675550b64b1"
-dependencies = [
- "anyhow",
- "ittapi-sys",
- "log",
-]
-
-[[package]]
-name = "ittapi-sys"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52f5385394064fa2c886205dba02598013ce83d3e92d33dbdc0c52fe0e7bf4fc"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "jobserver"
 version = "0.1.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5251,7 +5148,7 @@ checksum = "97f37f30d5c7275db282ecd86e54f29dd2176bd3ac656f06abf43bedb21eb8bd"
 dependencies = [
  "async-trait",
  "futures",
- "hickory-resolver 0.24.4",
+ "hickory-resolver",
  "libp2p-core",
  "libp2p-identity",
  "parking_lot 0.12.5",
@@ -5337,7 +5234,7 @@ checksum = "14b8546b6644032565eb29046b42744aee1e9f261ed99671b2c93fb140dba417"
 dependencies = [
  "data-encoding",
  "futures",
- "hickory-proto 0.24.4",
+ "hickory-proto",
  "if-watch",
  "libp2p-core",
  "libp2p-identity",
@@ -5519,7 +5416,7 @@ dependencies = [
  "futures-rustls",
  "libp2p-core",
  "libp2p-identity",
- "rcgen",
+ "rcgen 0.11.3",
  "ring 0.17.14",
  "rustls",
  "rustls-webpki 0.101.7",
@@ -5701,7 +5598,6 @@ dependencies = [
  "ed25519-dalek",
  "futures",
  "futures-timer",
- "hickory-resolver 0.25.2",
  "indexmap 2.14.2",
  "libc",
  "multiaddr 0.17.1",
@@ -5712,6 +5608,8 @@ dependencies = [
  "prost 0.13.5",
  "prost-build",
  "rand 0.8.6",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "sha2 0.10.9",
  "simple-dns",
@@ -5728,7 +5626,7 @@ dependencies = [
  "unsigned-varint 0.8.0",
  "url",
  "x25519-dalek",
- "yamux 0.13.10",
+ "yamux 0.14.1",
  "zeroize",
 ]
 
@@ -6066,24 +5964,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.106",
-]
-
-[[package]]
-name = "moka"
-version = "0.12.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8261cd88c312e0004c1d51baad2980c66528dfdb2bee62003e643a4d8f86b077"
-dependencies = [
- "crossbeam-channel",
- "crossbeam-epoch",
- "crossbeam-utils",
- "equivalent",
- "parking_lot 0.12.5",
- "portable-atomic",
- "rustc_version",
- "smallvec",
- "tagptr",
- "uuid",
 ]
 
 [[package]]
@@ -6523,10 +6403,6 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
-dependencies = [
- "critical-section",
- "portable-atomic",
-]
 
 [[package]]
 name = "opaque-debug"
@@ -7542,6 +7418,19 @@ checksum = "52c4f3084aa3bc7dfbba4eff4fab2a54db4324965d8872ab933565e6fbd83bc6"
 dependencies = [
  "pem",
  "ring 0.16.20",
+ "time",
+ "yasna",
+]
+
+[[package]]
+name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "pem",
+ "ring 0.17.14",
+ "rustls-pki-types",
  "time",
  "yasna",
 ]
@@ -9385,7 +9274,7 @@ checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
 name = "shukuzo"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -9403,7 +9292,9 @@ dependencies = [
  "prost 0.12.6",
  "prost 0.14.4",
  "rayon",
+ "rcgen 0.13.2",
  "redb",
+ "rustix 1.1.6",
  "rustyline",
  "sc-block-builder",
  "sc-chain-spec",
@@ -9436,6 +9327,7 @@ dependencies = [
  "shukuzo-executor",
  "shukuzo-flight",
  "shukuzo-node",
+ "shukuzo-platform",
  "shukuzo-sql",
  "shukuzo-store",
  "shukuzo-test-support",
@@ -9465,6 +9357,7 @@ dependencies = [
  "substrate-prometheus-endpoint",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tonic",
  "tracing",
  "tracing-log",
@@ -9475,17 +9368,18 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-allocator"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "rustix 1.1.6",
+ "shukuzo-platform",
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
 ]
 
 [[package]]
 name = "shukuzo-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arrow",
  "ethereum",
@@ -9516,7 +9410,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-core_bench"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arrow",
  "frame-decode",
@@ -9542,7 +9436,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-executor"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cumulus-primitives-proof-size-hostfunction",
  "frame-benchmarking",
@@ -9559,6 +9453,7 @@ dependencies = [
  "schnellru",
  "serde_json",
  "shukuzo-allocator",
+ "shukuzo-platform",
  "shukuzo-test-utils",
  "shukuzo-wasm-form",
  "shukuzo-wasm-memory",
@@ -9589,7 +9484,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-executor_bench"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "hex",
  "parity-scale-codec",
@@ -9620,17 +9515,21 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-flight"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arrow-flight",
  "bytes",
  "futures",
+ "h2 0.4.20",
  "http 1.3.1",
+ "http-body 1.0.1",
  "http-body-util",
- "hyper 1.11.1",
+ "parity-scale-codec",
  "prost 0.14.4",
+ "rustix 1.1.6",
  "shukuzo-allocator",
  "shukuzo-node",
+ "shukuzo-platform",
  "shukuzo-sql",
  "shukuzo-store",
  "shukuzo-test-support",
@@ -9645,14 +9544,15 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-kernel"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "shukuzo-node"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "array-bytes",
  "async-channel",
+ "blake2b_simd",
  "bytes",
  "chrono",
  "either",
@@ -9671,6 +9571,7 @@ dependencies = [
  "http-body-util",
  "httparse",
  "hyper 1.11.1",
+ "hyper-rustls",
  "hyper-util",
  "jsonrpsee",
  "log",
@@ -9713,17 +9614,19 @@ dependencies = [
  "schnellru",
  "serde",
  "serde_json",
+ "shukuzo-allocator",
  "shukuzo-core",
  "shukuzo-executor",
  "shukuzo-kernel",
+ "shukuzo-platform",
  "shukuzo-store",
  "shukuzo-test-support",
  "shukuzo-test-utils",
  "shukuzo-wasm-form",
+ "shukuzo-wasm-memory",
  "shukuzo-workers",
  "signal-hook",
  "smallvec",
- "socket2 0.6.5",
  "soketto",
  "sp-api",
  "sp-block-builder",
@@ -9766,7 +9669,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-node_bench"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arrow-flight",
  "async-channel",
@@ -9811,8 +9714,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "shukuzo-platform"
+version = "0.1.5"
+dependencies = [
+ "libc",
+ "lock_api 0.4.14",
+ "nix 0.31.3",
+ "rustix 1.1.6",
+]
+
+[[package]]
 name = "shukuzo-replay"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fdlimit",
  "frame-metadata",
@@ -9838,7 +9751,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-sql"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -9852,7 +9765,6 @@ dependencies = [
  "frame-metadata",
  "futures",
  "hex",
- "nix 0.31.3",
  "parity-scale-codec",
  "parking_lot 0.12.5",
  "parquet",
@@ -9868,6 +9780,7 @@ dependencies = [
  "shukuzo-core",
  "shukuzo-executor",
  "shukuzo-kernel",
+ "shukuzo-platform",
  "shukuzo-store",
  "shukuzo-test-support",
  "shukuzo-test-utils",
@@ -9889,7 +9802,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-sql_bench"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -9921,7 +9834,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-store"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -9953,9 +9866,11 @@ dependencies = [
  "schnellru",
  "serde",
  "serde_json",
+ "shukuzo-allocator",
  "shukuzo-core",
  "shukuzo-executor",
  "shukuzo-kernel",
+ "shukuzo-platform",
  "shukuzo-store",
  "shukuzo-test-support",
  "shukuzo-test-utils",
@@ -9992,7 +9907,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-store_bench"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "parity-scale-codec",
  "redb",
@@ -10020,7 +9935,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-test-support"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "finality-grandpa",
  "frame-metadata",
@@ -10057,7 +9972,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-test-utils"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "hex",
  "nix 0.31.3",
@@ -10073,17 +9988,19 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-wasm-form"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
- "rustix 1.1.6",
+ "shukuzo-platform",
  "tempfile",
  "wasmtime 50.0.4",
 ]
 
 [[package]]
 name = "shukuzo-wasm-memory"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
+ "parking_lot 0.12.5",
+ "rustix 1.1.6",
  "shukuzo-allocator",
  "wasmtime 50.0.4",
  "wat",
@@ -10091,11 +10008,12 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-workers"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "rustix 1.1.6",
  "shukuzo-allocator",
+ "shukuzo-platform",
  "shukuzo-wasm-form",
  "signal-hook",
  "tempfile",
@@ -11273,12 +11191,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tagptr"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
-
-[[package]]
 name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11645,9 +11557,11 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "rustls-native-certs",
  "socket2 0.6.5",
  "sync_wrapper",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tower 0.5.3",
@@ -12386,8 +12300,6 @@ dependencies = [
  "bumpalo",
  "cc",
  "futures",
- "fxprof-processed-profile",
- "ittapi",
  "libc",
  "log",
  "mach2",
@@ -12400,7 +12312,6 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_derive",
- "serde_json",
  "smallvec",
  "target-lexicon 0.13.6",
  "wasmparser 0.261.0",
@@ -12594,8 +12505,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9d6ff8c3cdd29e7021429bb09a5952d37866a7ed9c1ad0929252c374000c44c"
 dependencies = [
  "cc",
- "object 0.40.0",
- "rustix 1.1.6",
  "wasmtime-internal-versioned-export-macros",
 ]
 
@@ -13419,6 +13328,21 @@ dependencies = [
  "parking_lot 0.12.5",
  "pin-project",
  "rand 0.9.4",
+ "static_assertions",
+ "web-time",
+]
+
+[[package]]
+name = "yamux"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f4e661d6ba6f09a768e31c6f3d88f9fac596ad5d376515d598a37b62d220b34"
+dependencies = [
+ "futures",
+ "log",
+ "nohash-hasher",
+ "parking_lot 0.12.5",
+ "pin-project",
  "static_assertions",
  "web-time",
 ]

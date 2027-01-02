@@ -185,6 +185,14 @@ impl Entry {
             }
         }
     }
+
+    /// The key prefix that every row of the entry has: a main entry's key, and none for the others.
+    pub fn prefix(&self) -> &[u8] {
+        match self {
+            Self::Main(key) => key.bytes(),
+            Self::Child(_) | Self::Extrinsics | Self::Index(_) => &[],
+        }
+    }
 }
 
 impl<S: AsRef<[u8]>> Key<S> {

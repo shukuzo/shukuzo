@@ -25,9 +25,9 @@ use crate::{
     executor::Executor,
     protocol::ProtocolSet,
     transport::manager::{
-        address::AddressRecord,
+        address::{AddressRecord, AddressSource},
         peer_state::StateDialResult,
-        types::{PeerContext, SupportedTransport},
+        types::{make_room, PeerContext, SupportedTransport},
         ProtocolContext, TransportManagerEvent, LOG_TARGET,
     },
     types::{protocol::ProtocolName, ConnectionId},
@@ -57,6 +57,9 @@ pub enum InnerTransportManagerCommand {
 
     /// Dial address.
     DialAddress {
+        /// Remote peer ID.
+        peer: PeerId,
+
         /// Remote address.
         address: Multiaddr,
     },
@@ -114,7 +117,7 @@ impl TransportManagerHandle {
         self.public_addresses.clone()
     }
 
-    /// Get the list of listen addresses of the node.
+    /// Get the list of listen addresses of the node, without its peer ID.
     pub(crate) fn listen_addresses(&self) -> HashSet<Multiaddr> {
         self.listen_addresses.read().clone()
     }
@@ -139,7 +142,7 @@ impl TransportManagerHandle {
         match iter.next() {
             None => false,
             Some(Protocol::Tcp(_)) => match iter.next() {
-                Some(Protocol::P2p(_)) =>
+                None | Some(Protocol::P2p(_)) =>
                     self.supported_transport.contains(&SupportedTransport::Tcp),
                 #[cfg(feature = "websocket")]
                 Some(Protocol::Ws(_)) =>
@@ -162,7 +165,7 @@ impl TransportManagerHandle {
     }
 
     /// Check if the address is a local listen address and if so, discard it.
-    fn is_local_address(&self, address: &Multiaddr) -> bool {
+    pub(crate) fn is_local_address(&self, address: &Multiaddr) -> bool {
         let address: Multiaddr = address
             .iter()
             .take_while(|protocol| !std::matches!(protocol, Protocol::P2p(_)))
@@ -175,12 +178,18 @@ impl TransportManagerHandle {
     ///
     /// If peer doesn't exist, it will be added to known peers.
     ///
-    /// Returns the number of added addresses after non-supported transports were filtered out.
+    /// Returns the number of added addresses after non-supported transports were filtered out, or
+    /// without any `addresses` the number of those known.
     pub fn add_known_address(
         &mut self,
         peer: &PeerId,
         addresses: impl Iterator<Item = Multiaddr>,
+        source: AddressSource,
     ) -> usize {
+        let mut addresses = addresses.peekable();
+        if addresses.peek().is_none() {
+            return self.peers.read().get(peer).map_or(0, |peer| peer.addresses.addresses.len());
+        }
         let mut peer_addresses = HashSet::new();
 
         for address in addresses {
@@ -223,14 +232,27 @@ impl TransportManagerHandle {
             "add known addresses",
         );
 
+        if num_added == 0 {
+            return 0;
+        }
+
         let mut peers = self.peers.write();
+        if !peers.contains_key(peer)
+            && !make_room(&mut peers)
+            && source != AddressSource::Operator
+        {
+            return 0;
+        }
         let entry = peers.entry(*peer).or_default();
 
         // All addresses should be valid at this point, since the peer ID was either added or
         // double checked.
-        entry
-            .addresses
-            .extend(peer_addresses.into_iter().filter_map(AddressRecord::from_multiaddr));
+        entry.addresses.extend(
+            peer_addresses
+                .into_iter()
+                .filter_map(AddressRecord::from_multiaddr)
+                .map(|record| record.with_source(source)),
+        );
 
         num_added
     }
@@ -274,12 +296,12 @@ impl TransportManagerHandle {
     ///
     /// Returns an error if address it not valid.
     pub fn dial_address(&self, address: Multiaddr) -> Result<(), ImmediateDialError> {
-        if !address.iter().any(|protocol| std::matches!(protocol, Protocol::P2p(_))) {
+        let Some(peer) = PeerId::try_from_multiaddr(&address) else {
             return Err(ImmediateDialError::PeerIdMissing);
-        }
+        };
 
         self.cmd_tx
-            .try_send(InnerTransportManagerCommand::DialAddress { address })
+            .try_send(InnerTransportManagerCommand::DialAddress { peer, address })
             .map_err(|error| match error {
                 TrySendError::Full(_) => ImmediateDialError::ChannelClogged,
                 TrySendError::Closed(_) => ImmediateDialError::TaskClosed,
@@ -318,8 +340,9 @@ impl TransportHandle {
 #[cfg(test)]
 mod tests {
     use crate::transport::manager::{
-        address::AddressStore,
+        address::{scores, AddressStore},
         peer_state::{ConnectionRecord, PeerState},
+        types::MAX_PEERS,
     };
 
     use super::*;
@@ -345,6 +368,71 @@ mod tests {
             },
             cmd_rx,
         )
+    }
+
+    #[test]
+    fn reported_peers_are_bounded() {
+        let (mut handle, _rx) = make_transport_manager_handle();
+        handle.supported_transport.insert(SupportedTransport::Tcp);
+        let address: Multiaddr = "/ip4/192.0.2.1/tcp/30333".parse().unwrap();
+        let peers = handle.peers.clone();
+        let mut add = |peer, source| {
+            handle.add_known_address(&peer, std::iter::once(address.clone()), source)
+        };
+
+        let named = PeerId::random();
+        add(named, AddressSource::Operator);
+        let failed = [PeerId::random(), PeerId::random()];
+        for peer in failed {
+            add(peer, AddressSource::Peer);
+            peers.write().get_mut(&peer).unwrap().addresses.insert(AddressRecord::new(
+                &peer,
+                address.clone(),
+                scores::CONNECTION_FAILURE,
+            ));
+        }
+        while peers.read().len() < MAX_PEERS {
+            add(PeerId::random(), AddressSource::Peer);
+        }
+
+        // The worst peer leaves for each new one.
+        for left in [1, 0] {
+            let new = PeerId::random();
+            add(new, AddressSource::Peer);
+            let peers = peers.read();
+            assert_eq!(peers.len(), MAX_PEERS);
+            assert!(peers.contains_key(&new) && peers.contains_key(&named));
+            assert_eq!(
+                failed.iter().filter(|peer| peers.contains_key(peer)).count(),
+                left
+            );
+        }
+
+        // Nobody leaves among the peers of the operator.
+        let known: Vec<_> = peers.read().keys().copied().collect();
+        for peer in known {
+            add(peer, AddressSource::Operator);
+        }
+        assert_eq!(add(PeerId::random(), AddressSource::Peer), 0);
+        assert_eq!(add(PeerId::random(), AddressSource::Mdns), 0);
+        assert_eq!(add(PeerId::random(), AddressSource::Operator), 1);
+    }
+
+    #[test]
+    fn known_addresses_are_counted_without_new_ones() {
+        let (mut handle, _rx) = make_transport_manager_handle();
+        handle.supported_transport.insert(SupportedTransport::Tcp);
+        let address = "/ip4/192.0.2.1/tcp/30333".parse().unwrap();
+        let peer = PeerId::random();
+        let source = AddressSource::Operator;
+
+        assert_eq!(handle.add_known_address(&peer, std::iter::empty(), source), 0);
+        handle.add_known_address(&peer, std::iter::once(address), AddressSource::Mdns);
+        assert_eq!(handle.add_known_address(&peer, std::iter::empty(), source), 1);
+
+        let peers = handle.peers.read();
+        let mut known = peers[&peer].addresses.addresses.values();
+        assert_eq!(known.next().unwrap().source(), AddressSource::Mdns);
     }
 
     #[tokio::test]
@@ -420,8 +508,26 @@ mod tests {
                         .with(Protocol::Tcp(8888))
                         .with(Protocol::Wss(std::borrow::Cow::Owned("/".to_string()))),
                 ]
-                .into_iter()
+                .into_iter(),
+                AddressSource::Peer,
             ) == 0usize
+        );
+    }
+
+    #[test]
+    fn address_without_peer_id_added() {
+        let (mut handle, _rx) = make_transport_manager_handle();
+        handle.supported_transport.insert(SupportedTransport::Tcp);
+        let peer = PeerId::random();
+        let address: Multiaddr = "/ip4/127.0.0.1/tcp/8888".parse().unwrap();
+
+        assert_eq!(
+            handle.add_known_address(&peer, std::iter::once(address.clone()), AddressSource::Peer),
+            1
+        );
+        assert_eq!(
+            handle.peers.read()[&peer].addresses.addresses(usize::MAX),
+            [address.with(Protocol::P2p(peer.into()))],
         );
     }
 

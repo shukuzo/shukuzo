@@ -33,7 +33,7 @@ Bytes written during warp sync are the median of three syncs with `--state-pruni
 | Peak under mixed JSON-RPC load, 1 core (64 clients) | 1.18 GB | 7.54 GB |
 | Heavy concurrent load under a 4 GB memory limit | Stays up, 0 errors | Out of memory in 6 s |
 
-Each cached historical runtime adds about 30 MB resident on an archive node. Under a 4 GB container limit with slow-reading traffic, Shukuzo bounds serving and query memory rather than getting OOM-killed.
+Under a 4 GB container limit with slow-reading traffic, Shukuzo bounds serving and query memory rather than getting OOM-killed.
 
 ## JSON-RPC throughput and scale
 

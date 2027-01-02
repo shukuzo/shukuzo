@@ -26,7 +26,10 @@ use crate::{
     error::{DialError, Error},
     transport::{
         common::listener::{DialAddresses, GetSocketAddr, SocketListener, TcpAddress},
-        manager::TransportHandle,
+        manager::{
+            address::{AddressRecord, AddressSource},
+            TransportHandle,
+        },
         tcp::{
             config::Config,
             connection::{NegotiatedConnection, TcpConnection},
@@ -43,7 +46,6 @@ use futures::{
     TryFutureExt,
 };
 use multiaddr::Multiaddr;
-use socket2::{Domain, Socket, Type};
 use tokio::net::TcpStream;
 
 use std::{
@@ -141,7 +143,6 @@ impl TcpTransport {
     ) {
         let yamux_config = self.config.yamux_config.clone();
         let max_read_ahead_factor = self.config.noise_read_ahead_frame_count;
-        let max_write_buffer_size = self.config.noise_write_buffer_size;
         let connection_open_timeout = self.config.connection_open_timeout;
         let substream_open_timeout = self.config.substream_open_timeout;
         let keypair = self.context.keypair.clone();
@@ -161,7 +162,6 @@ impl TcpTransport {
                 address,
                 yamux_config,
                 max_read_ahead_factor,
-                max_write_buffer_size,
                 connection_open_timeout,
                 substream_open_timeout,
             )
@@ -173,107 +173,20 @@ impl TcpTransport {
     /// Dial remote peer
     async fn dial_peer(
         address: Multiaddr,
+        source: AddressSource,
         dial_addresses: DialAddresses,
         connection_open_timeout: Duration,
         nodelay: bool,
     ) -> Result<(Multiaddr, TcpStream), DialError> {
         let (socket_address, _) = TcpAddress::multiaddr_to_socket_address(&address)?;
 
-        let remote_address =
-            match tokio::time::timeout(connection_open_timeout, socket_address.lookup_ip()).await {
-                Err(_) => {
-                    tracing::debug!(
-                        target: LOG_TARGET,
-                        ?address,
-                        ?connection_open_timeout,
-                        "failed to resolve address within timeout",
-                    );
-                    return Err(DialError::Timeout);
-                }
-                Ok(Err(error)) => return Err(error.into()),
-                Ok(Ok(address)) => address,
-            };
+        let connect = socket_address.connect(source, dial_addresses, nodelay);
+        let stream = tokio::time::timeout(connection_open_timeout, connect)
+            .await
+            .map_err(|_| DialError::Timeout)??;
+        tracing::debug!(target: LOG_TARGET, ?address, "connected");
 
-        let domain = match remote_address.is_ipv4() {
-            true => Domain::IPV4,
-            false => Domain::IPV6,
-        };
-        let socket = Socket::new(domain, Type::STREAM, Some(socket2::Protocol::TCP))?;
-        if remote_address.is_ipv6() {
-            socket.set_only_v6(true)?;
-        }
-        socket.set_nonblocking(true)?;
-        socket.set_nodelay(nodelay)?;
-
-        match dial_addresses.local_dial_address(&remote_address.ip()) {
-            Ok(Some(dial_address)) => {
-                socket.set_reuse_address(true)?;
-                #[cfg(unix)]
-                socket.set_reuse_port(true)?;
-                socket.bind(&dial_address.into())?;
-            }
-            Ok(None) => {}
-            Err(()) => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    ?remote_address,
-                    "tcp listener not enabled for remote address, using ephemeral port",
-                );
-            }
-        }
-
-        let future = async move {
-            match socket.connect(&remote_address.into()) {
-                Ok(()) => {}
-                Err(err) if err.raw_os_error() == Some(libc::EINPROGRESS) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-                // The last connection from the listen port to this address is not gone yet:
-                // `AddrNotAvailable` on Linux, `AddrInUse` on macOS.
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::AddrInUse
-                    ) && matches!(dial_addresses, DialAddresses::Reuse { .. }) =>
-                    return Box::pin(Self::dial_peer(
-                        address,
-                        DialAddresses::NoReuse,
-                        connection_open_timeout,
-                        nodelay,
-                    ))
-                    .await,
-                Err(err) => return Err(DialError::from(err)),
-            }
-
-            let stream = TcpStream::try_from(Into::<std::net::TcpStream>::into(socket))?;
-            stream.writable().await?;
-
-            if let Some(e) = stream.take_error()? {
-                return Err(DialError::from(e));
-            }
-
-            Ok((address, stream))
-        };
-
-        match tokio::time::timeout(connection_open_timeout, future).await {
-            Err(_) => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    ?connection_open_timeout,
-                    "failed to connect within timeout",
-                );
-                Err(DialError::Timeout)
-            }
-            Ok(Err(error)) => Err(error),
-            Ok(Ok((address, stream))) => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    ?address,
-                    "connected",
-                );
-
-                Ok((address, stream))
-            }
-        }
+        Ok((address, stream))
     }
 }
 
@@ -325,7 +238,6 @@ impl Transport for TcpTransport {
         let (socket_address, peer) = TcpAddress::multiaddr_to_socket_address(&address)?;
         let yamux_config = self.config.yamux_config.clone();
         let max_read_ahead_factor = self.config.noise_read_ahead_frame_count;
-        let max_write_buffer_size = self.config.noise_write_buffer_size;
         let connection_open_timeout = self.config.connection_open_timeout;
         let substream_open_timeout = self.config.substream_open_timeout;
         let dial_addresses = self.dial_addresses.clone();
@@ -334,10 +246,15 @@ impl Transport for TcpTransport {
 
         self.pending_dials.insert(connection_id, address.clone());
         self.pending_connections.push(Box::pin(async move {
-            let (_, stream) =
-                TcpTransport::dial_peer(address, dial_addresses, connection_open_timeout, nodelay)
-                    .await
-                    .map_err(|error| (connection_id, error))?;
+            let (_, stream) = TcpTransport::dial_peer(
+                address,
+                AddressSource::Operator,
+                dial_addresses,
+                connection_open_timeout,
+                nodelay,
+            )
+            .await
+            .map_err(|error| (connection_id, error))?;
 
             TcpConnection::open_connection(
                 connection_id,
@@ -347,7 +264,6 @@ impl Transport for TcpTransport {
                 peer,
                 yamux_config,
                 max_read_ahead_factor,
-                max_write_buffer_size,
                 connection_open_timeout,
                 substream_open_timeout,
             )
@@ -431,12 +347,13 @@ impl Transport for TcpTransport {
     fn open(
         &mut self,
         connection_id: ConnectionId,
-        addresses: Vec<Multiaddr>,
+        addresses: Vec<AddressRecord>,
     ) -> crate::Result<()> {
         let num_addresses = addresses.len();
         let mut futures: FuturesUnordered<_> = addresses
             .into_iter()
-            .map(|address| {
+            .map(|record| {
+                let (address, source) = (record.address().clone(), record.source());
                 let dial_addresses = self.dial_addresses.clone();
                 let connection_open_timeout = self.config.connection_open_timeout;
                 let nodelay = self.config.nodelay;
@@ -444,6 +361,7 @@ impl Transport for TcpTransport {
                 async move {
                     TcpTransport::dial_peer(
                         address.clone(),
+                        source,
                         dial_addresses,
                         connection_open_timeout,
                         nodelay,
@@ -500,7 +418,6 @@ impl Transport for TcpTransport {
         let (socket_address, peer) = TcpAddress::multiaddr_to_socket_address(&address)?;
         let yamux_config = self.config.yamux_config.clone();
         let max_read_ahead_factor = self.config.noise_read_ahead_frame_count;
-        let max_write_buffer_size = self.config.noise_write_buffer_size;
         let connection_open_timeout = self.config.connection_open_timeout;
         let substream_open_timeout = self.config.substream_open_timeout;
         let keypair = self.context.keypair.clone();
@@ -525,7 +442,6 @@ impl Transport for TcpTransport {
                     socket_address,
                     yamux_config,
                     max_read_ahead_factor,
-                    max_write_buffer_size,
                     substream_open_timeout,
                 )
                 .await
@@ -555,28 +471,6 @@ impl Stream for TcpTransport {
     type Item = TransportEvent;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Poll::Ready(Some(Ok((connection, address)))) = self.listener.poll_next_unpin(cx) {
-            let connection_id = self.context.next_connection_id();
-            tracing::trace!(
-                target: LOG_TARGET,
-                ?connection_id,
-                ?address,
-                "pending inbound TCP connection",
-            );
-
-            self.pending_inbound_connections.insert(
-                connection_id,
-                PendingInboundConnection {
-                    connection,
-                    address,
-                },
-            );
-
-            return Poll::Ready(Some(TransportEvent::PendingInboundConnection {
-                connection_id,
-            }));
-        }
-
         while let Poll::Ready(Some(result)) = self.pending_raw_connections.poll_next_unpin(cx) {
             tracing::trace!(target: LOG_TARGET, ?result, "raw connection result");
 
@@ -667,6 +561,28 @@ impl Stream for TcpTransport {
                     }
                 }
             }
+        }
+
+        if let Poll::Ready(Some(Ok((connection, address)))) = self.listener.poll_next_unpin(cx) {
+            let connection_id = self.context.next_connection_id();
+            tracing::trace!(
+                target: LOG_TARGET,
+                ?connection_id,
+                ?address,
+                "pending inbound TCP connection",
+            );
+
+            self.pending_inbound_connections.insert(
+                connection_id,
+                PendingInboundConnection {
+                    connection,
+                    address,
+                },
+            );
+
+            return Poll::Ready(Some(TransportEvent::PendingInboundConnection {
+                connection_id,
+            }));
         }
 
         Poll::Pending
@@ -970,6 +886,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accepted_connections_are_served_before_more_are_accepted() {
+        let (manager, _handle) = TransportManager::new(
+            Keypair::generate(),
+            HashSet::new(),
+            BandwidthSink::new(),
+            8usize,
+            ConnectionLimitsConfig::default(),
+        );
+        let config = Config {
+            listen_addresses: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            ..Default::default()
+        };
+        let handle = manager.transport_handle(Arc::new(DefaultExecutor {}));
+        let (mut transport, addresses) = TcpTransport::new(handle, config).unwrap();
+        let Some(Protocol::Tcp(port)) = addresses[0].iter().nth(1) else {
+            panic!("not a TCP address");
+        };
+
+        let first = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let Some(TransportEvent::PendingInboundConnection { connection_id }) =
+            transport.next().await
+        else {
+            panic!("unexpected event");
+        };
+        transport.accept_pending(connection_id).unwrap();
+        drop(first);
+        let _second = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert!(std::matches!(
+            transport.next().await,
+            Some(TransportEvent::PendingInboundFailure { .. })
+        ));
+        assert!(std::matches!(
+            transport.next().await,
+            Some(TransportEvent::PendingInboundConnection { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn dial_error_reported_for_outbound_connections() {
         let (mut manager, _handle) = TransportManager::new(
             Keypair::generate(),
@@ -1027,8 +983,16 @@ mod tests {
         let address = TcpAddress::socket_address_to_multiaddr(&listener.local_addr().unwrap());
         let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let dial = || {
-            let reuse = DialAddresses::Reuse { listen_addresses: Arc::new(vec![local]) };
-            TcpTransport::dial_peer(address.clone(), reuse, Duration::from_secs(5), false)
+            let reuse = DialAddresses::Reuse {
+                listen_addresses: Arc::new(vec![local]),
+            };
+            TcpTransport::dial_peer(
+                address.clone(),
+                AddressSource::Operator,
+                reuse,
+                Duration::from_secs(5),
+                false,
+            )
         };
 
         let (_, first) = dial().await.unwrap();

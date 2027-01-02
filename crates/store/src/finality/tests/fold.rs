@@ -384,6 +384,78 @@ fn finality_rejects_invalid_paths_and_transitions() {
     assert_eq!(state.set_id(), u64::MAX);
 }
 
+/// Everyone votes at most as often as an equivocation takes, for blocks the ancestry gives their
+/// numbers, and only the authorities' votes count.
+#[test]
+fn a_justification_counts_votes_at_their_blocks() {
+    let keys = [1, 2].map(|seed| sp_consensus_grandpa::AuthorityPair::from_seed(&[seed; 32]));
+    let [first, second] = &keys;
+    let other = sp_consensus_grandpa::AuthorityPair::from_seed(&[3; 32]);
+    let voters = crate::finality::voters(&authorities(&keys)).unwrap();
+    let target = next(&root(), vec![]);
+    let child = next(&target, vec![]);
+    let voting = |header: &Header, number, key| {
+        let mut vote = signed(header, key, 1);
+        vote.precommit.target_number = number;
+        let bytes = (Message::Precommit(vote.precommit.clone()), 1_u64, 1_u64).encode();
+        vote.signature = key.sign(&bytes).into();
+        vote
+    };
+    let (at, above) = (voting(&target, 1, first), voting(&child, 2, second));
+    for (precommits, accepted) in [
+        (vec![at.clone(), above.clone()], true),
+        (vec![at.clone(), above.clone(), voting(&target, 1, second)], true),
+        (vec![at.clone(), voting(&child, 3, second)], false),
+        (vec![voting(&target, u32::MAX, first), voting(&child, u32::MAX, second)], false),
+        (vec![at.clone(), above.clone(), at.clone(), at.clone()], false),
+        (vec![at.clone(), above.clone(), voting(&child, 2, &other)], true),
+        ([vec![at.clone(), above.clone()], vec![voting(&child, 2, &other); 3]].concat(), false),
+        (vec![at, above, voting(&child, 3, &other)], false),
+    ] {
+        let mut proof = proof(&target, &[], 1);
+        proof.justification.commit.precommits = precommits;
+        proof.justification.votes_ancestries = vec![child.clone()];
+        for encoded in [Encode::encode(&proof), proof.encode_with_legacy()] {
+            let block = (target.hash(), target.number);
+            let verified = crate::finality::finalizes(&encoded, &block, 1, &voters);
+            assert_eq!(verified.is_ok(), accepted, "{verified:?}");
+        }
+    }
+}
+
+/// The blocks of a warp proof rise from the lowest it may begin with, each justified in shape.
+#[test]
+fn a_warp_proof_rises_from_its_start() {
+    let first = next(&root(), vec![]);
+    let second = next(&first, vec![]);
+    let third = next(&second, vec![]);
+    let mut other = first.clone();
+    other.number = u32::MAX;
+    let keys = [sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32])];
+    let fragment = |header: &Header, votes| {
+        let mut justification = proof(header, &keys, 1).justification;
+        justification.votes_ancestries = votes;
+        crate::finality::WarpSyncFragment { header: header.clone(), justification }
+    };
+    let whole = |header| fragment(header, vec![]);
+    for (fragments, from, end) in [
+        (vec![whole(&first), whole(&third)], 0, Some(4)),
+        (vec![whole(&second)], 2, Some(3)),
+        (vec![whole(&second)], 3, None),
+        (vec![whole(&second), whole(&second)], 0, None),
+        (vec![whole(&second), whole(&first)], 0, None),
+        (vec![whole(&other)], 0, None),
+        (vec![fragment(&second, vec![root(), other.clone()])], 0, None),
+        (vec![], 0, None),
+    ] {
+        for finished in [false, true] {
+            let proof = (&fragments, finished).encode();
+            let walked = crate::finality::well_formed_warp(&proof, from).ok();
+            assert_eq!(walked, end.map(|end| (end, finished)));
+        }
+    }
+}
+
 #[test]
 fn finality_uses_sdk_verification() {
     let keys = [sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32])];

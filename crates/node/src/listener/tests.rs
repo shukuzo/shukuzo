@@ -2,10 +2,11 @@ use core::time::Duration;
 use std::io;
 use std::sync::Arc;
 
+use shukuzo_core::memory::Budget;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::listener::{self, Presence, SendCap};
+use crate::listener::{self, Presence, SendCap, Sent};
 use crate::sockets::Sockets;
 
 /// Descriptor exhaustion and every other failure of the listener are not skipped as queued
@@ -22,21 +23,6 @@ fn listener_errors_wait_before_retrying() {
             listener::queued_failure(&kind.into()),
             "a queued connection's {kind:?} was treated as a listener error"
         );
-    }
-    #[cfg(target_os = "linux")]
-    for error in [
-        rustix::io::Errno::PERM,
-        rustix::io::Errno::NETDOWN,
-        rustix::io::Errno::PROTO,
-        rustix::io::Errno::NOPROTOOPT,
-        rustix::io::Errno::HOSTDOWN,
-        rustix::io::Errno::NONET,
-        rustix::io::Errno::HOSTUNREACH,
-        rustix::io::Errno::OPNOTSUPP,
-        rustix::io::Errno::NETUNREACH,
-    ] {
-        let error = io::Error::from_raw_os_error(error.raw_os_error());
-        assert!(listener::queued_failure(&error));
     }
     let failures = [
         rustix::io::Errno::MFILE,
@@ -140,16 +126,13 @@ async fn accept_with_applies_linger_recv_and_send_caps() {
         "repinned SO_RCVBUF={repinned} outside expected bounded range"
     );
 
-    // SendCap::Lowat sets TCP_NOTSENT_LOWAT on Linux without pinning SO_SNDBUF.
+    // SendCap::Lowat sets TCP_NOTSENT_LOWAT without pinning SO_SNDBUF.
     let (_client_lowat, server_lowat) =
         connect_pair(address, &listener, SendCap::Lowat(listener::SOCKET_BUFFER_BYTES)).await;
     assert!(server_lowat.nodelay().unwrap());
     assert_eq!(rustix::net::sockopt::socket_linger(&server_lowat).unwrap(), Some(Duration::ZERO));
-    #[cfg(target_os = "linux")]
-    {
-        let lowat = socket2::SockRef::from(&server_lowat).tcp_notsent_lowat().unwrap();
-        assert_eq!(lowat, u32::try_from(listener::SOCKET_BUFFER_BYTES).unwrap());
-    }
+    let lowat = shukuzo_platform::testing::unsent_limit(&server_lowat).unwrap();
+    assert_eq!(lowat, u32::try_from(listener::SOCKET_BUFFER_BYTES).unwrap());
 }
 
 #[tokio::test]
@@ -167,7 +150,7 @@ async fn clean_close_holds_permit_until_eof_and_drop_resets_immediately() {
     let sockets_check = Arc::clone(&sockets);
     let closing = tokio::spawn(async move {
         let _permit_guard = permit;
-        listener::clean_close(&mut server, Duration::from_secs(2)).await;
+        listener::clean_close(&server, Duration::from_secs(2)).await;
     });
     let mut received = [0_u8; 5];
     let _ = client.read_exact(&mut received).await.unwrap();
@@ -187,24 +170,15 @@ async fn clean_close_holds_permit_until_eof_and_drop_resets_immediately() {
     let mut scratch = [0_u8; 16];
     let result =
         tokio::time::timeout(Duration::from_secs(2), client2.read(&mut scratch)).await.unwrap();
-    #[cfg(target_os = "linux")]
     assert!(
         matches!(result, Err(ref error) if error.kind() == io::ErrorKind::ConnectionReset),
-        "expected ConnectionReset after SO_LINGER{{1,0}} drop on Linux, got {result:?}"
-    );
-    #[cfg(not(target_os = "linux"))]
-    assert!(
-        matches!(result, Err(ref error) if error.kind() == io::ErrorKind::ConnectionReset)
-            || matches!(result, Ok(0)),
-        "expected RST or immediate EOF after SO_LINGER{{1,0}} drop, got {result:?}"
+        "expected ConnectionReset after SO_LINGER{{1,0}} drop, got {result:?}"
     );
 }
 
 /// Reply size exceeding `SO_SNDBUF` to exercise clean-close draining after early peer half-close.
-#[cfg(target_os = "linux")]
 const HALF_CLOSE_REPLY_BYTES: usize = 256 << 10;
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn clean_close_delivers_reply_when_peer_half_closed_early() {
     let (address, listener) = bind_test_listener();
@@ -217,7 +191,7 @@ async fn clean_close_delivers_reply_when_peer_half_closed_early() {
     let expected = payload.clone();
     let server_task = tokio::spawn(async move {
         server.write_all(&payload).await.unwrap();
-        listener::clean_close(&mut server, Duration::from_secs(2)).await;
+        listener::clean_close(&server, Duration::from_secs(2)).await;
     });
 
     // Brief pause so server reaches `clean_close` while reply bytes remain in the kernel queue.
@@ -230,4 +204,113 @@ async fn clean_close_delivers_reply_when_peer_half_closed_early() {
     assert_eq!(received.len(), expected.len());
     assert_eq!(received, expected);
     tokio::time::timeout(Duration::from_secs(2), server_task).await.unwrap().unwrap();
+}
+
+/// Writes `total` bytes, or until the kernel takes no more, and returns how many it took.
+fn fill(stream: &TcpStream, sent: &mut Sent, total: usize) -> usize {
+    let chunk = [0; listener::SOCKET_BUFFER_BYTES];
+    let mut wrote = 0;
+    while wrote < total {
+        match stream.try_write(&chunk) {
+            Ok(bytes) => {
+                sent.wrote(stream, bytes);
+                wrote += bytes;
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    wrote
+}
+
+/// The answers of one connection.
+const TOTAL: usize = 16 << 20;
+
+#[tokio::test]
+async fn answers_a_peer_has_not_acknowledged_are_charged_beyond_the_plan() {
+    for room in [TOTAL, listener::SOCKET_BUFFER_BYTES] {
+        let (address, listener) = bind_test_listener();
+        let (client, server) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let (mut client, (server, _)) = (client.unwrap(), server.unwrap());
+        // Large enough for the kernel to take what the budget has no room for.
+        rustix::net::sockopt::set_socket_send_buffer_size(&server, 1 << 20).unwrap();
+        let budget = Arc::new(Budget::try_new(room).unwrap());
+        let mut sent = Sent::new(&budget);
+
+        let mut wrote = 0;
+        // The kernel moves what the client's own buffer takes meanwhile.
+        for _ in 0..20 {
+            wrote += fill(&server, &mut sent, TOTAL - wrote);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sent.settle(&server);
+        let kept = shukuzo_platform::socket::unacknowledged_bytes(&server).unwrap();
+        let charged = room - budget.remaining();
+        if room == TOTAL {
+            assert!(charged > 0);
+            assert_eq!(charged + listener::PLANNED_SEND_BYTES, kept);
+        } else {
+            let most = 2 * listener::PLANNED_SEND_BYTES + charged + listener::SOCKET_BUFFER_BYTES;
+            assert!(kept <= most, "{kept}");
+        }
+
+        let reading = async {
+            let mut bytes = vec![0; TOTAL];
+            let _ = client.read_exact(&mut bytes).await.unwrap();
+        };
+        let writing = async {
+            while wrote < TOTAL {
+                server.writable().await.unwrap();
+                wrote += fill(&server, &mut sent, TOTAL - wrote);
+            }
+        };
+        let _ = tokio::join!(reading, writing);
+        let settled = core::future::poll_fn(|context| sent.poll_settled(&server, context));
+        let _ = tokio::time::timeout(2 * listener::SENT_POLL, settled).await.unwrap_err();
+        assert_eq!(budget.remaining(), room);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn freeing_the_send_buffer_keeps_the_receive_buffer_pinned() {
+    let (address, listener) = bind_test_listener();
+    let (client, server) = tokio::join!(TcpStream::connect(address), listener.accept());
+    let (mut client, (server, _)) = (client.unwrap(), server.unwrap());
+    listener::configure_accepted(&server, SendCap::Lowat(listener::SOCKET_BUFFER_BYTES)).unwrap();
+    let before = match shukuzo_platform::testing::buffer_locks(&server) {
+        Ok(locks) => locks,
+        Err(error)
+            if rustix::io::Errno::from_io_error(&error) == Some(rustix::io::Errno::NOPROTOOPT) =>
+        {
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    assert_ne!(before, 0, "configure_accepted pins the receive buffer");
+    assert_eq!(before & 1, 0, "configure_accepted leaves the send buffer unlocked");
+
+    // Cap the peer's receive buffer so unacknowledged bytes pile up in the server's send buffer.
+    rustix::net::sockopt::set_socket_recv_buffer_size(&client, listener::SOCKET_BUFFER_BYTES)
+        .unwrap();
+    let room = 1;
+    let budget = Arc::new(Budget::try_new(room).unwrap());
+    let mut sent = Sent::new(&budget);
+    let mut wrote = 0;
+    for _ in 0..20 {
+        wrote += fill(&server, &mut sent, TOTAL - wrote);
+        sent.settle(&server);
+        if shukuzo_platform::testing::buffer_locks(&server).unwrap() == before | 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(shukuzo_platform::testing::buffer_locks(&server).unwrap(), before | 1);
+
+    let mut received = vec![0; wrote];
+    let _ = client.read_exact(&mut received).await.unwrap();
+    let settled = core::future::poll_fn(|context| sent.poll_settled(&server, context));
+    let _ = tokio::time::timeout(2 * listener::SENT_POLL, settled).await.unwrap_err();
+    assert_eq!(budget.remaining(), room);
+    assert_eq!(shukuzo_platform::testing::buffer_locks(&server).unwrap(), before);
 }

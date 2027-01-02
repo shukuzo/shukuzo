@@ -9,25 +9,19 @@ use sp_state_machine::Backend as _;
 use zstd::zstd_safe::{CParameter, DCtx, DDict};
 
 use crate::cache::{Cache, Role};
-use crate::file::packed::{Format, Region, RegionKey};
+use crate::file::packed::directory::Format;
+use crate::file::packed::{Region, RegionKey};
 use crate::file::raw::paged::rows::{BlockRows, KeyRows};
 use crate::file::raw::paged::write::{Compression, Writing};
 use crate::file::raw::paged::{
     self, Array, ArrayIndex, At, Cached, Choice, Counts, Decoding, Descriptor, Keys, Layout,
-    Maxima, PageIndex, PageRow, Pages, Part, Place, Sample, Source, Window,
+    Maxima, PageIndex, PageRow, Pages, Part, Place, Sample, Section, Source, Window,
 };
 use crate::file::raw::{self, Encoder, PayloadKind, Row};
 use crate::file::{Domain, Kind, Storage};
 use crate::generation::Direction;
 use crate::store::drain::tests::History;
 use crate::{ErrorKind, StoreError};
-
-impl ArrayIndex {
-    /// The checked bytes and parsed offsets, without shared-allocation overhead.
-    pub(crate) fn memory_usage(&self) -> usize {
-        self.bytes.len() + size_of_val(&*self.offsets)
-    }
-}
 
 mod cursor;
 pub(crate) mod reader;
@@ -189,10 +183,12 @@ fn region(
     (file, descriptor)
 }
 
-/// Where the dictionary [`written`] wrote after the region starts, if the region binds one.
+/// The dictionary [`written`] wrote after the region, if the region binds one.
 fn dictionary_at(descriptor: &Descriptor) -> Option<Keys> {
-    if descriptor.dictionary.0 != 0 {
-        Some(Keys::At(descriptor.sections.iter().map(|section| section.0).sum()))
+    let (length, crc) = descriptor.dictionary;
+    if length != 0 {
+        let at = descriptor.sections.iter().map(|section| section.0).sum();
+        Some(Keys::At(Section { at, length, crc }))
     } else {
         None
     }
@@ -2353,6 +2349,17 @@ fn a_pass_skips_an_irrelevant_final_runs_page_without_decoding() {
     assert_eq!(walked.key(), b"key", "a bound still stops the pass");
 }
 
+/// The row of the run `walked` reached, from its chosen version.
+fn walked_row(
+    pages: &mut Pages<'_>,
+    decoding: &mut Decoding,
+    walked: &paged::Walked,
+) -> Result<Row, StoreError> {
+    let (block, _) = walked.chosen().expect("a walked run's version");
+    let value = pages.walked_position(decoding, walked, &mut Vec::new())?;
+    raw::storage(walked.key(), block, value.as_ref().map(paged::WalkedBytes::value), BUDGET)
+}
+
 /// A key-order walk that passes the runs holding no version in a block window reaches exactly
 /// the runs a walk loading every run keeps, and loads only those: the runs it passes inside a
 /// held page cost no entry load and no page decode.
@@ -2371,7 +2378,7 @@ fn passed_runs_load_no_entry() {
         while let Some(at) = next {
             let walked = all.walk(&mut decoding, at, window.block).unwrap();
             if walked.chosen().is_some_and(|(block, _)| block >= window.lower) {
-                kept.push(all.walked_row::<Row>(&mut decoding, &walked, BUDGET).unwrap());
+                kept.push(walked_row(&mut all, &mut decoding, &walked).unwrap());
             }
             next = walked.next;
         }
@@ -2388,7 +2395,7 @@ fn passed_runs_load_no_entry() {
             };
             stops += 1;
             if walked.chosen().is_some_and(|(block, _)| block >= window.lower) {
-                reached.push(passing.walked_row::<Row>(&mut decoding, &walked, BUDGET).unwrap());
+                reached.push(walked_row(&mut passing, &mut decoding, &walked).unwrap());
             }
             next = walked.next;
         }

@@ -125,7 +125,7 @@ impl Ping {
                 let now = Instant::now();
                 let _ = substream.next().await.ok_or(Error::SubstreamError(
                     SubstreamError::ReadFailure(Some(substream_id)),
-                ))?;
+                ))??;
                 let _ = substream.close().await;
 
                 Ok(now.elapsed())
@@ -209,5 +209,36 @@ impl Ping {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::ConfigBuilder, crypto::ed25519::Keypair, protocol::libp2p::identify,
+        transport::tcp::config::Config as TcpConfig, Litep2p,
+    };
+
+    #[tokio::test]
+    async fn peer_without_the_protocol_answers_no_ping() {
+        let config = || {
+            ConfigBuilder::new().with_keypair(Keypair::generate()).with_tcp(TcpConfig {
+                listen_addresses: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+                ..Default::default()
+            })
+        };
+        let (ping, mut events) = Config::default();
+        let (identify, _identified) = identify::Config::new("/test/1".into(), None);
+        let mut remote = Litep2p::new(config().with_libp2p_identify(identify).build()).unwrap();
+        let mut local = Litep2p::new(config().with_libp2p_ping(ping).build()).unwrap();
+        local
+            .dial_address(remote.listen_addresses().next().unwrap().clone())
+            .await
+            .unwrap();
+        tokio::spawn(async move { while remote.next_event().await.is_some() {} });
+        tokio::spawn(async move { while local.next_event().await.is_some() {} });
+
+        assert!(tokio::time::timeout(Duration::from_secs(1), events.next()).await.is_err());
     }
 }

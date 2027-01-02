@@ -453,8 +453,8 @@ fn slot_starts_use_the_executing_codes_duration() {
     let clock = store.read_view().clock().unwrap();
     assert_eq!(clock.blocks(), 1..=3);
     let mut times = Vec::new();
-    clock.gather(&[(1, 3), (2, 2), (2, 1)], |time| times.push(time)).unwrap();
-    assert_eq!(times, [6000, 12000, 60000, 12000, 12000, 6000]);
+    clock.gather(&[(1, 1), (2, 3)], |time| times.push(time)).unwrap();
+    assert_eq!(times, [6000, 12000, 60000]);
     assert_eq!(clock.first(clock.blocks(), |time| time > 12000).unwrap(), 3);
     let finalized = authority.advance(&headers[4..], None).unwrap().unwrap();
     assert_matches!(
@@ -475,22 +475,46 @@ fn slot_starts_use_the_executing_codes_duration() {
 }
 
 #[test]
-fn a_window_starts_with_the_imported_states_successor() {
+fn a_window_starts_with_the_imported_block_unless_it_changed_the_runtime() {
     let code = aura_counting("window_slots", 1, &6000_u64.encode(), false);
     let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
-    let (directory, store, headers, mut authority, _) =
-        code::history(&[state.clone(), state.clone()], 8, json!({}));
-    let path = directory.path().join("block-times-1");
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
-    code::advance(&store, &mut authority, &headers[1], &state, &state);
-    assert_eq!(std::fs::read(&path).unwrap(), 9_u64.to_le_bytes());
-    let clock = store.read_view().clock().unwrap();
-    assert_eq!(clock.blocks(), 9..=9);
-    assert_matches!(
-        clock.require(&(8..=9)),
-        Err(shukuzo_store::StoreError::MissingTimeCode { first: 8, last: 8 })
-    );
-    assert_eq!(clock.at(9).unwrap(), 54000);
+    let states = [state.clone(), state.clone()];
+    let root = sp_trie::LayoutV1::<BlakeTwo256>::trie_root(&state);
+    for changed in [false, true] {
+        let mut imported = shukuzo_test_support::history::header(8, sp_core::H256::zero(), root);
+        if changed {
+            imported.digest.push(sp_runtime::DigestItem::RuntimeEnvironmentUpdated);
+        }
+        let next = shukuzo_test_support::history::child(&imported, root);
+        let (directory, store, headers, mut authority, _) = code::history_from_headers(
+            &states,
+            vec![imported, next],
+            json!({}),
+            shukuzo_store::pruning::Pruning::default(),
+            code::hard_forks,
+        );
+        let path = directory.path().join("block-times-1");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        let clock = store.read_view().clock().unwrap();
+        assert_eq!(clock.at(8).ok(), (!changed).then_some(48000));
+        code::advance(&store, &mut authority, &headers[1], &state, &state);
+        assert_eq!(std::fs::read(&path).unwrap(), 9_u64.to_le_bytes());
+        let clock = store.read_view().clock().unwrap();
+        assert_eq!(clock.at(9).unwrap(), 54000);
+        assert_matches!(clock.at(7), Err(shukuzo_store::StoreError::MissingHistory { block: 7 }));
+        if changed {
+            assert_eq!(clock.blocks(), 9..=9);
+            assert_matches!(
+                clock.require(&(8..=9)),
+                Err(shukuzo_store::StoreError::MissingTimeCode { first: 8, last: 8 })
+            );
+        } else {
+            assert_eq!(clock.blocks(), 8..=9);
+            let mut times = Vec::new();
+            clock.gather(&[(8, 9)], |time| times.push(time)).unwrap();
+            assert_eq!(times, [48000, 54000]);
+        }
+    }
 }
 
 #[test]

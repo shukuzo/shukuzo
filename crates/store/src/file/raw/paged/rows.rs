@@ -8,6 +8,7 @@
 use core::cmp::Ordering;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
 use core::{fmt, mem};
+use std::sync::Arc;
 
 use crate::file::raw::paged::{At, Decoding, Descriptor, Loaded, Pages, Version};
 use crate::file::raw::{self, Reads, Row, StorageRow, Workspace};
@@ -344,7 +345,8 @@ pub struct BlockRows<'file> {
     pages: Pages<'file>,
     decoding: Decoding,
     blocks: RangeInclusive<u32>,
-    prefix: Option<Vec<u8>>,
+    /// The key prefixes read, in key order and none under another; every key where absent.
+    prefixes: Option<Arc<[Vec<u8>]>>,
     reverse: bool,
     scanned: Option<(u32, Vec<u8>)>,
     chrono: BlockScan,
@@ -604,6 +606,73 @@ impl<'file> KeyRows<'file> {
         Ok(self.next_key()?.map(|next| next.block))
     }
 
+    /// Advances an exact-key cursor to the first version at or past `target` in its reading
+    /// direction without touching any value pages.
+    pub(crate) fn seek_block(&mut self, target: u32) -> Result<Option<u32>, StoreError> {
+        let KeyBound::Exact { key: _, direction } = self.bound else {
+            return Err(StoreError::InvalidCursor);
+        };
+        let Some(current) = self.next_key()? else { return Ok(None) };
+        let reached = match direction {
+            Direction::Forward => current.block >= target,
+            Direction::Reverse => current.block <= target,
+        };
+        if reached {
+            return Ok(Some(current.block));
+        }
+        let domain = self.pages.descriptor().domain;
+        let run = self.keyed.run.as_ref().expect("next_key positioned the exact run");
+        self.keyed.next = None;
+        let next = match direction {
+            Direction::Forward => {
+                let bound = target.max(*self.blocks.start());
+                if bound > *self.blocks.end() {
+                    self.skip_run();
+                    return Ok(None);
+                }
+                let index = run.from(u64::from(bound.saturating_sub(domain.first)), domain);
+                if index >= run.count() {
+                    self.skip_run();
+                    return Ok(None);
+                }
+                let (offset, len) = run.version(index, domain);
+                let block = domain.first + offset;
+                if !self.blocks.contains(&block) {
+                    self.skip_run();
+                    return Ok(None);
+                }
+                self.keyed.index = index;
+                Next { index, block, len }
+            }
+            Direction::Reverse => {
+                let bound = target.min(*self.blocks.end());
+                if bound < *self.blocks.start() {
+                    self.skip_run();
+                    return Ok(None);
+                }
+                let Some(diff) = bound.checked_sub(domain.first) else {
+                    self.skip_run();
+                    return Ok(None);
+                };
+                let after = run.from(u64::from(diff) + 1, domain);
+                let Some(index) = after.checked_sub(1) else {
+                    self.skip_run();
+                    return Ok(None);
+                };
+                let (offset, len) = run.version(index, domain);
+                let block = domain.first + offset;
+                if !self.blocks.contains(&block) {
+                    self.skip_run();
+                    return Ok(None);
+                }
+                self.keyed.index = after;
+                Next { index, block, len }
+            }
+        };
+        self.keyed.next = Some(next);
+        Ok(Some(next.block))
+    }
+
     /// Reads the next page of rows within `allowance` bytes, or `None` when exhausted.
     pub fn read(&mut self, allowance: usize) -> Result<Option<Vec<Row>>, StoreError> {
         let Some(required) = self.required()? else { return Ok(None) };
@@ -835,14 +904,14 @@ impl<'file> BlockRows<'file> {
     pub(crate) fn new(
         pages: Pages<'file>,
         blocks: RangeInclusive<u32>,
-        prefix: Option<Vec<u8>>,
+        prefixes: Option<Arc<[Vec<u8>]>>,
         direction: Direction,
     ) -> Self {
         Self {
             pages,
             decoding: Decoding::default(),
             blocks,
-            prefix,
+            prefixes,
             reverse: direction == Direction::Reverse,
             scanned: None,
             chrono: BlockScan::default(),
@@ -941,11 +1010,6 @@ impl<'file> BlockRows<'file> {
         };
         self.walk(&mut pass)?;
         Ok(count)
-    }
-
-    /// The next selected block.
-    pub(crate) fn block(&mut self) -> Result<Option<u32>, StoreError> {
-        Ok(self.next_entry()?.map(|kept| kept.block))
     }
 
     /// Resumes block-order delivery after the logical position (block, key).
@@ -1096,20 +1160,21 @@ impl<'file> BlockRows<'file> {
     /// Reads once each page whose block span meets the pass's blocks before its cut, and keeps
     /// the rows of its runs that the pass has room for.
     fn walk(&mut self, pass: &mut Pass<'_>) -> Result<(), StoreError> {
-        let index = self.pages.index();
-        let mut page = match self.prefix.as_deref() {
-            _ if index.len() == 0 || pass.window.start > pass.window.end => None,
-            Some(prefix) if self.pages.past(&Bound::Included(prefix)) => None,
-            // A prefix before the first fence, the region's first key, starts at the first
-            // page.
-            Some(prefix) => Some(match index.seek(prefix) {
-                Some(page) => page,
-                None => index.first_fenced(),
-            }),
-            None => Some(index.first_fenced()),
-        };
-        // Bound: advance one fenced page until the prefix, pass or file ends.
-        'pages: while let Some(at) = page {
+        if self.pages.index().len() == 0 || pass.window.start > pass.window.end {
+            return Ok(());
+        }
+        let (prefixes, whole) = (self.prefixes.clone(), [Vec::new()]);
+        // reason: every key starts with the empty prefix.
+        let mut left = prefixes.as_deref().unwrap_or(&whole);
+        let mut page = Some(self.pages.index().first_fenced());
+        // Bound: advance one fenced page until the prefixes, pass or file ends.
+        while let Some(mut at) = page {
+            let Some(prefix) = left.first() else { break };
+            if self.pages.past(&Bound::Included(prefix)) {
+                break;
+            }
+            // reason: a prefix before the region's first key starts at the first page.
+            at = at.max(self.pages.index().seek(prefix).unwrap_or(at));
             if let Some(counted) = &pass.counted {
                 crate::import::require_active(counted.active)?;
             }
@@ -1120,22 +1185,24 @@ impl<'file> BlockRows<'file> {
             if max < low || min > high {
                 continue;
             }
-            // reason: a Header page holds one run.
-            let runs = match fences.part(at) {
-                raw::paged::Part::Runs => usize::MAX,
-                raw::paged::Part::Header | raw::paged::Part::More | raw::paged::Part::Values => 1,
-            };
-            for run in 0..runs {
-                let loaded = self.pages.checked(|pages| pages.load(&mut self.decoding, at, run))?;
-                let Some(loaded) = loaded else { break };
-                match self.prefix.as_deref() {
-                    Some(prefix) if !loaded.key().starts_with(prefix) && loaded.key() > prefix => {
-                        break 'pages;
-                    }
-                    Some(prefix) if !loaded.key().starts_with(prefix) => continue,
-                    Some(_) | None => {}
+            let mut run = 0;
+            // Bound: each pass reads a later run of the page.
+            while let Some(sought) = left.first()
+                && let Some(loaded) =
+                    self.pages.checked(|pages| pages.load(&mut self.decoding, at, run, sought))?
+            {
+                run = cast::widen_u32_to_usize(loaded.at.run) + 1;
+                let key = loaded.key();
+                // Bound: each pass drops one of the finite prefixes, which ends before `key`.
+                while let [ended, later @ ..] = left
+                    && key > ended.as_slice()
+                    && !key.starts_with(ended)
+                {
+                    left = later;
                 }
-                self.keep_run(pass, loaded)?;
+                if left.first().is_some_and(|next| key.starts_with(next)) {
+                    self.keep_run(pass, loaded)?;
+                }
             }
         }
         Ok(())
@@ -1286,14 +1353,6 @@ mod tests {
     use crate::file::raw::paged::rows::KeyRows;
 
     impl KeyRows<'_> {
-        pub(crate) fn decoded_bytes(&self) -> usize {
-            self.decoding.context.iter().map(zstd::zstd_safe::DCtx::sizeof).sum::<usize>()
-                + self.pages.dictionary.iter().map(|dictionary| dictionary.sizeof()).sum::<usize>()
-                + self.pages.last.iter().map(|(_, page)| page.len()).sum::<usize>()
-                + self.pages.last_array.iter().flatten().map(|(_, page)| page.len()).sum::<usize>()
-                + self.keyed.run.iter().map(|run| run.held.len()).sum::<usize>()
-        }
-
         pub(crate) const fn reads_mut(&mut self) -> &mut crate::file::raw::paged::rows::Reads {
             self.pages.reads_mut()
         }

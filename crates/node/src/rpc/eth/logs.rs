@@ -1,10 +1,12 @@
+//! The logs of a block or a range.
+
+use core::ops::RangeInclusive;
 use core::time::Duration;
 use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) use filter::{BlockScope, Bloom, Filter, RawFilter};
-use jsonrpsee::core::RegisterMethodError;
-use jsonrpsee::{Extensions, RpcModule};
+use jsonrpsee::Extensions;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use shukuzo_core::block::Block;
@@ -12,14 +14,17 @@ use shukuzo_store::ethereum::{Scope, Target};
 use sp_blockchain::{HeaderBackend as _, Info};
 use sp_core::H256;
 
-use crate::rpc::answer::{Response, ResponseLimit};
+use crate::boundary;
+use crate::boundary::wire::EthLogsRequest;
+use crate::rpc::answer::{Allocation, Producer, Response, ResponseLimit, Writer};
 use crate::rpc::concurrency::Subscription;
 use crate::rpc::eth::receipt::{self, LogInclusion};
 use crate::rpc::eth::wire::BlockNumberOrHash;
 use crate::rpc::eth::{EthError, block};
+use crate::rpc::server::Entry;
 use crate::rpc::{RpcError, RuntimeCalls};
 
-mod filter;
+pub mod filter;
 
 /// The shipped Subtensor log-query limit and timeout, for exact hashes and ranges alike.
 pub(crate) const MAX_LOGS: usize = 10_000;
@@ -30,13 +35,9 @@ pub(crate) struct FilterParams {
     pub filter: RawFilter,
 }
 
-pub(crate) fn module(
-    runtime_calls: RuntimeCalls,
-    clock: fn() -> Instant,
-) -> Result<RpcModule<()>, RegisterMethodError> {
-    let mut module = RpcModule::new((runtime_calls, clock));
-    let _ = module.register_blocking_method("eth_getLogs", |params, context, ext| {
-        let (calls, now) = context.as_ref();
+/// `eth_getLogs`, whose rows go into the answer as they were counted.
+pub(crate) fn entry(calls: RuntimeCalls, clock: fn() -> Instant) -> (&'static str, Entry) {
+    let producer: Arc<Producer> = Arc::new(move |params, ext, writer| {
         let _filter_guard = ext
             .get::<crate::rpc::eth::filters::Owner>()
             .ok_or(EthError::Internal("filter owner is unavailable"))?
@@ -46,9 +47,9 @@ pub(crate) fn module(
             Ok(FilterParams { filter: sequence.next().map_err(Box::new)? })
         })?;
         let filter = named.filter.into_filter()?;
-        query(calls, &ext, &filter, *now)
-    })?;
-    Ok(module.remove_context())
+        query(&calls, ext, &filter, clock)?.write(writer)
+    });
+    ("eth_getLogs", Entry::Native(producer))
 }
 
 fn read(source: sp_blockchain::Error) -> EthError {
@@ -130,15 +131,19 @@ pub(crate) fn upper(
 /// identity at which the traversal terminates.
 struct Range {
     tip: H256,
-    blocks: u64,
+    blocks: RangeInclusive<u32>,
     first: Option<H256>,
 }
 
 fn range(calls: &RuntimeCalls, filter: &Filter) -> Result<Option<Range>, RpcError> {
     let from_selector = match filter.scope() {
         BlockScope::BlockHash(hash) => {
-            return Ok(block::occurrence(calls, Target::Block, hash, Scope::Retained)?
-                .map(|(tip, _)| Range { tip, blocks: 1, first: None }));
+            let Some((tip, _)) = block::occurrence(calls, Target::Block, hash, Scope::Retained)?
+            else {
+                return Ok(None);
+            };
+            let number = calls.client.number(tip).map_err(read)?.ok_or(EthError::MissingHeader)?;
+            return Ok(Some(Range { tip, blocks: number..=number, first: None }));
         }
         BlockScope::Range { from, to: _ } => from.as_ref(),
     };
@@ -159,7 +164,7 @@ fn range(calls: &RuntimeCalls, filter: &Filter) -> Result<Option<Range>, RpcErro
         }
         hash
     };
-    Ok(Some(Range { tip: hash, blocks: u64::from(to) - u64::from(from) + 1, first }))
+    Ok(Some(Range { tip: hash, blocks: from..=to, first }))
 }
 
 pub(crate) fn query(
@@ -167,26 +172,43 @@ pub(crate) fn query(
     extensions: &Extensions,
     filter: &Filter,
     clock: fn() -> Instant,
-) -> Result<Vec<Box<RawValue>>, RpcError> {
-    let mut output = Output::started(clock);
-    let Some(range) = range(calls, filter)? else { return Ok(output.rows) };
-    let response = limit(extensions);
-    let mut native = range.tip;
-    for remaining in (1..=range.blocks).rev() {
-        if remaining == 1 && range.first.is_some_and(|hash| hash != native) {
+) -> Result<Output, RpcError> {
+    let mut output = Output::started(extensions, clock)?;
+    let Some(range) = range(calls, filter)? else { return Ok(output) };
+    let Range { tip: mut native, blocks, first } = range;
+    let from = *blocks.start();
+    let finalized = calls.client.info().finalized_number;
+    let mut walked = false;
+    // Bound: each pass moves to the parent of a block above the first or ends with the range.
+    for number in blocks.rev() {
+        if !Response::of(extensions).is_awaited() {
+            return Err(RpcError::Busy);
+        }
+        let block_start = output.rows.len();
+        if !walked && number <= finalized {
+            let canonical = calls.client.hash(number).map_err(read)? == Some(native);
+            let joined = first.is_none() || calls.client.hash(from).map_err(read)? == first;
+            walked = !(canonical
+                && joined
+                && output.stored(calls, extensions, filter, from..=number)?);
+            if !walked {
+                output.rows.get_mut(block_start..).expect("a range only appends rows").reverse();
+                break;
+            }
+        }
+        if number == from && first.is_some_and(|hash| hash != native) {
             return Err(RpcError::from(EthError::Internal(
                 "log range endpoints have different ancestry",
             )));
         }
-        let block_start = output.rows.len();
         // The parent chain is stable even across a reorg. Reverse each block's rows here,
         // then the whole result, to return ascending blocks with their original log order.
-        native = output.block(calls, response, filter, &native, LogInclusion::Included)?;
+        native = output.block(calls, extensions, filter, &native, LogInclusion::Included)?;
         output.rows.get_mut(block_start..).expect("a block only appends rows").reverse();
     }
     timed(output.start, clock())?;
     output.rows.reverse();
-    Ok(output.rows)
+    Ok(output)
 }
 
 /// Subscriptions keep only the limit after releasing the request account.
@@ -220,30 +242,43 @@ impl Deadline {
 /// The same incremental byte, time and result bounds apply to reads and filter polls.
 pub(crate) struct Output {
     rows: Vec<Box<RawValue>>,
+    /// The length of the rows as a JSON list.
     bytes: usize,
+    room: Allocation,
     start: Instant,
     clock: fn() -> Instant,
 }
 
 impl Output {
-    pub(crate) fn started(clock: fn() -> Instant) -> Self {
-        Self { rows: Vec::new(), bytes: 2, start: clock(), clock }
+    pub(crate) fn started(
+        extensions: &Extensions,
+        clock: fn() -> Instant,
+    ) -> Result<Self, RpcError> {
+        let room = Allocation::held(extensions, 0)?;
+        Ok(Self { rows: Vec::new(), bytes: 2, room, start: clock(), clock })
     }
 
     /// Appends the logs of block `native` that `filter` matches and answers its parent.
     pub(crate) fn block(
         &mut self,
         calls: &RuntimeCalls,
-        response: ResponseLimit,
+        extensions: &Extensions,
         filter: &Filter,
         native: &H256,
         presence: LogInclusion,
     ) -> Result<H256, RpcError> {
+        let response = Response::of(extensions);
         let maximum = response.maximum();
-        let Self { rows, bytes, start, clock } = self;
+        let Self { rows, bytes, room, start, clock } = self;
+        if !response.is_awaited() {
+            return Err(RpcError::Busy);
+        }
         timed(*start, clock())?;
         let header = block::read_header(calls, native, "Fetch log range header failed")?;
         receipt::logs(calls, native, &header, filter.bloom(), |log| {
+            if !response.is_awaited() {
+                return Err(RpcError::Busy);
+            }
             timed(*start, clock())?;
             if !filter.matches(&log.source.address, &log.source.topics) {
                 return Ok(());
@@ -270,6 +305,7 @@ impl Output {
             if !response.fits(next) {
                 return Err(RpcError::Exceeded { maximum });
             }
+            room.hold(extensions, size_of::<Box<RawValue>>() + row.get().len())?;
             rows.push(row);
             *bytes = next;
             Ok(())
@@ -277,7 +313,54 @@ impl Output {
         Ok(header.parent_hash)
     }
 
-    pub(crate) fn into_rows(self) -> Vec<Box<RawValue>> {
-        self.rows
+    /// The rows, their length as a JSON list and the room they hold.
+    pub(crate) fn into_parts(self) -> (Vec<Box<RawValue>>, usize, Allocation) {
+        (self.rows, self.bytes, self.room)
+    }
+
+    /// Writes the rows as a JSON list, each released once it is written.
+    pub(crate) fn write(self, writer: &mut Writer<&[Extensions]>) -> Result<(), RpcError> {
+        let Self { rows, bytes, room: _room, start: _, clock: _ } = self;
+        // The brace that ends the response follows the result.
+        writer.reserve(bytes + 1)?;
+        writer.list(rows, |writer, row| writer.append(row.get().as_bytes()))
+    }
+
+    /// Appends the logs of the finalized `blocks` that `filter` matches, in ascending order.
+    /// Answers false, and appends nothing, where the node's history does not cover them.
+    fn stored(
+        &mut self,
+        calls: &RuntimeCalls,
+        extensions: &Extensions,
+        filter: &Filter,
+        blocks: RangeInclusive<u32>,
+    ) -> Result<bool, RpcError> {
+        let before = (self.rows.len(), self.bytes, self.room.bytes());
+        let mut next = Some(*blocks.start());
+        // Bound: each step starts after the blocks of the one before and ends with the range.
+        while let Some(first) = next {
+            if !Response::of(extensions).is_awaited() {
+                return Err(RpcError::Busy);
+            }
+            timed(self.start, (self.clock)())?;
+            let last = boundary::step_end(first, *blocks.end());
+            let request = EthLogsRequest { first, last, bloom: filter.bloom().clone() };
+            let step = calls.client.backend().boundary().call(request);
+            let Some(step) = step.map_err(|error| read(error.into_blockchain_error()))? else {
+                self.rows.truncate(before.0);
+                self.bytes = before.1;
+                self.room.shrink(self.room.bytes() - before.2);
+                return Ok(false);
+            };
+            for native in &step.blocks {
+                let _ = self.block(calls, extensions, filter, native, LogInclusion::Included)?;
+            }
+            next = match step.next {
+                Some(block) => Some(block),
+                None if last < *blocks.end() => Some(last + 1),
+                None => None,
+            };
+        }
+        Ok(true)
     }
 }

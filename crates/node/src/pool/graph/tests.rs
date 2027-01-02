@@ -1032,7 +1032,7 @@ fn pruned_future_providers_and_failed_promotions_keep_sdk_watch_statuses() {
 }
 
 #[test]
-fn a_failed_pruning_root_keeps_the_sdk_status_of_its_unlocked_future() {
+fn a_failed_pruning_root_leaves_what_waits_for_it_in_future() {
     futures::executor::block_on(async {
         let rows = [
             (1, sdk::validity(100, &[], &[30])),
@@ -1051,10 +1051,33 @@ fn a_failed_pruning_root_keeps_the_sdk_status_of_its_unlocked_future() {
             actual.updates.statuses,
             [(sdk::hash(&development::extrinsic(2)), TransactionStatus::Dropped)]
         );
-        assert!(!graph.contains(&sdk::hash(&development::extrinsic(3))));
         assert_eq!(hashes(&graph.ready().unwrap()), sdk::inventory(&sdk));
-        status(&graph, &sdk);
+        assert!(graph.contains(&sdk::hash(&development::extrinsic(3))));
+        assert_eq!(graph.status().future, 1);
     });
+}
+
+#[test]
+fn a_transaction_waits_until_its_provider_is_ready() {
+    let waiting = sdk::hash(&development::extrinsic(3));
+    let import = |graph: &mut Graph, id, requires: &[u8], provides: &[u8]| {
+        let validity = sdk::validity(1, requires, provides).unwrap();
+        graph.import(transaction(development::extrinsic(id)), validity).unwrap().updates.statuses
+    };
+    let (mut graph, _, _) = new(&[], options());
+    let _ = import(&mut graph, 2, &[10], &[20, 30]);
+    let _ = import(&mut graph, 3, &[20], &[40]);
+    assert_eq!(
+        import(&mut graph, 1, &[], &[10, 30]),
+        [
+            (sdk::hash(&development::extrinsic(1)), TransactionStatus::Ready),
+            (sdk::hash(&development::extrinsic(2)), TransactionStatus::Invalid),
+        ]
+    );
+    assert_eq!((graph.status().ready, graph.status().future), (1, 1));
+    let statuses = import(&mut graph, 4, &[], &[20]);
+    assert_eq!(statuses.last(), Some(&(waiting, TransactionStatus::Ready)));
+    assert_eq!(graph.status().future, 0);
 }
 
 #[test]

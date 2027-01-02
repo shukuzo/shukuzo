@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{AsArray as _, RecordBatch};
-use arrow::datatypes::{Int64Type, UInt32Type};
+use arrow::datatypes::{DataType, Int64Type, UInt32Type};
 use frame_metadata::v14::{StorageEntryType, StorageHasher};
-use futures::StreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _};
 use parity_scale_codec::Encode as _;
 use scale_info::MetaType;
 use shukuzo_store::Store;
@@ -207,6 +207,175 @@ async fn changes_count_genesis_lists_and_deletes_once() {
         assert_eq!(rows.num_rows(), 1);
         assert!(arrow::array::Array::is_valid(values, 0));
         assert_eq!(values.value_length(0), 0_i32);
+    }
+}
+
+/// Whether a filter keeps the pair of keys.
+type Keeps = fn(u16, u16) -> bool;
+
+/// The changes a filter on the keys of a map keeps are the only ones a scan reads.
+#[tokio::test]
+async fn changes_read_only_the_rows_under_the_keys_a_filter_names() {
+    let metadata = shukuzo_test_support::runtime::storage_metadata(
+        ("Measure", 7),
+        "Measure",
+        "Pairs",
+        StorageEntryType::Map {
+            hashers: vec![StorageHasher::Identity; 2],
+            key: scale_info::meta_type::<(u16, u16)>(),
+            value: scale_info::meta_type::<u32>(),
+        },
+    );
+    let code = shukuzo_test_support::runtime::metadata_code(1, 1, metadata);
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Measure", "Pairs");
+    let states: Vec<_> = (0_u32..7)
+        .map(|block| {
+            let pairs = (0_u16..20).flat_map(|first| (0_u16..3).map(move |second| (first, second)));
+            let mut state =
+                BTreeMap::from([(Vec::from(sp_storage::well_known_keys::CODE), code.clone())]);
+            state.extend(
+                pairs
+                    .filter(|(first, second)| u32::from(first + second) % 3 != block % 3)
+                    .map(|pair| ([prefix.as_slice(), &pair.encode()].concat(), block.encode())),
+            );
+            state
+        })
+        .collect();
+    let (_directory, store, headers, mut authority, _) =
+        tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    let filters: [(&str, Keeps); 5] = [
+        ("key_0 IN (19, 3, 7)", |first, _| matches!(first, 3 | 7 | 19)),
+        ("key_0 = 3 AND key_1 IN (0, 2)", |first, second| first == 3 && second != 1),
+        ("key_0 = 5 OR (key_0 = 6 AND key_1 = 1)", |first, second| {
+            first == 5 || (first == 6 && second == 1)
+        }),
+        ("key_0 IN (SELECT * FROM (VALUES (3), (7)))", |first, _| matches!(first, 3 | 7)),
+        ("key_0 IN (20, 21)", |_, _| false),
+    ];
+    for closed in [false, true] {
+        if closed {
+            while tests::close(&store).is_some() {}
+        }
+        for order in ["", " DESC"] {
+            let read = async |filter: &str| {
+                let sql = format!(
+                    "SELECT block, key_0, key_1, value FROM changes.Measure.Pairs WHERE {filter} ORDER BY block{order}, key_0, key_1"
+                );
+                let head = crate::session::tests::Head::new(Arc::clone(&store));
+                let session = head.session(None).unwrap().unwrap();
+                let (plan, stream) = tests::executed(&session, &sql).await;
+                let batches: Vec<_> = stream.try_collect().await.unwrap();
+                let mut rows = Vec::new();
+                for batch in &batches {
+                    let numbers = |column: usize| {
+                        let column = arrow::compute::cast(batch.column(column), &DataType::UInt32);
+                        column.unwrap().as_primitive::<UInt32Type>().iter().collect::<Vec<_>>()
+                    };
+                    let columns = [0, 1, 2, 3].map(numbers);
+                    rows.extend(
+                        (0..batch.num_rows())
+                            .map(|row| columns.each_ref().map(|column| column[row])),
+                    );
+                }
+                (rows, tests::metric(&plan, "rows_read").iter().sum::<usize>())
+            };
+            let (whole, _) = read("true").await;
+            for (filter, keeps) in filters {
+                let kept = |row: &&[Option<u32>; 4]| {
+                    let [first, second] = [row[1], row[2]].map(|key| key.unwrap() as u16);
+                    keeps(first, second)
+                };
+                let expected: Vec<_> = whole.iter().filter(kept).copied().collect();
+                let (rows, read) = read(filter).await;
+                assert_eq!(rows, expected, "{filter}{order}");
+                assert_eq!(read, expected.len(), "{filter}{order}");
+            }
+        }
+    }
+}
+
+/// A store of `blocks` blocks, each of which writes one key of a map, its own number.
+fn numbered(blocks: u32) -> (Scratch, Arc<Store>) {
+    let metadata = shukuzo_test_support::runtime::storage_metadata(
+        ("Measure", 7),
+        "Measure",
+        "Writes",
+        StorageEntryType::Map {
+            hashers: vec![StorageHasher::Identity],
+            key: scale_info::meta_type::<u32>(),
+            value: scale_info::meta_type::<u32>(),
+        },
+    );
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Measure", "Writes");
+    let now = frame_decode::storage::encode_storage_key_prefix("Timestamp", "Now");
+    let mut state = BTreeMap::from([(
+        Vec::from(sp_storage::well_known_keys::CODE),
+        shukuzo_test_support::runtime::metadata_code(1, 1, metadata),
+    )]);
+    let states: Vec<_> = (0..blocks)
+        .map(|block| {
+            let key = [prefix.as_slice(), &block.encode()].concat();
+            let _ = state.insert(key, (1000 - block).encode());
+            let _ = state.insert(Vec::from(now), (u64::from(block) * 1000).encode());
+            state.clone()
+        })
+        .collect();
+    let (directory, store, headers, mut authority, _) =
+        tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    (directory, store)
+}
+
+/// A sort hands the scan its least kept value, which the scan applies before the other filters and
+/// before it reads the rest of a row.
+#[tokio::test]
+async fn a_top_list_keeps_its_rows_whatever_it_orders_by() {
+    let (_directory, store) = numbered(32);
+    // The genesis block has no time, so it is last. A subquery filters above the scan, which must
+    // not divide by the value it rejects.
+    for (order, expected) in [
+        ("ORDER BY value DESC", [0, 1]),
+        ("ORDER BY block", [0, 1]),
+        ("ORDER BY timestamp", [1, 2]),
+        ("WHERE value <> (SELECT 1000) ORDER BY value DESC", [1, 2]),
+        ("WHERE value <> (SELECT 995) ORDER BY 100 / (995 - value) DESC", [6, 7]),
+    ] {
+        let mut session = tests::session(&store).await;
+        let config = session.state().config().clone().with_batch_size(4);
+        *session.state_mut().config_mut() = config;
+        let sql = format!("SELECT * FROM Measure.Writes {order} LIMIT 2");
+        let rows = tests::rows(&mut session, &sql).await;
+        let keys = rows.column_by_name("key_0").unwrap().as_primitive::<UInt32Type>();
+        assert_eq!(keys.values(), &expected, "{sql}");
+    }
+}
+
+/// The store keeps which files hold the writes of a key: its changes read no others.
+#[tokio::test]
+async fn the_changes_of_whole_keys_read_only_the_files_that_hold_them() {
+    let (_directory, store) = numbered(161);
+    while tests::close(&store).is_some() {}
+    let session = tests::session(&store).await;
+    let read = async |filter: &str| {
+        let sql =
+            format!("SELECT block FROM changes.Measure.Writes WHERE block <= 159 AND {filter}");
+        let (plan, stream) = tests::executed(&session, &sql).await;
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        let blocks = batches.iter().flat_map(|batch| batch.column(0).as_primitive::<UInt32Type>());
+        let payloads = ["payloads_read", "payloads_cached"]
+            .map(|name| tests::metric(&plan, name).into_iter().sum::<usize>());
+        (blocks.flatten().collect::<Vec<_>>(), payloads.into_iter().sum::<usize>())
+    };
+    let (blocks, whole) = read("key_0 % 40 = 3").await;
+    assert_eq!(blocks, [3, 43, 83, 123]);
+    assert!(whole >= 5, "{whole}");
+    for (filter, expected, files) in
+        [("key_0 = 83", &[83][..], 1), ("key_0 IN (123, 43, 500)", &[43, 123], 2)]
+    {
+        let (blocks, payloads) = read(filter).await;
+        assert_eq!(blocks, expected, "{filter}");
+        assert_eq!(payloads, files, "{filter}");
     }
 }
 

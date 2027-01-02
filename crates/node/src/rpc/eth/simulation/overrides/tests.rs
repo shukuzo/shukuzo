@@ -448,3 +448,96 @@ async fn account_balance_and_nonce_overrides_cover_legacy_aliased_and_refusal_pa
     };
     assert_eq!(error.message(), "missing System.Account metadata");
 }
+
+#[tokio::test]
+async fn disconnected_override_caller_stops_without_applying_state() {
+    let node = crate::rpc::eth::tests::native();
+    let input = crate::rpc::server::tests::input().unwrap();
+    let simulation = crate::rpc::tests::simulation(
+        node.calls(),
+        Arc::clone(&node.remote.pool),
+        Arc::clone(&node.pool),
+        Arc::clone(&input),
+    );
+    let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&node.pool), 1);
+    let request = crate::rpc::answer::Request::admitted(1 << 20, 0, connection.clone(), &input)
+        .await
+        .unwrap();
+    let response = request.response(&jsonrpsee::types::Id::Number(1)).unwrap();
+    let mut ext = jsonrpsee::Extensions::new();
+    let _ = ext.insert(connection);
+    let _ = ext.insert(response);
+
+    // Dropping the request before `with_state` starts ends the call immediately with Busy.
+    drop(request);
+    let early: Result<(), RpcError> =
+        simulation.with_state(&ext, None, |_| panic!("must not run")).await;
+    assert!(matches!(early, Err(RpcError::Busy)));
+
+    // Dropping the request while `Accounts::apply` / `clear_storage` runs stops immediately.
+    let prefix = overrides::map_key(b"EVM", b"AccountStorages", sp_core::H160::zero().as_bytes());
+    let rows = (0..10_u32)
+        .map(|number| {
+            let mut key = Vec::with_capacity(overrides::STORAGE_KEY_BYTES);
+            key.extend_from_slice(&prefix);
+            overrides::append_key(&mut key, H256::from_low_u64_be(u64::from(number)).as_bytes());
+            (key, Some(vec![1; H256::len_bytes()]))
+        })
+        .collect();
+    let _ = crate::rpc::eth::tests::import_storage(&node, rows);
+    let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&node.pool), 1);
+    let request = crate::rpc::answer::Request::admitted(1 << 20, 0, connection.clone(), &input)
+        .await
+        .unwrap();
+    let response = request.response(&jsonrpsee::types::Id::Number(2)).unwrap();
+    let mut ext = jsonrpsee::Extensions::new();
+    let _ = ext.insert(connection);
+    let _ = ext.insert(response);
+    let text = format!(r#"{{"{:#x}":{{"state":{{}}}}}}"#, sp_core::H160::zero());
+    let raw: &RawValue = serde_json::from_str(&text).unwrap();
+    let decoded = overrides::Accounts::decode_async(raw, &input).await.unwrap();
+    let result = simulation
+        .with_state(&ext, None, move |state| {
+            drop(request);
+            decoded.apply(state)
+        })
+        .await;
+    assert!(matches!(result, Err(RpcError::Busy)));
+}
+
+#[tokio::test]
+async fn clear_storage_charges_state_page_before_reading_from_the_node() {
+    let node = crate::rpc::eth::tests::native();
+    let prefix = overrides::map_key(b"EVM", b"AccountStorages", sp_core::H160::zero().as_bytes());
+    let rows = (0..2_000_u32)
+        .map(|number| {
+            let mut key = Vec::with_capacity(overrides::STORAGE_KEY_BYTES);
+            key.extend_from_slice(&prefix);
+            overrides::append_key(&mut key, H256::from_low_u64_be(u64::from(number)).as_bytes());
+            (key, Some(vec![1; H256::len_bytes()]))
+        })
+        .collect();
+    let _ = crate::rpc::eth::tests::import_storage(&node, rows);
+    let text = format!(r#"{{"{:#x}":{{"state":{{}}}}}}"#, sp_core::H160::zero());
+    let raw: &RawValue = serde_json::from_str(&text).unwrap();
+    let empty = OverlayedChanges::<BlakeTwo256>::default();
+    let base_bytes = raw.get().len() * (4 + overrides::ENTRY_FACTOR)
+        + overrides::overlay_node_bytes(empty.changes())
+        + overrides::STORAGE_KEY_BYTES;
+    // Budget fits decoding and the sparse root, but not even one buffered page key.
+    let tight = Arc::new(Budget::try_new(base_bytes + 64).unwrap());
+    let decoded = overrides::Accounts::decode_async(raw, &tight).await.unwrap();
+    let simulation = crate::rpc::tests::simulation(
+        node.calls(),
+        Arc::clone(&node.remote.pool),
+        Arc::clone(&node.pool),
+        Arc::clone(&tight),
+    );
+    let mut ext = jsonrpsee::Extensions::new();
+    let _ = ext.insert(crate::rpc::concurrency::Connection::new(Arc::clone(&node.pool), 1));
+    let refused = simulation.with_state(&ext, None, move |state| decoded.apply(state)).await;
+    assert!(matches!(
+        refused,
+        Err(RpcError::Eth(EthError::OverrideMemory(MemoryError::Exhausted)))
+    ));
+}

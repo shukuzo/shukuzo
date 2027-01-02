@@ -1,8 +1,8 @@
 mod output;
+mod pace;
 
 use core::time::Duration;
-use std::collections::BTreeMap;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -10,7 +10,11 @@ use std::sync::{Arc, mpsc};
 use std::{fs, thread};
 
 use redb::ReadableDatabase as _;
+use rustix::fs::{Mode, OFlags};
+use rustix::process::Pid;
+use rustix::pty::{self, OpenptFlags};
 use shukuzo_core::block::Header;
+use shukuzo_platform::testing;
 use shukuzo_store::{ErrorKind, file};
 use shukuzo_test_support::{runtime, spec};
 use shukuzo_test_utils::wait;
@@ -19,6 +23,8 @@ use sp_runtime::generic::BlockId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
 use sp_storage::well_known_keys;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
 
 use crate::setup;
 
@@ -303,13 +309,15 @@ fn binary_commands() {
     );
     let plain = run(&query_args);
     assert_eq!(plain.stdout, output.stdout);
-    let (_, _, peak) = cost(measured);
-    if cfg!(target_os = "linux") {
-        assert!(peak.is_some_and(|bytes| bytes < 4 << 20), "unexpected peak: {peak:?}");
-    } else {
-        assert_eq!(peak, None);
-    }
-    assert_eq!(plain.stderr, format!("{measured}\n").as_bytes());
+    let (blocks, bytes, peak) = cost(measured);
+    assert!(peak.is_some_and(|bytes| bytes < 4 << 20), "unexpected peak: {peak:?}");
+    let check_cost = |line: &str| {
+        let (got_blocks, got_bytes, got_peak) = cost(line);
+        assert_eq!((got_blocks, got_bytes), (blocks, bytes), "{line}");
+        assert!(got_peak.is_some_and(|bytes| bytes < 4 << 20), "unexpected peak: {got_peak:?}");
+    };
+    let plain_stderr = String::from_utf8(plain.stderr).unwrap();
+    check_cost(plain_stderr.strip_suffix('\n').unwrap());
     for format in ["table", "csv", "json", "parquet"] {
         let path = directory.path().join(format);
         let saved = run(&[
@@ -322,11 +330,13 @@ fn binary_commands() {
             path.to_str().unwrap(),
             query_args[5],
         ]);
-        assert_eq!(saved.stderr, plain.stderr, "{format}");
+        let saved_stderr = String::from_utf8(saved.stderr).unwrap();
+        let saved_line = saved_stderr.strip_suffix('\n').unwrap();
+        check_cost(saved_line);
         assert_eq!(saved.stdout, Vec::<u8>::new());
         let file = fs::read(path).unwrap();
         assert_ne!(file, Vec::<u8>::new());
-        assert!(!file.windows(measured.len()).any(|part| part == measured.as_bytes()));
+        assert!(!file.windows(saved_line.len()).any(|part| part == saved_line.as_bytes()));
     }
     let input = format!(
         "\\at 29\nSELECT value FROM \"Public\".\"Item\";\n\\at {:#x}\nSELECT value FROM \"Public\".\"Item\";\n\\head\nSELECT value FROM \"Public\".\"Item\";\n\\quit\n",
@@ -357,11 +367,7 @@ fn binary_commands() {
     let errors = String::from_utf8(output.stderr).unwrap();
     let (blocks, bytes, peak) = cost(errors.strip_suffix('\n').unwrap());
     assert_eq!((blocks, bytes), (0, 0));
-    if cfg!(target_os = "linux") {
-        assert!(peak >= Some(5 << 20));
-    } else {
-        assert_eq!(peak, None);
-    }
+    assert!(peak >= Some(5 << 20));
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let value = value[0]["value"].as_str().unwrap();
     assert_eq!(value.len(), 5 << 20);
@@ -381,12 +387,8 @@ fn binary_commands() {
         panic!("one refusal and two costs: {errors}");
     };
     assert!(!refusal.contains("bytes held"));
-    if cfg!(target_os = "linux") {
-        assert!(cost(old).2.is_some_and(|bytes| bytes > 0));
-    } else {
-        assert_eq!(cost(old).2, None);
-    }
-    assert_eq!(*latest, *measured);
+    assert!(cost(old).2.is_some_and(|bytes| bytes > 0));
+    check_cost(latest);
     assert_eq!(*refusal, "declarations: no history is kept at block 29");
     assert!(!errors.contains("Tonic error") && !errors.contains("code:"), "{errors}");
     assert!(process.stop("-INT", wait::STOP).success());
@@ -406,6 +408,70 @@ fn a_query_without_a_node_names_the_address() {
         assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
         assert_eq!(stderr.matches(refusal).count(), 1, "{stderr}");
     }
+}
+
+/// Both clients reach a node through a proxy that adds TLS on one address, and refuse the proxy
+/// whose certificate no root of theirs signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clients_reach_a_node_through_tls() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let chain = generated_chain(directory.path());
+    let base = directory.path().join("base");
+    let (process, lines) =
+        node_with(&chain, Some(&base), &["--no-prometheus", "--rpc-cors", "all"], 32);
+    let [rpc, flight] = announced(&lines);
+    let flight = String::from(flight.strip_prefix("http://").unwrap());
+    let [certificate, stranger] =
+        [(); 2].map(|()| rcgen::generate_simple_self_signed([String::from("localhost")]).unwrap());
+    let [trusted, foreign] =
+        [("trusted.pem", &certificate), ("foreign.pem", &stranger)].map(|(name, certificate)| {
+            let path = directory.path().join(name);
+            fs::write(&path, certificate.cert.pem()).unwrap();
+            path
+        });
+    let key = PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der());
+    let mut config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.cert.der().clone()], key.into())
+        .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("localhost:{}", listener.local_addr().unwrap().port());
+    let proxy = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            // reason: a client that refuses the certificate ends its handshake.
+            let Ok(mut client) = acceptor.accept(socket).await else { continue };
+            let is_flight = client.get_ref().1.alpn_protocol() == Some(b"h2");
+            let node = if is_flight { &flight } else { &rpc };
+            let mut node = tokio::net::TcpStream::connect(node).await.unwrap();
+            drop(tokio::spawn(async move {
+                tokio::io::copy_bidirectional(&mut client, &mut node).await
+            }));
+        }
+    });
+    let uri = format!("https://{address}");
+    let through = |roots: &Path, args: &[&str]| {
+        let mut client = command(args);
+        let _ = client.args(["--connect", &uri]).env("SSL_CERT_FILE", roots);
+        let output = collected(&mut client, None, wait::START);
+        let [text, errors] =
+            [output.stdout, output.stderr].map(|bytes| String::from_utf8(bytes).unwrap());
+        (output.status.success(), text, errors)
+    };
+    let (succeeded, text, errors) = through(&trusted, &["query", "SELECT 41 + 1"]);
+    assert!(succeeded && values(&text) == ["42"], "{text}{errors}");
+    let (succeeded, text, errors) = through(&trusted, &["status"]);
+    assert!(succeeded && text.contains(&uri), "{text}{errors}");
+    let cause = "invalid peer certificate: BadSignature";
+    let (succeeded, _, errors) = through(&foreign, &["query", "SELECT 1"]);
+    let refusal = format!("no secure connection to {address}: transport error: {cause}");
+    assert!(!succeeded && errors.contains(&refusal), "{errors}");
+    let (succeeded, _, errors) = through(&foreign, &["status"]);
+    assert!(!succeeded && errors.contains(cause), "{errors}");
+    proxy.abort();
+    assert!(process.stop("-INT", wait::STOP).success());
 }
 
 /// A node that ends while its answer streams leaves the query with a failure that says so.
@@ -457,6 +523,96 @@ fn a_query_whose_node_ends_mid_answer_says_so() {
     );
 }
 
+/// At a terminal a statement that SIGINT stops leaves the shell at its block, and the up arrow
+/// brings back what ran.
+#[test]
+fn a_shell_outlives_a_stopped_statement() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let base = directory.path().join("store");
+    let (store, generated) = setup::native(&base, 29, 31, |base, document| {
+        setup::store(&setup::store_directory(base, document), document, 32)
+    });
+    let chain = directory.path().join("chain.json");
+    fs::write(&chain, &generated.document).unwrap();
+    drop(store);
+    let (node, lines) = node_with(&chain, Some(&base), &["--no-prometheus"], 32);
+    let [_, flight] = announced(&lines);
+    let tables = shell(&["--connect", &flight], "\\tables ic.it\n\\tables ic.i%x\n");
+    let tables = String::from_utf8(tables.stdout).unwrap();
+    let named: Vec<_> = tables.lines().filter(|line| line.contains("VIEW")).collect();
+    assert!(!named.is_empty(), "{tables}");
+    assert!(named.iter().all(|line| line.contains("Public") && line.contains("Item")), "{tables}");
+    let flags = OFlags::RDWR | OFlags::NOCTTY;
+    let terminal = pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    pty::grantpt(&terminal).unwrap();
+    pty::unlockpt(&terminal).unwrap();
+    let name = pty::ptsname(&terminal, Vec::new()).unwrap();
+    let side = fs::File::from(rustix::fs::open(name, flags, Mode::empty()).unwrap());
+    let mut shell = Running::new(
+        command(&["query", "--connect", &flight])
+            .env("TERM", "xterm")
+            .stdin(side.try_clone().unwrap())
+            .stdout(side.try_clone().unwrap())
+            .stderr(side)
+            .spawn()
+            .unwrap(),
+    );
+    let mut terminal = fs::File::from(terminal);
+    let mut output = terminal.try_clone().unwrap();
+    // reason: the terminal is read only as the test asks, so an endless answer blocks the shell.
+    let (send, shown) = mpsc::sync_channel(0);
+    shell.1 = Some(thread::spawn(move || {
+        let mut part = [0; 4096];
+        // Bound: the terminal's reads end with the shell that holds its other side.
+        while let Ok(length @ 1..) = output.read(&mut part) {
+            let _ = send.send(part[..length].to_vec());
+        }
+    }));
+    let mut text = Vec::new();
+    let mut after = |expected: &str| {
+        let deadline = wait::Deadline::new(wait::START);
+        // Bound: the deadline ends the wait for the text.
+        loop {
+            let found = text.windows(expected.len()).position(|part| part == expected.as_bytes());
+            if let Some(start) = found {
+                drop(text.drain(..start + expected.len()));
+                return;
+            }
+            match shown.recv_timeout(deadline.remaining()) {
+                Ok(part) => text.extend(part),
+                Err(error) => {
+                    panic!("no {expected:?}: {error}: {}", String::from_utf8_lossy(&text))
+                }
+            }
+        }
+    };
+    after("shukuzo> ");
+    terminal.write_all(b"\\at 30\r").unwrap();
+    after("shukuzo> ");
+    let endless = b"SELECT value FROM generate_series(1, 100000000000) AS t(value);\r";
+    terminal.write_all(endless).unwrap();
+    after("value\r\n");
+    for _ in 0..2 {
+        let interrupted =
+            Command::new("/bin/kill").args(["-INT", &shell.id().to_string()]).status().unwrap();
+        assert!(interrupted.success());
+    }
+    after("the statement was stopped");
+    terminal
+        .write_all(b"SELECT 'at ' || max(block) AS pin FROM blocks WHERE block > 28;\r")
+        .unwrap();
+    after("at 30");
+    terminal.write_all(b"\x1B[A\r").unwrap();
+    after("at 30");
+    terminal.write_all(b"\\quit\r").unwrap();
+    // reason: the shell's next prompt waits until the terminal has read all before it.
+    drop(shown);
+    let status = wait::exit(shell.0.as_mut().unwrap(), wait::STOP);
+    shell.0 = None;
+    assert!(status.success());
+    assert!(node.stop("-INT", wait::STOP).success());
+}
+
 /// A limit below what the memory plan and store need beside the node's other descriptors.
 const REFUSED: u32 = 96;
 /// An open-file limit above the store's and memory plan's reserved descriptors on any host.
@@ -501,8 +657,7 @@ fn accept_errors_do_not_end_service() {
     );
     let flight = format!("http://{flight_address}");
     let _ = run(&["query", "--connect", &flight, "--format", "json", "SELECT 1 AS value"]);
-    #[cfg(target_os = "linux")]
-    let initial_children = direct_children(process.id());
+    let (serving, _) = serving_child(process.id());
     let upgrade = format!(
         "GET / HTTP/1.1\r\nHost: {rpc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
@@ -525,69 +680,21 @@ fn accept_errors_do_not_end_service() {
         || format!("JSON-RPC at {rpc} did not accept requests after releasing held connections"),
         || try_rpc(&rpc, "system_health", serde_json::json!([]), Duration::from_secs(1)).is_ok(),
     );
-    #[cfg(target_os = "linux")]
-    {
-        let current_children = direct_children(process.id());
-        assert!(
-            initial_children.iter().all(|pid| current_children.contains(pid)),
-            "serving child exited during descriptor exhaustion: before={initial_children:?}, after={current_children:?}"
-        );
-    }
+    let current_children = testing::children(process.id());
+    assert!(
+        current_children.contains(&serving),
+        "serving child exited during descriptor exhaustion: serving={serving:?}, after={current_children:?}"
+    );
     let output = run(&["query", "--connect", &flight, "--format", "json", "SELECT 30 AS value"]);
     let errors = String::from_utf8(output.stderr).unwrap();
     let (blocks, bytes, peak) = cost(errors.strip_suffix('\n').unwrap());
     assert_eq!((blocks, bytes), (0, 0));
-    if cfg!(target_os = "linux") {
-        assert!(peak.is_some_and(|bytes| bytes < 4 << 20), "unexpected peak: {peak:?}");
-    } else {
-        assert_eq!(peak, None);
-    }
+    assert!(peak.is_some_and(|bytes| bytes < 4 << 20), "unexpected peak: {peak:?}");
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
         serde_json::json!([{"value":30}])
     );
     assert!(process.stop("-INT", wait::STOP).success());
-}
-
-#[cfg(target_os = "linux")]
-fn process_tree() -> BTreeMap<u32, Vec<u32>> {
-    let mut tree: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for entry in fs::read_dir("/proc").unwrap() {
-        let Some(pid) =
-            entry.unwrap().file_name().to_str().and_then(|text| text.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
-        let Some((_, rest)) = stat.rsplit_once(") ") else { continue };
-        let Some(ppid) = rest.split_whitespace().nth(1).and_then(|text| text.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        tree.entry(ppid).or_default().push(pid);
-    }
-    tree
-}
-
-#[cfg(target_os = "linux")]
-fn direct_children(root: u32) -> Vec<u32> {
-    process_tree().remove(&root).unwrap_or_default()
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn descendants(root: u32) -> Vec<u32> {
-    let tree = process_tree();
-    let mut found = Vec::new();
-    let mut queue = std::collections::VecDeque::from([root]);
-    while let Some(parent) = queue.pop_front() {
-        if let Some(next) = tree.get(&parent) {
-            for &child in next {
-                found.push(child);
-                queue.push_back(child);
-            }
-        }
-    }
-    found
 }
 
 #[test]
@@ -873,6 +980,70 @@ fn interrupts_fail_and_recover() {
     assert!(node.stop("-INT", wait::STOP).success());
 }
 
+/// The serving process of `node` and its thread count.
+fn serving_child(node: Pid) -> (Pid, usize) {
+    let mut best = None;
+    for pid in testing::children(node) {
+        let count = testing::threads(pid);
+        if best.is_none_or(|(_, most)| count > most) {
+            best = Some((pid, count));
+        }
+    }
+    let (pid, count) = best.expect("the node has a serving process");
+    assert!(count > 1, "the serving process has worker threads");
+    (pid, count)
+}
+
+/// The BLS host functions compute on Rayon's global pool, which the serving process starts and
+/// counts with its other threads, so no call has to start it above the memory limit.
+#[test]
+fn a_runtime_call_multiplies_points_in_the_serving_process() {
+    let version =
+        runtime::version("points", 1, 1, &[("Core", 5), ("Metadata", 1), ("GrandpaApi", 3)]);
+    let authority: sp_consensus_grandpa::AuthorityId =
+        sp_core::ed25519::Public::from_raw([1; 32]).into();
+    let mut data = runtime::Segment::default();
+    let functions = data.exports(&[
+        ("Core_version", version.encode()),
+        ("Metadata_metadata", runtime::empty_metadata().encode().encode()),
+        ("GrandpaApi_grandpa_authorities", vec![(authority, 1_u64)].encode()),
+    ]);
+    // Two uncompressed points at infinity and two nonzero scalars.
+    let mut points = [0; 200];
+    points[0] = 2;
+    points[103] = 64;
+    points[199] = 64;
+    let mut scalars = [0; 72];
+    scalars[0] = 2;
+    scalars[8] = 1;
+    scalars[40] = 2;
+    let (points, scalars) = (data.put(&points), data.put(&scalars));
+    let code = data.module(
+        r#"(import "env" "ext_host_calls_bls12_381_msm_g1_version_1"
+            (func $msm (param i64 i64) (result i64)))"#,
+        &format!(
+            r#"{functions} (func (export "Test_msm") (param i32 i32) (result i64)
+                (call $msm (i64.const {points}) (i64.const {scalars})))"#
+        ),
+    );
+    let top = vec![(well_known_keys::CODE.to_vec(), code)];
+    let root = BlakeTwo256::trie_root(top.clone(), sp_storage::StateVersion::V1);
+    let genesis = shukuzo_test_support::history::header(0, H256::zero(), root);
+    let document = spec::document("points", top, &[spec::fork(0, (genesis.hash(), 0))]);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let chain = directory.path().join("chain.json");
+    fs::write(&chain, serde_json::to_vec(&document).unwrap()).unwrap();
+    let base = directory.path().join("store");
+    let arguments = ["--no-prometheus", "--query-memory=1G"];
+    let (node, lines) = node_with(&chain, Some(&base), &arguments, 32);
+    let [address, _] = announced(&lines);
+    let (serving, before) = serving_child(node.id());
+    let sum = rpc(&address, "state_call", serde_json::json!(["Test_msm", "0x"]), wait::START);
+    assert!(sum.as_str().unwrap().starts_with("0x00"), "{sum}");
+    assert_eq!(testing::threads(serving), before);
+    assert!(node.stop("-INT", wait::STOP).success());
+}
+
 /// A chain finalized from genesis whose genesis holds only Subtensor's spec-447 code, a recorded
 /// Finney vector, whose metadata declares its runtime APIs, and its genesis hash.
 static EXECUTING_CHAIN: std::sync::LazyLock<(Vec<u8>, H256)> = std::sync::LazyLock::new(|| {
@@ -925,8 +1096,8 @@ impl Drop for Running {
 
 impl Running {
     /// The process's id.
-    pub(crate) fn id(&self) -> u32 {
-        self.0.as_ref().unwrap().id()
+    pub(crate) fn id(&self) -> Pid {
+        Pid::from_child(self.0.as_ref().unwrap())
     }
 
     /// Stops the process with `signal`, as an operator does, and returns its exit status.
@@ -1737,4 +1908,26 @@ fn first_service_start_creates_its_key_and_cache() {
     assert_eq!(fs::read(&key).unwrap(), key_bytes);
     assert!(cached);
     assert_eq!(store_identity(), identity);
+}
+
+#[test]
+fn first_default_start_creates_missing_home_directories() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let chain = generated_chain(directory.path());
+    declare(&chain, 32);
+    let document = fs::read(&chain).unwrap();
+    let home = directory.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let mut program = command(&["--flight-port=0", LOOPBACK]);
+    let _ = program.env("HOME", &home).env_remove("XDG_DATA_HOME");
+    let (child, lines) = started(program, &chain, None, &["--no-prometheus"]);
+    let _ = announced(&lines);
+    assert!(child.stop("-TERM", wait::STOP).success());
+    drop(lines);
+    let expected = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/shukuzo")
+    } else {
+        home.join(".local/share/shukuzo")
+    };
+    assert!(setup::store_directory(&expected, &document).join("store.redb").is_file());
 }

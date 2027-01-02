@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayAccessor, ArrayRef, AsArray as _, BinaryArray, FixedSizeBinaryArray,
-    LargeBinaryArray, PrimitiveArray,
+    LargeBinaryArray, PrimitiveArray, StringBuilder,
 };
 use arrow::compute;
 use arrow::datatypes::{
@@ -21,11 +21,18 @@ use arrow::util::display::{
     ArrayFormatter, ArrayFormatterFactory, DisplayIndex, FormatOptions, FormatResult,
 };
 use arrow_json::writer::{self, Encoder, EncoderFactory, EncoderOptions, NullableEncoder};
+use datafusion::common::DataFusionError;
+use datafusion::functions::utils;
+use datafusion::logical_expr::expr_fn::SimpleScalarUDF;
+use datafusion::logical_expr::{ScalarUDF, Signature, Volatility};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use shukuzo_core::scale;
 use shukuzo_kernel::limits::Depth;
+
+use crate::error;
+use crate::session::exported;
 
 /// The file format of an exported result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,17 +178,9 @@ const SCHEMA_DEPTH: Depth = Depth(2048);
 impl Text {
     /// The text of the columns of `schema`.
     pub fn try_new(schema: &Schema) -> Result<Self, ArrowError> {
-        let mut kinds = Vec::with_capacity(schema.fields().len());
-        for field in schema.fields() {
-            let Some(kind) = plain(field.data_type(), SCHEMA_DEPTH) else {
-                return Err(ArrowError::SchemaError(format!(
-                    "the column {} is too deeply nested or has an unsupported type for text output",
-                    field.name()
-                )));
-            };
-            kinds.push(kind);
-        }
-        Ok(Self { kinds })
+        let fields = schema.fields().iter();
+        let kinds = fields.map(|field| printed(field).map(|plain| plain.data_type().clone()));
+        Ok(Self { kinds: kinds.collect::<Result<_, ArrowError>>()? })
     }
 
     /// The text of a plain column. Only nested strings need quotes inside the value.
@@ -208,6 +207,17 @@ impl Text {
 /// Formats one row of `array` in the table's text form.
 pub(crate) fn value_text(array: &dyn Array, row: usize) -> Result<String, ArrowError> {
     Text::formatter(array)?.value(row).try_to_string()
+}
+
+/// `field` in its plain type.
+fn printed(field: &FieldRef) -> Result<FieldRef, ArrowError> {
+    let Some(plain) = plain_field(field, SCHEMA_DEPTH) else {
+        return Err(ArrowError::SchemaError(format!(
+            "the column {} is too deeply nested or has an unsupported type for text output",
+            field.name()
+        )));
+    };
+    Ok(plain)
 }
 
 /// `kind` with every dictionary and run-end encoding replaced by its values' type, at any depth,
@@ -456,11 +466,46 @@ struct Json<W> {
     started: bool,
 }
 
+/// How JSON writes a value: NULL inside it is written, and `Hex` names every byte string.
+fn json_options() -> EncoderOptions {
+    EncoderOptions::default().with_explicit_nulls(true).with_encoder_factory(Arc::new(Hex))
+}
+
+/// `to_json(value)`: the text that a JSON export writes for the value, or NULL for a NULL.
+pub(crate) fn to_json() -> ScalarUDF {
+    ScalarUDF::from(SimpleScalarUDF::new_with_signature(
+        "to_json",
+        Signature::any(1, Volatility::Immutable),
+        DataType::Utf8,
+        Arc::new(utils::make_scalar_function(json, Vec::new())),
+    ))
+}
+
+fn json(arguments: &[ArrayRef]) -> Result<ArrayRef, DataFusionError> {
+    let [array] = arguments else { return Err(error::defect("to_json takes one argument")) };
+    let kind = exported::offset_type(array.data_type());
+    let field = printed(&Arc::new(Field::new("to_json", kind, true)))?;
+    let values = compute::cast(array, field.data_type())?;
+    let options = json_options();
+    let mut encoder = writer::make_encoder(&field, &values, &options)?;
+    let mut output = StringBuilder::new();
+    let mut buffer = Vec::new();
+    for row in 0..values.len() {
+        if encoder.is_null(row) {
+            output.append_null();
+        } else {
+            encoder.encode(row, &mut buffer);
+            output.append_value(core::str::from_utf8(&buffer).map_err(ArrowError::from)?);
+            buffer.clear();
+        }
+    }
+    Ok(Arc::new(output.finish()))
+}
+
 impl<W: Write> Json<W> {
     fn write(&mut self, fields: &Fields, batch: &RecordBatch) -> Result<(), ArrowError> {
         let columns = self.text.columns(batch)?;
-        let options =
-            EncoderOptions::default().with_explicit_nulls(true).with_encoder_factory(Arc::new(Hex));
+        let options = json_options();
         let mut encoders = Vec::with_capacity(columns.len());
         // reason: a batch holds one column for each field of its schema.
         for (field, array) in fields.iter().zip(&columns) {

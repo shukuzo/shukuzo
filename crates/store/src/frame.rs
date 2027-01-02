@@ -2,18 +2,13 @@
 
 use core::fmt;
 use core::num::NonZeroUsize;
-use std::io::{self, IoSlice, IoSliceMut, Read as _};
-use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::io::{self, IoSlice, Read as _};
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use parity_scale_codec::{Decode, Encode, Output};
 use parking_lot::{Condvar, Mutex};
-use rustix::io::Errno;
-use rustix::net::{
-    self, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags,
-};
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::scale;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, Interest};
@@ -33,7 +28,6 @@ const MAX_FRAME_PAYLOAD: usize = FRAME_BYTES - PREFIX_BYTES;
 const LAST: u32 = 1 << 31;
 const ERROR: u32 = 1 << 30;
 const LENGTH_MASK: u32 = !(LAST | ERROR);
-const SPACE: usize = rustix::cmsg_space!(ScmRights(1));
 
 /// Whether a reply frame carries normal reply bytes or an error payload superseding earlier frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,10 +104,6 @@ impl FrameError {
             return Self::Closed;
         }
         Self::Io(error)
-    }
-
-    fn from_errno(error: Errno) -> Self {
-        Self::from_io(io::Error::from_raw_os_error(error.raw_os_error()))
     }
 
     fn from_memory(_error: MemoryError) -> Self {
@@ -258,19 +248,15 @@ async fn read_prefix_async<R: AsyncRead + Unpin>(
     Ok(Some(u32::from_le_bytes(prefix)))
 }
 
-async fn read_raw_body_async<R: AsyncRead + Unpin>(
+/// Asynchronously reads the length of the next length-prefixed payload, before its bytes.
+pub async fn read_request_len_async<R: AsyncRead + Unpin>(
     stream: &mut R,
-    len: usize,
     max_request_bytes: usize,
-    charge: &mut Charge,
-) -> Result<(Vec<u8>, Charge), FrameError> {
+) -> Result<Option<usize>, FrameError> {
+    let Some(size) = read_prefix_async(stream).await? else { return Ok(None) };
+    let len = usize::try_from(size).expect("u32 request length fits usize");
     check_request_len(len, max_request_bytes)?;
-    let mut frame_charge = charge.split(0);
-    let mut bytes = Vec::new();
-    frame_charge.reserve(&mut bytes, len).map_err(FrameError::from_memory)?;
-    bytes.resize(len, 0);
-    let _ = stream.read_exact(&mut bytes).await.map_err(FrameError::from_io)?;
-    Ok((bytes, frame_charge))
+    Ok(Some(len))
 }
 
 /// Asynchronously reads one length-prefixed raw request payload without decoding it, returning
@@ -280,34 +266,15 @@ pub async fn read_raw_request_async<R: AsyncRead + Unpin>(
     max_request_bytes: usize,
     charge: &mut Charge,
 ) -> Result<Option<(Vec<u8>, Charge)>, FrameError> {
-    let Some(size) = read_prefix_async(stream).await? else { return Ok(None) };
-    let len = usize::try_from(size).expect("u32 request length fits usize");
-    read_raw_body_async(stream, len, max_request_bytes, charge).await.map(Some)
-}
-
-/// Asynchronously reads and decodes one length-prefixed request, charging both wire bytes and
-/// decoded allocations against `charge`.
-pub async fn read_request_async<R: AsyncRead + Unpin, T: Decode>(
-    stream: &mut R,
-    max_request_bytes: usize,
-    charge: &mut Charge,
-) -> Result<Option<T>, FrameError> {
-    let Some((bytes, frame_charge)) =
-        read_raw_request_async(stream, max_request_bytes, charge).await?
-    else {
+    let Some(len) = read_request_len_async(stream, max_request_bytes).await? else {
         return Ok(None);
     };
-    let value = decode_charged_request(&bytes, charge)?;
-    drop(bytes);
-    drop(frame_charge);
-    Ok(Some(value))
-}
-
-/// Asynchronously reads one single-byte flow-control acknowledgement frame.
-pub async fn read_ack_async<R: AsyncRead + Unpin>(stream: &mut R) -> Result<(), FrameError> {
-    let mut ack = [0_u8; 1];
-    let _ = stream.read_exact(&mut ack).await.map_err(FrameError::from_io)?;
-    Ok(())
+    let mut frame_charge = charge.split(0);
+    let mut bytes = Vec::new();
+    frame_charge.reserve(&mut bytes, len).map_err(FrameError::from_memory)?;
+    bytes.resize(len, 0);
+    let _ = stream.read_exact(&mut bytes).await.map_err(FrameError::from_io)?;
+    Ok(Some((bytes, frame_charge)))
 }
 
 /// Asynchronously writes `payload` as one or more bounded `FRAME_BYTES` reply chunks.
@@ -325,12 +292,54 @@ pub async fn write_framed_async<W: AsyncWrite + Unpin>(
         let position = if end == total { FramePosition::Last } else { FramePosition::More };
         let frame_kind = if offset == 0 { kind } else { ReplyKind::Reply };
         let header = encode_header(chunk.len(), frame_kind, position);
-        stream.write_all(&header).await.map_err(FrameError::from_io)?;
-        stream.write_all(chunk).await.map_err(FrameError::from_io)?;
+        write_both_async(stream, &header, chunk).await.map_err(FrameError::from_io)?;
         if matches!(position, FramePosition::Last) {
             return Ok(());
         }
         offset = end;
+    }
+}
+
+/// Writes `head` and `tail` as [`write_both`] does.
+async fn write_both_async<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    head: &[u8],
+    tail: &[u8],
+) -> io::Result<()> {
+    let written = stream.write_vectored(&[IoSlice::new(head), IoSlice::new(tail)]).await?;
+    stream.write_all(head.get(written..).unwrap_or(&[])).await?;
+    stream.write_all(tail.get(written.saturating_sub(head.len())..).unwrap_or(&[])).await
+}
+
+/// Asynchronously writes one length-prefixed pre-encoded request.
+pub async fn write_request_async<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    encoded_request: &[u8],
+    max_request_bytes: usize,
+) -> Result<(), FrameError> {
+    check_request_len(encoded_request.len(), max_request_bytes)?;
+    let size = u32::try_from(encoded_request.len()).expect("bounded request length fits u32");
+    write_both_async(stream, &size.to_le_bytes(), encoded_request)
+        .await
+        .map_err(FrameError::from_io)
+}
+
+/// Asynchronously reads one framed reply.
+pub async fn read_raw_async<R: AsyncRead + Unpin>(
+    stream: &mut R,
+) -> Result<RawExchange, FrameError> {
+    let mut bytes = Vec::new();
+    let mut reply = Reply::new(&mut bytes);
+    // Bound: each iteration reads one frame until `LAST` or peer EOF.
+    loop {
+        let header = read_prefix_async(stream).await?.ok_or(FrameError::Closed)?;
+        let _ = stream.read_exact(reply.room(header)?).await.map_err(FrameError::from_io)?;
+        if header & LAST != 0 {
+            return Ok(match reply.kind {
+                ReplyKind::Reply => Ok(bytes),
+                ReplyKind::Error => Err(bytes),
+            });
+        }
     }
 }
 
@@ -340,9 +349,33 @@ pub async fn send_descriptor_async(
     descriptor: BorrowedFd<'_>,
 ) -> Result<(), FrameError> {
     stream
-        .async_io(Interest::WRITABLE, || send_descriptor_once(stream.as_fd(), descriptor))
+        .async_io(Interest::WRITABLE, || {
+            shukuzo_platform::socket::send(stream, &[0], &[descriptor])
+        })
         .await
         .map_err(FrameError::from_io)
+}
+
+/// Receives one file descriptor as [`Wire::receive_descriptor`] does, over a non-blocking stream.
+pub async fn receive_descriptor_async(
+    stream: &tokio::net::UnixStream,
+) -> Result<OwnedFd, FrameError> {
+    stream
+        .async_io(Interest::READABLE, || shukuzo_platform::socket::receive(stream, &mut [0]))
+        .await
+        .map_err(FrameError::from_io)
+        .and_then(only_descriptor)
+}
+
+fn only_descriptor(
+    received: (usize, [Option<OwnedFd>; shukuzo_platform::socket::RIGHTS]),
+) -> Result<OwnedFd, FrameError> {
+    let (count, descriptors) = received;
+    if count == 0 {
+        return Err(FrameError::Closed);
+    }
+    let [Some(descriptor), None, ..] = descriptors else { return Err(FrameError::Malformed) };
+    Ok(descriptor)
 }
 
 /// Node-side streaming reply encoder writing `FRAME_BYTES` chunks without buffering whole replies.
@@ -356,10 +389,10 @@ pub struct Frames<S> {
 }
 
 impl<S> Frames<S> {
-    /// Creates a streaming frame writer over `socket` with one reusable `FRAME_BYTES` buffer.
+    /// Creates a streaming frame writer over `socket`. The first reply makes the one `FRAME_BYTES`
+    /// buffer that all of them use.
     pub fn new(socket: Arc<S>, stream: fn(&S) -> &UnixStream) -> Self {
-        let mut bytes = Vec::with_capacity(FRAME_BYTES);
-        bytes.resize(PREFIX_BYTES, 0);
+        let bytes = vec![0; PREFIX_BYTES];
         Self { pass: Arc::default(), socket, stream, bytes, flags: 0, error: None }
     }
 
@@ -388,7 +421,7 @@ impl<S> Frames<S> {
 
     /// Sends one file descriptor over the underlying Unix socket via `SCM_RIGHTS`.
     pub fn send_descriptor(&self, descriptor: BorrowedFd<'_>) -> Result<(), FrameError> {
-        send_descriptor_once((self.stream)(&self.socket).as_fd(), descriptor)
+        shukuzo_platform::socket::send((self.stream)(&self.socket), &[0], &[descriptor])
             .map_err(FrameError::from_io)
     }
 
@@ -470,6 +503,7 @@ impl<S> Output for Frames<S> {
         while !bytes.is_empty() && self.error.is_none() {
             let available = FRAME_BYTES - self.bytes.len();
             if bytes.len() < available {
+                self.bytes.reserve_exact(available);
                 self.bytes.extend_from_slice(bytes);
                 break;
             }
@@ -528,33 +562,13 @@ impl Wire {
         &self.socket
     }
 
-    /// Receives one `SCM_RIGHTS` file descriptor expected after a reply.
+    /// Receives the one file descriptor that follows a reply.
+    ///
+    /// A process out of descriptors fails with `EMFILE` and can go on with the lane.
     pub fn receive_descriptor(&self) -> Result<OwnedFd, FrameError> {
-        receive_scm_rights(&self.socket, FrameError::Malformed)
-    }
-
-    /// Receives one `SCM_RIGHTS` file descriptor, classifying `MSG_CTRUNC` as `EMFILE` descriptor
-    /// exhaustion so boundary lanes can recover per call without tripping fatal wire handling.
-    pub fn receive_descriptor_or_exhausted(&self) -> Result<OwnedFd, FrameError> {
-        receive_scm_rights(&self.socket, FrameError::from_errno(Errno::MFILE))
-    }
-
-    /// Reads one server-initiated framed reply without sending a request first.
-    pub fn read_raw(&mut self) -> Result<RawExchange, FrameError> {
-        self.read_raw_with(|_| Ok(()))
-    }
-
-    /// Reads one server-initiated framed reply, calling `charge` with the peak buffer bytes before
-    /// each growth allocation.
-    pub fn read_raw_with<E: From<FrameError>, F: FnMut(usize) -> Result<(), E>>(
-        &mut self,
-        mut charge: F,
-    ) -> Result<RawExchange, E> {
-        let mut bytes = Vec::new();
-        match self.read_into(&mut bytes, &mut charge)? {
-            ReplyKind::Reply => Ok(Ok(bytes)),
-            ReplyKind::Error => Ok(Err(bytes)),
-        }
+        shukuzo_platform::socket::receive(&self.socket, &mut [0])
+            .map_err(FrameError::from_io)
+            .and_then(only_descriptor)
     }
 
     /// Sends one pre-encoded request and receives either raw reply bytes or raw error bytes.
@@ -564,7 +578,11 @@ impl Wire {
         max_request_bytes: usize,
     ) -> Result<RawExchange, FrameError> {
         self.send_raw(encoded_request, max_request_bytes)?;
-        self.read_raw()
+        let mut bytes = Vec::new();
+        Ok(match self.read_into(&mut bytes)? {
+            ReplyKind::Reply => Ok(bytes),
+            ReplyKind::Error => Err(bytes),
+        })
     }
 
     /// Writes one length-prefixed pre-encoded request without reading the reply yet.
@@ -579,52 +597,62 @@ impl Wire {
             .map_err(FrameError::from_io)
     }
 
-    /// Reads one framed reply over what `bytes` held, calling `charge` as
-    /// [`Wire::read_raw_with`] does.
-    pub fn read_into<E: From<FrameError>, F: FnMut(usize) -> Result<(), E>>(
-        &mut self,
-        bytes: &mut Vec<u8>,
-        charge: &mut F,
-    ) -> Result<ReplyKind, E> {
-        let mut kind = ReplyKind::Reply;
-        let mut start: usize = 0;
+    /// Reads one framed reply over what `bytes` held.
+    pub fn read_into(&mut self, bytes: &mut Vec<u8>) -> Result<ReplyKind, FrameError> {
+        let mut reply = Reply::new(bytes);
         // Bound: each iteration reads one frame until `LAST` or peer EOF.
         loop {
             let header = read_prefix(&mut &self.socket)?.ok_or(FrameError::Closed)?;
-            if header & ERROR != 0 {
-                // A failure mid-stream supersedes any earlier partial frames.
-                start = 0;
-                kind = ReplyKind::Error;
-            }
-            let count = usize::try_from(header & LENGTH_MASK).expect("frame count fits usize");
-            if count > MAX_FRAME_PAYLOAD {
-                return Err(E::from(FrameError::Malformed));
-            }
-            let needed = start.checked_add(count).ok_or(FrameError::Malformed)?;
-            if needed > bytes.capacity() {
-                let target = if header & LAST != 0 {
-                    needed
-                } else {
-                    bytes.capacity().saturating_mul(2).max(needed)
-                };
-                charge(bytes.capacity().saturating_add(target))?;
-                bytes.truncate(start);
-                bytes.reserve_exact(target - start);
-            }
-            if needed > bytes.len() {
-                bytes.resize(needed, 0);
-            }
-            self.socket
-                .read_exact(
-                    bytes.get_mut(start..needed).expect("the frame's bytes were just added"),
-                )
-                .map_err(FrameError::from_io)?;
+            self.socket.read_exact(reply.room(header)?).map_err(FrameError::from_io)?;
             if header & LAST != 0 {
-                bytes.truncate(needed);
-                return Ok(kind);
+                return Ok(reply.kind);
             }
-            start = needed;
         }
+    }
+
+    /// Gives the socket back.
+    pub fn into_socket(self) -> UnixStream {
+        self.socket
+    }
+}
+
+/// A framed reply as its frames arrive.
+struct Reply<'reply> {
+    bytes: &'reply mut Vec<u8>,
+    /// Bytes of the reply so far, which `bytes` may outgrow.
+    end: usize,
+    kind: ReplyKind,
+}
+
+impl<'reply> Reply<'reply> {
+    const fn new(bytes: &'reply mut Vec<u8>) -> Self {
+        Self { bytes, end: 0, kind: ReplyKind::Reply }
+    }
+
+    /// The room for the payload of the frame that `header` announces.
+    fn room(&mut self, header: u32) -> Result<&mut [u8], FrameError> {
+        if header & ERROR != 0 {
+            // A failure mid-stream supersedes any earlier partial frames.
+            self.end = 0;
+            self.kind = ReplyKind::Error;
+        }
+        let count = usize::try_from(header & LENGTH_MASK).expect("frame count fits usize");
+        if count > MAX_FRAME_PAYLOAD {
+            return Err(FrameError::Malformed);
+        }
+        let last = header & LAST != 0;
+        let start = self.end;
+        self.end = start.checked_add(count).ok_or(FrameError::Malformed)?;
+        let held = self.bytes.capacity();
+        if self.end > held {
+            let capacity = if last { self.end } else { held.saturating_mul(2).max(self.end) };
+            self.bytes.truncate(start);
+            self.bytes.reserve_exact(capacity - start);
+        }
+        if self.end > self.bytes.len() || last {
+            self.bytes.resize(self.end, 0);
+        }
+        Ok(self.bytes.get_mut(start..self.end).expect("the buffer holds the frame"))
     }
 }
 
@@ -655,80 +683,4 @@ pub fn read_prefix(socket: &mut &UnixStream) -> Result<Option<u32>, FrameError> 
         .read_exact(prefix.get_mut(read..).expect("initial read fits within prefix"))
         .map_err(FrameError::from_io)?;
     Ok(Some(u32::from_le_bytes(prefix)))
-}
-
-/// Performs one `sendmsg` transfer of a single `SCM_RIGHTS` file descriptor with a 1-byte marker.
-///
-/// Retries `EINTR` internally and returns raw `io::Error` (including `WouldBlock` on non-blocking
-/// sockets) so both blocking `Frames` and async Tokio socket adapters share one implementation.
-fn send_descriptor_once(socket: BorrowedFd<'_>, descriptor: BorrowedFd<'_>) -> io::Result<()> {
-    #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
-    let mut space = [core::mem::MaybeUninit::uninit(); SPACE];
-    let rights = [descriptor];
-    let sent = rustix::io::retry_on_intr(|| {
-        let mut control = SendAncillaryBuffer::new(&mut space);
-        assert!(control.push(SendAncillaryMessage::ScmRights(&rights)), "space for one descriptor");
-        net::sendmsg(socket, &[IoSlice::new(&[0_u8])], &mut control, SendFlags::empty())
-    })
-    .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
-    if sent != 1 {
-        return Err(io::Error::from_raw_os_error(Errno::PIPE.raw_os_error()));
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-const fn recv_scm_flags() -> RecvFlags {
-    RecvFlags::CMSG_CLOEXEC
-}
-
-#[cfg(not(target_os = "linux"))]
-const fn recv_scm_flags() -> RecvFlags {
-    RecvFlags::empty()
-}
-
-fn receive_scm_rights(
-    socket: &UnixStream,
-    on_truncation: FrameError,
-) -> Result<OwnedFd, FrameError> {
-    let flags = recv_scm_flags();
-    #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
-    let mut space = [core::mem::MaybeUninit::uninit(); SPACE];
-    let mut marker = [0_u8; 1];
-    // Bound: retry only interrupted recvmsg calls before the kernel delivers the marker and FD.
-    loop {
-        let mut control = RecvAncillaryBuffer::new(&mut space);
-        match net::recvmsg(socket, &mut [IoSliceMut::new(&mut marker)], &mut control, flags) {
-            Err(Errno::INTR) => {}
-            Err(error) => return Err(FrameError::from_errno(error)),
-            Ok(message) => {
-                if message.bytes == 0 {
-                    return Err(FrameError::Closed);
-                }
-                if message.flags.contains(ReturnFlags::CTRUNC) {
-                    drain_scm_rights(&mut control);
-                    return Err(on_truncation);
-                }
-                let Some(RecvAncillaryMessage::ScmRights(mut rights)) = control.drain().next()
-                else {
-                    return Err(FrameError::Malformed);
-                };
-                let descriptor = rights.next().ok_or(FrameError::Malformed)?;
-                if rights.next().is_some() {
-                    return Err(FrameError::Malformed);
-                }
-                return Ok(descriptor);
-            }
-        }
-    }
-}
-
-fn drain_scm_rights(control: &mut RecvAncillaryBuffer<'_>) {
-    for ancillary in control.drain() {
-        if let RecvAncillaryMessage::ScmRights(rights) = ancillary {
-            for descriptor in rights {
-                drop(descriptor);
-            }
-        }
-    }
 }

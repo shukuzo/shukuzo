@@ -15,11 +15,6 @@ use substrate_prometheus_endpoint::Registry;
 use crate::rpc::serving::{Endpoint, Services, Started};
 use crate::{cli, rpc, service};
 
-#[cfg(target_os = "linux")]
-type Wakeup = Option<rpc::remote::client::WakeupThread>;
-#[cfg(not(target_os = "linux"))]
-type Wakeup = Option<core::convert::Infallible>;
-
 fn lanes(count: usize) -> std::io::Result<(Vec<UnixStream>, Vec<UnixStream>)> {
     let mut nodes = Vec::with_capacity(count);
     let mut clients = Vec::with_capacity(count);
@@ -48,8 +43,8 @@ struct ServingRpcInner {
     prometheus: Option<tokio::task::JoinHandle<()>>,
     remote_client: Arc<rpc::remote::client::RemoteClient>,
     runtime_slots: Arc<tokio::sync::Semaphore>,
-    serving: Arc<tokio::sync::Semaphore>,
-    wakeup: Wakeup,
+    serving: Arc<rpc::concurrency::Pool>,
+    wakeup: Option<rpc::remote::client::WakeupThread>,
     boundary_pool: Arc<crate::boundary::BoundaryPool>,
     boundary_server: Option<service::BoundaryServer>,
 }
@@ -81,7 +76,7 @@ impl ServingRpc {
     }
 
     pub fn serving(&self) -> &Arc<tokio::sync::Semaphore> {
-        &self.0.serving
+        self.0.serving.calls()
     }
 
     pub fn address(&self) -> SocketAddr {
@@ -103,7 +98,7 @@ impl ServingRpc {
 struct Connected {
     services: Services,
     client_boundary: crate::boundary::BoundaryClient,
-    wakeup: Wakeup,
+    wakeup: rpc::remote::client::WakeupThread,
     boundary_pool: Arc<crate::boundary::BoundaryPool>,
     boundary_server: service::BoundaryServer,
 }
@@ -113,6 +108,7 @@ fn connect(
     boundary: &service::Boundary,
     store: Arc<shukuzo_store::Store>,
     count: usize,
+    read_cache_bytes: usize,
     config: &rpc::server::ServingConfiguration,
 ) -> Result<Connected, BoxError> {
     let (fast, fast_clients) = lanes(count)?;
@@ -123,7 +119,6 @@ fn connect(
     let boundary_pool = Arc::new(crate::boundary::BoundaryPool::try_new(
         fast_clients,
         control_clients,
-        Vec::new(),
         Arc::clone(&on_fatal),
     )?);
     let client_boundary = crate::boundary::BoundaryClient::new(
@@ -140,10 +135,10 @@ fn connect(
                 .wait(None)
                 .expect("the recorded form is ready")
         }),
-        config.read_cache_bytes(),
+        read_cache_bytes,
         rpc::serving::seed_hasher(config.hasher_seed),
     )?;
-    let wakeup = wakeup(&services, on_fatal)?;
+    let wakeup = services.wakeup(on_fatal)?;
     Ok(Connected { services, client_boundary, wakeup, boundary_pool, boundary_server })
 }
 
@@ -181,11 +176,8 @@ pub fn start(
     let chain_spec = serving_config.chain_spec()?;
     let runtime = config.tokio_handle.clone();
     let (serving_listeners, p2p_flag) = listeners.release();
-    let rpc::ChildListeners {
-        rpc: rpc_listeners,
-        prometheus: prom_listener,
-        registry: node_registry,
-    } = serving_listeners.into_child_listeners();
+    let rpc::ChildListeners { rpc: tcp, prometheus: prom_listener, registry: node_registry } =
+        serving_listeners.into_child_listeners();
     let (started, boundary) = service::start(
         p2p_flag,
         crate::boundary::server::read_gate(width),
@@ -196,14 +188,15 @@ pub fn start(
     )
     .map_err(|failure| failure.error)?;
 
-    let memory =
-        rpc::server::root_budget(Serving::of(width, serving_config.query_memory).budget_bytes())?;
-    let bound = rpc::server::try_from_listeners(&serving_config.rpc, rpc_listeners, width)?
-        .with_budget(Arc::clone(&memory));
+    let plan = Serving::of(width, serving_config.query_memory);
+    let memory = rpc::server::root_budget(plan.budget_bytes())?;
+    let inputs = rpc::server::input_budget(&serving_config.rpc, plan.input_bytes())?;
+    let bound = rpc::server::try_from_listeners(&serving_config.rpc, tcp, width)?
+        .with_budget(Arc::clone(&memory), inputs);
     let count = width.get();
     let Connected { services, client_boundary, wakeup, boundary_pool, boundary_server } =
-        connect(&memory, &boundary, store, count, &serving_config)?;
-    let serving = Arc::new(tokio::sync::Semaphore::new(count));
+        connect(&memory, &boundary, store, count, plan.read_cache, &serving_config)?;
+    let serving = Arc::new(rpc::concurrency::Pool::new(count, serving_config.block_time));
     let slots = usize::try_from(serving_config.offchain_runtime_slots.get())
         .expect("runtime slots fit in usize");
     let runtime_slots = Arc::new(tokio::sync::Semaphore::new(slots));
@@ -222,6 +215,7 @@ pub fn start(
         runtime_slots: Arc::clone(&runtime_slots),
         chain_spec,
         config: serving_config,
+        call_memo_bytes: plan.call_memo,
         id_provider,
     };
     let Started { server, failed: _, captured: mut rpc_module } =
@@ -229,7 +223,7 @@ pub fn start(
     let _ = rpc_module.extensions_mut().insert(DenyUnsafe::No);
     let scraped = serving_registry.cloned();
     let prometheus = prom_listener.map(|listener| {
-        runtime.spawn(scrape(listener, scraped, client_boundary, Arc::clone(&serving)))
+        runtime.spawn(scrape(listener, scraped, client_boundary, memory, Arc::clone(&serving)))
     });
     let listen_addrs = server.listen_addrs().iter().map(socket_multiaddr).collect();
     let inner = ServingRpcInner {
@@ -239,28 +233,19 @@ pub fn start(
         remote_client: services.client,
         runtime_slots,
         serving,
-        wakeup,
+        wakeup: Some(wakeup),
         boundary_pool,
         boundary_server: Some(boundary_server),
     };
     Ok((started, ServingRpc(Arc::new(inner))))
 }
 
-fn wakeup(services: &Services, on_fatal: crate::boundary::OnFatal) -> Result<Wakeup, BoxError> {
-    cfg_select! {
-        target_os = "linux" => Ok(Some(services.wakeup(on_fatal)?)),
-        _ => {
-            let _ = (services, on_fatal);
-            Ok(None)
-        }
-    }
-}
-
 async fn scrape(
     listener: std::net::TcpListener,
     registry: Option<Registry>,
     boundary: crate::boundary::BoundaryClient,
-    serving: Arc<tokio::sync::Semaphore>,
+    root: Arc<Budget>,
+    serving: Arc<rpc::concurrency::Pool>,
 ) {
     let registry = match registry {
         Some(registry) => registry,
@@ -270,6 +255,7 @@ async fn scrape(
         listener,
         registry,
         boundary,
+        root,
         crate::sockets::FIRST_REQUEST,
         serving,
     )

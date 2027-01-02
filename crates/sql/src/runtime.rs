@@ -67,7 +67,7 @@ impl Scan {
         table::stream(Arc::clone(&self.schema), context, move || {
             let mut runs = scan
                 .client
-                .executed_codes(0..=*scan.blocks.end(), scan.blocks.clone())
+                .executed_codes(scan.blocks.clone())
                 .map_err(error::remote("runtimes"))?;
             runs.retain(|run| {
                 scan.first.contains(*run.blocks.start()) && scan.last.contains(*run.blocks.end())
