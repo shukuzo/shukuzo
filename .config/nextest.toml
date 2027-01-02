@@ -1,0 +1,3 @@
+[[profile.default.overrides]]
+filter = "package(=shukuzo) & test(=binary::pace::a_client_without_a_pause_slows_nobody)"
+threads-required = "num-cpus"

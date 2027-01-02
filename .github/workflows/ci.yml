@@ -72,7 +72,7 @@ jobs:
                 test=true
                 website=true
                 ;;
-              crates/*|benches/*|vendor/*|vectors/*|.cargo/*|README.md)
+              crates/*|benches/*|vendor/*|vectors/*|.cargo/*|.config/*|README.md)
                 test=true
                 ;;
             esac
