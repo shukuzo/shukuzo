@@ -1213,3 +1213,29 @@ fn an_advanced_form_compiles_before_those_that_wait() {
     drop(loaded);
     assert_eq!(order.iter().next(), Some(3));
 }
+
+#[test]
+fn compiler_panic_fails_in_flight_and_queued_forms() {
+    let executor = Executor::try_new(2, NonZeroU32::MIN, NonZeroU32::MIN, None).unwrap();
+    let (started, running) = mpsc::sync_channel(1);
+    let (release, wait) = mpsc::sync_channel(1);
+    let panicking = executor
+        .worker_form(&[9; 32], move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(DEADLINE).unwrap();
+            panic!("simulated compiler panic");
+        })
+        .unwrap();
+    running.recv_timeout(DEADLINE).unwrap();
+    let queued = executor.worker_form(&[10; 32], || Ok(Arc::from(tagged(10)))).unwrap();
+    release.send(()).unwrap();
+    for form in [panicking, queued] {
+        let Err(error) = form.wait(None) else { panic!("compiled after compiler panic") };
+        assert!(
+            matches!(&error, FormError::MissingForm(source) if format!("{source}").contains("runtime compiler stopped")),
+            "{error}"
+        );
+    }
+    let after = executor.worker_form(&[11; 32], || Ok(Arc::from(tagged(11))));
+    assert!(after.is_err());
+}

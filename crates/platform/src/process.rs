@@ -107,7 +107,7 @@ pub fn thread_nice() -> io::Result<i32> {
         target_os = "linux" => Ok(process::getpriority_process(None)?),
         target_os = "macos" => {
             let (_, thread) = schedule()?;
-            Ok(process::getpriority_process(None)? + DEFAULT_PRIORITY - thread.sched_priority)
+            Ok(process::getpriority_process(None)? + (DEFAULT_PRIORITY - thread.sched_priority).max(0))
         }
     }
 }
@@ -267,5 +267,33 @@ pub unsafe fn stack_pointer(context: *const libc::ucontext_t) -> Option<usize> {
             // SAFETY: the kernel filled the registers that its context points to.
             usize::try_from(unsafe { (*registers).__ss.__sp }).ok()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn elevated_thread_priority_still_reports_process_nice_and_lowers_children() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "isolate elevated thread priority to a child thread"
+        )]
+        std::thread::spawn(|| {
+            crate::process::prioritize_thread(47_i32).unwrap();
+            assert_eq!(crate::process::schedule().unwrap().1.sched_priority, 47_i32);
+            let process_nice = rustix::process::getpriority_process(None).unwrap();
+            assert_eq!(crate::process::thread_nice().unwrap(), process_nice);
+            let lowered = (process_nice + 10_i32).min(crate::process::MAX_NICE);
+            crate::process::renice_thread(lowered).unwrap();
+            assert_eq!(crate::process::thread_nice().unwrap(), lowered);
+            assert_eq!(
+                crate::process::schedule().unwrap().1.sched_priority,
+                crate::process::DEFAULT_PRIORITY
+                    - (lowered - process_nice).clamp(0_i32, crate::process::DEFAULT_PRIORITY)
+            );
+        })
+        .join()
+        .unwrap();
     }
 }

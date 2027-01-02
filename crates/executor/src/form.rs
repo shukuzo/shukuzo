@@ -346,6 +346,18 @@ impl Queue {
         self.ready.wait_while(&mut jobs, |jobs| jobs.as_ref().is_some_and(VecDeque::is_empty));
         jobs.as_mut()?.pop_front()
     }
+
+    fn close(&self, current: Option<Arc<Completion>>) {
+        let jobs = self.jobs.lock().take();
+        let _ = self.ready.notify_one();
+        let stopped = failed(WasmError::Other(String::from("runtime compiler stopped")));
+        if let Some(form) = current {
+            form.finish(Err(stopped.clone()));
+        }
+        for job in jobs.into_iter().flatten() {
+            job.form.finish(Err(stopped.clone()));
+        }
+    }
 }
 
 /// The first form of either heap announces the code. A fixed form needs no worker handle.
@@ -412,13 +424,15 @@ impl Forms {
             }),
         });
         if !present {
-            let job = Job {
+            let mut jobs = compiler.queue.jobs.lock();
+            let Some(queue) = jobs.as_mut() else {
+                return Err(WasmError::Other(String::from("runtime compiler stopped")));
+            };
+            queue.push_back(Job {
                 announce: !self.codes.contains_key(hash),
                 form: Arc::clone(&form),
                 load: Box::new(load),
-            };
-            // reason: only dropping the compiler closes the queue.
-            compiler.queue.jobs.lock().as_mut().expect("the queue is open").push_back(job);
+            });
             let _ = compiler.queue.ready.notify_one();
         }
         let handle = PendingForm(form);
@@ -453,8 +467,9 @@ impl Compiler {
         let _ = thread::Builder::new()
             .name(String::from("runtime-forms"))
             .spawn(move || {
+                let mut guard = FinishOnUnwind { queue: &jobs, current: None };
                 lower(weight);
-                compile(&jobs, worker.linker(), pages, pool.as_ref());
+                compile(&mut guard, worker.linker(), pages, pool.as_ref());
             })
             .map_err(access)?;
         Ok(Self { directory, queue })
@@ -463,11 +478,20 @@ impl Compiler {
 
 impl Drop for Compiler {
     fn drop(&mut self) {
-        let jobs = self.queue.jobs.lock().take();
-        let _ = self.queue.ready.notify_one();
-        let stopped = failed(WasmError::Other(String::from("runtime compiler stopped")));
-        for job in jobs.into_iter().flatten() {
-            job.form.finish(Err(stopped.clone()));
+        self.queue.close(None);
+    }
+}
+
+#[clippy::has_significant_drop]
+struct FinishOnUnwind<'queue> {
+    queue: &'queue Queue,
+    current: Option<Arc<Completion>>,
+}
+
+impl Drop for FinishOnUnwind<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.queue.close(self.current.take());
         }
     }
 }
@@ -498,13 +522,14 @@ fn lower(weight: PeerWeight) {
 }
 
 fn compile(
-    queue: &Queue,
+    guard: &mut FinishOnUnwind<'_>,
     linker: &Linker<Bound<Guest, Growing>>,
     pages: u32,
     pool: Option<&ThreadPool>,
 ) {
     // Bound: each pass takes one queued code until the executor closes the queue.
-    while let Some(Job { announce, form, load }) = queue.next() {
+    while let Some(Job { announce, form, load }) = guard.queue.next() {
+        guard.current = Some(Arc::clone(&form));
         let state = match load() {
             Ok(blob) => match pool {
                 Some(threads) => threads.install(|| form.prepare(linker, &blob, pages)),
@@ -531,6 +556,7 @@ fn compile(
             ),
             Ok(()) | Err(Outcome::MissingForm(_)) => {}
         }
+        let _ = guard.current.take();
         form.finish(state);
     }
 }
