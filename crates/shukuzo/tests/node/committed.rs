@@ -542,16 +542,16 @@ async fn sql(built: &Built, server: &setup::SqlServer) {
     }
     // A signed version 4 extrinsic, `0x84`, names its signer as `MultiAddress::Id`, `0x00`, and
     // a 32-byte account, which is how every Finney signer addresses itself.
-    let mut accounts = BTreeMap::<Vec<u8>, BTreeSet<u32>>::new();
+    let mut signers = BTreeMap::<Vec<u8>, BTreeSet<u32>>::new();
     let mut decoded = BTreeSet::new();
     for block in &slice.blocks {
         for extrinsic in &block.body {
             let bytes = Vec::<u8>::decode(&mut extrinsic.encode().as_slice()).unwrap();
             if bytes[0] == 0x84 {
                 assert_eq!(bytes[1], 0x00, "a signer addressed by its account");
-                let account = bytes[2..34].to_vec();
-                let _ = decoded.insert((block.header.number, account.clone()));
-                let _ = accounts.entry(account).or_default().insert(block.header.number);
+                let signer = bytes[2..34].to_vec();
+                let _ = decoded.insert((block.header.number, signer.clone()));
+                let _ = signers.entry(signer).or_default().insert(block.header.number);
             }
         }
     }
@@ -562,7 +562,7 @@ async fn sql(built: &Built, server: &setup::SqlServer) {
             decoded.len()
         ));
     }
-    let (signer_bytes, signing) = accounts
+    let (signer_bytes, signing) = signers
         .iter()
         .filter(|(_, blocks)| blocks.len() > 1)
         .min_by_key(|(_, blocks)| blocks.len())
@@ -617,13 +617,13 @@ async fn older_reads(built: &Built, server: &setup::SqlServer) {
     }
     let prefix =
         [sp_crypto_hashing::twox_128(b"System"), sp_crypto_hashing::twox_128(b"Account")].concat();
-    let accounts = tries[&None]
+    let entries = tries[&None]
         .range(prefix.clone()..)
         .take_while(|(key, _)| key.starts_with(&prefix))
         .count();
     for (sql, expected) in [
         ("SELECT value FROM \"System\".\"Number\"", at.to_string()),
-        ("SELECT count(*) FROM \"System\".\"Account\"", accounts.to_string()),
+        ("SELECT count(*) FROM \"System\".\"Account\"", entries.to_string()),
     ] {
         let batches = query_at(server, Some(at), sql.into()).await;
         let [batch] = &batches[..] else { panic!("{sql}: {} batches", batches.len()) };
@@ -660,13 +660,13 @@ async fn slice_at_32_and_64_blocks_per_file() {
             let first = built.headers[1].number + 1;
             let head = built.headers.last().unwrap().number;
             // The recorded System.Account key is absent before 8,870,584 and inserted there.
-            let account = "fe72cf3000ee3e66c6d592a76ad140e80996406d30e64b3bdc540e401884f3a2";
+            let member = "fe72cf3000ee3e66c6d592a76ad140e80996406d30e64b3bdc540e401884f3a2";
             let key = hex::decode(format!(
-                "26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9400de092688939fca13665eba784507d{account}"
+                "26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9400de092688939fca13665eba784507d{member}"
             ))
             .unwrap();
             let sql = format!(
-                "SELECT * FROM keys(X'{account}') WHERE block BETWEEN {first} AND {head} ORDER BY pallet, name, key, block"
+                "SELECT * FROM keys(X'{member}') WHERE block BETWEEN {first} AND {head} ORDER BY pallet, name, key, block"
             );
             let answer = query(&server, sql).await;
             assert!(
