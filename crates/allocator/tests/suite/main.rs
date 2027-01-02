@@ -279,19 +279,27 @@ fn freed_memory_is_kept_within_the_floor() {
             .env(memory::JEMALLOC_OPTIONS, memory::BOUNDED_JEMALLOC)
             .output()
             .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         return;
     }
+    // Touch the virtual address window before freezing so a jemalloc rtree leaf boundary crossing
+    // cannot map a permanent `base` block during the armed loop.
+    drop(vec![1_u8; 64 << 20]);
     let (bootstrap, _bootstrap_peer) = UnixStream::pair().unwrap();
     // The closed peer ends the process at its first request.
     let (grants, _) = UnixStream::pair().unwrap();
-    shukuzo_allocator::install(bootstrap, 32 << 20).unwrap();
+    shukuzo_allocator::install(bootstrap, 48 << 20).unwrap();
     let image = shukuzo_allocator::freeze().unwrap();
     shukuzo_allocator::arm(grants).unwrap();
     for _ in 0..2 {
-        drop(vec![1_u8; 16 << 20]);
-        assert!(shukuzo_allocator::data_bytes().unwrap() >= image + (16 << 20));
-        drop(vec![1_u8; 20 << 20]);
+        drop(vec![1_u8; 24 << 20]);
+        assert!(shukuzo_allocator::data_bytes().unwrap() >= image + (24 << 20));
+        drop(vec![1_u8; 28 << 20]);
         assert!(shukuzo_allocator::data_bytes().unwrap() < image + (1 << 20));
         assert!(shukuzo_allocator::reset_to_frozen());
         shukuzo_allocator::rearm().unwrap();
