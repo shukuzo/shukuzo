@@ -11,7 +11,7 @@ Run with [`shukuzo query`](/docs/sql). Results are from Finney at finalized bloc
 Save every change of a wallet's free balance as `wallet.csv`, in TAO and with its exact time. Install [Docker](https://docs.docker.com/get-started/get-docker/), open a terminal, paste this command and replace `YOUR_ADDRESS` with your coldkey's address.
 
 ```sh
-docker run --rm ghcr.io/shukuzo/shukuzo query --connect http://finney.shukuzo.org:8815 --format csv "SELECT timestamp, value.data.free / 1e9 AS tao FROM changes.System.Account WHERE key_0 = 'YOUR_ADDRESS'" > wallet.csv
+docker run --rm ghcr.io/shukuzo/shukuzo query --connect https://finney.shukuzo.org --format csv "SELECT timestamp, value.data.free / 1e9 AS tao FROM changes.System.Account WHERE key_0 = 'YOUR_ADDRESS'" > wallet.csv
 ```
 
 | timestamp | tao |

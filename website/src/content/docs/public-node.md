@@ -8,7 +8,7 @@ lede: Query finney.shukuzo.org, a Shukuzo node that keeps every Finney block, wi
 |---|---|
 | JSON-RPC | `wss://finney.shukuzo.org` or `https://finney.shukuzo.org` |
 | SQL | `grpc+tls://finney.shukuzo.org:443` |
-| `shukuzo query` | `http://finney.shukuzo.org:8815` |
+| `shukuzo query` | `https://finney.shukuzo.org` |
 
 JSON-RPC takes 1,200 calls a minute on each connection. The node is a single server, so run [your own](/docs/quick-start) for anything that must stay up.
 
@@ -56,7 +56,7 @@ const { result } = await response.json();
 `shukuzo query` runs SQL without a node of your own:
 
 ```sh
-docker run --rm ghcr.io/shukuzo/shukuzo query --connect http://finney.shukuzo.org:8815 \
+docker run --rm ghcr.io/shukuzo/shukuzo query --connect https://finney.shukuzo.org \
   "SELECT key_0 AS netuid, value AS tao_rao FROM SubtensorModule.SubnetTAO ORDER BY tao_rao DESC LIMIT 5"
 ```
 
