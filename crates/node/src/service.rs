@@ -320,6 +320,43 @@ pub fn executor_cache_directory(data: &Path) -> PathBuf {
     data.join("executor")
 }
 
+/// The directory root under which [`data_path`] and [`data_directories`] handle a default base
+/// path `base`.
+///
+/// Returns `base` itself when it or its parent exists, otherwise the highest missing ancestor
+/// below the nearest existing directory. An explicit `--base-path` does not call this, so a
+/// missing parent there is still refused.
+///
+/// # Errors
+///
+/// Returns the first ancestor that cannot be inspected, is not a directory, or is a link whose
+/// target is missing.
+pub fn default_base_root(base: &Path) -> Result<PathBuf, std::io::Error> {
+    let normalized: PathBuf = base.components().collect();
+    let mut child = None;
+    let mut current = normalized.as_path();
+    // Bound: each step strips one normal component from `current`.
+    loop {
+        match existing_directory(current) {
+            Ok(true) => return Ok(child.unwrap_or(current).to_path_buf()),
+            Ok(false) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotADirectory
+                    && std::fs::symlink_metadata(current).is_err() => {}
+            Err(error) => return Err(error),
+        }
+        let Some(parent) = current
+            .file_name()
+            .and_then(|_| current.parent())
+            .filter(|parent| !parent.as_os_str().is_empty())
+        else {
+            return Ok(current.to_path_buf());
+        };
+        child = Some(current);
+        current = parent;
+    }
+}
+
 /// Checks, without making anything, that the data path `data` descends from the operator's base
 /// path `base` by plain names, and that each of its levels that exists is a directory.
 ///

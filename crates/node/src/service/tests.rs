@@ -670,6 +670,50 @@ async fn a_base_path_without_a_parent_is_refused_by_its_path() {
     assert!(!refused.contains("is not created"), "{refused}");
 }
 
+/// A default base path whose parents do not exist yet creates and synchronizes every missing
+/// directory from the nearest existing ancestor down, while still refusing files and dangling
+/// links along the way.
+#[test]
+fn default_base_root_creates_missing_parents_and_refuses_bad_ancestors() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let base = root.join(".local").join("share").join("shukuzo");
+    let data = base.join("chains").join("generated");
+    let (synced, _observing) = recorded(&root);
+    let resolved = crate::service::default_base_root(&base).unwrap();
+    assert_eq!(resolved, root.join(".local"));
+    crate::service::data_path(&resolved, &data).unwrap();
+    crate::service::data_directories(&resolved, &data, shukuzo_store::sync::testing::observed)
+        .unwrap();
+    let mut parent = root.clone();
+    for name in [".local", "share", "shukuzo", "chains", "generated"] {
+        assert!(durable(&synced, &parent, name), "{name} in {}", parent.display());
+        parent = parent.join(name);
+    }
+    assert_eq!(crate::service::default_base_root(&base).unwrap(), base);
+
+    let dangling = root.join("dangling");
+    std::os::unix::fs::symlink(root.join("absent"), &dangling).unwrap();
+    let refused =
+        crate::service::default_base_root(&dangling.join("share").join("shukuzo")).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains(&format!("{} is a link whose target is missing", dangling.display())),
+        "{refused}"
+    );
+
+    let file = root.join("file");
+    std::fs::write(&file, b"file").unwrap();
+    let refused =
+        crate::service::default_base_root(&file.join("share").join("shukuzo")).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::NotADirectory, "{refused}");
+    assert!(
+        refused.to_string().contains(&format!("{} is not a directory", file.display())),
+        "{refused}"
+    );
+}
+
 /// The configuration of a node of the generated chain at the base path `base`, whose chain
 /// document is written in `directory`, and that document.
 fn configured(

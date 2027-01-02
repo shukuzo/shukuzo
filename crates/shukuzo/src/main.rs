@@ -1792,9 +1792,15 @@ async fn open_store_for_serve(
 ) -> Result<(Arc<Store>, Result<Opened, CommandError>), CommandError> {
     let (retention, store_randomness, hasher) =
         (run.pruning, startup.randomness, serving::seed_hasher(startup.hasher_seed));
+    let default_base = matches!(run.base, cli::Directory::Default);
     let show_data = tracing::enabled!(target: "shukuzo::store", tracing::Level::INFO);
     blocking::run(move || {
-        service::data_path(config.base_path.path(), &config.data_path)?;
+        let base = if default_base {
+            service::default_base_root(config.base_path.path())?
+        } else {
+            config.base_path.path().to_path_buf()
+        };
+        service::data_path(&base, &config.data_path)?;
         let directory = service::store_directory(&config.data_path);
         let admission = Store::admit_to_create(&directory, budgets.cache_bytes)?;
         let new = !admission.exists();
@@ -1805,7 +1811,7 @@ async fn open_store_for_serve(
         admission.check_pruning(pruning)?;
         let inputs = service::inputs(&config)?;
         let cache = service::executor_cache_directory(&config.data_path);
-        service::data_directories(config.base_path.path(), &cache, shukuzo_store::sync::issue)?;
+        service::data_directories(&base, &cache, shukuzo_store::sync::issue)?;
         let (chain, genesis) =
             service::chain(&config, document, Some(&cache), None, admission.chain())?;
         event::Opening::Genesis { hash: &format!("{:#x}", chain.genesis().hash()) }.emit();

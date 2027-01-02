@@ -416,7 +416,9 @@ fn a_query_without_a_node_names_the_address() {
 async fn clients_reach_a_node_through_tls() {
     let directory = shukuzo_test_utils::directory::scratch();
     let chain = generated_chain(directory.path());
-    let (process, lines) = node_with(&chain, None, &["--no-prometheus", "--rpc-cors", "all"], 32);
+    let base = directory.path().join("base");
+    let (process, lines) =
+        node_with(&chain, Some(&base), &["--no-prometheus", "--rpc-cors", "all"], 32);
     let [rpc, flight] = announced(&lines);
     let flight = String::from(flight.strip_prefix("http://").unwrap());
     let [certificate, stranger] =
@@ -1906,4 +1908,26 @@ fn first_service_start_creates_its_key_and_cache() {
     assert_eq!(fs::read(&key).unwrap(), key_bytes);
     assert!(cached);
     assert_eq!(store_identity(), identity);
+}
+
+#[test]
+fn first_default_start_creates_missing_home_directories() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let chain = generated_chain(directory.path());
+    declare(&chain, 32);
+    let document = fs::read(&chain).unwrap();
+    let home = directory.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let mut program = command(&["--flight-port=0", LOOPBACK]);
+    let _ = program.env("HOME", &home).env_remove("XDG_DATA_HOME");
+    let (child, lines) = started(program, &chain, None, &["--no-prometheus"]);
+    let _ = announced(&lines);
+    assert!(child.stop("-TERM", wait::STOP).success());
+    drop(lines);
+    let expected = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/shukuzo")
+    } else {
+        home.join(".local/share/shukuzo")
+    };
+    assert!(setup::store_directory(&expected, &document).join("store.redb").is_file());
 }
